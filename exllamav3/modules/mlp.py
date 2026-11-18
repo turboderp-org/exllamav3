@@ -411,7 +411,7 @@ class MLP(Module):
         # the third invocation on
         bsz, q_len, _ = x.shape
         if (
-            self.bc is not None and bsz == 1 and q_len == 1 and
+            self.bc is not None and bsz == 1 and q_len == 1 and not self.has_lora and
             x.dtype == torch.float16 and x.is_contiguous()
         ):
             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
@@ -881,12 +881,12 @@ class GatedMLP(Module):
 
             for s in r:
 
-                if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ:
+                if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and not self.has_lora:
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
 
-                elif self.multi_gu[s] is None or bsz * q_len > 32:
+                elif self.multi_gu[s] is None or bsz * q_len > 32 or self.has_lora:
                     g = self.gates[s].forward(x, params)
                     u = self.ups[s].forward(x, params)
                     if "capture_sens" in params:
