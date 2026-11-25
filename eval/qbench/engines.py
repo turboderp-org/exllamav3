@@ -446,6 +446,7 @@ class TransformersBackend:
             # Persistent buffers stored in the checkpoint (e.g. gemma4's per-layer scalars) are
             # not covered by parameter streaming; they are small, so load them up front. Missing
             # them is silent and catastrophic - the module keeps its init value
+            loaded_buffers = {}
             for bn, _ in self.model.named_buffers():
                 if bn in self.tensor_index:
                     t = self._read_shard(bn)
@@ -456,6 +457,8 @@ class TransformersBackend:
                     owner_name, _, leaf = bn.rpartition(".")
                     owner = self.model.get_submodule(owner_name) if owner_name else self.model
                     owner._buffers[leaf] = t
+                    loaded_buffers.setdefault(owner_name, {})[leaf] = t
+            self._replay_init(loaded_buffers)
 
             self.prefix = {id(m): n for n, m in self.model.named_modules()}
             # Tied-head fallback: the output embedding's weight is not in the shards when tied
@@ -607,6 +610,39 @@ class TransformersBackend:
         if not n:
             raise ValueError("time_step_limit: no module with a time_step_limit attribute")
         return f"[{lim[0]:g}, {lim[1]:g}] ({n} mixers)"
+
+    def _replay_init(self, loaded_buffers: dict):
+        """from_pretrained runs _init_weights once more after loading, with the loaded tensors
+        protected, and a model may derive other buffers from loaded ones there: Hy4 flash draws
+        its Engram hash multipliers from the range of the loaded token map, and with the
+        skeleton's init-time draw every n-gram reads an unrelated table row. Replay that step
+        for the modules owning a checkpoint buffer. loaded_buffers: owner name -> {leaf: tensor}"""
+        try:
+            from transformers import PreTrainedModel, initialization
+        except ImportError:
+            return
+        hosts = {n: m for n, m in self.model.named_modules() if isinstance(m, PreTrainedModel)}
+        with torch.no_grad(), initialization.guard_torch_init_functions():
+            for owner_name, bufs in loaded_buffers.items():
+                owner = self.model.get_submodule(owner_name) if owner_name else self.model
+                # A composite model dispatches to the innermost sub-model's _init_weights
+                host = hosts[max(
+                    (n for n in hosts if not n or owner_name == n or owner_name.startswith(n + ".")),
+                    key = len
+                )]
+                # The owner's parameters come from the checkpoint later; mark them and the loaded
+                # buffers the way from_pretrained does, so guarded inits leave them alone
+                keep = {leaf: t.clone() for leaf, t in bufs.items()}
+                for t in list(owner.parameters(recurse = False)) + list(bufs.values()):
+                    t._is_hf_initialized = True
+                try:
+                    host._init_weights(owner)
+                except Exception as e:
+                    print(f" !! Could not replay weight init for {owner_name or 'the model'} "
+                          f"({type(e).__name__}: {e}); buffers derived from loaded ones keep their init values")
+                # Remote code may write in place past the guards
+                for leaf, t in keep.items():
+                    owner._buffers[leaf] = t
 
     def _text_parts(self):
         """(base, head): the module whose forward returns last_hidden_state, and the output
