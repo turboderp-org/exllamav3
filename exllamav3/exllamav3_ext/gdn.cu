@@ -769,10 +769,71 @@ __device__ __forceinline__ void had32_warp(float& x, int lane)
     x *= 0.17677669529663687f;   // 1/sqrt(32)
 }
 
-constexpr int MAX_PACKED_UNITS = 32 * 12 / 16;
+constexpr int MAX_PACKED_UNITS = 32 * 12 / 16;   // used by the generic fallback below
 
-// Each 32-value slice stores signed N-bit codes at consecutive bit offsets in little-endian uint16 units.
-__device__ __forceinline__ void load_packed_slice
+// Each 32-value slice stores signed N-bit codes at consecutive bit offsets in little-endian byte
+// order. The 8-, 10- and 12-bit codecs work in 8-byte words at compile-time width: the generic
+// runtime-width path below indexed a 24-entry uint16 array by a runtime bit-offset expression, and
+// that array spilled to local memory - the packed decode round-trip cost ~25x the fp16 round-trip
+// it replaced (gdn_microbench.py, 2026-11-24). Slice size is 4 * BITS bytes and row size 16 * BITS
+// bytes; for the even widths below both are multiples of 8, so every slice is 8-byte aligned when
+// the pool is (checked at launch); other widths and a misaligned pool keep the generic path.
+template <int BITS>
+__device__ __forceinline__ void load_packed_slice_words(float* state_slice, const char* packed_slice, const __half* slice_scale)
+{
+    static_assert(BITS % 2 == 0, "even width keeps every slice 8-byte aligned");
+    const float dequantization_scale = __half2float(slice_scale[0]) * (1.0f / ((1 << (BITS - 1)) - 1));
+    uint64_t words[BITS / 2];
+    #pragma unroll
+    for (int i = 0; i < BITS / 2; ++i)
+        words[i] = *(const uint64_t*) (packed_slice + 8 * i);
+    #pragma unroll
+    for (int e = 0; e < 32; ++e)
+    {
+        const int bit_base = e * BITS;
+        const int bit_offset = bit_base & 63;
+        uint64_t raw_code = words[bit_base >> 6] >> bit_offset;
+        if (bit_offset + BITS > 64)
+            raw_code |= words[(bit_base >> 6) + 1] << (64 - bit_offset);
+        // 32-bit sign extension drops any neighbour bits above the width; no mask needed
+        state_slice[e] = (float) ((int32_t) ((uint32_t) raw_code << (32 - BITS)) >> (32 - BITS)) * dequantization_scale;
+    }
+}
+
+template <int BITS>
+__device__ __forceinline__ void store_packed_slice_words(const float* state_slice, char* packed_slice, __half* slice_scale)
+{
+    static_assert(BITS % 2 == 0, "even width keeps every slice 8-byte aligned");
+    float absmax = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 32; ++e) absmax = fmaxf(absmax, fabsf(state_slice[e]));
+    const int quantization_bound = (1 << (BITS - 1)) - 1;
+    const float quantization_scale = absmax > 0.0f ? (float) quantization_bound / absmax : 0.0f;
+    slice_scale[0] = __float2half_rn(absmax);
+    uint64_t words[BITS / 2];
+    #pragma unroll
+    for (int i = 0; i < BITS / 2; ++i) words[i] = 0;
+    const uint32_t code_mask = (1u << BITS) - 1u;
+    #pragma unroll
+    for (int e = 0; e < 32; ++e)
+    {
+        const int16_t quantized_code = (int16_t) __float2int_rn(state_slice[e] * quantization_scale);
+        const int bit_base = e * BITS;
+        const int bit_offset = bit_base & 63;
+        const uint64_t field_bits = (uint64_t) ((uint32_t) quantized_code & code_mask);
+        words[bit_base >> 6] |= field_bits << bit_offset;
+        if (bit_offset + BITS > 64)
+            words[(bit_base >> 6) + 1] |= field_bits >> (64 - bit_offset);
+    }
+    // Each thread owns its words and bytes, so these stores need no synchronization or atomics
+    #pragma unroll
+    for (int i = 0; i < BITS / 2; ++i)
+        *(uint64_t*) (packed_slice + 8 * i) = words[i];
+}
+
+// Runtime-width generic path (bit pairs): correct for every 2..12-bit width, but only used when
+// the width is not one of the word-codec instantiations.
+__device__ __forceinline__ void load_packed_slice_bits
 (
     float* state_slice,
     const char* packed_slice,
@@ -800,7 +861,7 @@ __device__ __forceinline__ void load_packed_slice
     }
 }
 
-__device__ __forceinline__ void store_packed_slice
+__device__ __forceinline__ void store_packed_slice_bits
 (
     const float* state_slice,
     char* packed_slice,
@@ -838,6 +899,22 @@ __device__ __forceinline__ void store_packed_slice
             packed_slice[2 * i] = (char) (output_unit & 0xff);
             packed_slice[2 * i + 1] = (char) (output_unit >> 8);
         }
+}
+
+__device__ __forceinline__ void load_packed_slice(float* state_slice, const char* packed_slice, const __half* slice_scale, int state_bits)
+{
+    if (state_bits == 8)        load_packed_slice_words<8>(state_slice, packed_slice, slice_scale);
+    else if (state_bits == 10)  load_packed_slice_words<10>(state_slice, packed_slice, slice_scale);
+    else if (state_bits == 12)  load_packed_slice_words<12>(state_slice, packed_slice, slice_scale);
+    else                        load_packed_slice_bits(state_slice, packed_slice, slice_scale, state_bits);
+}
+
+__device__ __forceinline__ void store_packed_slice(const float* state_slice, char* packed_slice, __half* slice_scale, int state_bits)
+{
+    if (state_bits == 8)        store_packed_slice_words<8>(state_slice, packed_slice, slice_scale);
+    else if (state_bits == 10)  store_packed_slice_words<10>(state_slice, packed_slice, slice_scale);
+    else if (state_bits == 12)  store_packed_slice_words<12>(state_slice, packed_slice, slice_scale);
+    else                        store_packed_slice_bits(state_slice, packed_slice, slice_scale, state_bits);
 }
 
 template <int V_SPLIT, bool CHANNELWISE, typename TS>
@@ -1230,6 +1307,8 @@ void cuda_recurrent_gated_delta_rule_gr
         TORCH_CHECK(k_head_dim == 128 && v_head_dim == 128,
                     "packed recurrent state requires 128x128 head dims");
         TORCH_CHECK(recurrent_scales.has_value(), "packed recurrent state requires recurrent_scales");
+        TORCH_CHECK(recurrent_state.storage_offset() % 8 == 0,
+                    "packed recurrent_state pool must be 8-byte aligned (word codec)");
         TORCH_CHECK(recurrent_state.size(3) == v_head_dim &&
                     recurrent_state.size(4) == k_head_dim * recurrent_bits / 8,
                     "packed recurrent_state must be [num_rows, 1, num_v_heads, v_head_dim, k_head_dim * bits / 8]");
