@@ -706,6 +706,7 @@ class Model_TPMixin:
             "recurrent_slots_scan_in",
             "inv_freq",
             "input_ids",     # hash-MoE routing (DeepSeek-V4 bootstrap layers)
+            "prev_ids",      # ids before the chunk, for models that hash tokens with their predecessors (caps "prev_ids")
         ]:
             p = params.get(tensor_param)
             if p is not None:
