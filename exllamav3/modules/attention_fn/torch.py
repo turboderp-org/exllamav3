@@ -241,3 +241,94 @@ def _sdpa_chunks(q_b, k_buf, v_buf, total_len, seqlen_q, nheads, nheads_k, causa
         chunk_outputs.append(o.squeeze(0).transpose(0, 1))
 
     return torch.cat(chunk_outputs, dim = 0)
+
+
+def fn_torch_reference(args: AttnArgs) -> torch.Tensor | None:
+    """attn_reference over cache-less or fp16 paged-cache arguments. Slow and memory hungry: the fallback
+    for per-query logit terms (AttnArgs.per_query) where no kernel takes the call, and the test reference"""
+    if (
+        args.is_varlen() or args.q_cache is not None or args.softcap != 0.0 or args.non_causal_spans or
+        args.sink_key0 or args.window_right > 0
+    ):
+        return None
+    window_left = args.window_size if args.is_swa() else -1
+    if not args.has_kv_cache():
+        return attn_reference(args.q, args.k, args.v, args.sm_scale, args.causal, window_left, args.sinks, args.rel_bias)
+
+    page_size = args.k_cache.shape[1]
+    seqlens = args.cache_seqlens.tolist()
+    out = []
+    for b in range(args.bsz):
+        total = seqlens[b] + args.kv_len
+        pages = args.block_table[b, : (total + page_size - 1) // page_size].long()
+        k_buf = args.k_cache[pages].reshape(-1, args.num_kv_heads, args.dim)
+        v_buf = args.v_cache[pages].reshape(-1, args.num_kv_heads, args.dim)
+        k_buf[seqlens[b] : total] = args.k[b]
+        v_buf[seqlens[b] : total] = args.v[b]
+        sinks = args.sinks[b : b + 1] if args.sinks is not None and args.sinks.dim() == 3 else args.sinks
+        rel = args.rel_bias[b : b + 1] if args.rel_bias is not None else None
+        out.append(attn_reference(
+            args.q[b : b + 1], k_buf[None, :total], v_buf[None, :total],
+            args.sm_scale, args.causal, window_left, sinks, rel,
+        ))
+        # New rows back into the paged cache
+        first = seqlens[b] // page_size
+        for p in range(first, pages.numel()):
+            a = max(p * page_size, seqlens[b])
+            e = min((p + 1) * page_size, total)
+            args.k_cache[pages[p], a - p * page_size : e - p * page_size] = args.k[b, a - seqlens[b] : e - seqlens[b]]
+            args.v_cache[pages[p], a - p * page_size : e - p * page_size] = args.v[b, a - seqlens[b] : e - seqlens[b]]
+    return torch.cat(out, dim = 0)
+
+
+def attn_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sm_scale: float,
+    causal: bool = True,
+    window_left: int = -1,
+    sinks: torch.Tensor | None = None,
+    rel_bias: torch.Tensor | None = None,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """
+    Plain fp32 attention over dense tensors, the reference the kernels are tested against for the features
+    below. q (bsz, q_len, q_heads, dim), k/v (bsz, kv_len, kv_heads, dim): the last q_len keys sit at the
+    queries' own positions.
+
+    window_left: keys further back than this many positions are masked, -1 for no window (the kernels' count:
+        the window holds window_left + 1 keys including the query)
+    sinks: one extra logit that joins the softmax without a value, (q_heads,) or per query (bsz, q_len, q_heads)
+    rel_bias: (bsz, q_len, q_heads, extent), added to the logit of the key `distance` positions back for
+        0 <= distance < extent
+    """
+    bsz, q_len, q_heads, dim = q.shape
+    kv_len, kv_heads = k.shape[1], k.shape[2]
+    kf = k.float().transpose(1, 2).repeat_interleave(q_heads // kv_heads, 1).transpose(-1, -2)
+    vf = v.float().transpose(1, 2).repeat_interleave(q_heads // kv_heads, 1)
+    k_pos = torch.arange(kv_len, device = q.device)
+    out = []
+    for a in range(0, q_len, chunk_size):
+        b = min(a + chunk_size, q_len)
+        scores = torch.matmul(q[:, a : b].float().transpose(1, 2), kf) * sm_scale    # (bsz, heads, rows, kv_len)
+        dist = (torch.arange(a, b, device = q.device) + (kv_len - q_len))[:, None] - k_pos[None, :]
+        if rel_bias is not None:
+            extent = rel_bias.shape[-1]
+            idx = dist.clamp(0, extent - 1).expand(bsz, q_heads, -1, -1)
+            bias = rel_bias[:, a : b].float().transpose(1, 2).gather(-1, idx)
+            scores += bias.masked_fill((dist < 0) | (dist >= extent), 0.0)
+        mask = dist < 0 if causal else torch.zeros_like(dist, dtype = torch.bool)
+        if window_left >= 0:
+            mask = mask | (dist > window_left)
+        scores.masked_fill_(mask, float("-inf"))
+        if sinks is not None:
+            if sinks.dim() == 1:
+                s = sinks.float().view(1, q_heads, 1, 1).expand(bsz, -1, b - a, -1)
+            else:
+                s = sinks[:, a : b].float().transpose(1, 2).unsqueeze(-1)
+            w = torch.softmax(torch.cat((scores, s), dim = -1), dim = -1)[..., :-1]
+        else:
+            w = torch.softmax(scores, dim = -1)
+        out.append(torch.matmul(w, vf).transpose(1, 2))
+    return torch.cat(out, dim = 1).to(q.dtype)

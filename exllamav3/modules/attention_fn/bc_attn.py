@@ -5,7 +5,7 @@ from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, attn_decode_config
 
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
-from ...util.tensor import g_tensor_cache
+from ...util.tensor import g_tensor_cache, get_for_device
 from .smem import smem_limit
 
 """
@@ -36,6 +36,13 @@ and gathered split kernels live in qsa_triton.py. A module with an indexer that 
 declines the BC path outright: an unarmed graph would let the planes go stale under dense decode
 and poison later sparse selection.
 
+Inkling2 family: modules with head clips in place of head norms, key / value convolutions, or a relative
+position bias and sinks projected per query arm the matching stage groups (set_head_clip, set_kv_conv,
+set_query_terms), and their slots take the per-query forms of the attention kernels. Such a module may be
+handed separate query, key and value inputs; an instance serves one input form (the builders' callers key
+on it). The conv mode of a step (settled, speculative pass, incremental speculative step) selects the slot
+regime.
+
 Enabled by default; EXL3_BC_ATTN=0 disables the path. Unsupported module/cache configurations
 fall back to the dispatch path by design (build_bc_attn returns None); unexpected failures
 while building the path raise.
@@ -54,6 +61,7 @@ def _trace_build(m, result, kind):
 MAX_BSZ = 8
 MAX_QLEN = 16
 MAX_R = MAX_BSZ * MAX_QLEN
+_CONV_MAX_K = 16    # taps of the conv update kernel (CONV1D_MAX_K)
 
 _kernel_cache = {}
 _sm_count = {}
@@ -292,6 +300,39 @@ class BCAttn:
                 raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim),
                 pool_plane = qsa_layer.pooled.view(-1, idx.head_dim),
             )
+        # Inkling2 family: head clips, key / value convolutions, per-query logit terms
+        from ..rel_bias import HeadClip
+        self.clip = isinstance(module.q_norm, HeadClip)
+        self.kv_conv = getattr(module, "k_conv", None) is not None
+        self.per_query = getattr(module, "rel_bias", None) is not None
+        self.log_scale = False
+        if self.clip:
+            qc, kc = module.q_norm, module.k_norm
+            self.bc.set_head_clip(
+                q_scale = qc.scale, q_threshold = qc.threshold,
+                q_log_alpha = qc.log_alpha, q_log_floor = float(qc.log_floor),
+                k_scale = kc.scale, k_threshold = kc.threshold,
+                k_log_alpha = kc.log_alpha, k_log_floor = float(kc.log_floor),
+            )
+            self.log_scale = bool(qc.log_alpha or kc.log_alpha)
+        if self.kv_conv:
+            kc, vc = module.k_conv, module.v_conv
+            self.bc.set_kv_conv(
+                k_weight = kc.weight, v_weight = vc.weight,
+                k_dyn = kc.dyn_proj, v_dyn = vc.dyn_proj,
+                k_offset = kc.tail_offset, v_offset = vc.tail_offset,
+                groups = kc.num_heads,
+            )
+        if self.per_query:
+            rb = module.rel_bias
+            sink_w, sink_b = _sink_weights(module)
+            self.bc.set_query_terms(
+                rel_proj = rb.proj.inner.bc,
+                rel_scale = rb.clip.scale, rel_bank = rb.bank, rel_threshold = rb.clip.threshold,
+                rel_log_alpha = rb.clip.log_alpha, rel_log_floor = float(rb.clip.log_floor),
+                sink_weight = sink_w, sink_bias = sink_b,
+            )
+            self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
 
     def _pointer_range_32(self) -> bool:
@@ -310,6 +351,8 @@ class BCAttn:
             decode_row_layout,
             _paged_attn_decode_split_kernel,
             _paged_attn_decode_combine_kernel,
+            _paged_attn_decode_split_kernel_pq,
+            _paged_attn_decode_combine_kernel_pq,
             _paged_kv_update_kernel,
             _normalize_window,
         )
@@ -353,7 +396,13 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        k_split = _compile_kernel(dev, _paged_attn_decode_split_kernel, sig, consts, split_warps, split_stages,
+        split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        if self.per_query:
+            # Per-query forms: the relative bias table as one more pointer, sinks per (row, head) in the combine
+            split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
+            sig = sig | {"rel": "*fp16:16", "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr"}
+            consts = consts | dict(SINK_ROWS = True, REL_EXTENT = self.module.rel_bias.extent)
+        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
                                   pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
@@ -368,7 +417,10 @@ class BCAttn:
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = self.v_head_dim,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
-        k_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel, sig_c, consts_c, 4, 1)
+        if self.per_query:
+            sig_c = sig_c | {"SINK_ROWS": "constexpr"}
+            consts_c = consts_c | dict(HAS_SINKS = True, SINK_ROWS = True)
+        k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
         k_update = None
@@ -408,7 +460,7 @@ class BCAttn:
         # sparse kernels in _configure_qsa (same bucketed tags, so the footprint is the max)
         pn_o = programs * splits_cap * block_rows * hd_pad
         pn_ml = programs * splits_cap * block_rows * 2
-        if regime == 1:
+        if self.qsa and regime == 1:
             pn_o, pn_ml = self._qsa_partial_sizes(bsz * q_len)
         partial_o = g_tensor_cache.get_bucketed(dev, pn_o, torch.float, "bca_po")
         partial_ml = g_tensor_cache.get_bucketed(dev, pn_ml, torch.float, "bca_ml")
@@ -435,6 +487,20 @@ class BCAttn:
 
         if self.qsa:
             self._configure_qsa(bsz, q_len, regime)
+
+        if self.kv_conv or self.per_query:
+            kvc = dyn = rel_st = rel = qsinks = None
+            if self.kv_conv:
+                kc = self.module.k_conv
+                kvc = g_tensor_cache.get(dev, (2, R, kvh * hd), torch.half, "bca_kvc")
+                if kc.dynamic:
+                    dyn = g_tensor_cache.get(dev, (2, R, kc.num_heads * kc.kernel_size), torch.float, "bca_dyn")
+            if self.per_query:
+                rb = self.module.rel_bias
+                rel_st = g_tensor_cache.get(dev, (R, qh * rb.d_rel), torch.half, "bca_relst")
+                rel = g_tensor_cache.get(dev, (R, qh, rb.extent), torch.half, "bca_rel")
+                qsinks = g_tensor_cache.get(dev, (R, qh), torch.float, "bca_qsinks")
+            self.bc.configure_slot_extras(bsz, q_len, regime, kvc, dyn, rel_st, rel, qsinks)
 
     # ---- QSA -----------------------------------------------------------------------------------
 
@@ -606,6 +672,12 @@ class BCAttn:
         inv_freq: torch.Tensor | None,
         causal: bool = True,
         host_seqlens: torch.Tensor | None = None,
+        xk: torch.Tensor | None = None,
+        xv: torch.Tensor | None = None,
+        conv_state: torch.Tensor | None = None,
+        conv_slots: torch.Tensor | None = None,
+        conv_mode: int = 0,
+        clip_positions: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
@@ -625,6 +697,9 @@ class BCAttn:
                 # The generator usually passes positions as a tensor and leaves the scalar at
                 # 0; the scoring/expansion bounds consume the scalar
                 position = int(host_seqlens[0].item())
+        if self.kv_conv:
+            # The conv mode picks the convolution kernel, so each mode has its own slots
+            regime = conv_mode
 
         # The captured graph freezes the inv_freq table geometry (table flag, stride, partial
         # head dim) and the causality of the attention kernels, so either changing means
@@ -646,7 +721,7 @@ class BCAttn:
             "BC_Attention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, inv_freq, regime, t_total)
+                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions)
         return y
 
 
@@ -682,14 +757,68 @@ def _qsa_module_eligible(m):
     )
 
 
-def _module_eligible(m):
+def _sink_weights(m):
+    """Projected sinks (sink_proj): fp32 (q heads, hidden) weight and bias for the graph's row projection, one
+    copy per module (kept in its bc_attn dict, which unload clears)"""
+    w = m.bc_attn.get("sink_weights")
+    if w is None:
+        inner = m.sink_proj.inner
+        n = m.num_q_heads
+        w = m.bc_attn["sink_weights"] = (
+            inner.weight[:, :n].T.float().contiguous(),
+            inner.bias[..., :n].reshape(-1).float().contiguous() if inner.bias is not None else None,
+        )
+    return w
+
+
+def _inkling_stages_eligible(m, split_inputs: bool):
+    """Requirements of the Inkling2-family stage groups: head clips, key / value convolutions, per-query
+    logit terms, and separate query / key / value inputs"""
+    from ..rel_bias import HeadClip
+    from ..short_conv import CausalConv
+    kc, vc = getattr(m, "k_conv", None), getattr(m, "v_conv", None)
+    rb, sp = getattr(m, "rel_bias", None), getattr(m, "sink_proj", None)
+    clip = isinstance(m.q_norm, HeadClip)
+    plain = kc is None and rb is None and sp is None and not clip
+    if plain:
+        return not split_inputs
+    return (
+        # Clips take the place of the head norms and the rope stage they would run in
+        (not clip or (isinstance(m.k_norm, HeadClip) and m.rope is None)) and
+        (kc is None or (
+            isinstance(kc, CausalConv) and isinstance(vc, CausalConv) and kc.weight is not None and
+            kc.dynamic == vc.dynamic and kc.kernel_size == vc.kernel_size <= _CONV_MAX_K and
+            kc.num_heads == vc.num_heads and not getattr(m, "use_k_as_v", False)
+        )) and
+        # The per-query kernels take the bias table and the sinks together
+        (rb is None) == (sp is None) and
+        (rb is None or (
+            getattr(m, "sinks", None) is None and getattr(m, "qsa_indexer", None) is None and
+            rb.proj.quant_type == "exl3" and rb.proj.inner.bc is not None and rb.proj.inner.bias is None and
+            rb.proj.in_features == m.hidden_size and rb.proj.out_features == m.num_q_heads * rb.d_rel and
+            rb.d_rel <= 128 and rb.bank is not None and
+            sp.quant_type == "fp16" and sp.inner.weight.dtype == torch.half and sp.in_features == m.hidden_size
+        )) and
+        # Separate inputs go to separate projections, unpadded and unstaged
+        (not split_inputs or (
+            m.q_proj.in_features == m.hidden_size and
+            all(p is not None and p.quant_type == "exl3" and p.inner.bc is not None for p in (m.k_proj, m.v_proj)) and
+            (m.g_proj is None or BCAttn._fp16_gate_weight(m.g_proj) is None)
+        ))
+    )
+
+
+def _module_eligible(m, split_inputs: bool = False):
     """Module-level requirements shared by the global-attention and SWA builders."""
+    from ..rel_bias import HeadClip
+    clip = isinstance(m.q_norm, HeadClip)
     return (
         bc_attn_enable and
         _qsa_module_eligible(m) and
+        _inkling_stages_eligible(m, split_inputs) and
         # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
         # kernel, so a norm-only module without rope has nowhere to apply them
-        (m.rope is not None or m.q_norm is None) and
+        (m.rope is not None or m.q_norm is None or clip) and
         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
         # projection runs as a captured cublas gemm over the statically staged input, so it
         # needs a weight that passes the fp16-gate checks
@@ -709,7 +838,7 @@ def _module_eligible(m):
         # handle is resolved before bc_attn_step) and the output all-reduce runs after the captured
         # block returns. Span-heads norms stay declined (cross-rank norm inside the block)
         not getattr(m, "tp_span_heads_norm", False) and
-        (m.q_norm is None or m.q_norm_tensor is not None) and
+        (m.q_norm is None or m.q_norm_tensor is not None or clip) and
         # Non-power-of-two head dims run zero-padded to the next power of two in the graph
         # kernels; quantized caches need 32-value groups
         m.head_dim <= 512 and m.head_dim % 8 == 0 and
@@ -733,14 +862,35 @@ def _module_eligible(m):
     )
 
 
-def build_bc_swa(module, layer_state):
+def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
+    """Per-call arguments of the Inkling2-family stages for BCAttn.step: the layer's conv tails, the batch's
+    slots in them and the conv mode, and the query positions for log position scales. None when the step
+    cannot take the graph path (convolutions without recurrent states)."""
+    a = {}
+    if getattr(m, "k_conv", None) is not None:
+        rsg = params.get("recurrent_states")
+        if not rsg or rsg[0].exported:
+            return None
+        a["conv_state"] = rsg[0].cache.get_recurrent_layer((m.layer_idx, params.get("layer_instance") or 0)).tails.buf
+        a["conv_slots"] = get_for_device(params, "recurrent_slots", m.device)
+        history = bool(params.get("recurrent_history"))
+        a["conv_mode"] = 2 if history and params.get("recurrent_spec_step") else 1 if history else 0
+    clips = [c for c in (m.q_norm, m.k_norm, getattr(getattr(m, "rel_bias", None), "clip", None))
+             if getattr(c, "log_alpha", 0.0)]
+    if clips:
+        from ..rel_bias import query_positions_cached
+        a["clip_positions"] = query_positions_cached(params, bsz, seqlen, torch.device(m.device))
+    return a
+
+
+def build_bc_swa(module, layer_state, split_inputs: bool = False):
     """Build a BCAttn over a sliding-window recurrent state: the per-slot fp16 K/V span pool
     viewed as a paged cache (state size is a multiple of the page size, so the geometry is fixed
     and each slot captures exactly once). Returns None when unsupported."""
     m = module
     k_states, v_states = layer_state.get_state_tensors()
     if not (
-        _module_eligible(m) and
+        _module_eligible(m, split_inputs) and
         getattr(m, "qsa_indexer", None) is None and
         k_states is not None and
         k_states.device == torch.device(m.device) and
@@ -755,7 +905,7 @@ def build_bc_swa(module, layer_state):
     return bca
 
 
-def build_bc_attn(module, layer):
+def build_bc_attn(module, layer, split_inputs: bool = False):
     """Build a BCAttn for the module/cache-layer pair, or return None when the configuration
     is not supported (caller falls back to the dispatch path)."""
     from ...cache import CacheLayer_quant, CacheLayer_fp16
@@ -764,7 +914,7 @@ def build_bc_attn(module, layer):
     m = module
     qsa_idx = getattr(m, "qsa_indexer", None)
     if not (
-        _module_eligible(m) and
+        _module_eligible(m, split_inputs) and
         isinstance(layer, (CacheLayer_quant, CacheLayer_fp16)) and
         (not isinstance(layer, CacheLayer_quant) or (
             layer.compand_a == 0.0 and layer.qk is not None and

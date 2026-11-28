@@ -376,6 +376,32 @@ def _prep_sinks(sinks: torch.Tensor | None, n_q_heads: int, dummy: torch.Tensor)
     return sinks, True
 
 
+def _prep_per_query(sinks: torch.Tensor | None, rel_bias: torch.Tensor | None, q: torch.Tensor):
+    """Per-query logit terms (AttnArgs.per_query): sinks as (bsz, q_len, n_q_heads) alongside or instead of
+    the per-head form, and the relative bias table (bsz, q_len, n_q_heads, extent). Returns (sinks pointer arg,
+    HAS_SINKS, SINK_ROWS, rel pointer arg, REL_EXTENT); q stands in for absent tensors"""
+    bsz, q_len, n_q_heads, _ = q.shape
+    sink_rows = sinks is not None and sinks.dim() == 3
+    if sink_rows:
+        if sinks.shape != (bsz, q_len, n_q_heads):
+            raise ValueError("per-query sinks must have shape (bsz, q_len, n_q_heads)")
+        if sinks.dtype != torch.float32 or not sinks.is_contiguous():
+            sinks = sinks.float().contiguous()
+        has_sinks = True
+    else:
+        sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
+    extent = 0
+    if rel_bias is not None:
+        if rel_bias.shape[:3] != (bsz, q_len, n_q_heads):
+            raise ValueError("rel_bias must have shape (bsz, q_len, n_q_heads, extent)")
+        extent = rel_bias.shape[3]
+        if rel_bias.dtype != torch.float16 or not rel_bias.is_contiguous():
+            rel_bias = rel_bias.half().contiguous()
+    else:
+        rel_bias = q
+    return sinks, has_sinks, sink_rows, rel_bias, extent
+
+
 def _same_device(*tensors: torch.Tensor | None) -> bool:
     device = None
     for tensor in tensors:
@@ -899,7 +925,7 @@ def _qc_load_v(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
 
 
 @triton.jit
-def _paged_attn_decode_split_kernel(
+def _decode_split_body(
     q,
     k_cache,
     v_cache,
@@ -914,7 +940,8 @@ def _paged_attn_decode_split_kernel(
     split_len,           # runtime: derived from the block-table bound, changes as it grows
     num_pages_per_seq,   # runtime: block-table width can grow without recompiling
     num_splits,          # runtime: the grid may be launched wider (graph path); extra splits idle
-    sinks,               # last runtime arg: the BC launch appends it after the patched ints
+    sinks,
+    rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) fp16 relative bias table, unused without
     QCK: tl.constexpr,
     QCV: tl.constexpr,
     q_len: tl.constexpr,
@@ -933,10 +960,15 @@ def _paged_attn_decode_split_kernel(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
+    REL_EXTENT: tl.constexpr,  # > 0: add rel[batch, query, q head, d] to the logit of the key d positions back
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
-    program reads and dequantizes each K/V tile once for up to BLOCK_ROWS of them."""
+    program reads and dequantizes each K/V tile once for up to BLOCK_ROWS of them.
+
+    Body shared by _paged_attn_decode_split_kernel, whose argument list the graph paths launch by position,
+    and its per-query variant (_pq), which adds the relative bias table and per-query sinks."""
     pid = tl.program_id(0)
     split = tl.program_id(1)
 
@@ -1005,6 +1037,12 @@ def _paged_attn_decode_split_kernel(
         if SOFTCAP > 0.0:
             scores_scaled = scores / SOFTCAP
             scores = (2.0 / (1.0 + tl.exp(-2.0 * scores_scaled)) - 1.0) * SOFTCAP
+        if REL_EXTENT > 0:
+            dist = q_abs[:, None] - offs_n[None, :]
+            rel_row = ((batch * q_len + row_q) * n_q_heads + q_head) * REL_EXTENT
+            bias = tl.load(rel + rel_row[:, None] + dist,
+                           mask=valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other=0.0)
+            scores += bias.to(tl.float32)
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
         if CAUSAL:
@@ -1037,7 +1075,10 @@ def _paged_attn_decode_split_kernel(
 
     if FINAL:
         if HAS_SINKS:
-            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
+            if SINK_ROWS:
+                sink = tl.load(sinks + (batch * q_len + row_q) * n_q_heads + q_head, mask=valid_row, other=0.0).to(tl.float32)
+            else:
+                sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
             m_top = tl.maximum(m, sink)
             alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_top))
             acc = acc * alpha_s[:, None]
@@ -1056,14 +1097,101 @@ def _paged_attn_decode_split_kernel(
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
+# The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
+# arguments by position, sinks last), and the per-query variants taking a relative bias table and per-query sinks
 @triton.jit
-def _paged_attn_decode_combine_kernel(
+def _paged_attn_decode_split_kernel(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_pq(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    rel,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT,
+    )
+
+
+@triton.jit
+def _decode_combine_body(
     partial_o,
     partial_ml,
     out,
     h32,
     num_splits,          # runtime
-    sinks,               # last runtime arg: the BC launch appends it after the patched int
+    sinks,
     QCV: tl.constexpr,
     HAS_SINKS: tl.constexpr,
     q_len: tl.constexpr,
@@ -1075,6 +1203,7 @@ def _paged_attn_decode_combine_kernel(
     BLOCK_ROWS: tl.constexpr,
     ROWS_SUB: tl.constexpr,
     D_SUB: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
 ):
     """Flash-decoding phase 2: reduce the per-split partial accumulators. The output row is
     written V_DIM wide per head: with an asymmetric V head dim the padded lanes are dropped
@@ -1119,8 +1248,11 @@ def _paged_attn_decode_combine_kernel(
         m_max = tl.maximum(m_max, tl.max(m_s, axis=0))
 
     if HAS_SINKS:
-        # Learned per-head sink joins the softmax denominator at the final reduction
-        sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
+        # The sink joins the softmax denominator at the final reduction
+        if SINK_ROWS:
+            sink = tl.load(sinks + (batch * q_len + row_q) * n_q_heads + q_head, mask=valid_row, other=0.0).to(tl.float32)
+        else:
+            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
         m_max = tl.maximum(m_max, sink)
 
     l_sum = tl.zeros((ROWS_SUB,), tl.float32)
@@ -1146,6 +1278,57 @@ def _paged_attn_decode_combine_kernel(
         out_tile = _rot_h32(out_tile, h32, ROWS_SUB, D_SUB)   # 32-wide groups: D_SUB % 32 == 0
     out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * V_DIM
     tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None] & (offs_d < V_DIM)[None, :])
+
+
+@triton.jit
+def _paged_attn_decode_combine_kernel(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, False,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_combine_kernel_pq(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, SINK_ROWS,
+    )
 
 
 def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, int]:
@@ -1198,6 +1381,8 @@ def paged_attn_triton_decode(
     n_kv_heads_override: int | None = None,
     num_warps: int | None = None,
     num_stages: int | None = None,
+    rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                            # then also be per query, (bsz, q_len, q_heads)
 ) -> torch.Tensor:
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
@@ -1248,7 +1433,9 @@ def paged_attn_triton_decode(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
+    sinks, has_sinks, sink_rows, rel, rel_extent = _prep_per_query(sinks, rel_bias, q)
+    per_query = sink_rows or rel_extent > 0
+    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1299,19 +1486,21 @@ def paged_attn_triton_decode(
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
             split_len, num_pages_per_seq, splits, sinks,
+        ) + ((rel,) if per_query else ()) + (
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
             splits == 1, has_sinks, block_rows, block_n,
-        )
+        ) + ((sink_rows, rel_extent) if per_query else ())
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0])
+                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                   ((sink_rows, rel_extent) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
-            lambda bn: shared_bytes(_paged_attn_decode_split_kernel, prepare(bn)[0],
+            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
                                     num_warps = num_warps, num_stages = num_stages))
         args, num_splits, partial_o, partial_ml = prepare(block_n)
 
@@ -1319,16 +1508,17 @@ def paged_attn_triton_decode(
             _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                              n_kv_heads, page_size, head_dim)
 
-        _paged_attn_decode_split_kernel[(programs, num_splits)](
+        split_kernel[(programs, num_splits)](
             *args, num_warps = num_warps, num_stages = num_stages,
         )
 
         if num_splits > 1:
             rows_sub, d_sub = combine_subtiles(block_rows, hd_pad)
-            _paged_attn_decode_combine_kernel[(programs, (block_rows // rows_sub) * (hd_pad // d_sub))](
+            combine_kernel = _paged_attn_decode_combine_kernel_pq if sink_rows else _paged_attn_decode_combine_kernel
+            combine_kernel[(programs, (block_rows // rows_sub) * (hd_pad // d_sub))](
                 partial_o, partial_ml, out, h32,
                 num_splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
-                block_rows, rows_sub, d_sub,
+                block_rows, rows_sub, d_sub, *((True,) if sink_rows else ()),
                 num_warps=4, num_stages=1,
             )
     return out
@@ -1346,6 +1536,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         return None
 
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_decode(**a) for a in arglist], dim=1)
 
@@ -1362,6 +1554,7 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
     )
 
 
@@ -1373,6 +1566,7 @@ def _paged_attn_prefill_inner(
     kv_head, offs_n_base, n_start, n_end,
     q_abs, valid_row,
     qk_scale_log2e, total_k_len,
+    rel, rel_row,        # relative bias table and each row's element offset into it (REL_EXTENT > 0)
     n_kv_heads: tl.constexpr,
     page_size: tl.constexpr,
     head_dim: tl.constexpr,
@@ -1388,6 +1582,7 @@ def _paged_attn_prefill_inner(
     MASKED: tl.constexpr,
     SRC_NEW: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    REL_EXTENT: tl.constexpr,  # > 0: add rel[row, d] to the logit of the key d positions back, d < REL_EXTENT
 ):
     """One pass over kv tiles [n_start, n_end). With MASKED = False the tiles are known to be
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
@@ -1443,6 +1638,12 @@ def _paged_attn_prefill_inner(
             scores = s_nat * 1.4426950408889634
         else:
             scores = scores * qk_scale_log2e
+        if REL_EXTENT > 0:
+            # (log2 domain, as the scores)
+            dist = q_abs[:, None] - offs_n[None, :]
+            bias = tl.load(rel + rel_row[:, None] + dist,
+                           mask = valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other = 0.0)
+            scores += bias.to(tl.float32) * 1.4426950408889634
 
         if MASKED:
             valid = valid_row[:, None] & (offs_n[None, :] < n_end)
@@ -1516,6 +1717,7 @@ def _paged_attn_prefill_kernel(
     k_new,
     v_new,
     sinks,
+    rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) fp16 relative bias table, unused without
     num_splits,          # runtime: only enters the split-span arithmetic; IS_SPLIT gates the code
     resume: tl.constexpr,              # constexpr: reload the running state of the earlier kv slices (staging)
     IS_SPLIT: tl.constexpr,   # num_splits > 1: store partials for the combine pass
@@ -1543,6 +1745,8 @@ def _paged_attn_prefill_kernel(
     WIDE_INDEX: tl.constexpr,  # int64 q/out/partial index math (element offsets past 2^31)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
+    REL_EXTENT: tl.constexpr,  # > 0: relative bias on the logits of the REL_EXTENT nearest keys (rel)
 ):
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
@@ -1575,6 +1779,10 @@ def _paged_attn_prefill_kernel(
     total_k_len = tl.load(cache_seqlens + batch) + kv_append_len - kv_offset
     q_abs = total_k_len - q_len + offs_m
     qk_scale_log2e = scale * 1.4426950408889634
+    if WIDE_INDEX:
+        rel_row = ((batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head) * REL_EXTENT
+    else:
+        rel_row = ((batch * q_len + offs_m) * n_q_heads + q_head) * REL_EXTENT
 
     if resume:
         # Sliced staging: continue the running softmax state of the earlier slices, in the same
@@ -1638,15 +1846,15 @@ def _paged_attn_prefill_kernel(
         # only current user (sliding-window attention) runs fully masked regardless
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, tl.maximum(s_lo, past), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, tl.maximum(s_lo, past), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, True, BLOCK_N,
+            True, True, BLOCK_N, REL_EXTENT,
         )
     elif NEW_KV == 2:
         # Cache known empty: same structure as the cache path, reading the contiguous source
@@ -1654,43 +1862,43 @@ def _paged_attn_prefill_kernel(
             n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N,
+                False, True, BLOCK_N, REL_EXTENT,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N,
+                True, True, BLOCK_N, REL_EXTENT,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N,
+                True, True, BLOCK_N, REL_EXTENT,
             )
     elif CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N,
+            False, False, BLOCK_N, REL_EXTENT,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
         )
     else:
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
         )
 
     if IS_SPLIT:
@@ -1707,7 +1915,11 @@ def _paged_attn_prefill_kernel(
     else:
         if HAS_SINKS:
             # m/l live in the log2 domain here, so the sink logit is scaled by log2(e)
-            sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
+            if SINK_ROWS:
+                sink = tl.load(sinks + (batch * q_len + offs_m) * n_q_heads + q_head,
+                               mask = valid_row, other = 0.0).to(tl.float32) * 1.4426950408889634
+            else:
+                sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
             m_top = tl.maximum(m, sink)
             alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_top))
             acc = acc * alpha_s[:, None]
@@ -1735,6 +1947,7 @@ def _paged_attn_prefill_combine_kernel(
     HD_PAD: tl.constexpr,
     WIDE_INDEX: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
 ):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
@@ -1757,7 +1970,11 @@ def _paged_attn_prefill_combine_kernel(
         m_max = tl.maximum(m_max, m_s)
     if HAS_SINKS:
         # partials are in the log2 domain; scale the sink logit by log2(e)
-        sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
+        if SINK_ROWS:
+            sink = tl.load(sinks + (batch * q_len + offs_m) * n_q_heads + q_head,
+                           mask = offs_m < q_len, other = 0.0).to(tl.float32) * 1.4426950408889634
+        else:
+            sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
         m_max = tl.maximum(m_max, sink)
     m_safe = tl.where(m_max == -float("inf"), 0.0, m_max)
 
@@ -1851,6 +2068,8 @@ def paged_attn_triton_prefill(
     n_kv_heads_override: int | None = None,
     k_new: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
+    rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                            # then also be per query, (bsz, q_len, q_heads)
 ) -> torch.Tensor:
     """Prefill (large q_len) attention over the paged cache.
 
@@ -1924,7 +2143,7 @@ def paged_attn_triton_prefill(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
+    sinks, has_sinks, sink_rows, rel, rel_extent = _prep_per_query(sinks, rel_bias, q)
 
     staging_slices = None
     if qc is not None:
@@ -2118,13 +2337,13 @@ def paged_attn_triton_prefill(
         args = (
             q, kc_, vc_, bt_, cache_seqlens, out,
             partial_o, partial_ml, k_scales, v_scales, h32,
-            k_new if new_kv_mode else q, v_new if new_kv_mode else q, sinks,
+            k_new if new_kv_mode else q, v_new if new_kv_mode else q, sinks, rel,
             splits, resume, is_split, new_kv_mode, qck, qcv,
             q_len, kv_append_len, kv_offset, n_q_heads, n_kv_heads,
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
             window_left >= 0, window_right >= 0, float(softcap or 0.0),
-            has_sinks, wide_index, block_m, block_n,
+            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent,
         )
         return grid, args, num_warps, num_stages, q_blocks, splits, partial_o, partial_ml, block_m, wide_index
 
@@ -2134,7 +2353,8 @@ def paged_attn_triton_prefill(
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles)
+                    window_right >= 0, has_sinks, stock, split_tiles) + \
+                   ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
             _, args, nw, ns, *_ = prepare(cfg)
             return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
@@ -2183,7 +2403,7 @@ def paged_attn_triton_prefill(
                                            softmax_scale, offs, bool(p0 > 0))
                 _paged_attn_prefill_combine_kernel[(q_blocks, n_bh)](
                     part_o, part_ml, out, h32, sinks,
-                    1, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, BM,
+                    1, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, BM, sink_rows,
                     num_warps = 8, num_stages = 1,
                 )
                 return out
@@ -2213,7 +2433,7 @@ def paged_attn_triton_prefill(
                 _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = num_stages)
             _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
                 part_o, part_ml, out, h32, sinks,
-                slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m,
+                slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
                 num_warps = 8, num_stages = 1,
             )
             return out
@@ -2246,7 +2466,7 @@ def paged_attn_triton_prefill(
         if num_splits > 1:
             _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
                 partial_o, partial_ml, out, h32, sinks,
-                num_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m,
+                num_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
                 num_warps=8, num_stages=1,
             )
     return out
@@ -2273,6 +2493,7 @@ def fn_triton_attn_nocache(args: AttnArgs) -> torch.Tensor | None:
         window_size = args.get_window_size(),
         softcap = args.softcap,
         sinks = args.sinks,
+        rel_bias = args.rel_bias,
         k_new = args.k,
         v_new = args.v,
     )
@@ -2290,6 +2511,8 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
         return None
 
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_prefill(**a) for a in arglist], dim=1)
 
@@ -2306,6 +2529,7 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         max_kv_len=args.max_kv_len,
     )
 
@@ -2570,6 +2794,7 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         qc=(sk, sv, k_bits, v_bits),
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
@@ -2590,6 +2815,8 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
     # Span chunks of any length expand into per-span reads over the packed cache (the decode
     # qc fn declines spans, so short span chunks land here too)
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_prefill(**a) for a in arglist], dim=1)
 
@@ -2604,6 +2831,7 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         qc=(sk, sv, k_bits, v_bits),
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
