@@ -143,7 +143,10 @@ void cuda_causal_conv1d_update
     at::Tensor& out,
     bool activation,
     bool history,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,   // (bsz, seqlen, groups, K) fp32 per-token tap offsets
+    bool token_major = false,                              // x is (bsz, seqlen, dim)
+    int state_offset = 0                                   // first channel of this convolution in conv_state
 );
 
 void cuda_causal_conv1d_update_gr
@@ -157,7 +160,10 @@ void cuda_causal_conv1d_update_gr
     bool activation,
     bool history,
     Graph* graph,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,
+    bool token_major = false,
+    int state_offset = 0
 );
 
 // Split-projection (Qwen3.5) helper: cast/transpose qkv to bf16 mixed_qkv and compute beta/g from
