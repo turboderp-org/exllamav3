@@ -294,6 +294,7 @@ void exl3_moe
     const bool down_mul1,
 
     const float act_limit,
+    const float act_limit2,
     const int num_active,
     const c10::optional<at::Tensor>& output_scratch,
     const c10::optional<at::Tensor>& fused_base,
@@ -554,6 +555,7 @@ void exl3_moe
         (void*) &max_tokens_per_expert,
         (void*) &num_groups,
         (void*) &act_limit,
+        (void*) &act_limit2,
         (void*) &act_function,
         (void*) &K2_gate,
         (void*) &K2_up,

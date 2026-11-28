@@ -219,7 +219,9 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     c10::optional<at::Tensor> _up_bias_ptrs,
     c10::optional<at::Tensor> _down_bias_ptrs,
     bool _act_relu2,
-    bool _sh_coop
+    bool _sh_coop,
+    bool _act_softcap,
+    float _act_limit2
 ) :
         yh2                 (std::move(_yh2)),
         yh                  (std::move(_yh)),
@@ -259,6 +261,8 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         act_gelu            (_act_gelu),
         act_silu_oai        (_act_silu_oai),
         act_relu2           (_act_relu2),
+        act_softcap         (_act_softcap),
+        act_limit2          (_act_limit2),
         shared_experts      (_shared_experts),
         shared_gate         (_shared_gate),
         act_limit           (_act_limit),
@@ -300,7 +304,8 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
 
     // Static part of the fused decode kernels' parameters, validated once
     {
-        int act = act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
+        int act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
+                  act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
                   act_gelu ? MOE_COOP_ACT_GELU :
                   act_relu2 ? MOE_COOP_ACT_RELU2 :
                   MOE_COOP_ACT_SILU;
@@ -315,7 +320,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
             gate_K, up_K, down_K,
             up_mcg, up_mul1,
-            act, act_limit, gated,
+            act, act_limit, act_limit2, gated,
             yh, had_u, interm_g, interm_u, interm_a, out_d, coop_ctr, out_bszn,
             sh_w, coop_K_gu, coop_K_d, coop_cb
         );
@@ -340,7 +345,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above
         const char* env = std::getenv("EXL3_ROCM_MOE_DECODE");
         rdna_moe = !(env && env[0] == '0')
-            && gated && act_silu && !act_gelu && !act_silu_oai && !act_relu2
+            && gated && act_silu && !act_gelu && !act_silu_oai && !act_relu2 && !act_softcap
             && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs
             && min_expert < 0
             && rdna_K_gu && rdna_K_d
@@ -406,7 +411,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             sh_coop_p = exl3_moe_coop_prepare
             (
                 Hi_sh, gt, gs, gv, ut, us, uv, dt, ds, dv, gb, ub, db,
-                Kgu, Kgu, d->K, mcg_gu, mul1_gu, act_sh, se->act_limit, true,
+                Kgu, Kgu, d->K, mcg_gu, mul1_gu, act_sh, se->act_limit, 0.0f, true,
                 had_g_sh, had_u_sh, gu_g_sh, gu_u_sh, act_out_sh, d_out_sh, ctr_sh, out_d_sh.value(),
                 c10::nullopt, sh_K_gu, sh_K_d, sh_cb
             );
@@ -489,6 +494,8 @@ void BC_BlockSparseMLP::run_single_expert_gr
             gelu_mul_gr(gi, ui, ai, act_limit, graph);
         else if (act_silu_oai)
             silu_oai_mul_gr(gi, ui, ai, act_limit, graph);
+        else if (act_softcap)
+            softcap_swiglu_mul_gr(gi, ui, ai, act_limit, act_limit2, graph);
         else if (act_relu2)
             relu2_mul_gr(gi, ui, ai, act_limit, graph);
     }
@@ -610,6 +617,8 @@ void BC_BlockSparseMLP::run_single_expert_dq
         gelu_mul(interm1, interm2, interm_a, act_limit);
     else if (act_silu_oai)
         silu_oai_mul(interm1, interm2, interm_a, act_limit);
+    else if (act_softcap)
+        softcap_swiglu_mul(interm1, interm2, interm_a, act_limit, act_limit2);
     else if (act_relu2)
         relu2_mul(interm1, interm2, interm_a, act_limit);
 

@@ -15,7 +15,7 @@ from ..util.tensor import g_tensor_cache
 MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and block_sparse_mlp.py
 
 
-def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float):
+def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
     """
     Slopes of the gated activation a = act(g) * u with respect to u and to g, elementwise in fp32, following
     the activation kernels including their clamps. Returns (da/du, da/dg), or None for an activation without
@@ -23,6 +23,14 @@ def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_l
     """
     g = g.float()
     u = u.float()
+
+    if activation_fn == "swiglu_softcap":
+        # softcap(g, c_g) * sigmoid(g) * softcap(u, c_u), softcap(x, c) = c * tanh(x / c)
+        tg, tu = torch.tanh(g / act_limit), torch.tanh(u / act_limit2)
+        sg = torch.sigmoid(g)
+        du = act_limit * tg * sg * (1.0 - tu * tu)
+        dg = ((1.0 - tg * tg) * sg + act_limit * tg * sg * (1.0 - sg)) * act_limit2 * tu
+        return du, dg
 
     if activation_fn == "swiglu_oai":
         free_g = free_u = None
@@ -73,6 +81,7 @@ def capture_out_sensitivity(
     activation_fn: str,
     act_limit: float,
     weights: torch.Tensor | None = None,
+    act_limit2: float = 0.0,
 ):
     """
     Accumulate, per intermediate channel of a gated MLP, how strongly the MLP's output responds to an error in
@@ -91,7 +100,7 @@ def capture_out_sensitivity(
         optional weight per row (routing weights of a block-sparse MLP)
     """
     n = g.shape[-1]
-    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit)
+    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit, act_limit2)
     if slopes is None:
         return
     rows = g.numel() // n

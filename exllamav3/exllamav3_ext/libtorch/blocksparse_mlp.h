@@ -61,6 +61,8 @@ struct BC_BlockSparseMLP
     bool act_gelu;
     bool act_silu_oai;
     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
+    bool act_softcap;   // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+    float act_limit2;
     bool gated;         // derived: false when the gates vector is empty
     std::shared_ptr<BC_GatedMLP> shared_experts;
     std::shared_ptr<BC_LinearFP16> shared_gate;
@@ -168,7 +170,9 @@ struct BC_BlockSparseMLP
         c10::optional<at::Tensor> _up_bias_ptrs,
         c10::optional<at::Tensor> _down_bias_ptrs,
         bool _act_relu2 = false,
-        bool _sh_coop = false
+        bool _sh_coop = false,
+        bool _act_softcap = false,
+        float _act_limit2 = 0.0f
     );
 
     void run_bszN

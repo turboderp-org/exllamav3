@@ -162,6 +162,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         out_dtype: torch.dtype = None,
         activation_fn: str = "silu",
         act_limit: float = 0.0,
+        act_limit2: float = 0.0,
         interm_dtype: torch.dtype = None,
         interm_div: float = 1.0,
         router_type: str = "std",
@@ -221,6 +222,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.expert_size = latent_size or hidden_size
         self.router_type = router_type
         self.act_limit = act_limit
+        # Second activation parameter (swiglu_softcap: act_limit caps the gate's linear factor, act_limit2 the
+        # up projection)
+        self.act_limit2 = act_limit2
         self.alt_residual_channel = alt_residual_channel
 
         self.routing_first = routing_first
@@ -426,6 +430,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 case "relu2":
                     self.activation_fn_call = ext.relu2_mul
                     self.activation_fn_idx = 2
+                case "swiglu_softcap":
+                    self.activation_fn_call = self._swiglu_softcap_mul
+                    self.activation_fn_idx = 5      # MOE_ACT_SOFTCAP
                 case _:
                     raise ValueError(f"Unknown activation function {activation_fn}")
         else:
@@ -496,6 +503,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.batch_recon = None
         self._cpu_init_state()
 
+    def _swiglu_softcap_mul(self, g: torch.Tensor, u: torch.Tensor, a: torch.Tensor, limit: float):
+        """Softcapped SwiGLU (Inkling2): softcap(g) * sigmoid(g) * softcap(u) -> a, softcap(x) = c * tanh(x / c)
+        with c = act_limit for the gate and act_limit2 for the up projection. The sigmoid sees the raw gate"""
+        ext.softcap_swiglu_mul(g, u, a, limit, self.act_limit2)
+
     @override
     def optimizer_targets(self):
         g, u, d = [], [], []
@@ -532,7 +544,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # per-expert path, which handles all of them (gpt-oss)
         self.support_quant_paths = (
             self.is_quantized and
-            (self.activation_fn in ("silu", "gelu") if self.gated else self.activation_fn == "relu2") and
+            (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated else self.activation_fn == "relu2") and
             all(l.inner.bias is None for l in self.gates + self.ups + self.downs) and
             all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs)
         )
@@ -546,7 +558,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             return all(has) or not any(has)
         self.support_bc_bszn = (
             self.is_quantized and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2") and
+            (self.activation_fn in ("silu", "gelu", "swiglu_oai", "swiglu_softcap") if self.gated
+             else self.activation_fn == "relu2") and
             _uniform_bias(self.gates) and _uniform_bias(self.ups) and _uniform_bias(self.downs) and
             not self.config.infer_params.no_reconstruct
         )
@@ -740,6 +753,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 down_bias_ptrs,
                 act_relu2 = self.activation_fn == "relu2",
                 sh_coop = self.shared_coop_ok(),
+                act_softcap = self.activation_fn == "swiglu_softcap",
+                act_limit2 = self.act_limit2,
             )
 
             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate
@@ -898,6 +913,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if self.batch_recon is None:
             ok = (
                 BATCH_RECON and self.bc is not None and self.support_quant_paths and
+                self.activation_fn != "swiglu_softcap" and      # (no batched activation call for it yet)
                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
                 self.multi_up.in_features == y.shape[1] and
                 self.multi_down.out_features == y.shape[1] and
@@ -1348,6 +1364,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.multi_down.mcg,
                         self.multi_down.mul1,
                         self.act_limit,
+                        self.act_limit2,
                         num_active,
                         scratch, tables[0] if tables is not None else None,
                         count_lo, count_hi, m_tile
@@ -1478,6 +1495,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             self.multi_down.mcg,
                             self.multi_down.mul1,
                             self.act_limit,
+                            self.act_limit2,
                             num_active,
                             scratch, tables[0] if tables is not None else None,
                             count_lo, count_hi, m_tile
@@ -1579,7 +1597,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                         capture_out_sensitivity(
                                             params["capture_sens"], self.gates[exp_i], self.ups[exp_i],
                                             self.downs[exp_i], g[routed], u[routed], self.activation_fn,
-                                            self.act_limit, sw[routed]
+                                            self.act_limit, sw[routed], self.act_limit2
                                         )
                                 a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
                                 self.activation_fn_call(g, u, a, self.act_limit)
@@ -1706,7 +1724,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if routed.numel():
                     capture_out_sensitivity(
                         params["capture_sens"], self.gates[e], self.ups[e], self.downs[e],
-                        g[routed], u[routed], self.activation_fn, self.act_limit, sw[routed]
+                        g[routed], u[routed], self.activation_fn, self.act_limit, sw[routed], self.act_limit2
                     )
             a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
             self.activation_fn_call(g, u, a, self.act_limit)

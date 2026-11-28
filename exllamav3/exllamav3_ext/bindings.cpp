@@ -239,6 +239,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gen_mrope_pos_ids", &gen_mrope_pos_ids, "gen_mrope_pos_ids");
     m.def("silu_mul", &silu_mul, "silu_mul");
     m.def("silu_oai_mul", &silu_oai_mul, "silu_oai_mul");
+    m.def("softcap_swiglu_mul", &softcap_swiglu_mul, "softcap_swiglu_mul");
     m.def("gelu_mul", &gelu_mul, "gelu_mul");
     m.def("relu2_mul", &relu2_mul, "relu2_mul");
     m.def("relu_mul", &relu_mul, "relu_mul");

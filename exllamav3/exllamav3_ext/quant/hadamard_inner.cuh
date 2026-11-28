@@ -6,6 +6,9 @@
 // Non-gated relu2 (NemotronH): the g input is unused (its GEMM is skipped by the caller); the
 // gate lane is set to relu(u) so the gate multiply below yields relu(u) * u = relu^2(u) exactly
 #define ACT_RELU2_NOGATE 2
+// Inkling2 softcapped swiglu: softcap(g, act_limit) * sigmoid(g) * softcap(u, act_limit2) with
+// softcap(x, c) = c * tanh(x / c); the limits are the softcaps, not clamps
+#define ACT_SOFTCAP 5
 
 // Hadamard transform 128-element vector across one warp, with optional pre and post scales
 
@@ -291,6 +294,7 @@ void had_hf_r_128_guad_inner
     const half* __restrict__ pre_scale_d,
     const float r_scale,
     const float act_limit,
+    const float act_limit2,
     const int act_function
 )
 {
@@ -381,12 +385,36 @@ void had_hf_r_128_guad_inner
             vg.y = __hmax2(vu.y, __float2half2_rn(0.0f));
             break;
 
+        case ACT_SOFTCAP:
+        {
+            // Gate lane <- softcap(g) * sigmoid(g), up lane <- softcap(u), in fp32
+            auto gate = [&](const half2& x)
+            {
+                float2 f = __half22float2(x);
+                f.x = act_limit * tanhf(f.x / act_limit) / (1.0f + __expf(-f.x));
+                f.y = act_limit * tanhf(f.y / act_limit) / (1.0f + __expf(-f.y));
+                return __float22half2_rn(f);
+            };
+            auto up = [&](const half2& x)
+            {
+                float2 f = __half22float2(x);
+                f.x = act_limit2 * tanhf(f.x / act_limit2);
+                f.y = act_limit2 * tanhf(f.y / act_limit2);
+                return __float22half2_rn(f);
+            };
+            vg.x = gate(vg.x);
+            vg.y = gate(vg.y);
+            vu.x = up(vu.x);
+            vu.y = up(vu.y);
+            break;
+        }
+
         default:
             break;
     }
 
     // Optional activation limits
-    if (act_limit != 0.0f)
+    if (act_limit != 0.0f && act_function != ACT_SOFTCAP)
     {
         vu.x = __hmax2(vu.x, __float2half2_rn(-act_limit));
         vu.y = __hmax2(vu.y, __float2half2_rn(-act_limit));

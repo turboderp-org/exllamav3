@@ -11,7 +11,7 @@ from exllamav3.ext import exllamav3_ext as ext
 from testlib.exl3 import CODEBOOKS, act_ref, rand_scale, rand_trellis
 from testlib.moe import exl3_linear_ref, ptr_table
 
-ACTS = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}
+ACTS = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}
 
 
 class Proj:
@@ -34,7 +34,7 @@ class Proj:
         return y
 
 
-def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0,
+def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0, limit2 = 0.0,
              H = 256, Hi = 256, I = 256, Ho = 256, H_out = 256, E = 6, topk = 3, bsz = 5,
              min_e = -1, max_e = -1, shared = None, gu_f32 = False, tol = 3e-3, empty_rows = False):
     gen = torch.Generator().manual_seed(seed)
@@ -67,7 +67,7 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
             el = e - first
             u = up.ref(xp[b:b + 1], el)
             g = gate.ref(xp[b:b + 1], el) if gated else u
-            a = act_ref(act, gated, g, u, limit).half()
+            a = act_ref(act, gated, g, u, limit, limit2).half()
             d = down.ref(a, el)
             ref[b] += w * d[0, :H_out]
     sh_out = sh_w = None
@@ -102,7 +102,7 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
             *gtabs, *up.tabs, *down.tabs,
             gbias, up.bias_tab, down.bias_tab,
             gK, up.K, down.K, cb == 1, cb == 2,
-            ACTS[act], limit, gated,
+            ACTS[act], limit, limit2, gated,
             had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz],
             sh_out, sh_w,
         )
@@ -130,6 +130,12 @@ def test_mixed_k(device):
     run_case(device, 1, 3, 3, 5, 1)
     run_case(device, 2, 8, 8, 4, 2)
     run_case(device, 18, 2, 2, 7, 0)
+
+
+def test_softcap_activation(device):
+    # caps well inside the activations' range, so a clamp in place of the softcap, or the limits swapped, fails
+    run_case(device, 8, 4, 4, 4, 1, act = "swiglu_softcap", limit = 0.25, limit2 = 0.6)
+    run_case(device, 9, 3, 3, 5, 2, act = "swiglu_softcap", limit = 4.0, limit2 = 25.0, bsz = 1, topk = 8, E = 16)
 
 
 @pytest.mark.parametrize("act", ["silu", "gelu", "relu2", "swiglu_oai"])
@@ -231,7 +237,7 @@ def _empty_case(device, bsz, topk, shared = None, Hi = 256, H = 256):
             ref += sh_out
     ext.exl3_moe_coop(
         x, sel, rw, -1, -1, Hi, *gate.tabs, *up.tabs, *down.tabs, None, None, None, K, K, K, False, True,
-        0, 0.0, True, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz], sh_out, sh_w,
+        0, 0.0, 0.0, True, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz], sh_out, sh_w,
     )
     torch.cuda.synchronize()
     return out, ref

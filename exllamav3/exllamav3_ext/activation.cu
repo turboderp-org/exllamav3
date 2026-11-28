@@ -203,6 +203,93 @@ void silu_oai_mul
     silu_oai_mul_gr(x, y, z, act_limit, nullptr);
 }
 
+// Inkling2 softcapped swiglu: softcap(x, limit_g) * sigmoid(x) * softcap(y, limit_u) -> z,
+// in-place if z == x or z == y
+
+void softcap_swiglu_mul_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u,
+    Graph* graph
+)
+{
+    act_mul_check(x, y, z);
+    TORCH_CHECK(limit_g > 0.0f && limit_u > 0.0f, "softcap_swiglu_mul: both limits must be positive");
+
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    bool float_input = x.dtype() == at::kFloat;
+    if (float_input)
+    {
+        TORCH_CHECK_DTYPE(y, kFloat);
+    }
+    else
+    {
+        TORCH_CHECK_DTYPE(x, kHalf);
+        TORCH_CHECK_DTYPE(y, kHalf);
+    }
+
+    TORCH_CHECK_DTYPE(z, kHalf);
+
+    size_t numel = x.numel();
+    if (!numel) return;
+    size_t blocks = CEIL_DIVIDE(numel, 2 * NUM_THREADS);
+    if (float_input)
+    {
+        softcap_swiglu_kernel_f<<<blocks, NUM_THREADS, 0, stream>>>
+        (
+            (const float*) x.data_ptr(),
+            (const float*) y.data_ptr(),
+            (half*) z.data_ptr(),
+            limit_g,
+            limit_u,
+            numel
+        );
+
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_f, GP_silu_mul_x, 0);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_f, GP_silu_mul_y, 1);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_f, GP_silu_mul_z, 2);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_f, GP_end, 0);
+
+        cuda_check(cudaPeekAtLastError());
+    }
+    else
+    {
+        softcap_swiglu_kernel_h<<<blocks, NUM_THREADS, 0, stream>>>
+        (
+            (const half*) x.data_ptr(),
+            (const half*) y.data_ptr(),
+            (half*) z.data_ptr(),
+            limit_g,
+            limit_u,
+            numel
+        );
+
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_h, GP_silu_mul_x, 0);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_h, GP_silu_mul_y, 1);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_h, GP_silu_mul_z, 2);
+        if (graph) graph->record_param((void*) &softcap_swiglu_kernel_h, GP_end, 0);
+
+        cuda_check(cudaPeekAtLastError());
+    }
+}
+
+void softcap_swiglu_mul
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u
+)
+{
+    softcap_swiglu_mul_gr(x, y, z, limit_g, limit_u, nullptr);
+}
+
 // silu(x) * y -> z, in-place if z == x or z == y
 
 void gelu_mul_gr

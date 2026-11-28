@@ -92,10 +92,15 @@ def linear_ref(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: t
     return (x.float() @ w.float()).half()
 
 
-def act_ref(act: str, gated: bool, g: torch.Tensor | None, u: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
+def act_ref(act: str, gated: bool, g: torch.Tensor | None, u: torch.Tensor, limit: float = 0.0,
+            limit2: float = 0.0) -> torch.Tensor:
     """Reference MLP activations as the fused kernels define them. Gated: act(g) * u for silu, gelu (tanh),
     relu2, or gpt-oss swiglu_oai ((u + 1) * g * sigmoid(1.702 g)); gateless: relu(u) * u. A nonzero limit clamps
-    the activation from above and u to [-limit, limit]"""
+    the activation from above and u to [-limit, limit]. swiglu_softcap (Inkling2): softcap(g, limit) * sigmoid(g) *
+    softcap(u, limit2) with softcap(x, c) = c * tanh(x / c)"""
+    if act == "swiglu_softcap":
+        g, u = g.float(), u.float()
+        return limit * torch.tanh(g / limit) * torch.sigmoid(g) * (limit2 * torch.tanh(u / limit2))
     if not gated:
         x = torch.relu(u)
     elif act == "silu":
