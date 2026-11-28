@@ -95,12 +95,21 @@ class Model(Model_TPMixin, Model_LSMixin):
                 prefetch(ids)
 
 
+    def layer_map(self) -> list[int] | None:
+        """
+        The config's layer map belongs to the text component: the other components built from the same
+        config (vision tower, draft head) run their own layers as they are
+        """
+        return self.config.layer_map if getattr(self, "component", "text") == "text" else None
+
+
     def get_layer_instances(self, layer_idx):
-        if not self.config.layer_map:
+        layer_map = self.layer_map()
+        if not layer_map:
             return [(layer_idx, 0)]
         return [
             (layer_idx, instance)
-            for instance in range(self.config.layer_map.count(layer_idx))
+            for instance in range(layer_map.count(layer_idx))
         ]
 
 
@@ -120,7 +129,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
 
         # Parse layer map string
-        if self.config.layer_map is None and self.config.layer_map_str:
+        text = getattr(self, "component", "text") == "text"
+        if text and self.config.layer_map is None and self.config.layer_map_str:
             self.config.layer_map = parse_int_list(
                 self.config.layer_map_str,
                 min_value = 0,
@@ -128,7 +138,8 @@ class Model(Model_TPMixin, Model_LSMixin):
             )
 
         # No layer map
-        if not self.config.layer_map:
+        layer_map = self.layer_map()
+        if not layer_map:
             self.fwd_modules = [(m, 0, idx) for idx, m in enumerate(self.modules)]
             self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
             return
@@ -155,7 +166,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         for idx, m in enumerate(prolog):
             relayered.append((m, 0, idx + offset))
         offset = len(prolog)
-        for idx in self.config.layer_map:
+        for idx in layer_map:
             relayered.append((inner[idx], inner_count[idx], idx + offset))
             inner_count[idx] += 1
         offset = len(prolog) + len(inner)
@@ -164,9 +175,11 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         self.fwd_modules = relayered
         if self.last_kv_module_idx is not None:
+            # (a prefill may end on a module after the mapped layers, which has the one instance)
+            i = self.last_kv_module_idx - len(prolog)
             self.last_kv_module_idx_instance = (
                 self.last_kv_module_idx,
-                inner_count[self.last_kv_module_idx - len(prolog)] - 1
+                inner_count[i] - 1 if i < len(inner) else 0
             )
 
 
@@ -736,7 +749,7 @@ class Model(Model_TPMixin, Model_LSMixin):
                 else:
                     if not self.caps.get("supports_tp"):
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                    if self.config.layer_map:
+                    if self.layer_map():
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
                     # CPU expert offload hooks into a module's load onto a CUDA device. The TP loader
                     # stages modules on the CPU and the workers rebuild them from the export, so a
@@ -923,6 +936,19 @@ class Model(Model_TPMixin, Model_LSMixin):
     @staticmethod
     def get_additional_compiled_tensors(config: Config):
         return {}
+
+
+    def conversion_schedule(self) -> list[tuple[int, int, str]]:
+        """
+        Steps of a calibrated conversion, as (module index, layer instance, mode). Every module once, in order,
+        in "full" mode: capture the Hessians, quantize, advance the calibration state on the quantized weights.
+
+        A model that runs a range of layers more than once lists those modules once per pass, with the pass as
+        the layer instance. The passes share the weights, so the layer is quantized against the Hessians of
+        all of them: every visit but the last is a "capture" step, which accumulates the Hessians and advances
+        the state on the unquantized weights, and the last visit quantizes.
+        """
+        return [(idx, 0, "full") for idx in range(len(self.modules))]
 
 
     def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
