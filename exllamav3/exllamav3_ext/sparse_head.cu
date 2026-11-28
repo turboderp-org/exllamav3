@@ -129,7 +129,8 @@ __global__ void sparse_head_partial_kernel
 }
 
 // Kernel 2: one block per row sums the k-split partials per column, adds the bias, skips the unfilled
-// columns, takes the argmax and maps it to the vocabulary id (and the embedding row)
+// columns, takes the argmax and maps it to the vocabulary id (and the embedding row). The winning logit goes
+// through the head's output transforms (scales and softcap, all monotone) on its way out
 __launch_bounds__(SH_THREADS)
 __global__ void sparse_head_final_kernel
 (
@@ -144,7 +145,10 @@ __global__ void sparse_head_final_kernel
     float* __restrict__ out_conf,
     const half* __restrict__ emb_rows,
     half* __restrict__ out_emb,
-    const int hidden
+    const int hidden,
+    const float pre_scale,
+    const float softcap,
+    const float post_scale
 )
 {
     const int r = blockIdx.x;
@@ -172,7 +176,9 @@ __global__ void sparse_head_final_kernel
         for (int s = 1; s < SH_WARPS; ++s)
             if (warp_best[s].val > best.val) best = warp_best[s];
         s_idx = best.idx;
-        out_conf[r] = best.val;
+        float conf = best.val * pre_scale;
+        if (softcap != 0.0f) conf = tanhf(conf / softcap) * softcap;
+        out_conf[r] = conf * post_scale;
         out_ids[r] = cols[best.idx];
     }
     __syncthreads();
@@ -196,7 +202,10 @@ void sparse_head_argmax
     at::Tensor out_conf,
     at::Tensor scratch,
     const c10::optional<at::Tensor>& emb_rows,
-    const c10::optional<at::Tensor>& out_emb
+    const c10::optional<at::Tensor>& out_emb,
+    float pre_scale,
+    float softcap,
+    float post_scale
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -262,7 +271,8 @@ void sparse_head_argmax
     sparse_head_final_kernel<<<m, SH_THREADS, 0, stream>>>
     (
         (const float*)scratch.data_ptr(), ksplit, m, n_alloc, (int)n_active, bias_ptr, (const int64_t*)cols.data_ptr(),
-        (int64_t*)out_ids.data_ptr(), (float*)out_conf.data_ptr(), emb_ptr, out_emb_ptr, hidden
+        (int64_t*)out_ids.data_ptr(), (float*)out_conf.data_ptr(), emb_ptr, out_emb_ptr, hidden,
+        pre_scale, softcap, post_scale
     );
     cuda_check(cudaPeekAtLastError());
 }

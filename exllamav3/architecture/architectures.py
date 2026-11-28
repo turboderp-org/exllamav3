@@ -29,6 +29,7 @@ from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
 from .hy_v3 import HyV3Model
 from .hy_v4_flash import HyV4FlashModel
+from .inkling2_loop import Inkling2LoopModel
 from .hyperclovax import HyperClovaxModel
 from .iquestcoder import IQuestCoderModel
 from .kimi_linear import KimiLinearModel
@@ -110,6 +111,7 @@ ARCHITECTURES = {
         HCXVisionV2Model,
         HyV3Model,
         HyV4FlashModel,
+        Inkling2LoopModel,
         HyperClovaxModel,
         IQuestCoderModel,
         LagunaModel,

@@ -525,18 +525,34 @@ class SparseHead:
             ids = torch.empty((m,), dtype = torch.long, device = self.device)
             conf = torch.empty((m,), dtype = torch.float, device = self.device)
             emb = torch.empty((m, self.emb_dim), dtype = torch.half, device = self.device) if want_emb else None
+            lin = self.linear
             ext.sparse_head_argmax(
                 x, self.weight, self.bias, self.n_active, self.cols, ids, conf, self._scratch,
                 self.emb_rows if want_emb else None, emb,
+                pre_scale = lin.pre_scale, softcap = lin.softcap, post_scale = lin.post_scale,
             )
         else:
             conf, idx = torch.max(self._logits(x), dim = -1)
+            conf = self._transform(conf)
             ids = self.cols[idx]
             emb = self.emb_rows[idx] if want_emb else None
-        ids, conf = ids.view(shape), self._transform(conf).view(shape)
+        ids, conf = ids.view(shape), conf.view(shape)
         if embedding:
             return ids, conf, emb.view(*shape, self.emb_dim) if emb is not None else None
         return ids, conf
+
+
+    def fused_args(self, rows: int) -> tuple | None:
+        """
+        What ext.sparse_head_argmax takes besides its input and outputs, for a caller that chains the fused
+        kernel on the device (a drafter's head walk): weight, bias, active columns, column ids, scratch and the
+        output transforms. None when a step of this many rows would not take the fused kernel. The input is
+        (rows, self.k) half, zero past the head's own width
+        """
+        if not (self.fused and rows <= 2 and self.n_active > 0):
+            return None
+        lin = self.linear
+        return (self.weight, self.bias, self.n_active, self.cols, self._scratch, lin.pre_scale, lin.softcap, lin.post_scale)
 
 
     def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:

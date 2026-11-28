@@ -266,27 +266,33 @@ def prepend_hf_chat_context(tokenizer, tokens: torch.Tensor, mode: str = "genera
     for structured-format models (gpt-oss harmony expects "<|channel|>" next with near
     certainty). mode "assistant": renders an unterminated empty assistant message instead
     (continue_final_message), so the appended text lands at message-content position (gpt-oss:
-    "...assistant<|channel|>final<|message|>"); equivalent to "generation" for plain templates.
+    "...assistant<|channel|>final<|message|>"); equivalent to "generation" for plain templates,
+    and what "generation" falls back to when the template has no generation prompt.
     """
     messages = [
         {"role": "system", "content": ""},
         {"role": "user", "content": prompt},
     ]
-    if mode == "assistant":
-        prefix = tokenizer.hf_chat_template(
+
+    def render(msgs, **kwargs):
+        return tokenizer.hf_chat_template(msgs, add_special_tokens = True, return_tensors = "pt", **kwargs)
+
+    def assistant():
+        return render(
             messages + [{"role": "assistant", "content": ""}],
-            add_special_tokens = True,
             add_generation_prompt = False,
             continue_final_message = True,
-            return_tensors = "pt"
         )
+
+    if mode == "assistant":
+        prefix = assistant()
     else:
-        prefix = tokenizer.hf_chat_template(
-            messages,
-            add_special_tokens = True,
-            add_generation_prompt = True,
-            return_tensors = "pt"
-        )
+        prefix = render(messages, add_generation_prompt = True)
+        # A template without a generation prompt (the model opens its own message) would leave the text
+        # right behind the user's turn, where a message header belongs: take the assistant form
+        bare = render(messages, add_generation_prompt = False)
+        if prefix.shape == bare.shape and torch.equal(prefix, bare):
+            prefix = assistant()
     prefix = prefix.repeat(tokens.shape[0], 1)
     tokens = torch.cat((prefix, tokens), dim = -1)
     return tokens

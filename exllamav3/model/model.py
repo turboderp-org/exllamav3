@@ -423,7 +423,9 @@ class Model(Model_TPMixin, Model_LSMixin):
         mode. With params["export_draft_conf"], also exports the winning logit per position as
         params["draft_conf"], which the generator's confidence-calibrated draft sizing consumes.
         The vocabulary is cropped to the unpadded size in both modes, so a zero-initialized
-        padding column can never win.
+        padding column can never win. A checkpoint whose own head is wider than its vocabulary
+        (config.unpadded_vocab_size) is cropped to the vocabulary: its surplus rows are never
+        trained, and a drafter's states can land on them.
         """
         export = bool(params.get("export_draft_conf"))
         if self.loaded_tp:
@@ -445,7 +447,7 @@ class Model(Model_TPMixin, Model_LSMixin):
                 params["draft_embedding"] = emb
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
-        logits = logits[..., :self.config.vocab_size]
+        logits = logits[..., :getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)]
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
             full_ids = torch.argmax(logits, dim = -1)

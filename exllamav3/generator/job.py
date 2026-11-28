@@ -992,7 +992,8 @@ class Job:
             self.held_k_tokens.append(next_k_tokens)
             self.held_k_probs.append(next_k_probs)
         if self.return_logits:
-            self.held_logits.append(logits[:1, :, :])
+            # (a head's output can be wider than the generator's padded vocabulary)
+            self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
         token = next_token.item()
 
@@ -1624,10 +1625,9 @@ class Job:
                 # last cache-writing layer, before final norm. (A drafter fed the last decoder layer's output takes
                 # the regular prefill, which runs through that layer; one that shares the target's cache but
                 # reads its final state does not)
-                to_output = gen.mtp_draft and (
-                    dm is None or not dm.caps.get("draft_uses_target_cache") or
-                    "export_state_norm_keys" in dm.draft_verifier_params
-                )
+                # Any other drafter that reads the final norm's output needs the same
+                reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+                to_output = reads_norm or gen.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache"))
                 if to_output:
                     params["last_tokens_only"] = 1
                 then = None

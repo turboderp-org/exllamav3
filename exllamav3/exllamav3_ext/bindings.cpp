@@ -20,6 +20,7 @@
 #include "add.cuh"
 #include "dflash2.cuh"
 #include "attn_res.cuh"
+#include "markov_head.cuh"
 
 #include "quant/quantize.cuh"
 #include "quant/pack.cuh"
@@ -119,7 +120,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("rms_norm_res_in", &rms_norm_res_in, "rms_norm_res_in");
     m.def("gated_rms_norm", &gated_rms_norm, "gated_rms_norm");
     m.def("softcap", &softcap, "softcap");
-    m.def("sparse_head_argmax", &sparse_head_argmax, "sparse_head_argmax");
+    m.def("sparse_head_argmax", &sparse_head_argmax, "sparse_head_argmax",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("pre_scale") = 1.0f, py::arg("softcap") = 0.0f, py::arg("post_scale") = 1.0f);
 
     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
     m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group");
@@ -251,6 +254,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("dvec") = c10::nullopt, py::arg("blend") = c10::nullopt,
           py::arg("rms_a") = c10::nullopt, py::arg("rms_m") = c10::nullopt);
     m.def("attn_res_apply", &attn_res_apply, "attn_res_apply");
+    m.def("markov_head_step", &markov_head_step, "markov_head_step");
+    m.def("markov_head_walk", &markov_head_walk, "markov_head_walk");
+    m.def("row_proj", &row_proj, "row_proj");
+    m.def("head_clip", &head_clip, "head_clip",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("log_alpha") = 0.0f,
+          py::arg("log_floor") = 0.0f);
     m.def("gelu_mul", &gelu_mul, "gelu_mul");
     m.def("relu2_mul", &relu2_mul, "relu2_mul");
     m.def("relu_mul", &relu_mul, "relu_mul");
