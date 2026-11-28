@@ -320,6 +320,52 @@ class Linear(Module):
             self.quant_type = "fp16"
             return True
 
+        # NVFP4 / MXFP8 batch tensor (Inkling2): experts on the first dim of {fkey}, with a block scale grid
+        # {fkey}_scale along the input dim. NVFP4 (uint8 e2m1 nibble pairs, an fp8 scale per 16 values) also
+        # carries a per-expert factor {fkey}_amax / {fkey}_outer_scale_denominator; MXFP8 (fp8 values) has an
+        # E8M0 scale per 32 values. Rows of a fused gate/up tensor alternate (finterleaved)
+        elif self.fkey and self.fidx is not None and self.config.stc.has_tensor(self.fkey + "_scale"):
+
+            assert self.ftranspose_after_load, \
+                f"Block-scaled batch tensor for {self.key} requires ftranspose_after_load"
+            stc = self.config.stc
+            w = stc.get_tensor(self.fkey, self.device, no_defer = True, fidx = self.fidx)
+            scale = stc.get_tensor(self.fkey + "_scale", self.device, no_defer = True, fidx = self.fidx)
+            if self.frange is not None:
+                n = self.frange[1] - self.frange[0]
+                if self.finterleaved:
+                    sl = slice(self.frange[0] // n, None, w.shape[0] // n)
+                else:
+                    sl = slice(self.frange[0], self.frange[1])
+                w = w[sl].contiguous()
+                scale = scale[sl].contiguous()
+            if stc.has_tensor(self.fkey + "_amax"):
+                amax = stc.get_tensor(self.fkey + "_amax", None, no_defer = True)
+                denom = stc.get_tensor(self.fkey + "_outer_scale_denominator", None, no_defer = True)
+                scale = scale.float() * (float(amax.view(-1)[self.fidx]) / float(denom.view(-1)[0]))
+            if self._packed_source():
+                cols = w.shape[1] * (2 if w.dtype in (torch.int8, torch.uint8) else 1)
+                seg = PackedSegment(w, scale, packed_fmt(w), block = (1, cols // scale.shape[1]))
+                return self._make_packed([seg], None)
+            weight = self.dequant_e8m0_blocks_(w, scale).T.contiguous()
+            weight = self.pad_out(weight)
+            if self.weight_scale != 1.0:
+                weight = (weight.float() * self.weight_scale).to(weight.dtype)
+            self.inner = LinearFP16(
+                self.in_features,
+                self.out_features,
+                weight,
+                None,
+                self.full_in_features,
+                self.full_out_features,
+                self.first_in_feature,
+                self.first_out_feature,
+                out_dtype = self.out_dtype,
+                key = self.key
+            )
+            self.quant_type = "fp16"
+            return True
+
         # Special dumb loading mode for Qwen3VLMoE
         elif self.fkey and self.config.stc.has_tensor(self.fkey) and self.fidx is not None:
 
