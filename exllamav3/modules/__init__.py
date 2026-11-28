@@ -13,6 +13,7 @@ from .sliding_attn import SlidingAttention, SWAState, SWALayerState
 from .gated_delta_net import GatedDeltaNet, GDNState, GDNLayerState
 from .mamba2 import Mamba2
 from .short_conv import ShortConv, ShortConvState, ShortConvLayerState
+from .attn_residual import AttnResidual, ExpandBlockStates, MessageGate
 from .gated_rmsnorm import GatedRMSNorm
 from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual
 from .transformer import TransformerBlock, ParallelDecoderBlock

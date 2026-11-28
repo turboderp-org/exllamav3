@@ -19,6 +19,7 @@
 #include "gdn.cuh"
 #include "add.cuh"
 #include "dflash2.cuh"
+#include "attn_res.cuh"
 
 #include "quant/quantize.cuh"
 #include "quant/pack.cuh"
@@ -63,6 +64,7 @@
 #include "libtorch/mla_attention.h"
 #include "libtorch/linear.h"
 #include "libtorch/gated_rmsnorm.h"
+#include "libtorch/attn_residual.h"
 #include "libtorch/mlp.h"
 #include "libtorch/blocksparse_mlp.h"
 #include "libtorch/dsv4_compressor.h"
@@ -240,6 +242,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("silu_mul", &silu_mul, "silu_mul");
     m.def("silu_oai_mul", &silu_oai_mul, "silu_oai_mul");
     m.def("softcap_swiglu_mul", &softcap_swiglu_mul, "softcap_swiglu_mul");
+    m.def("attn_res_mix", &attn_res_mix, "attn_res_mix");
+    m.def("attn_res_mix2", &attn_res_mix2, "attn_res_mix2",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("rms0") = c10::nullopt, py::arg("rms1") = c10::nullopt, py::arg("rms_eps") = 0.0f);
+    m.def("attn_res_gate", &attn_res_gate, "attn_res_gate",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("dvec") = c10::nullopt, py::arg("blend") = c10::nullopt,
+          py::arg("rms_a") = c10::nullopt, py::arg("rms_m") = c10::nullopt);
+    m.def("attn_res_apply", &attn_res_apply, "attn_res_apply");
     m.def("gelu_mul", &gelu_mul, "gelu_mul");
     m.def("relu2_mul", &relu2_mul, "relu2_mul");
     m.def("relu_mul", &relu_mul, "relu_mul");
@@ -334,6 +345,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     #include "libtorch/shared_kv_attention_bc.h"
     #include "libtorch/mla_attention_bc.h"
     #include "libtorch/gated_rmsnorm_bc.h"
+    #include "libtorch/attn_residual_bc.h"
     #include "libtorch/mlp_bc.h"
     #include "libtorch/blocksparse_mlp_bc.h"
     #include "libtorch/dsv4_compressor_bc.h"

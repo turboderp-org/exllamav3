@@ -148,8 +148,13 @@ class TransformerBlock(Module):
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
 
+        # Layers whose output state a drafter reads: layer indexes (the first instance), or (layer, instance)
+        # pairs on models that run layers more than once
         export_state = params.get("export_state_layers")
-        export_state = export_state and self.layer_idx in export_state and params.get("layer_instance", 0) == 0
+        instance = params.get("layer_instance", 0)
+        export_state = export_state and (
+            (self.layer_idx in export_state and instance == 0) or (self.layer_idx, instance) in export_state
+        )
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
 
@@ -170,7 +175,8 @@ class TransformerBlock(Module):
                     # Normalize from the collapse's own precision (fp32 on the carry path, see
                     # HyperConnection.mix_norm) rather than a half copy of it
                     y = self.attn_norm.forward(y, params, out_dtype = torch.half)
-                else:
+                elif not isinstance(y, tuple):
+                    # (a tuple: one normed input per role, see AttnResidual.mix_norm)
                     y = y.half()
             elif fuse_in:
                 y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
@@ -241,8 +247,14 @@ class TransformerBlock(Module):
             if not s:
                 s = params["export_states"] = []
             # With hyperconnections the residual is a stream stack; export the stream mean as
-            # the collapsed hidden state (streams start as broadcast copies of the embedding)
-            x_ = x.mean(dim = 2) if self.attn_hc else x
+            # the collapsed hidden state (streams start as broadcast copies of the embedding),
+            # unless the connection names the state itself
+            if not self.attn_hc:
+                x_ = x
+            elif hasattr(self.attn_hc, "export_state"):
+                x_ = self.attn_hc.export_state(x)
+            else:
+                x_ = x.mean(dim = 2)
             if x_.dtype == torch.half:
                 s.append(x_.clamp_(-65504.0, 65504.0))
             else:
