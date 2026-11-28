@@ -11,6 +11,7 @@
 #include "../quant/exl3_devctx.cuh"
 #include "../activation.cuh"
 #include "../add.cuh"
+#include "../routing.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
@@ -108,6 +109,41 @@ void BC_BlockSparseMLP::run_bszN
         sh_o = out_d_sh_n;
     }
     exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o);
+}
+
+void BC_BlockSparseMLP::set_router
+(
+    at::Tensor gate,
+    c10::optional<at::Tensor> bias,
+    float scaling_factor,
+    c10::optional<at::Tensor> gate_t,
+    int act_fn,
+    c10::optional<at::Tensor> gate_i8,
+    c10::optional<at::Tensor> gate_sb
+)
+{
+    router_gate = std::move(gate);
+    router_bias = std::move(bias);
+    router_scale = scaling_factor;
+    router_gate_t = std::move(gate_t);
+    router_act = act_fn;
+    router_gate_i8 = std::move(gate_i8);
+    router_gate_sb = std::move(gate_sb);
+    has_router = true;
+}
+
+void BC_BlockSparseMLP::run_bszN_routed
+(
+    const at::Tensor& y,
+    at::Tensor scores,
+    at::Tensor& selected_experts,
+    at::Tensor& routing_weights
+)
+{
+    TORCH_CHECK(has_router, "run_bszN_routed: no router set");
+    routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
+                        router_gate_t, router_act, router_gate_i8, router_gate_sb);
+    run_bszN(y, selected_experts, routing_weights);
 }
 
 #if defined(USE_ROCM)

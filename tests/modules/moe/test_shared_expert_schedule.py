@@ -45,7 +45,7 @@ def test_shared_schedule(rows, pending, tp, offload):
         events.append("tp")
 
     layer = SimpleNamespace(
-        alt_residual_channel = False, hidden_size = 4, expert_size = 4, bc = None,
+        alt_residual_channel = False, hidden_size = 4, expert_size = 4, bc = None, bc_routable = False,
         router_pre_norm = None, routed_pre_norm = None, latent_in = None, latent_out = None,
         routing_gate = object(), routing_cfg = None,
         routing_fn = lambda *args: (torch.zeros(rows, 1, dtype = torch.long), torch.ones(rows, 1)),
@@ -84,7 +84,7 @@ def test_fused_shared_expert_is_not_run_twice():
 
     layer = SimpleNamespace(
         alt_residual_channel = False, hidden_size = 4, expert_size = 4,
-        bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True,
+        bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True, bc_routable = False,
         experts_cfg = SimpleNamespace(out_bszn = output), f_threshold = 128,
         is_quantized = True, config = SimpleNamespace(infer_params = SimpleNamespace(no_reconstruct = False)),
         support_quant_paths = True, router_pre_norm = None, routed_pre_norm = None,

@@ -182,6 +182,37 @@ struct BC_BlockSparseMLP
         at::Tensor& routing_weights
     );
 
+    // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
+    // decode-sized step, the routing kernels (routing_ds3_nogroup, into the caller's buffers) followed by
+    // the expert launches of run_bszN
+    bool has_router = false;
+    at::Tensor router_gate;
+    c10::optional<at::Tensor> router_bias;
+    c10::optional<at::Tensor> router_gate_t;
+    c10::optional<at::Tensor> router_gate_i8;
+    c10::optional<at::Tensor> router_gate_sb;
+    float router_scale = 1.0f;
+    int router_act = 0;
+
+    void set_router
+    (
+        at::Tensor gate,
+        c10::optional<at::Tensor> bias,
+        float scaling_factor,
+        c10::optional<at::Tensor> gate_t,
+        int act_fn,
+        c10::optional<at::Tensor> gate_i8,
+        c10::optional<at::Tensor> gate_sb
+    );
+
+    void run_bszN_routed
+    (
+        const at::Tensor& y,
+        at::Tensor scores,
+        at::Tensor& selected_experts,
+        at::Tensor& routing_weights
+    );
+
     void run_single_expert_gr
     (
         const at::Tensor& y,

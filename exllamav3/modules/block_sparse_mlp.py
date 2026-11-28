@@ -22,6 +22,7 @@ from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    _routing_buffers, _gate_t, _esb_h,
 )
 
 # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
@@ -497,6 +498,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         self.bc = None
         self.bc_sh_exp = False
+        self.bc_routable = None     # see _bc_route_arm
         self.fused_mode_buffers = None
         self.mtile_ok = False
         self.fused_rows = TEMP_ROWS_FUSED
@@ -1045,6 +1047,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     def unload(self):
         self.cpu_unload()
         self.bc = None
+        self.bc_routable = None
         self.fused_mode_buffers = None
         self.batch_recon = None
         if self.multi_gate is not None:
@@ -1067,6 +1070,29 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         super().unload()
 
 
+    def _bc_route_arm(self) -> bool:
+        """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
+        in which case both run as one call (BC_BlockSparseMLP.run_bszN_routed). Decided at first use, when the
+        router's weights have arrived; the CPU offload state, which can change later, is checked per call"""
+        ok = (
+            self.bc is not None and self.is_quantized and not self.config.infer_params.no_reconstruct and
+            self.routing_gate is not None and self.router_type == "dots" and
+            self.router_pre_norm is None and self.routed_pre_norm is None and self.routed_post_norm is None and
+            self.latent_in is None and self.latent_out is None and
+            not self.alt_residual_channel and self.routing_device is None and not self.tp_reduce and
+            self.intermediate_size > 0 and self.num_local_experts == self.num_experts and
+            (not self.shared_experts or self.bc_sh_exp)
+        )
+        if ok:
+            cfg = self.routing_cfg
+            _gate_t(cfg)
+            self.bc.set_router(
+                cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
+                ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb,
+            )
+        return ok
+
+
     @override
     def forward(
         self,
@@ -1085,6 +1111,24 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self._measure_rows = bsz
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
+
+        # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
+        if bsz <= MAX_BSZN and self.bc_routable is not False:
+            if self.bc_routable is None:
+                self.bc_routable = self._bc_route_arm()
+            if (
+                self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
+                not (params.get("activate_all_experts") or params.get("autosplit_measure") or
+                     params.get("tp_warmup") or "capture_sens" in params)
+            ):
+                cfg = self.routing_cfg
+                if bsz == 1:
+                    logits, sel, w = cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+                else:
+                    logits, sel, w = _routing_buffers(cfg, bsz, y.device)
+                self.bc.run_bszN_routed(y, logits, sel, w)
+                out = self.experts_cfg.out_bszn[:bsz].view(eshape)
+                return out if out_dtype is None else out.to(out_dtype)
 
         # Eligibility for the fused decode kernels (bsz 1..MAX_BSZN): computed up front so it
         # can override the f_threshold-based routing below (bsz>=f_threshold would otherwise
