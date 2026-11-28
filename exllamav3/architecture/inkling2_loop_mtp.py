@@ -152,6 +152,7 @@ class Inkling2DraftModel(Model):
                 q_norm = norm(f"{lk}.self_attn.q_norm"),
                 k_norm = norm(f"{lk}.self_attn.k_norm"),
                 out_dtype = torch.float,
+                select_hq_bits = 2,
             )
 
             # Projections and key norm of the context (dflash_update_kv_from_target)
@@ -164,6 +165,7 @@ class Inkling2DraftModel(Model):
                     qmap = "block.attn.ctx",
                     qbits_key = "mtp_bits",
                     out_dtype = torch.half,
+                    select_hq_bits = 2,
                 )
             attn.k_proj_ctx = ctx_proj("k_proj_ctx")
             attn.v_proj_ctx = ctx_proj("v_proj_ctx")
@@ -192,6 +194,7 @@ class Inkling2DraftModel(Model):
                         qbits_key = "mtp_bits",
                         interm_dtype = torch.half,
                         out_dtype = torch.float,
+                        select_hq_bits = 1,
                     ),
                 )
             ]
