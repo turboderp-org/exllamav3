@@ -232,8 +232,11 @@ def main(args):
                 for j in range(rows):
                     # Hyperconnection models carry the residual as (seq, streams, hidden): compare
                     # the streams flattened to rows, the Frobenius norm needs 2D
-                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(float)
-                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(float)
+                    # The two models may run a module on different devices (a quantized embedding table
+                    # runs on the GPU, a plain one on the CPU)
+                    m_device = state_a.device if state_a.device == state_b.device else device
+                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(m_device, float)
+                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(m_device, float)
                     # A stack of states may have slots nothing has written yet: rows that are zero in
                     # both models carry no signal for the per-row measures
                     live = (sa != 0).any(dim = -1) | (sb != 0).any(dim = -1)
