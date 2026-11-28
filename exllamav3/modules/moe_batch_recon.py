@@ -67,9 +67,11 @@ _ACT_CALLS_GATELESS = {"relu2": ext.relu_mul}
 _ACT_IDX = {0: "silu", 1: "gelu", 2: "relu2", 3: "swiglu_oai"}
 
 
-def plan_groups(experts, count_of, batch_max = None):
+def plan_groups(experts, count_of, batch_max = None, ragged = False):
     """Split `experts` (ids) into groups for run_group, largest first, so each group's padding
-    stays small. count_of: id -> row count."""
+    stays small. count_of: id -> row count. ragged: the group's products take each expert's own
+    row count (BatchReconLayer.ragged), so nothing is padded and a group fills up to the batch
+    and row caps whatever its experts' sizes"""
     batch_max = batch_max or RECON_BATCH
     order = sorted(experts, key = lambda e: -count_of(e))
     groups, cur, cmax, real = [], [], 0, 0
@@ -77,7 +79,11 @@ def plan_groups(experts, count_of, batch_max = None):
         c = count_of(e)
         if cur:
             nb = len(cur) + 1
-            if nb > batch_max or nb * cmax > RECON_ROWS or nb * cmax > PAD_MAX * (real + c):
+            if ragged:
+                full = nb > batch_max or real + c > RECON_ROWS
+            else:
+                full = nb > batch_max or nb * cmax > RECON_ROWS or nb * cmax > PAD_MAX * (real + c)
+            if full:
                 groups.append(cur)
                 cur = []
         if not cur:
@@ -87,6 +93,20 @@ def plan_groups(experts, count_of, batch_max = None):
     if cur:
         groups.append(cur)
     return groups
+
+
+def _ragged_kernel(device, dims) -> bool:
+    """Whether the ragged products of these projection shapes (k, n, K) run as single launches of the
+    fp16-accumulator kernel on this device (else ext.hgemm_ragged falls back to a product per expert, which
+    the padded groups beat)"""
+    if not getattr(ext, "HAS_HGEMM_F16ACC", False):
+        return False
+    d = torch.device(device)
+    if d.type != "cuda":
+        return False
+    if any(p is not None and (p[0] % 64 or p[1] % 128) for p in dims):
+        return False
+    return ext.hgemm_f16acc_status(d.index if d.index is not None else torch.cuda.current_device()) == 1
 
 
 def _addr_table(t, device):
@@ -151,7 +171,7 @@ class BatchReconLayer:
     differ between GPU-resident and streamed experts)."""
 
     def __init__(self, dims_g, dims_u, dims_d, cb_g, cb_u, cb_d, activation, act_limit, device,
-                 scales, folded = None, interm_fp32 = False, act_limit2 = None):
+                 scales, folded = None, interm_fp32 = False, act_limit2 = None, ragged = None):
         # dims: (k, n, K); cb: (mcg, mul1); scales: per projection ("g", "u", "d") a pair of
         # lists of per-expert suh (k) and svh (n) half tensors, stacked here into [E, dim]
         # tables
@@ -175,6 +195,13 @@ class BatchReconLayer:
         # a host-built list. Streamed experts (VRAM slot addresses) pass pointers per call.
         self.ptr_tables = None
         self.folded = RECON_FOLDED if folded is None else folded
+        # Ragged groups: a group's rows sit back to back, every expert with its own row count, and each
+        # projection is one launch over all of them (ext.hgemm_ragged). Nothing is padded, so groups are
+        # not held to experts of similar size. Needs the transforms folded into the weights (the Hadamards
+        # on the activation slabs work on equal row blocks) and pays where the fp16-accumulator kernel runs
+        if ragged is None:
+            ragged = self.folded and _ragged_kernel(device, (dims_g, dims_u, dims_d))
+        self.ragged = bool(ragged) and self.folded and getattr(ext, "HAS_HGEMM_F16ACC", False)
         # fp32 gate / up outputs (models whose intermediates overflow fp16, e.g. gemma4): the
         # activation kernels take fp32 in and write the fp16 activation the down GEMM consumes
         self.interm_fp32 = interm_fp32
@@ -195,6 +222,22 @@ class BatchReconLayer:
     def worst_case_bytes(self, assignments: int, slot_mode: bool) -> int:
         return worst_case_bytes(self.dims_g, self.dims_u, self.dims_d, self.interm_fp32, assignments,
                                 slot_mode)
+
+    def plan(self, experts, count_of):
+        """Groups for run_group over `experts` (ids), count_of: id -> row count"""
+        return plan_groups(experts, count_of, self.cap, ragged = self.ragged)
+
+    def layout(self, counts: list[int]) -> tuple[list[int], int]:
+        """Row offset of each expert of a group within the group's output slab, and the slab's rows:
+        back to back when ragged, else every expert padded to the group's largest"""
+        if self.ragged:
+            offs, n = [], 0
+            for c in counts:
+                offs.append(n)
+                n += c
+            return offs, n
+        cmax = max(counts)
+        return [b * cmax for b in range(len(counts))], len(counts) * cmax
 
     def _linear(self, x, W, p, ids, out_n, out_dtype = torch.half, out = None):
         """x: [B, cmax, k] input slab, W: [B, k, n] -> [B, cmax, n]. Unfolded: the same
@@ -238,9 +281,10 @@ class BatchReconLayer:
         counts: list[int],         # per expert: rows
         ptrs: tuple | None = None, # streamed experts: per projection (g, u, d) lists of B
                                    # trellis addresses; None = gather from set_static_pointers
-        out_slab: torch.Tensor | None = None,  # (B * cmax, ho) fp32 view of the layer's slot
-                                   # scratch: the down projection is written there unweighted and
-                                   # nothing is accumulated here (exl3_moe_gather sums the slots)
+        out_slab: torch.Tensor | None = None,  # fp32 view of the layer's slot scratch, rows as
+                                   # layout(counts) gives them: the down projection is written
+                                   # there unweighted and nothing is accumulated here
+                                   # (exl3_moe_gather sums the slots)
     ):
         B = len(counts)
         assert B <= self.cap
@@ -271,6 +315,10 @@ class BatchReconLayer:
             ptr_g = tg.index_select(0, ids_d) if tg is not None else None
             ptr_u = tu.index_select(0, ids_d)
             ptr_d = td.index_select(0, ids_d)
+
+        if self.ragged:
+            return self._run_group_ragged(y_ext, out_ext, tok_ext, w_ext, meta, ids_d, (ptr_g, ptr_u, ptr_d),
+                                          [int(c) for c in counts], out_slab)
 
         # Gather index into the sorted assignment list, [B, cmax]; pads read the sentinel
         ar = torch.arange(cmax, device = dev)
@@ -331,3 +379,60 @@ class BatchReconLayer:
             # but the arrival order of the atomics makes it non-reproducible
             d2[:, :ho].mul_(w.float().unsqueeze(1))
             out_ext.index_add_(0, tok, d2[:, :ho])
+
+
+    def _run_group_ragged(self, y_ext, out_ext, tok_ext, w_ext, meta, ids_d, ptrs, counts, out_slab):
+        """run_group without padding: the group's assignments are whole segments of the sorted list, taken
+        back to back, and every product is one ragged launch over them"""
+        B, R = len(counts), sum(counts)
+        dev = y_ext.device
+        ku, nu, Ku = self.dims_u
+        kd, nd, Kd = self.dims_d
+        ptr_g, ptr_u, ptr_d = ptrs
+
+        cnt = meta[2]
+        first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
+        src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
+        tok = tok_ext.index_select(0, src)
+        x = y_ext.index_select(0, tok)
+
+        kg, ng = (self.dims_g[0], self.dims_g[1]) if self.gated else (0, 0)
+        scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
+        idt = torch.float if self.interm_fp32 else torch.half
+        Wu = torch.empty((B, ku, nu), dtype = torch.half, device = dev)
+        self._recon(Wu, ptr_u, "u", ids_d, Ku, self.cb_u)
+        u = torch.empty((R, nu), dtype = idt, device = dev)
+        ext.hgemm_ragged(x, Wu, u, counts)
+        del Wu
+        if self.gated:
+            Wg = scratch1[:B * kg * ng].view(B, kg, ng)
+            self._recon(Wg, ptr_g, "g", ids_d, self.dims_g[2], self.cb_g)
+            g = torch.empty((R, ng), dtype = idt, device = dev)
+            ext.hgemm_ragged(x, Wg, g, counts)
+        else:
+            g = u
+        if self.interm_fp32:
+            a = torch.empty((R, nu), dtype = torch.half, device = dev)
+            self.act_call(g, u, a, self.act_limit)
+            u = a
+        else:
+            self.act_call(g, u, u, self.act_limit)      # in place into u
+        del g
+
+        Wd = scratch1[:B * kd * nd].view(B, kd, nd)
+        self._recon(Wd, ptr_d, "d", ids_d, Kd, self.cb_d)
+        if out_slab is not None:
+            assert out_slab.shape == (R, nd), "slot scratch must match the group's rows and the down projection"
+            ext.hgemm_ragged(u, Wd, out_slab, counts)
+            return
+        d = torch.empty((R, nd), dtype = torch.float, device = dev)
+        ext.hgemm_ragged(u, Wd, d, counts)
+        ho = out_ext.shape[1]
+        d[:, :ho].mul_(w_ext.index_select(0, src).float().unsqueeze(1))
+        if DETERMINISTIC:
+            r0 = 0
+            for c in counts:
+                out_ext.index_add_(0, tok[r0 : r0 + c], d[r0 : r0 + c, :ho])
+                r0 += c
+        else:
+            out_ext.index_add_(0, tok, d[:, :ho])

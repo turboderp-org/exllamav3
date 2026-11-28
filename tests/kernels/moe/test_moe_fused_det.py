@@ -2,7 +2,8 @@
 Deterministic output accumulation of the fused MoE kernel (ext.exl3_moe + ext.exl3_moe_gather): the slot-and-gather
 path must be bit-reproducible across runs, agree with the atomic path to fp32 rounding, and match a torch reference
 of the expert MLP (testlib.moe.expert_mlp_ref); the 32 / 64-row tile instances launched per expert range must agree
-with a single 16-row launch; foreign (expert-parallel) picks in the sentinel bucket must never be gathered.
+with a single 16-row launch; an order table changes when an expert is drawn, not its result; foreign
+(expert-parallel) picks in the sentinel bucket must never be gathered.
 """
 import pytest
 import torch
@@ -28,11 +29,11 @@ def routed_ref(ex, y, sel, w):
 
 
 def launch(y, out, layout_args, bufs, tabs, num_active = -1, scratch = None, base = None, lo = 1, hi = CAP,
-           m_tile = 16):
+           m_tile = 16, order = None):
     expert_count, token_sorted, weight_sorted = layout_args
     ext.exl3_moe(y, out, expert_count, token_sorted, weight_sorted, *bufs, 0, K, K, K,
                  *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, 0.0, 0.0, num_active,
-                 scratch, base, lo, hi, m_tile)
+                 scratch, base, lo, hi, m_tile, order)
 
 
 @pytest.mark.parametrize("seed", [0, 1])
@@ -71,6 +72,43 @@ def test_fused_det_matches_atomic_and_reference(device, seed):
     assert (d1 - a).abs().max().item() <= 1e-5 * scale, "det vs atomic"
     assert (d1 - ref).abs().max().item() <= 3e-3 * scale, "det vs reference"
     assert (a - ref).abs().max().item() <= 3e-3 * scale, "atomic vs reference"
+
+
+def test_fused_order_table(device):
+    """A launch's experts drawn through an order table (largest first, as the layer passes it for the wide row
+    tile, or any other order) give the same slots as the index-order draw, bit for bit: the order only decides
+    which group takes which expert when"""
+    counts = [40, 128, 3, 33, 100, 64, 65, 16, 127, 34, 96, 50, 120]
+    E2 = len(counts)
+    gen = torch.Generator().manual_seed(9)
+    ex = experts_to(rand_experts(E2, H, I, K, gen), device)
+    A = sum(counts)
+    y = (torch.randn((A, H), generator = gen) * 0.05).half().to(device)
+    weight_sorted = (torch.rand((A,), generator = gen) * 0.5 + 0.5).half().to(device)
+    token_sorted, expert_count, starts = contiguous_layout(counts, device)
+    bufs = moe_buffers(H, I, CAP, device)
+    tabs = expert_ptr_tables(ex, device)
+    wide = [e for e, c in enumerate(counts) if c >= 33]
+
+    def run(order):
+        scratch = torch.full((A, H), float("nan"), dtype = torch.float, device = device)
+        out = torch.zeros((A, H), dtype = torch.float, device = device)
+        o = torch.tensor(order, dtype = torch.int32, device = device) if order is not None else None
+        launch(y, out, (expert_count, token_sorted, weight_sorted), bufs, tabs, len(wide), scratch, starts.clone(), 33, CAP,
+               64, o)
+        torch.cuda.synchronize()
+        return scratch
+
+    plain = run(None)
+    rows = torch.zeros(A, dtype = torch.bool)
+    for e in wide:
+        rows[int(starts[e]) : int(starts[e]) + counts[e]] = True
+    assert not torch.isnan(plain[rows]).any() and torch.isnan(plain[~rows]).all()
+    for order in (sorted(wide, key = lambda e: -counts[e]), wide[::-1], wide[3:] + wide[:3]):
+        got = run(order)
+        assert torch.equal(got[rows], plain[rows]) and torch.isnan(got[~rows]).all()
+    with pytest.raises(RuntimeError):
+        run(wide[:-1])      # must name every expert of the launch
 
 
 @pytest.mark.parametrize("dims", [(256, 128), (512, 256)])   # N = 128 and N = 256 shapes

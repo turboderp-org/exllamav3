@@ -59,6 +59,6 @@ def test_fused_kernel(device):
     out = torch.zeros((T, H), dtype = torch.float, device = device)
     ext.exl3_moe(y, out, lay.expert_count, lay.token_sorted, lay.weight_sorted, *bufs, 5, K, K, K,
                  *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, c_g, c_u, -1,
-                 None, None, 1, CAP, 16)
+                 None, None, 1, CAP, 16, None)
     torch.cuda.synchronize()
     assert (out - ref).abs().max().item() <= 3e-3 * ref.abs().max().item()

@@ -48,7 +48,8 @@ void exl3_moe
     const c10::optional<at::Tensor>& fused_base,
     const int count_lo,
     const int count_hi,
-    const int m_tile
+    const int m_tile,
+    const c10::optional<at::Tensor>& order      // (num_active,) int32 processing order, or none (index order)
 );
 
 void exl3_moe_gather

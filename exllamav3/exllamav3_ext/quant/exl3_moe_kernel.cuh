@@ -170,31 +170,54 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
     // Individual GEMM barriers per group
     locks += group_idx * MAX(hidden_dim, intermediate_dim) / 128;
 
-    // Dynamic expert assignment: active experts are numbered in scan order, and each group processes the active
-    // expert matching its current ticket. Initial tickets are the group indices; after finishing an expert, a group
-    // draws the next unclaimed ticket, so load balances greedily without assuming uniform cost per expert
+    // Dynamic expert assignment: each group processes the expert its current ticket names. Initial tickets are the
+    // group indices; after finishing an expert, a group draws the next unclaimed ticket, so load balances greedily
+    // without assuming uniform cost per expert. Tickets name experts through the host's order table when there is
+    // one (largest first: an expert's cost follows its row tiles, and groups that draw big experts last finish far
+    // apart), else the active experts are numbered in scan order
     int ticket = group_idx;
 
-    // Loop over experts
+    // Loop over the experts this group draws
     int start = 0;
     int end = 0;
     int expert_idx = 0;
     int expert_idx_assign = 0;
-    for (; expert_idx < num_experts; ++expert_idx)
+    for (;;)
     {
-        // Token span for current expert
-        start = end;
-        end += expert_count[expert_idx];
-        int token_count = end - start;
+        int token_count = 0;
+        if (order)
+        {
+            if (ticket >= num_order) break;
+            expert_idx = order[ticket];
+            start = 0;
+            for (int i = 0; i < expert_idx; ++i) start += (int) expert_count[i];
+            token_count = (int) expert_count[expert_idx];
+            end = start + token_count;
+        }
+        else
+        {
+            bool found = false;
+            for (; expert_idx < num_experts; ++expert_idx)
+            {
+                // Token span for current expert
+                start = end;
+                end += expert_count[expert_idx];
+                token_count = end - start;
 
-        // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path outside kernel)
-        if (token_count == 0) continue;
-        if (token_count > max_tokens_per_expert) continue;
-        // Skip if outside this launch's row-tile tier
-        if (token_count < count_lo || token_count > count_hi) continue;
+                // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path
+                // outside kernel)
+                if (token_count == 0) continue;
+                if (token_count > max_tokens_per_expert) continue;
+                // Skip if outside this launch's row-tile tier
+                if (token_count < count_lo || token_count > count_hi) continue;
 
-        // Skip if expert is claimed by a different group
-        if (expert_idx_assign++ != ticket) continue;
+                // Skip if expert is claimed by a different group
+                if (expert_idx_assign++ != ticket) continue;
+                found = true;
+                break;
+            }
+            if (!found) break;
+        }
 
         // EXL3 weights for g, u, d
         const uint16_t* exp_gate_trellis = gate_trellis[expert_idx];
@@ -392,6 +415,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
             sched[2 + group_idx] = num_groups + atomicAdd(&sched[0], 1);
         group_barrier(group_idx, group_size, barrier_counters_sense);
         ticket = sched[2 + group_idx];
+        // (the scan resumes behind this expert)
+        if (!order) ++expert_idx;
     }
 
     // Retire group; last group out resets the scheduler for the next launch. The acq_rel increment orders each

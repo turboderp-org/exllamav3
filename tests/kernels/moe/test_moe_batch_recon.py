@@ -48,6 +48,13 @@ def test_hgemm_batched(device):
 
 
 @pytest.mark.nogpu
+def test_plan_groups_ragged():
+    """Nothing is padded, so groups fill to the batch cap whatever their experts' sizes, largest first"""
+    counts = {0: 5000, 1: 40, 2: 300, 3: 290, 4: 20, 5: 7, 6: 900}
+    groups = plan_groups(list(counts), lambda e: counts[e], batch_max = 3, ragged = True)
+    assert groups == [[0, 6, 2], [3, 1, 4], [5]]
+
+
 def test_plan_groups():
     counts = {0: 600, 1: 590, 2: 300, 3: 2000, 4: 100, 5: 95, 6: 90}
     groups = plan_groups(list(counts), lambda e: counts[e], batch_max = 3)
@@ -94,9 +101,13 @@ def test_reconstruct_batch(device, K):
 
 @pytest.mark.parametrize("interm_fp32", [False, True])
 @pytest.mark.parametrize("static", [True, False])
-@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("folded, ragged", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("act", ["silu", "relu2", "swiglu_softcap"])
-def test_batch_recon_layer_matches_per_expert(device, act, folded, static, interm_fp32):
+def test_batch_recon_layer_matches_per_expert(device, act, folded, ragged, static, interm_fp32):
+    """ragged: the group's rows back to back, each expert with its own row count (ext.hgemm_ragged), instead of
+    every expert padded to the group's largest"""
+    if ragged and not getattr(ext, "HAS_HGEMM_F16ACC", False):
+        pytest.skip("no ragged product in this build")
     gated = act != "relu2"
     # Softcap limits: unfolded, well inside the activations' range, so a clamp or swapped limits fail. Folded
     # weights carry their own rounding, which the tolerance below takes relative to the largest output: with
@@ -130,7 +141,7 @@ def test_batch_recon_layer_matches_per_expert(device, act, folded, static, inter
     # hgemm_batched picks the fp16-accumulator kernel or cuBLAS from that padded shape; the
     # per-expert reference pads the same way so hgemm_recon makes the same choice per expert
     # (the grouping is deterministic, computed here exactly as the loop below does)
-    groups = plan_groups(list(range(E)), lambda e: counts[e], batch_max = 4)
+    groups = plan_groups(list(range(E)), lambda e: counts[e], batch_max = 4, ragged = ragged)
     cmax_of = {e: max(counts[g] for g in grp) for grp in groups for e in grp}
 
     def lin(p, e, x, out_dtype = torch.half):
@@ -171,7 +182,8 @@ def test_batch_recon_layer_matches_per_expert(device, act, folded, static, inter
     layer = BatchReconLayer((k, n, K) if gated else None, (k, n, K), (n, k, K),
                             (False, True), (False, True), (False, True),
                             act, limit, device, scales, folded = folded, interm_fp32 = interm_fp32,
-                            act_limit2 = limit2)
+                            act_limit2 = limit2, ragged = ragged)
+    assert layer.ragged == ragged
     y_ext = torch.cat([y, torch.zeros((1, k), dtype = torch.half, device = device)])
     out_ext = torch.zeros((rows + 1, k), dtype = torch.float, device = device)
     tok_ext = torch.cat([tok, torch.full((1,), rows, dtype = tok.dtype, device = device)])
@@ -182,17 +194,18 @@ def test_batch_recon_layer_matches_per_expert(device, act, folded, static, inter
     for slot_mode in (False, True):
         out_ext.zero_()
         if slot_mode:
-            # Slot layout as BlockSparseMLP builds it: each group's experts get cmax rows each,
-            # groups back to back; kind 2 = unweighted, the gather applies the routing weight
-            n_slots = sum(len(grp) * max(counts[e] for e in grp) for grp in groups)
+            # Slot layout as BlockSparseMLP builds it: each group's experts at the offsets the layer gives
+            # (cmax rows each, or their own count when ragged), groups back to back; kind 2 = unweighted, the
+            # gather applies the routing weight
+            n_slots = sum(layer.layout([counts[e] for e in grp])[1] for grp in groups)
             scratch = torch.full((n_slots, k), float("nan"), dtype = torch.float, device = device)
             base = torch.zeros(E, dtype = torch.long); kind = torch.zeros(E, dtype = torch.long)
             slot = 0
             for grp in groups:
-                cmax = max(counts[e] for e in grp)
+                offs, rows_g = layer.layout([counts[e] for e in grp])
                 for b, e in enumerate(grp):
-                    base[e] = slot + b * cmax; kind[e] = 2
-                slot += len(grp) * cmax
+                    base[e] = slot + offs[b]; kind[e] = 2
+                slot += rows_g
             base, kind = base.to(device), kind.to(device)
         slot = 0
         for grp in groups:
@@ -200,7 +213,7 @@ def test_batch_recon_layer_matches_per_expert(device, act, folded, static, inter
                 [trell[p][e].data_ptr() for e in grp] if p in trell else None for p in ("g", "u", "d"))
             out_slab = None
             if slot_mode:
-                cmax = max(counts[e] for e in grp); out_slab = scratch[slot : slot + len(grp) * cmax]; slot += len(grp) * cmax
+                rows_g = layer.layout([counts[e] for e in grp])[1]; out_slab = scratch[slot : slot + rows_g]; slot += rows_g
             layer.run_group(y_ext, out_ext, tok_ext, w_ext, grp, [starts[e] for e in grp], [counts[e] for e in grp],
                             ptrs = ptrs, out_slab = out_slab)
         if slot_mode:

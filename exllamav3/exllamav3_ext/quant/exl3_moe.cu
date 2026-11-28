@@ -255,6 +255,11 @@ inputs:
         number of experts with 0 < token count <= max_tokens_per_expert, i.e. the number of experts this kernel
         will process. Used to size the launch: fewer, wider expert groups when few experts are active. Pass -1 if
         unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency)
+
+    order:
+        optional (num_active,) int32: the experts of this launch in the order the groups should draw them.
+        An expert costs about the same per row tile whatever the tile holds, so with experts of mixed size
+        the caller lists the largest first; without it they are drawn in index order
 */
 
 void exl3_moe
@@ -300,11 +305,25 @@ void exl3_moe
     const c10::optional<at::Tensor>& fused_base,
     const int count_lo,
     const int count_hi,
-    const int m_tile
+    const int m_tile,
+    const c10::optional<at::Tensor>& order
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    void* _order = nullptr;
+    int num_order = 0;
+    if (order.has_value())
+    {
+        const at::Tensor& o = order.value();
+        TORCH_CHECK_DTYPE(o, kInt);
+        TORCH_CHECK(o.dim() == 1 && o.is_contiguous() && o.device() == hidden_state.device(),
+                    "exl3_moe: order must be a contiguous 1-D int32 tensor on the layer's device");
+        TORCH_CHECK(num_active == (int) o.size(0), "exl3_moe: order must name the num_active experts of this launch");
+        _order = o.data_ptr();
+        num_order = (int) o.size(0);
+    }
 
     void* _output_scratch = nullptr;
     void* _fused_base = nullptr;
@@ -564,7 +583,9 @@ void exl3_moe
         &_output_scratch,
         &_fused_base,
         (void*) &count_lo,
-        (void*) &count_hi
+        (void*) &count_hi,
+        &_order,
+        (void*) &num_order
     };
 
     cudaLaunchKernel

@@ -2087,7 +2087,6 @@ class MoeCpuHost:
 
     def _submit_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
                                  streamed, st, counts_h, flat, shifted, neg):
-        from ..modules.moe_batch_recon import plan_groups
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
@@ -2284,7 +2283,7 @@ class MoeCpuHost:
                         tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
                         tblt[6], tblt[7], tblt[8],
                         False, True, False, True, False, True,
-                        float(spec["act_limit"] or 0.0), 0.0, n_act, None, None, lo, hi, mt
+                        float(spec["act_limit"] or 0.0), 0.0, n_act, None, None, lo, hi, mt, None
                     )
 
             # Heavy tier: batched reconstruct (groups of experts, a handful of launches per
@@ -2317,7 +2316,7 @@ class MoeCpuHost:
                 y_ext, tok_ext, w_ext = recon_ctx
                 base = vslot.data_ptr()
                 slot_of = {e: bi for bi, e in heavy}
-                for grp in plan_groups([e for _, e in heavy], lambda e: counts_h[e], recon.cap):
+                for grp in recon.plan([e for _, e in heavy], lambda e: counts_h[e]):
                     # Trellis addresses inside the VRAM slot, per projection
                     bb = [base + slot_of[e] * exp_b for e in grp]
                     recon.run_group(
