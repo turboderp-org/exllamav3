@@ -95,8 +95,14 @@ def test_reconstruct_batch(device, K):
 @pytest.mark.parametrize("interm_fp32", [False, True])
 @pytest.mark.parametrize("static", [True, False])
 @pytest.mark.parametrize("folded", [False, True])
-@pytest.mark.parametrize("gated", [True, False])
-def test_batch_recon_layer_matches_per_expert(device, gated, folded, static, interm_fp32):
+@pytest.mark.parametrize("act", ["silu", "relu2", "swiglu_softcap"])
+def test_batch_recon_layer_matches_per_expert(device, act, folded, static, interm_fp32):
+    gated = act != "relu2"
+    # Softcap limits: unfolded, well inside the activations' range, so a clamp or swapped limits fail. Folded
+    # weights carry their own rounding, which the tolerance below takes relative to the largest output: with
+    # every activation saturated there is no large output to hide it behind, so those runs use limits the
+    # activations mostly stay under (Inkling2's)
+    limit, limit2 = ((4.0, 25.0) if folded else (0.25, 0.6)) if act == "swiglu_softcap" else (0.0, None)
     gen = torch.Generator().manual_seed(7)
     k, n, K = 256, 384, 4
     E, rows = 6, 200
@@ -152,7 +158,10 @@ def test_batch_recon_layer_matches_per_expert(device, gated, folded, static, int
         a = torch.empty((u.shape[0], u.shape[1]), dtype = torch.half, device = device) if interm_fp32 else u
         if gated:
             g = lin("g", e, x, idt)
-            ext.silu_mul(g, u, a, 0.0)
+            if act == "swiglu_softcap":
+                ext.softcap_swiglu_mul(g, u, a, limit, limit2)
+            else:
+                ext.silu_mul(g, u, a, 0.0)
         else:
             ext.relu_mul(u, u, a, 0.0)
         d = lin("d", e, a, torch.float)
@@ -161,7 +170,8 @@ def test_batch_recon_layer_matches_per_expert(device, gated, folded, static, int
     scales = {p: (suh[p], svh[p]) for p in trell}
     layer = BatchReconLayer((k, n, K) if gated else None, (k, n, K), (n, k, K),
                             (False, True), (False, True), (False, True),
-                            "silu" if gated else "relu2", 0.0, device, scales, folded = folded, interm_fp32 = interm_fp32)
+                            act, limit, device, scales, folded = folded, interm_fp32 = interm_fp32,
+                            act_limit2 = limit2)
     y_ext = torch.cat([y, torch.zeros((1, k), dtype = torch.half, device = device)])
     out_ext = torch.zeros((rows + 1, k), dtype = torch.float, device = device)
     tok_ext = torch.cat([tok, torch.full((1,), rows, dtype = tok.dtype, device = device)])

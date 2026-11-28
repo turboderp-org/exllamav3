@@ -1860,9 +1860,20 @@ def _paged_attn_prefill_kernel(
         # Cache known empty: same structure as the cache path, reading the contiguous source
         if CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
             n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
+            n_near = s_lo
+            if REL_EXTENT > 0:
+                # Tiles that every row of the block sees from REL_EXTENT positions back or more: no bias
+                n_near = tl.minimum(tl.maximum(((q_abs_min - REL_EXTENT + 1) // BLOCK_N) * BLOCK_N, s_lo),
+                                    tl.minimum(n_full, s_hi))
+                acc, m, l = _paged_attn_prefill_inner(
+                    q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                    offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                    n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                    False, True, BLOCK_N, 0,
+                )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
                 False, True, BLOCK_N, REL_EXTENT,
             )
@@ -1881,9 +1892,20 @@ def _paged_attn_prefill_kernel(
             )
     elif CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
+        n_near = s_lo
+        if REL_EXTENT > 0:
+            # (as above: no bias on the tiles beyond its extent for every row)
+            n_near = tl.minimum(tl.maximum(((q_abs_min - REL_EXTENT + 1) // BLOCK_N) * BLOCK_N, s_lo),
+                                tl.minimum(n_full, s_hi))
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, False, BLOCK_N, 0,
+            )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
             False, False, BLOCK_N, REL_EXTENT,
         )
@@ -2225,6 +2247,12 @@ def paged_attn_triton_prefill(
         cfg = (64, 32, 4, 2)
     else:
         cfg = (32, 16, 4, 2)
+    # Relative bias: every thread also carries its share of a (q tile, kv tile) bias tile, which puts the stock
+    # tiles past the register cliff on Ampere, Ada and Blackwell alike. Eight warps over a wide kv tile stay
+    # below it. A windowed call takes the bias on every tile and wants half the q rows; without a window most
+    # tiles lie beyond the bias (they skip it) and the full q tile serves those better
+    if rel_extent and hd_pad <= 128:
+        cfg = (64, 128, 8, 1) if window_left >= 0 else (128, 128, 8, 1)
     # RDNA (wave32): eight warps over a 128-row q tile, so each wave still owns whole 16-row WMMA tiles;
     # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS.
     if ROCM:

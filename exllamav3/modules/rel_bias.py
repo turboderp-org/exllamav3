@@ -123,6 +123,11 @@ class HeadClip(Module):
         return to2(self.clip(x, params), out_dtype, self.out_dtype)
 
 
+# Rows above which the bias table is a matrix product; decode-sized steps take ext.head_clip's bank projection,
+# one launch with the clip
+PRODUCT_MIN_SEQ_LEN = 16
+
+
 class RelativeBias(Module):
     """
     Query-conditioned relative position bias. A projection of the query's hidden state gives each head a
@@ -165,6 +170,7 @@ class RelativeBias(Module):
         self.register_submodule(self.clip)
         self.key_bank = f"{key}.{key_bank}"
         self.bank = None
+        self.bank_half = None
 
     @override
     def optimizer_targets(self):
@@ -176,11 +182,13 @@ class RelativeBias(Module):
         bank = self.config.stc.get_tensor(self.key_bank, device, allow_bf16 = True, no_defer = True)
         assert tuple(bank.shape) == (self.d_rel, self.extent), f"{self.key_bank}: unexpected shape {tuple(bank.shape)}"
         self.bank = bank.float().contiguous()
+        self.bank_half = self.bank.half()
 
     @override
     def unload(self):
         super().unload()
         self.bank = None
+        self.bank_half = None
 
     @override
     def get_tensors(self):
@@ -197,4 +205,8 @@ class RelativeBias(Module):
         states = states.view(bsz, seq_len, self.num_heads, self.d_rel)
         if not states.is_cuda:
             return torch.matmul(self.clip.forward_reference(states, params), self.bank).to(out_dtype or torch.half)
+        if seq_len > PRODUCT_MIN_SEQ_LEN:
+            # A chunk's table as one matrix product of the clipped states with the bank
+            table = torch.matmul(self.clip.clip(states, params).view(-1, self.d_rel), self.bank_half)
+            return to2(table.view(bsz, seq_len, self.num_heads, self.extent), out_dtype)
         return to2(self.clip.clip(states, params, bank = self.bank), out_dtype)

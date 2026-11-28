@@ -9,6 +9,7 @@
 #define AR_THREADS 1024         // norm of a row: one wide block
 #define AR_MIX_THREADS 256      // mix of a row: every warp reduces every source's sums, so the block stays narrow
 #define AR_MAX_SRC 8
+#define AR_MIX_PER 16           // channels a mix thread keeps in registers: dim <= AR_MIX_PER * AR_MIX_THREADS
 #define AR_MAX_Q 4
 #define HC_THREADS 128
 #define HC_MAX_DIM 128          // head_clip with bank: clipped vector staged in shared memory
@@ -188,22 +189,48 @@ void attn_res_mix_kernel
     const size_t o_base = ((size_t) r * rows + row) * dim;
     if constexpr (NORM)
     {
-        float f = 0.0f;
-        for (int d = t; d < dim; d += AR_MIX_THREADS)
-        {
-            float mv;
-            AR_MIXED(mv, d)
-            f = fmaf(mv, mv, f);
-        }
-        f = rsqrtf(ar_block_sum(f, sh[0]) / (float) dim + norm_eps);
-
         half* o = (half*) out0 + o_base;
         const float* w = nw + (size_t) (r < n_w ? r : n_w - 1) * dim;
-        for (int d = t; d < dim; d += AR_MIX_THREADS)
+        if (dim <= AR_MIX_PER * AR_MIX_THREADS)
         {
-            float mv;
-            AR_MIXED(mv, d)
-            o[d] = __float2half_rn(mv * f * w[d]);
+            // A thread's channels of the mixed row stay in registers between the sum of squares and the write
+            float mvs[AR_MIX_PER];
+            float f = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < AR_MIX_PER; ++i)
+            {
+                const int d = t + i * AR_MIX_THREADS;
+                mvs[i] = 0.0f;
+                if (d < dim)
+                {
+                    AR_MIXED(mvs[i], d)
+                    f = fmaf(mvs[i], mvs[i], f);
+                }
+            }
+            f = rsqrtf(ar_block_sum(f, sh[0]) / (float) dim + norm_eps);
+            #pragma unroll
+            for (int i = 0; i < AR_MIX_PER; ++i)
+            {
+                const int d = t + i * AR_MIX_THREADS;
+                if (d < dim) o[d] = __float2half_rn(mvs[i] * f * w[d]);
+            }
+        }
+        else
+        {
+            float f = 0.0f;
+            for (int d = t; d < dim; d += AR_MIX_THREADS)
+            {
+                float mv;
+                AR_MIXED(mv, d)
+                f = fmaf(mv, mv, f);
+            }
+            f = rsqrtf(ar_block_sum(f, sh[0]) / (float) dim + norm_eps);
+            for (int d = t; d < dim; d += AR_MIX_THREADS)
+            {
+                float mv;
+                AR_MIXED(mv, d)
+                o[d] = __float2half_rn(mv * f * w[d]);
+            }
         }
     }
     else
@@ -507,6 +534,65 @@ void attn_res_gate_norm_kernel
         o[d] = __float2half_rn(xr[d] * fn * w[d]);
 }
 
+// Last step of the gates for many rows, where the low-rank products run as matrix products ahead of it:
+// out = (1 - tanh(f)) * a + tanh(g) * m of one gate, then the optional norm. One block per row; a thread keeps
+// its channels of the blended row between the sum of squares and the write
+#define ARG_WIDE_ROWS 256       // rows above which attn_res_gate takes this form
+#define ARG_FIN_PER 4           // channels per thread: dim <= ARG_FIN_PER * AR_THREADS
+
+template <bool NORM>
+__global__ __launch_bounds__(AR_THREADS)
+void attn_res_gate_finish_kernel
+(
+    const float* __restrict__ a,            // (rows, dim), the gate's a
+    const float* __restrict__ m,            // (rows, dim), the gate's m
+    const float* __restrict__ f,            // (rows, dim), F d
+    const float* __restrict__ g,            // (rows, dim), G d
+    const float* __restrict__ nw,           // (dim), NORM
+    void* __restrict__ out,                 // (rows, dim) fp16 with NORM, else fp32
+    const int dim,
+    const float norm_eps
+)
+{
+    __shared__ float sh[AR_THREADS / 32];
+    const int t = threadIdx.x;
+    const size_t base = (size_t) blockIdx.x * dim;
+    float v[ARG_FIN_PER];
+    float ssn = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < ARG_FIN_PER; ++i)
+    {
+        const int d = t + i * AR_THREADS;
+        v[i] = 0.0f;
+        if (d < dim)
+        {
+            v[i] = (1.0f - tanhf(f[base + d])) * a[base + d] + tanhf(g[base + d]) * m[base + d];
+            ssn = fmaf(v[i], v[i], ssn);
+        }
+    }
+    if constexpr (NORM)
+    {
+        const float fn = rsqrtf(ar_block_sum(ssn, sh) / (float) dim + norm_eps);
+        half* o = (half*) out + base;
+        #pragma unroll
+        for (int i = 0; i < ARG_FIN_PER; ++i)
+        {
+            const int d = t + i * AR_THREADS;
+            if (d < dim) o[d] = __float2half_rn(v[i] * fn * nw[d]);
+        }
+    }
+    else
+    {
+        float* o = (float*) out + base;
+        #pragma unroll
+        for (int i = 0; i < ARG_FIN_PER; ++i)
+        {
+            const int d = t + i * AR_THREADS;
+            if (d < dim) o[d] = v[i];
+        }
+    }
+}
+
 void attn_res_gate
 (
     const at::Tensor& a,
@@ -559,6 +645,39 @@ void attn_res_gate
     else
         TORCH_CHECK_DTYPE(out, kFloat);
     if (!rows || !gates) return;
+
+    // Many rows: the low-rank products as matrix products, one gate at a time through two (rows, dim) buffers
+    if (rows > ARG_WIDE_ROWS && dim <= ARG_FIN_PER * AR_THREADS)
+    {
+        at::Tensor a3 = a, m3 = m;
+        at::Tensor ra = rms_a.has_value() ? rms_a.value().view({n_a, rows}) : a3.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
+        at::Tensor rm = rms_m.has_value() ? rms_m.value().view({gates, rows}) : m3.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
+        at::Tensor fbuf = at::empty({rows, dim}, a.options());
+        at::Tensor gbuf = at::empty({rows, dim}, a.options());
+        for (int g = 0; g < gates; ++g)
+        {
+            const int ga = g < n_a ? g : n_a - 1;
+            at::Tensor ag = a3.select(0, ga), mg = m3.select(0, g), dg = down.select(0, g);
+            at::Tensor d = at::mm(ag, dg.narrow(1, 0, dim).t()).mul(ra.select(0, ga).unsqueeze(1));
+            d.addcmul_(at::mm(mg, dg.narrow(1, dim, dim).t()), rm.select(0, g).unsqueeze(1));
+            at::mm_out(fbuf, d, forget.select(0, g));
+            at::mm_out(gbuf, d, gain.select(0, g));
+            const float* nw = n_w ? (const float*) norm_w.value().data_ptr() + (size_t) (g < n_w ? g : n_w - 1) * dim : nullptr;
+            const size_t og = (size_t) g * rows * dim;
+            #define FINISH_ARGS                                                                         \
+                (const float*) ag.data_ptr(), (const float*) mg.data_ptr(), (const float*) fbuf.data_ptr(),     \
+                (const float*) gbuf.data_ptr(), nw
+            if (n_w)
+                attn_res_gate_finish_kernel<true><<<(unsigned) rows, AR_THREADS, 0, stream>>>
+                    (FINISH_ARGS, (void*) ((half*) out.data_ptr() + og), dim, norm_eps);
+            else
+                attn_res_gate_finish_kernel<false><<<(unsigned) rows, AR_THREADS, 0, stream>>>
+                    (FINISH_ARGS, (void*) ((float*) out.data_ptr() + og), dim, norm_eps);
+            #undef FINISH_ARGS
+        }
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
 
     // Scratch for the low-rank vectors and, ahead of the norm, the blended rows
     at::Tensor dvec = dvec_in.has_value() ? dvec_in.value() : at::empty({gates, rows, rank}, a.options());

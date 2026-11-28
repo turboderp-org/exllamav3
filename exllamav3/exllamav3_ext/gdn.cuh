@@ -149,6 +149,20 @@ void cuda_causal_conv1d_update
     int state_offset = 0                                   // first channel of this convolution in conv_state
 );
 
+// Settled step of the fp16-state form (token-major, no history) with its result folded into a residual stack
+// in the same pass: stack[.., 0, :] += conv(x), or with push_slot >= 0 slot 0 moves to push_slot first and
+// starts over from conv(x). Any sequence length; x and stack must not overlap
+void causal_conv1d_into_stack
+(
+    const at::Tensor& x,                                   // (bsz, seqlen, dim) fp16 or fp32
+    at::Tensor& conv_state,                                // (num_slots, state_dim, state_size) fp16
+    const c10::optional<at::Tensor>& slots,                // (bsz) int or none (identity)
+    const at::Tensor& weight,                              // (dim, K) fp32
+    at::Tensor& stack,                                     // (bsz, seqlen, slots, dim) fp32
+    int push_slot,
+    int state_offset = 0
+);
+
 void cuda_causal_conv1d_update_gr
 (
     const at::Tensor& x,

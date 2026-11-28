@@ -40,10 +40,11 @@ void attn_res_mix2
 );
 
 // Message gates: out[g] = (1 - tanh(F_g d)) * a + tanh(G_g d) * m_g with d = D_g cat(rms(a), rms(m_g)), for
-// every gate of a site, then the same optional norm as attn_res_mix. Sized for decode rows: the low-rank
-// products run per row in the kernels. forget and gain are passed transposed, (rank, dim). The caller may
-// supply the scratch: dvec (gates, rows, rank) fp32 and, with norm_w, blend (gates, rows, dim) fp32; and the
-// rms factors of a and m as attn_res_mix2 leaves them, (n, rows) fp32 with gate_eps
+// every gate of a site, then the same optional norm as attn_res_mix. Decode-sized steps run the low-rank
+// products per row in the kernels; with more rows they run as matrix products and one kernel per gate blends
+// and norms (the scratch arguments are then unused). forget and gain are passed transposed, (rank, dim). The
+// caller may supply the scratch: dvec (gates, rows, rank) fp32 and, with norm_w, blend (gates, rows, dim)
+// fp32; and the rms factors of a and m as attn_res_mix2 leaves them, (n, rows) fp32 with gate_eps
 void attn_res_gate
 (
     const at::Tensor& a,                        // (1 or gates, rows, dim) fp32

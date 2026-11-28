@@ -151,7 +151,7 @@ class BatchReconLayer:
     differ between GPU-resident and streamed experts)."""
 
     def __init__(self, dims_g, dims_u, dims_d, cb_g, cb_u, cb_d, activation, act_limit, device,
-                 scales, folded = None, interm_fp32 = False):
+                 scales, folded = None, interm_fp32 = False, act_limit2 = None):
         # dims: (k, n, K); cb: (mcg, mul1); scales: per projection ("g", "u", "d") a pair of
         # lists of per-expert suh (k) and svh (n) half tensors, stacked here into [E, dim]
         # tables
@@ -159,8 +159,14 @@ class BatchReconLayer:
         self.dims_g, self.dims_u, self.dims_d = dims_g, dims_u, dims_d
         self.cb_g, self.cb_u, self.cb_d = cb_g, cb_u, cb_d
         act = _ACT_IDX[activation] if isinstance(activation, int) else activation
-        self.act_call = (_ACT_CALLS_GATED if self.gated else _ACT_CALLS_GATELESS)[act]
         self.act_limit = float(act_limit or 0.0)
+        if act == "swiglu_softcap":
+            # Two limits: act_limit caps the gate's linear factor, act_limit2 the up projection
+            assert self.gated
+            limit2 = float(act_limit2)
+            self.act_call = lambda g, u, a, limit: ext.softcap_swiglu_mul(g, u, a, limit, limit2)
+        else:
+            self.act_call = (_ACT_CALLS_GATED if self.gated else _ACT_CALLS_GATELESS)[act]
         self.device = device
         self.cap = batch_cap(dims_g, dims_u, dims_d)
         self.max_rows = max_group_rows(dims_u, dims_d)

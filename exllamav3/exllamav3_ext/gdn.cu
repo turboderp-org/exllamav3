@@ -1684,6 +1684,130 @@ void conv1d_update_kernel
     }
 }
 
+// Settled step over a long sequence, token-major fp family. The filter has no feedback, so the sequence splits
+// into runs of CONV1D_RUN tokens, one block per (channel block, sequence, run). A thread still owns one channel
+// and walks its run in order, so the block's reads and writes stay coalesced. Run 0 reads the old state and
+// writes the new one (the last K inputs); every other run takes its window from the inputs before it. x and
+// out must not overlap: a run reads inputs that belong to the run before it.
+// STACK: the result goes into a residual stack (bsz, seqlen, stack_slots, dim) instead, added to slot 0, or
+// with push_slot >= 0 slot 0 moves there first and starts over from the result (attn_res_apply's two forms)
+#define CONV1D_RUN 32
+#define CONV1D_RUNS_MIN_SEQLEN 64
+static_assert(CONV1D_RUN >= CONV1D_MAX_K, "a run's window must fit in the run before it");
+
+template <typename TX, typename TS, typename TW, typename TO, bool DYN, bool STACK = false>
+__global__ __launch_bounds__(CONV1D_NUM_THREADS)
+void conv1d_settle_runs_kernel
+(
+    const TX* __restrict__ x,                 // (bsz, seqlen, dim)
+    TS* __restrict__ conv_state,              // (num_slots, state_dim, state_size)
+    const int* __restrict__ slots,            // (bsz) or null (identity)
+    const TW* __restrict__ weight,            // (dim, K)
+    TO* __restrict__ out,                     // (bsz, seqlen, dim); STACK: (bsz, seqlen, stack_slots, dim)
+    const int dim,
+    const int seqlen,
+    const int state_size,
+    const int K,
+    const int state_dim,
+    const int state_off,
+    const float* __restrict__ dyn,            // DYN: (bsz, seqlen, dim / dyn_group, K)
+    const int dyn_group,
+    const int stack_slots,
+    const int push_slot
+)
+{
+    int d = blockIdx.x * CONV1D_NUM_THREADS + threadIdx.x;
+    if (d >= dim) return;
+    int b = blockIdx.y;
+    const int s0 = blockIdx.z * CONV1D_RUN;
+    const int s1 = s0 + CONV1D_RUN < seqlen ? s0 + CONV1D_RUN : seqlen;
+
+    auto x_in = [&] (int s) -> float
+    {
+        return conv1d_get(x[((size_t) b * seqlen + s) * dim + d]);
+    };
+
+    float w[CONV1D_MAX_K];
+    #pragma unroll
+    for (int k = 0; k < CONV1D_MAX_K; ++k)
+        if (k < K) w[k] = conv1d_get(weight[(size_t) d * K + k]);
+
+    // Window of the K - 1 inputs before the run; win[K-1] is filled with the current input each step
+    float old_state[CONV1D_MAX_K];
+    float win[CONV1D_MAX_K];
+    TS* state_d = nullptr;
+    if (s0 == 0)
+    {
+        int slot = slots ? slots[b] : b;
+        state_d = conv_state + ((size_t) slot * state_dim + state_off + d) * state_size;
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K; ++k)
+            if (k < K) old_state[k] = conv1d_get(state_d[k]);
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = old_state[k + 1];
+    }
+    else
+    {
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = x_in(s0 - (K - 1) + k);
+    }
+
+    const int last = K > 0 ? K - 1 : 0;
+    for (int s = s0; s < s1; ++s)
+    {
+        win[last] = x_in(s);
+
+        float acc = 0.0f;
+        if constexpr (DYN)
+        {
+            const float* dyn_s = dyn + (((size_t) b * seqlen + s) * (dim / dyn_group) + d / dyn_group) * K;
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k] + dyn_s[K - 1 - k], win[k], acc);
+        }
+        else
+        {
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k], win[k], acc);
+        }
+
+        if constexpr (STACK)
+        {
+            TO* o = out + ((size_t) b * seqlen + s) * stack_slots * dim + d;
+            if (push_slot >= 0)
+            {
+                o[(size_t) push_slot * dim] = o[0];
+                o[0] = acc;
+            }
+            else
+                o[0] += acc;
+        }
+        else
+            conv1d_put(out[((size_t) b * seqlen + s) * dim + d], acc);
+
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = win[k + 1];
+    }
+
+    if (s0 == 0)
+    {
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K; ++k)
+        {
+            if (k < K)
+            {
+                int src_t = seqlen + k;
+                float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+                conv1d_put(state_d[k], v);
+            }
+        }
+    }
+}
+
 void cuda_causal_conv1d_update_gr
 (
     const at::Tensor& x,
@@ -1823,7 +1947,28 @@ void cuda_causal_conv1d_update_gr
         else              { LAUNCH_CONV_FP(false, false, TA, TB, DYN) }                   \
     }
 
-    if (fp)
+    // Settled step of a long sequence into a separate output: one block per run of tokens
+    const char* x_lo = (const char*) x.data_ptr();
+    const char* o_lo = (const char*) out.data_ptr();
+    const bool disjoint = x_lo + x.nbytes() <= o_lo || o_lo + out.nbytes() <= x_lo;
+    if (fp && !history && !graph && seqlen >= CONV1D_RUNS_MIN_SEQLEN && disjoint)
+    {
+        dim3 runs(CEIL_DIVIDE(dim, CONV1D_NUM_THREADS), bsz, CEIL_DIVIDE(seqlen, CONV1D_RUN));
+        #define LAUNCH_CONV_RUNS(TA, TB, DYN)                                             \
+            conv1d_settle_runs_kernel<TA, half, float, TB, DYN><<<runs, CONV1D_NUM_THREADS, 0, stream>>>    \
+            (                                                                             \
+                (const TA*) x.data_ptr(), (half*) conv_state.data_ptr(), slots_ptr,       \
+                (const float*) weight.data_ptr(), (TB*) out.data_ptr(),                   \
+                dim, seqlen, state_size, K, state_dim, state_offset, dyn_ptr, dyn_group,  \
+                0, -1                                                                     \
+            );
+        if (dyn_ptr)                                LAUNCH_CONV_RUNS(half, half, true)
+        else if (x.scalar_type() == at::kFloat)     LAUNCH_CONV_RUNS(float, float, false)
+        else if (out.scalar_type() == at::kFloat)   LAUNCH_CONV_RUNS(half, float, false)
+        else                                        LAUNCH_CONV_RUNS(half, half, false)
+        #undef LAUNCH_CONV_RUNS
+    }
+    else if (fp)
     {
         if (dyn_ptr)                                LAUNCH_CONV_FP_MODE(half, half, true)
         else if (x.scalar_type() == at::kFloat)     LAUNCH_CONV_FP_MODE(float, float, false)
@@ -1847,6 +1992,60 @@ void cuda_causal_conv1d_update_gr
     #undef LAUNCH_CONV
     #undef KERNEL_ARGS
 
+    cuda_check(cudaPeekAtLastError());
+}
+
+void causal_conv1d_into_stack
+(
+    const at::Tensor& x,
+    at::Tensor& conv_state,
+    const c10::optional<at::Tensor>& slots,
+    const at::Tensor& weight,
+    at::Tensor& stack,
+    int push_slot,
+    int state_offset
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(x.dim() == 3 && x.is_contiguous() && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat),
+                "causal_conv1d_into_stack: x must be a contiguous (bsz, seqlen, dim) fp16 or fp32 tensor");
+    const int bsz = x.size(0), seqlen = x.size(1), dim = x.size(2);
+    TORCH_CHECK_DTYPE(conv_state, kHalf);
+    TORCH_CHECK_DTYPE(weight, kFloat);
+    TORCH_CHECK_DTYPE(stack, kFloat);
+    TORCH_CHECK_DTYPE_OPT(slots, kInt);
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.is_contiguous(), "conv_state must be (num_slots, dim, state_size)");
+    const int state_dim = conv_state.size(1), state_size = conv_state.size(2);
+    TORCH_CHECK(weight.dim() == 2 && weight.size(0) == dim && weight.is_contiguous(), "weight must be (dim, K)");
+    const int K = weight.size(1);
+    TORCH_CHECK(K <= CONV1D_MAX_K && state_size >= K, "conv kernel size exceeds CONV1D_MAX_K or the state");
+    TORCH_CHECK(state_offset >= 0 && state_offset + dim <= state_dim, "state_offset out of range");
+    TORCH_CHECK(stack.dim() == 4 && stack.is_contiguous() && stack.size(0) == bsz && stack.size(1) == seqlen &&
+                stack.size(3) == dim, "stack must be a contiguous (bsz, seqlen, slots, dim) tensor");
+    const int stack_slots = stack.size(2);
+    TORCH_CHECK(push_slot < stack_slots && push_slot != 0, "push_slot must be another slot of the stack, or negative");
+    const int* slots_ptr = (const int*) OPTPTR(slots);
+    TORCH_CHECK(slots_ptr ? slots.value().dim() == 1 && slots.value().size(0) == bsz : conv_state.size(0) >= bsz,
+                "slots must be (bsz), or conv_state hold the batch");
+    const char* x_lo = (const char*) x.data_ptr();
+    const char* o_lo = (const char*) stack.data_ptr();
+    TORCH_CHECK(x_lo + x.nbytes() <= o_lo || o_lo + stack.nbytes() <= x_lo, "x and stack must not overlap");
+    if (bsz == 0 || dim == 0 || seqlen == 0) return;
+
+    dim3 runs(CEIL_DIVIDE(dim, CONV1D_NUM_THREADS), bsz, CEIL_DIVIDE(seqlen, CONV1D_RUN));
+    #define LAUNCH_CONV_STACK(TA)                                                         \
+        conv1d_settle_runs_kernel<TA, half, float, float, false, true><<<runs, CONV1D_NUM_THREADS, 0, stream>>>     \
+        (                                                                                 \
+            (const TA*) x.data_ptr(), (half*) conv_state.data_ptr(), slots_ptr,           \
+            (const float*) weight.data_ptr(), (float*) stack.data_ptr(),                  \
+            dim, seqlen, state_size, K, state_dim, state_offset, nullptr, 1,              \
+            stack_slots, push_slot                                                        \
+        );
+    if (x.scalar_type() == at::kFloat) LAUNCH_CONV_STACK(float)
+    else                               LAUNCH_CONV_STACK(half)
+    #undef LAUNCH_CONV_STACK
     cuda_check(cudaPeekAtLastError());
 }
 

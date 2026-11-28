@@ -600,6 +600,30 @@ class CausalConv(Module):
         )
         return to2(out, out_dtype, self.out_dtype)
 
+    def into_stack(self, x: torch.Tensor, params: dict, stack: torch.Tensor, push_slot: int = -1) -> bool:
+        """A settled step with the result folded into a residual stack (bsz, seq, slots, channels) fp32 in the
+        same pass: added to slot 0, or with push_slot slot 0 moves there first and starts over from the
+        result. False when the step does not qualify (the caller then runs forward and updates the stack)"""
+        rsg = params.get("recurrent_states")
+        if (
+            self.dynamic or not x.is_cuda or params.get("recurrent_history") or
+            stack.dtype != torch.float or not stack.is_contiguous()
+        ):
+            return False
+        bsz, seq_len, ch = x.shape
+        if x.dtype not in (torch.half, torch.float):
+            x = x.half()
+        x = x.contiguous()
+        if rsg:
+            state = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            slots = get_for_device(params, "recurrent_slots", self.device)
+            offset = self.tail_offset
+        else:
+            state = torch.zeros((bsz, ch, self.kernel_size), dtype = torch.half, device = x.device)
+            slots, offset = None, 0
+        ext.causal_conv1d_into_stack(x, state, slots, self.weight, stack, push_slot = push_slot, state_offset = offset)
+        return True
+
 
 def assign_conv_tails(convs: list | None) -> list:
     """Give every CausalConv of one layer its channel range in the layer's tail bank"""
