@@ -25,7 +25,6 @@ def _causal_conv1d_tm_stream_k4_kernel(
     seq_len,
     state_size: tl.constexpr,
     has_bias: tl.constexpr,
-    FUSE_STATE: tl.constexpr,    # True only when grid_s == 1 and not history (no cross-CTA race)
     BLOCK_D: tl.constexpr,
     BLOCK_S: tl.constexpr,
 ):
@@ -67,24 +66,14 @@ def _causal_conv1d_tm_stream_k4_kernel(
         v1 = tl.load(x_b + (s0 - 2).to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
         v2 = tl.load(x_b + (s0 - 1).to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
 
-    s_prev = tl.zeros((BLOCK_D,), dtype = tl.float32)
     for s in range(s0, s1):
         v3 = tl.load(x_b + s.to(tl.int64) * dim, mask = mask_d, other = 0.0).to(tl.float32)
         acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + b
         acc = acc * tl.sigmoid(acc)
         tl.store(o_b + s.to(tl.int64) * dim, acc, mask = mask_d)
-        s_prev = v0
         v0 = v1
         v1 = v2
         v2 = v3
-
-    if FUSE_STATE:
-        slot = tl.load(slots + pid_b)
-        st_b = conv_state + (slot.to(tl.int64) * dim + offs_d) * state_size
-        tl.store(st_b + 0, s_prev, mask = mask_d)
-        tl.store(st_b + 1, v0, mask = mask_d)
-        tl.store(st_b + 2, v1, mask = mask_d)
-        tl.store(st_b + 3, v2, mask = mask_d)
 
 
 @triton.jit(do_not_specialize = ["seq_len"])
@@ -421,7 +410,6 @@ def causal_conv1d_update_slotted_triton(
                 seq_len,
                 state_size,
                 bias is not None,
-                FUSE_STATE = False,
                 BLOCK_D = block_d,
                 BLOCK_S = block_s,
                 num_warps = 4,
