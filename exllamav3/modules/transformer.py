@@ -243,6 +243,7 @@ class TransformerBlock(Module):
                 x += y
 
         if export_state:
+            hc_flush(params)
             s = params.get("export_states")
             if not s:
                 s = params["export_states"] = []
@@ -263,6 +264,7 @@ class TransformerBlock(Module):
                 s.append(x_)
 
         if self.layer_scalar_f is not None:
+            hc_flush(params)
             x *= self.layer_scalar_f
 
         return to2(x, out_dtype, self.out_dtype)

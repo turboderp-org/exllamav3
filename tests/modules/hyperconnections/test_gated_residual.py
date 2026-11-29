@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
-from exllamav3.modules.hyperconnections import GatedResidual
+from exllamav3.modules.hyperconnections import GatedResidual, hc_flush
 
 pytestmark = [
     pytest.mark.cc(8, 0),
@@ -132,7 +132,8 @@ def test_cross_device_identity(devices):
                 m.device = dev
                 m.norm_w_raw = norm.to(dev)
                 m._prepare(down.to(dev), up.to(dev), inject.to(dev), keep_source_weights = True)
-                post, mixed = m._mix(x.to(dev))
+                # TP passes "backend" in params to select the deterministic int8 tiled path
+                post, mixed = m._mix(x.to(dev), params = {"backend": True})
                 outs.append((post.cpu(), mixed.cpu()))
         for i in range(1, len(devs)):
             name = torch.cuda.get_device_name(devs[i])
@@ -270,3 +271,94 @@ def test_link_sites_chain(device):
     assert s[0].next_site is s[1] and s[1].next_site is s[2] and s[2].next_site is s[3]
     assert s[3].next_site is None              # the foreign module breaks the chain
     assert s[4].next_site is s[5] and s[5].next_site is mixer and mixer.next_site is None
+
+
+@pytest.mark.parametrize("D, rank, use_combine", [
+    (256, 64, False),
+    (256, 128, True),      # Mpad = 192 (non-128-aligned proj_h)
+    (1024, 320, True),     # Mpad = 384 (Qwen3.8 shape)
+    (512, 448, True),      # Mpad = 512
+])
+def test_fast_triton_matches_tp_and_spikes(device, D, rank, use_combine):
+    m = make_site(device, D, rank, use_combine)
+    for R in (9, 33, 257, 1025):
+        torch.manual_seed(R)
+        x = torch.randn(1, R, 4, D, device = device) * 3.0
+        # Massive activation spikes and near-zero rows must not overflow/underflow fp16 dots
+        x[0, 0, 2, 0] = 50000.0
+        x[0, R - 1, 0, D - 1] = -80000.0
+        x[0, R // 2, :, :] *= 1e-4
+        ref_post, ref_mixed = m._mix_ref(x)
+        post_fast, mixed_fast = m._mix(x, params = {})
+        post_tp, mixed_tp = m._mix(x, params = {"backend": True})
+        assert torch.isfinite(mixed_fast).all()
+        assert rel(mixed_fast, ref_mixed.view(R, D)) < 3e-3, (D, rank, R)
+        assert rel(mixed_fast, mixed_tp) < 3e-3, (D, rank, R)
+        if use_combine:
+            assert torch.isfinite(post_fast).all()
+            assert rel(post_fast, ref_post.view(R, 4)) < 1e-3, (D, rank, R)
+            assert rel(post_fast, post_tp) < 1e-3, (D, rank, R)
+        else:
+            assert post_fast is None
+
+
+@pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
+def test_prefill_folded_apply_and_flush(device, y_dtype):
+    D, rank = 1024, 320
+    a = make_site(device, D, rank, True, seed = 10)
+    b = make_site(device, D, rank, True, seed = 11)
+    mixer = make_site(device, D, rank, False, seed = 12)
+    mixer.key = "final_mixer"
+    GatedResidual.link_sites([a, b, mixer])
+
+    for R in (17, 100, 1050):
+        torch.manual_seed(R)
+        x0 = torch.randn(1, R, 4, D, device = device) * 2.0
+        x0[0, 3, 1, 7] = 60000.0
+        y1 = torch.randn(1, R, D, device = device, dtype = y_dtype)
+        p1 = torch.rand(1, R, 4, device = device) * 2.0
+        y2 = torch.randn(1, R, D, device = device, dtype = y_dtype)
+
+        # Reference: unfused apply_ + _mix_ref
+        x_ref = x0.clone()
+        ext.hc_apply(x_ref.view(R, 4, D), y1.view(R, D), p1.view(R, 4), None, None, None)
+        p2_ref, m2_ref = b._mix_ref(x_ref)
+        x_ref2 = x_ref.clone()
+        ext.hc_apply(x_ref2.view(R, 4, D), y2.view(R, D), p2_ref.view(R, 4), None, None, None)
+        _, m3_ref = mixer._mix_ref(x_ref2)
+
+        # Folded non-TP path: a.apply_ defers into b.mix, b.apply_ defers into mixer.forward
+        params = {}
+        x = x0.clone()
+        x = a.apply_(x, y1, p1, None, params)
+        assert "hc_pending" in params
+        p2, _, m2 = b.mix(x, params)
+        assert "hc_pending" not in params
+        assert rel(x, x_ref) < 1e-6
+        assert rel(m2.view(R, D), m2_ref.view(R, D)) < 3e-3
+        assert rel(p2.view(R, 4), p2_ref.view(R, 4)) < 1e-3
+
+        # Defer into final mixer with MTP trunk tap (export_state_norm_keys must flush before exporting)
+        params["export_state_norm_keys"] = {mixer.key}
+        x = b.apply_(x, y2, p2, None, params)
+        assert "hc_pending" in params
+        m3 = mixer.forward(x, params)
+        assert "hc_pending" not in params
+        assert rel(x, x_ref2) < 1e-5
+        assert rel(params["export_states"][0], x_ref2.flatten(-2).half()) < 2e-3
+        assert rel(m3.view(R, D), m3_ref.view(R, D)) < 3e-3
+
+        # Explicit hc_flush works with comb=None, and TP ("backend" in params) never defers
+        x_fl = x0.clone()
+        p_fl = {}
+        a.apply_(x_fl, y1, p1, None, p_fl)
+        assert "hc_pending" in p_fl
+        hc_flush(p_fl)
+        assert "hc_pending" not in p_fl
+        assert rel(x_fl, x_ref) < 1e-6
+
+        x_tp = x0.clone()
+        p_tp = {"backend": True}
+        a.apply_(x_tp, y1, p1, None, p_tp)
+        assert "hc_pending" not in p_tp
+        assert rel(x_tp, x_ref) < 1e-6

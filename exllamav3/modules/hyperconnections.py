@@ -9,12 +9,18 @@ from ..ext import exllamav3_ext as ext
 from ..util.backend import HC_FOLD
 from ..util.tensor import g_tensor_cache
 from ..util.device_copy import to_device
+from .attention_fn.smem import NoFittingConfig
 import os
 import math
 
 # Prefill-sized GatedResidual mixes run the tiled deterministic kernel (rank-consistent under
 # TP, see hc_mix_tiled.cu); 0 falls back to the cuBLAS GEMM path
 _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
+
+# Non-TP prefill-sized GatedResidual mixes run the fp16 Tensor-Core Triton fast path
+# (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
+# 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
+_gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
@@ -24,14 +30,17 @@ _HC_FOLD_MAX_R = 32
 
 
 def hc_flush(params: dict):
-    """Run a deferred HyperConnection.apply_ (held in params["hc_pending"]) before anything other than the
-    next site's mix reads its streams"""
+    """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
+    anything other than the next site's mix reads its streams"""
     p = params.pop("hc_pending", None)
     if p is not None:
         x, y, post, comb = p
         b, s, H, D = x.shape
         R = b * s
-        ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb.view(R, H, H), None, None)
+        ext.hc_apply(
+            x.view(R, H, D), y.view(R, D), post.view(R, H),
+            comb.view(R, H, H) if comb is not None else None, None, None
+        )
 
 # mHC (manifold-constrained hyper-connections, DeepSeek-V4): the residual is carried as
 # hc_mult parallel fp32 streams shaped (bsz, seq, hc_mult, hidden). ExpandStreams broadcasts
@@ -637,6 +646,11 @@ class GatedResidual(Module):
         ext.det_quant_weight(up, up_i8, up_sb)
         return proj_i8, proj_sb, up_i8, up_sb
 
+    def _use_fast_mix(self, params: dict | None) -> bool:
+        """Non-TP prefill fast path (fp16 Tensor-Core Triton kernels); TP keeps the deterministic
+        int8 gr_mix_tiled path so replicated routing stays bit-identical across GPUs."""
+        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params)
+
     def _mix(self, streams: torch.Tensor, cached: bool = True, params: dict | None = None):
         """streams (b, s, H, D) fp32 -> (post (R, H) fp32 or None, mixed (R, D) half).
         cached: small-R outputs may come from the per-device static workspaces (see below);
@@ -650,6 +664,34 @@ class GatedResidual(Module):
             s3 = s3.contiguous()
         dev = s3.device
         xw = self._weighted_copy(s3, params)
+
+        pend = params.get("hc_pending") if params is not None else None
+        if R > self.FUSED_MAX_R and self._use_fast_mix(params):
+            from .gated_residual_triton import gr_mix_triton
+            y_prev = post_prev = None
+            can_fold = (
+                pend is not None and pend[3] is None
+                and pend[0].data_ptr() == s3.data_ptr()
+                and pend[0].device == dev and pend[0].shape == streams.shape
+            )
+            if can_fold:
+                y_prev, post_prev = pend[1], pend[2]
+            elif pend is not None:
+                hc_flush(params)
+            try:
+                post, mixed = gr_mix_triton(
+                    s3, self.w_h, self.proj_h, self.upx_h,
+                    self.rms_eps, self.rank, self.proj_m, self.use_combine,
+                    y_prev = y_prev, post_prev = post_prev,
+                )
+                if can_fold:
+                    params.pop("hc_pending", None)
+                return post, mixed
+            except NoFittingConfig:
+                if can_fold:
+                    hc_flush(params)
+        elif pend is not None:
+            hc_flush(params)
 
         if R <= self.FUSED_MAX_R:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
@@ -724,17 +766,33 @@ class GatedResidual(Module):
         Conversion must NOT run the in-place path: the capture and advance passes forward the
         SAME stored input states twice (mHC apply_ has the same guard)."""
         if "quant_preserve" in params or "capture" in params:
+            if "hc_pending" in params:
+                hc_flush(params)
             return x + post.unsqueeze(-1) * y.float().unsqueeze(-2)
+        if "hc_pending" in params:
+            hc_flush(params)
         b, s = x.shape[:2]
         R = b * s
         y2 = y.reshape(R, self.hidden_size)
         if y2.dtype not in (torch.half, torch.float):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
+        nxt = self.next_site
+        # Non-TP prefill: defer the residual update into the next linked GatedResidual site's
+        # Triton mix so s3 is read/written in a single pass. Any non-GatedResidual reader, device
+        # boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
+        if (
+            R > self.FUSED_MAX_R
+            and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
+            and nxt._use_fast_mix(params)
+            and not params.get("export_state_layers")
+            and x.is_contiguous() and x.dtype == torch.float
+        ):
+            params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
+            return x
         # Decode-class rows: also emit the successor's weighted stream copy for its fused mix
         # (the prefill path applies the weight itself). Same static bucket for every site on
         # the device: the copy is consumed by the very next mix on the stream.
-        nxt = self.next_site
         xw = None
         if nxt is not None and R <= self.FUSED_MAX_R and nxt.w_h is not None and nxt.w_h.device == x.device:
             xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
@@ -751,12 +809,19 @@ class GatedResidual(Module):
         return x
 
     @override
+    def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        if "hc_pending" in params and x.device != self.device:
+            hc_flush(params)
+        return super().prepare_for_device(x, params)
+
+    @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         """Final-mixer form only: collapse the stream stack."""
         assert not self.use_combine, "site-form GatedResidual is consumed via mix()/apply_()"
         # MTP trunk tap: models without a final norm export the PRE-collapse stream stack here
         # (flattened), the analog of the RMSNorm export hook
         if self.key in params.get("export_state_norm_keys", ()):
+            hc_flush(params)
             states = params.get("export_states")
             if states is None:
                 states = params["export_states"] = []

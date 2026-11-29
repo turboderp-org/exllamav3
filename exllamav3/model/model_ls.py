@@ -4,6 +4,7 @@ import os
 import torch
 
 from ..modules.attn import prepare_for_attn
+from ..modules.hyperconnections import hc_flush
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
     set_memory_fraction_reserve,
@@ -511,6 +512,7 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         self.run_section(x, params, 0, self.last_kv_end, True)
+        hc_flush(params)
         del params["prefill"]
         return None
 
@@ -523,6 +525,7 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        hc_flush(params)
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         if pending is not None:
