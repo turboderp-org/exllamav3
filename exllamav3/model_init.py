@@ -9,9 +9,11 @@ from argparse import ArgumentParser
 import yaml
 from pathlib import Path
 
+# int2 is excluded from model configuration.
+# The packed codec still accepts width 2.
 RECURRENT_STATE_FORMATS = (
     {"fp16": (torch.half, 0), "fp32": (torch.float, 0)}
-    | {f"int{n}": (torch.int8, n) for n in range(2, 13)}
+    | {f"int{n}": (torch.int8, n) for n in range(3, 13)}
 )
 
 
@@ -127,7 +129,7 @@ def add_args(
         parser.add_argument("-cq", "--cache_quant", type = str, help = "Use quantized cache. Specify either kv_bits or k_bits,v_bits pair")
         rs = parser.add_mutually_exclusive_group()
         rs.add_argument("-rsf", "--recurrent_state_format", type = str, choices = list(RECURRENT_STATE_FORMATS), default = "fp16",
-                    help = "GDN recurrent state format: fp16 (default), fp32, or int2..int12 for packed values with fp16 scales; packed formats require 128x128 GDN heads. Mamba2 uses fp32")
+                    help = "GDN recurrent state format: fp16 (default), fp32, or packed int formats with fp16 scales; packed formats require 128x128 GDN heads. Mamba2 uses fp32")
         rs.add_argument("-rs32", "--recurrent_state_fp32", action = "store_const", const = "fp32", dest = "recurrent_state_format",
                     help = "Alias for -rsf fp32")
         parser.add_argument("-cca", "--cache_compand_a", type = float, help = "Compand a value for simulated cache, default: 0.0", default = 0.0)

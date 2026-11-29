@@ -13,13 +13,22 @@ def quantize_pool(state: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.T
     rows, _, num_v_heads, k_head_dim, v_head_dim = state.shape
     num_k_slices = k_head_dim // 32
     quantization_bound = (1 << (bits - 1)) - 1
-    rotated_state = state.float()
-    absmax = rotated_state.view(rows, 1, num_v_heads, num_k_slices, 32, v_head_dim).abs().amax(dim = 4)
-    quantization_scale = torch.where(absmax > 0, quantization_bound / absmax, 0.0)
-    scales = absmax.squeeze(1).permute(0, 1, 3, 2).contiguous().to(torch.float16)
-    codes = torch.round(
-        rotated_state.view(rows, 1, num_v_heads, num_k_slices, 32, v_head_dim) * quantization_scale.unsqueeze(4)
-    ).view(rows, 1, num_v_heads, k_head_dim, v_head_dim).to(torch.int16)
+    rotated_state = torch.nan_to_num(state.float(), nan = 0.0, posinf = 0.0, neginf = 0.0)
+    slices = rotated_state.view(rows, 1, num_v_heads, num_k_slices, 32, v_head_dim)
+    magnitudes = slices.abs()
+    absmax = magnitudes.amax(dim = 4, keepdim = True)
+    scale_fp16 = absmax.half()
+    valid_scale = torch.isfinite(scale_fp16) & (scale_fp16 > 0)
+    stored_scale = torch.where(valid_scale, scale_fp16, 0.0)
+    scales = stored_scale.squeeze(4).squeeze(1).permute(0, 1, 3, 2).contiguous()
+    scale_divisor = stored_scale.float().where(valid_scale, 1.0)
+    quantization_scale = torch.where(valid_scale, quantization_bound / scale_divisor, 0.0)
+    peak_index = magnitudes.argmax(dim = 4, keepdim = True)
+    peak_value = slices.gather(4, peak_index)
+    peak_code = torch.where(peak_value < 0, -quantization_bound, quantization_bound)
+    codes = (slices * quantization_scale).round().clamp(-quantization_bound, quantization_bound).to(torch.int16)
+    codes.scatter_(4, peak_index, torch.where(valid_scale, peak_code, 0).to(torch.int16))
+    codes = codes.reshape(rows, 1, num_v_heads, k_head_dim, v_head_dim)
     packed_values = _pack_row(codes.view(rows, num_v_heads, k_head_dim, v_head_dim), bits)
     return packed_values.view(rows, 1, num_v_heads, v_head_dim, k_head_dim * bits // 8), \
         scales.view(rows, 1, num_v_heads, v_head_dim, num_k_slices)

@@ -769,153 +769,112 @@ __device__ __forceinline__ void had32_warp(float& x, int lane)
     x *= 0.17677669529663687f;   // 1/sqrt(32)
 }
 
-constexpr int MAX_PACKED_UNITS = 32 * 12 / 16;   // used by the generic fallback below
-
-// Each 32-value slice stores signed N-bit codes at consecutive bit offsets in little-endian byte
-// order. The 8-, 10- and 12-bit codecs work in 8-byte words at compile-time width: the generic
-// runtime-width path below indexed a 24-entry uint16 array by a runtime bit-offset expression, and
-// that array spilled to local memory - the packed decode round-trip cost ~25x the fp16 round-trip
-// it replaced (gdn_microbench.py, 2026-11-24). Slice size is 4 * BITS bytes and row size 16 * BITS
-// bytes; for the even widths below both are multiples of 8, so every slice is 8-byte aligned when
-// the pool is (checked at launch); other widths and a misaligned pool keep the generic path.
+    // Each 32-value slice holds consecutive BITS-bit fields.
+    // Fields are little-endian two's-complement values in BITS uint32 words.
+    // A slice base must be 4-byte aligned.
 template <int BITS>
-__device__ __forceinline__ void load_packed_slice_words(float* state_slice, const char* packed_slice, const __half* slice_scale)
+__device__ __forceinline__ void load_packed_slice_impl(float* state_slice, const char* packed_slice, const __half* slice_scale)
 {
-    static_assert(BITS % 2 == 0, "even width keeps every slice 8-byte aligned");
+    static_assert(BITS >= 2 && BITS <= 12, "packed state width is 2..12");
     const float dequantization_scale = __half2float(slice_scale[0]) * (1.0f / ((1 << (BITS - 1)) - 1));
-    uint64_t words[BITS / 2];
+    uint32_t packed_words[BITS];
     #pragma unroll
-    for (int i = 0; i < BITS / 2; ++i)
-        words[i] = *(const uint64_t*) (packed_slice + 8 * i);
+    for (int i = 0; i < BITS; ++i)
+        packed_words[i] = *(const uint32_t*) (packed_slice + 4 * i);
     #pragma unroll
     for (int e = 0; e < 32; ++e)
     {
         const int bit_base = e * BITS;
-        const int bit_offset = bit_base & 63;
-        uint64_t raw_code = words[bit_base >> 6] >> bit_offset;
-        if (bit_offset + BITS > 64)
-            raw_code |= words[(bit_base >> 6) + 1] << (64 - bit_offset);
-        // 32-bit sign extension drops any neighbour bits above the width; no mask needed
-        state_slice[e] = (float) ((int32_t) ((uint32_t) raw_code << (32 - BITS)) >> (32 - BITS)) * dequantization_scale;
-    }
-}
-
-template <int BITS>
-__device__ __forceinline__ void store_packed_slice_words(const float* state_slice, char* packed_slice, __half* slice_scale)
-{
-    static_assert(BITS % 2 == 0, "even width keeps every slice 8-byte aligned");
-    float absmax = 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 32; ++e) absmax = fmaxf(absmax, fabsf(state_slice[e]));
-    const int quantization_bound = (1 << (BITS - 1)) - 1;
-    const float quantization_scale = absmax > 0.0f ? (float) quantization_bound / absmax : 0.0f;
-    slice_scale[0] = __float2half_rn(absmax);
-    uint64_t words[BITS / 2];
-    #pragma unroll
-    for (int i = 0; i < BITS / 2; ++i) words[i] = 0;
-    const uint32_t code_mask = (1u << BITS) - 1u;
-    #pragma unroll
-    for (int e = 0; e < 32; ++e)
-    {
-        const int16_t quantized_code = (int16_t) __float2int_rn(state_slice[e] * quantization_scale);
-        const int bit_base = e * BITS;
-        const int bit_offset = bit_base & 63;
-        const uint64_t field_bits = (uint64_t) ((uint32_t) quantized_code & code_mask);
-        words[bit_base >> 6] |= field_bits << bit_offset;
-        if (bit_offset + BITS > 64)
-            words[(bit_base >> 6) + 1] |= field_bits >> (64 - bit_offset);
-    }
-    // Each thread owns its words and bytes, so these stores need no synchronization or atomics
-    #pragma unroll
-    for (int i = 0; i < BITS / 2; ++i)
-        *(uint64_t*) (packed_slice + 8 * i) = words[i];
-}
-
-// Runtime-width generic path (bit pairs): correct for every 2..12-bit width, but only used when
-// the width is not one of the word-codec instantiations.
-__device__ __forceinline__ void load_packed_slice_bits
-(
-    float* state_slice,
-    const char* packed_slice,
-    const __half* slice_scale,
-    int state_bits
-)
-{
-    const float dequantization_scale = __half2float(slice_scale[0]) * (1.0f / ((1 << (state_bits - 1)) - 1));
-    uint16_t packed_units[MAX_PACKED_UNITS];
-    #pragma unroll
-    for (int i = 0; i < MAX_PACKED_UNITS; ++i)
-        if (i < 2 * state_bits)
-            packed_units[i] = (uint16_t) ((unsigned char) packed_slice[2 * i]
-                | ((unsigned char) packed_slice[2 * i + 1] << 8));
-    #pragma unroll
-    for (int e = 0; e < 32; ++e)
-    {
-        const int bit_offset = (e * state_bits) & 15;
-        const int unit_index = (e * state_bits) >> 4;
-        uint32_t raw_code = (uint32_t) packed_units[unit_index] >> bit_offset;
-        if (bit_offset + state_bits > 16) raw_code |= (uint32_t) packed_units[unit_index + 1] << (16 - bit_offset);
-        raw_code &= ((1u << state_bits) - 1u);
-        const int16_t signed_code = (int16_t) ((int16_t) raw_code << (16 - state_bits)) >> (16 - state_bits);
+        const int bit_offset = bit_base & 31;
+        const int word_index = bit_base >> 5;
+        uint32_t raw_code = packed_words[word_index] >> bit_offset;
+        if (bit_offset + BITS > 32)
+            raw_code |= packed_words[word_index + 1] << (32 - bit_offset);
+        const int32_t signed_code = (int32_t) (raw_code << (32 - BITS)) >> (32 - BITS);
         state_slice[e] = (float) signed_code * dequantization_scale;
     }
 }
 
-__device__ __forceinline__ void store_packed_slice_bits
-(
-    const float* state_slice,
-    char* packed_slice,
-    __half* slice_scale,
-    int state_bits
-)
+template <int BITS>
+__device__ __forceinline__ void store_packed_slice_impl(const float* state_slice, char* packed_slice, __half* slice_scale)
 {
-    float absmax = 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 32; ++e) absmax = fmaxf(absmax, fabsf(state_slice[e]));
-    const int quantization_bound = (1 << (state_bits - 1)) - 1;
-    float quantization_scale = absmax > 0.0f ? (float) quantization_bound / absmax : 0.0f;
-    slice_scale[0] = __float2half_rn(absmax);
-    uint32_t packed_units[MAX_PACKED_UNITS];
-    #pragma unroll
-    for (int i = 0; i < MAX_PACKED_UNITS; ++i) packed_units[i] = 0;
-    const uint32_t code_mask = (1u << state_bits) - 1u;
+    static_assert(BITS >= 2 && BITS <= 12, "packed state width is 2..12");
+    float finite_slice[32];
     #pragma unroll
     for (int e = 0; e < 32; ++e)
     {
-        const int16_t quantized_code = (int16_t) __float2int_rn(state_slice[e] * quantization_scale);
-        const int bit_offset = (e * state_bits) & 15;
-        const int unit_index = (e * state_bits) >> 4;
-        const uint32_t field_bits = (uint32_t) quantized_code & code_mask;
-        packed_units[unit_index] |= field_bits << bit_offset;
-        if (bit_offset + state_bits > 16)
-            packed_units[unit_index + 1] |= field_bits >> (16 - bit_offset);
+        const float value = state_slice[e];
+        finite_slice[e] = isfinite(value) ? value : 0.0f;
     }
-    // Each thread owns its units and bytes, so these stores need no synchronization or atomics
+    float absmax = 0.0f;
+    int peak_index = 0;
+    float peak_value = 0.0f;
     #pragma unroll
-    for (int i = 0; i < MAX_PACKED_UNITS; ++i)
-        if (i < 2 * state_bits)
+    for (int e = 0; e < 32; ++e)
+    {
+        const float value = finite_slice[e];
+        if (fabsf(value) > absmax)
         {
-            const uint16_t output_unit = (uint16_t) packed_units[i];
-            packed_slice[2 * i] = (char) (output_unit & 0xff);
-            packed_slice[2 * i + 1] = (char) (output_unit >> 8);
+            absmax = fabsf(value);
+            peak_index = e;
+            peak_value = value;
         }
+    }
+    const int quantization_bound = (1 << (BITS - 1)) - 1;
+    // Round absmax to fp16 and pin the peak code; repacking with a rounded scale needs the pinned code.
+    const __half stored_absmax = __float2half_rn(absmax);
+    const float stored_absmax_float = __half2float(stored_absmax);
+    const bool valid_scale = isfinite(stored_absmax_float) && stored_absmax_float > 0.0f;
+    slice_scale[0] = valid_scale ? stored_absmax : __float2half_rn(0.0f);
+    const float quantization_scale = valid_scale ? (float) quantization_bound / stored_absmax_float : 0.0f;
+    uint32_t packed_words[BITS] = {};
+    const uint32_t code_mask = (1u << BITS) - 1u;
+    #pragma unroll
+    for (int e = 0; e < 32; ++e)
+    {
+        int32_t quantized_code = valid_scale ? __float2int_rn(finite_slice[e] * quantization_scale) : 0;
+        quantized_code = min(max(quantized_code, -quantization_bound), quantization_bound);
+        if (valid_scale && e == peak_index)
+            quantized_code = peak_value < 0.0f ? -quantization_bound : quantization_bound;
+        const int bit_base = e * BITS;
+        const int bit_offset = bit_base & 31;
+        const int word_index = bit_base >> 5;
+        const uint32_t field_bits = (uint32_t) quantized_code & code_mask;
+        packed_words[word_index] |= field_bits << bit_offset;
+        if (bit_offset + BITS > 32)
+            packed_words[word_index + 1] |= field_bits >> (32 - bit_offset);
+    }
+    #pragma unroll
+    for (int i = 0; i < BITS; ++i)
+        *(uint32_t*) (packed_slice + 4 * i) = packed_words[i];
 }
+
+#define PACKED_BITS_SWITCH(STATE_BITS, FN, ...)                         \
+    switch (STATE_BITS)                                                 \
+    {                                                                   \
+        case 2:  FN<2>(__VA_ARGS__);   break;                           \
+        case 3:  FN<3>(__VA_ARGS__);   break;                           \
+        case 4:  FN<4>(__VA_ARGS__);   break;                           \
+        case 5:  FN<5>(__VA_ARGS__);   break;                           \
+        case 6:  FN<6>(__VA_ARGS__);   break;                           \
+        case 7:  FN<7>(__VA_ARGS__);   break;                           \
+        case 8:  FN<8>(__VA_ARGS__);   break;                           \
+        case 9:  FN<9>(__VA_ARGS__);   break;                           \
+        case 10: FN<10>(__VA_ARGS__);  break;                           \
+        case 11: FN<11>(__VA_ARGS__);  break;                           \
+        case 12: FN<12>(__VA_ARGS__);  break;                           \
+    }
 
 __device__ __forceinline__ void load_packed_slice(float* state_slice, const char* packed_slice, const __half* slice_scale, int state_bits)
 {
-    if (state_bits == 8)        load_packed_slice_words<8>(state_slice, packed_slice, slice_scale);
-    else if (state_bits == 10)  load_packed_slice_words<10>(state_slice, packed_slice, slice_scale);
-    else if (state_bits == 12)  load_packed_slice_words<12>(state_slice, packed_slice, slice_scale);
-    else                        load_packed_slice_bits(state_slice, packed_slice, slice_scale, state_bits);
+    PACKED_BITS_SWITCH(state_bits, load_packed_slice_impl, state_slice, packed_slice, slice_scale);
 }
 
 __device__ __forceinline__ void store_packed_slice(const float* state_slice, char* packed_slice, __half* slice_scale, int state_bits)
 {
-    if (state_bits == 8)        store_packed_slice_words<8>(state_slice, packed_slice, slice_scale);
-    else if (state_bits == 10)  store_packed_slice_words<10>(state_slice, packed_slice, slice_scale);
-    else if (state_bits == 12)  store_packed_slice_words<12>(state_slice, packed_slice, slice_scale);
-    else                        store_packed_slice_bits(state_slice, packed_slice, slice_scale, state_bits);
+    PACKED_BITS_SWITCH(state_bits, store_packed_slice_impl, state_slice, packed_slice, slice_scale);
 }
+#undef PACKED_BITS_SWITCH
 
 template <int V_SPLIT, bool CHANNELWISE, typename TS>
 __device__ __forceinline__ void scan_body_128
@@ -957,9 +916,8 @@ __device__ __forceinline__ void scan_body_128
     __shared__ float sh_dot2[SUBK][HEAD_DIM];
     __shared__ float sh_g[CHANNELWISE ? HEAD_DIM : 1];
 
-    // Each thread owns one v column over BTS k rows of its head's state and nothing else reads them
-    // during the scan, so the slice stays in registers across tokens: read once from read_state,
-    // written once to final_state
+    // One v column over BTS k rows of the head state, held in registers across tokens.
+    // Nothing else reads those rows during the scan.
     float st[BTS];
     const size_t st_offset = head * HEAD_STATE_SIZE + v_start + t + bt * BTS * HEAD_DIM;
     if (t < V_CHUNK_DIM)
@@ -1307,8 +1265,8 @@ void cuda_recurrent_gated_delta_rule_gr
         TORCH_CHECK(k_head_dim == 128 && v_head_dim == 128,
                     "packed recurrent state requires 128x128 head dims");
         TORCH_CHECK(recurrent_scales.has_value(), "packed recurrent state requires recurrent_scales");
-        TORCH_CHECK(recurrent_state.storage_offset() % 8 == 0,
-                    "packed recurrent_state pool must be 8-byte aligned (word codec)");
+        TORCH_CHECK(recurrent_state.storage_offset() % 4 == 0,
+                    "packed recurrent_state pool must be 4-byte aligned");
         TORCH_CHECK(recurrent_state.size(3) == v_head_dim &&
                     recurrent_state.size(4) == k_head_dim * recurrent_bits / 8,
                     "packed recurrent_state must be [num_rows, 1, num_v_heads, v_head_dim, k_head_dim * bits / 8]");
@@ -1907,7 +1865,7 @@ void conv1d_update_kernel
     }
     else if constexpr (INCREMENTAL)
     {
-        // Shift the row left by seqlen (one thread owns the whole row, so in order), then append
+        // Shift the row left by seqlen in one thread, then append.
         int n = seqlen < state_size ? seqlen : state_size;
         for (int j = 0; j < state_size - n; ++j)
             state_d[j] = state_d[j + n];

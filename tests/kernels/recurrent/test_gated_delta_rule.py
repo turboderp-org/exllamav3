@@ -19,6 +19,7 @@ from exllamav3.modules.gated_delta_net_fn.gated_delta_rule import (
 )
 from exllamav3.util.hadamard import get_hadamard
 from testlib.gdn import _pack_row as reference_pack_row
+from testlib.gdn import _unpack_row as reference_unpack_row
 from testlib.gdn import dequantize_pool, quantize_pool
 
 
@@ -311,7 +312,7 @@ def test_quantized_state_row_conversion(device, bits):
 
     _pack_quantized_state_row(state, values, scales, bits)
     assert torch.equal(values, expected_values[0, 0])
-    torch.testing.assert_close(scales, expected_scales[0, 0], rtol = 2e-3, atol = 1e-6)
+    assert torch.equal(scales, expected_scales[0, 0])
     assert not values[1].any() and not scales[1].any()
 
     unpacked = _unpack_quantized_state_row(values, scales, bits)
@@ -328,10 +329,66 @@ def test_quantized_state_row_conversion(device, bits):
     assert torch.equal(repacked_scales, scales)
 
 
-OUTPUT_TOLERANCE_BY_BITS = {2: 1e-1, 5: 5e-2, 8: 5e-2, 9: 1e-2, 12: 5e-3}
+@pytest.mark.parametrize("absmax", [
+    pytest.param(1.0004, id = "nearest-rounds-down"),
+    pytest.param(0.1100170612, id = "nearest-rounds-up"),
+])
+def test_quantized_state_nearest_scale_and_pinned_peak_code(device, absmax):
+    bits = 12
+    bound = (1 << (bits - 1)) - 1
+    rotated = torch.zeros((1, 1, 1, 128, 1), device = device)
+    rotated[0, 0, 0, 0, 0] = absmax
+    values, scales = quantize_pool(rotated, bits)
+
+    assert scales[0, 0, 0, 0, 0].item() == torch.tensor(absmax, dtype = torch.float16, device = device).item()
+    codes = reference_unpack_row(values[:, 0], bits)
+    assert codes[0, 0, 0, 0] == bound
+    assert codes.abs().max() <= bound
+    quantization_step = scales[0, 0, 0, 0, 0].float() / bound
+    restored = dequantize_pool(values, scales, bits)[0, 0, 0, :, 0]
+    # Pinned peak keeps the round-trip error within one quantization step.
+    assert (restored - rotated[0, 0, 0, :, 0]).abs().max() <= quantization_step
+
+    packed = torch.empty_like(values[0, 0])
+    row_scales = torch.empty_like(scales[0, 0])
+    _pack_quantized_state_row(_rotate_state(rotated[0, 0]), packed, row_scales, bits)
+    assert torch.equal(packed, values[0, 0])
+    assert torch.equal(row_scales, scales[0, 0])
+
+
+@pytest.mark.parametrize("absmax", [0.0, float("inf"), float("nan")])
+def test_quantized_state_zero_scale_handling(device, absmax):
+    bits = 12
+    rotated = torch.zeros((1, 1, 1, 128, 1), device = device)
+    rotated[0, 0, 0, 0, 0] = absmax
+    values, scales = quantize_pool(rotated, bits)
+
+    assert not values.any()
+    assert not scales.any()
+
+    packed = torch.empty_like(values[0, 0])
+    row_scales = torch.empty_like(scales[0, 0])
+    _pack_quantized_state_row(_rotate_state(rotated[0, 0]), packed, row_scales, bits)
+    assert not packed.any()
+    assert not row_scales.any()
+
+
+OUTPUT_TOLERANCE_BY_BITS = {
+    2: 1e-1,
+    3: 5e-2,
+    4: 5e-2,
+    5: 5e-2,
+    6: 5e-2,
+    7: 5e-2,
+    8: 5e-2,
+    9: 1e-2,
+    10: 5e-3,
+    11: 5e-3,
+    12: 5e-3,
+}
 
 @pytest.mark.parametrize("history", [False, True])
-@pytest.mark.parametrize("recurrent_bits", [2, 5, 8, 9, 12])
+@pytest.mark.parametrize("recurrent_bits", range(2, 13))
 @pytest.mark.parametrize(
     "bsz,seqlen,num_k_heads,num_v_heads,k_head_dim,v_head_dim",
     [
@@ -433,10 +490,9 @@ REPLAY_PARAMS = [
     for layers in (1, 3, 50)
 ]
 REPLAY_PARAMS += [
-    # Packed V_SPLIT 1, V_SPLIT 4, and one 50-layer batching case
-    pytest.param(1, torch.int8, 9, 2, 17, 4, 8, 128, 128),
+    pytest.param(1, torch.int8, 7, 2, 17, 4, 8, 128, 128),
     pytest.param(3, torch.int8, 9, 1, 65, 2, 8, 128, 128),
-    pytest.param(50, torch.int8, 9, 2, 17, 4, 8, 128, 128),
+    pytest.param(50, torch.int8, 11, 2, 17, 4, 8, 128, 128),
 ]
 
 

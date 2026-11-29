@@ -87,12 +87,22 @@ def _pack_quantized_state_row(state: torch.Tensor, packed_values: torch.Tensor, 
     quantization_bound = (1 << (bits - 1)) - 1
     state_slices = state.reshape(num_v_heads, _K_HEAD_DIM // _K_SLICE_SIZE, _K_SLICE_SIZE, v_head_dim)
     rotated_state = torch.matmul(state_slices.transpose(2, 3), hadamard).transpose(2, 3)
-    absmax = rotated_state.abs().amax(dim = 2)
-    quantization_scale = torch.where(absmax > 0, quantization_bound / absmax, 0.0)
-    scales.copy_(absmax.permute(0, 2, 1).half())
-    codes = (rotated_state * quantization_scale.unsqueeze(2)).round().to(torch.int16).reshape(
-        num_v_heads, k_head_dim, v_head_dim
-    )
+    rotated_state = torch.nan_to_num(rotated_state, nan = 0.0, posinf = 0.0, neginf = 0.0)
+    rotated_magnitudes = rotated_state.abs()
+    absmax = rotated_magnitudes.amax(dim = 2, keepdim = True)
+    # Round absmax to fp16 and pin the peak code; repacking with a rounded scale needs the pinned code.
+    scale_fp16 = absmax.half()
+    valid_scale = torch.isfinite(scale_fp16) & (scale_fp16 > 0)
+    stored_scale = torch.where(valid_scale, scale_fp16, 0.0)
+    scale_divisor = stored_scale.float().where(valid_scale, 1.0)
+    quantization_scale = torch.where(valid_scale, quantization_bound / scale_divisor, 0.0)
+    peak_index = rotated_magnitudes.argmax(dim = 2, keepdim = True)
+    peak_value = rotated_state.gather(2, peak_index)
+    peak_code = torch.where(peak_value < 0, -quantization_bound, quantization_bound)
+    codes = (rotated_state * quantization_scale).round().clamp(-quantization_bound, quantization_bound).to(torch.int16)
+    codes.scatter_(2, peak_index, torch.where(valid_scale, peak_code, 0).to(torch.int16))
+    codes = codes.reshape(num_v_heads, k_head_dim, v_head_dim)
+    scales.copy_(stored_scale.squeeze(2).permute(0, 2, 1))
     _pack_bit_row(codes, packed_values, bits)
 
 

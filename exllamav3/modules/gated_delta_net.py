@@ -317,7 +317,7 @@ class GDNLayerState:
         self.spec_shape = None
 
 
-    def _validate_state_dtype(self, dtype: torch.dtype):
+    def _validate_state_format(self, dtype: torch.dtype, bits: int):
         m = self.module
         key = getattr(m, "key", None) or type(m).__name__
         if dtype not in (torch.float, torch.half, torch.int8):
@@ -330,6 +330,8 @@ class GDNLayerState:
             if m.k_head_dim != 128 or m.v_head_dim != 128:
                 raise QuantizedStateUnsupported(
                     f"quantized recurrent state requires 128x128 heads, layer {key} is {m.k_head_dim}x{m.v_head_dim}")
+            if not 2 <= bits <= 12:
+                raise QuantizedStateUnsupported("state_bits must be 2..12")
 
 
     def _state_pool_shape(self, dtype: torch.dtype, bits: int):
@@ -353,7 +355,7 @@ class GDNLayerState:
     def set_state_dtype(self, dtype: torch.dtype, bits: int):
         """Set the storage dtype and packed width before allocating the state."""
         assert self.device is None, "recurrent state dtype must be set before the state is allocated"
-        self._validate_state_dtype(dtype)
+        self._validate_state_format(dtype, bits)
         self.recurrent_bits = bits
         self.recurrent_state = torch.empty(self._state_pool_shape(dtype, bits), dtype = dtype, device = "meta")
         self.recurrent_scales = (
