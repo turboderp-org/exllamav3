@@ -189,7 +189,7 @@ class BCAttn:
         rope = module.rope
         mkv = module.multi_kv
         mqg = module.multi_qg
-        mqkv = getattr(module, "multi_qkv", None)
+        mqkv = getattr(module, "multi_qkv_bc", None) or getattr(module, "multi_qkv", None)
         w = max(self.hidden_padded, self.num_q_heads * self.head_dim)
         xh = g_tensor_cache.get(self.device, (2 * MAX_R * w,), torch.half, "bca_xh")
 
@@ -418,8 +418,10 @@ class BCAttn:
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
         if self.per_query:
-            sig_c = sig_c | {"SINK_ROWS": "constexpr"}
-            consts_c = consts_c | dict(HAS_SINKS = True, SINK_ROWS = True)
+            # A full output gate is applied by this kernel (BC_Attention skips its elementwise launch on the
+            # same condition)
+            sig_c = sig_c | {"SINK_ROWS": "constexpr", "gate": "*fp16", "HAS_GATE": "constexpr"}
+            consts_c = consts_c | dict(HAS_SINKS = True, SINK_ROWS = True, HAS_GATE = self.gate_mode == 2)
         k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
@@ -769,6 +771,21 @@ def _sink_weights(m):
             inner.bias[..., :n].reshape(-1).float().contiguous() if inner.bias is not None else None,
         )
     return w
+
+
+def split_form(x: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor) -> str:
+    """The form of separate query, key and value inputs, by which graph instances are keyed: "stacked" for three
+    consecutive slabs of one tensor (as a residual site hands over its mixes), which go through the sliced
+    projection bundle, else "split". Same test as BC_Attention's"""
+    n, sz = x.numel(), x.element_size()
+    px = x.data_ptr()
+    base = px - x.storage_offset() * sz
+    stacked = (
+        xk.numel() == n and xv.numel() == n and
+        xk.data_ptr() == px + n * sz and xv.data_ptr() == px + 2 * n * sz and
+        xk.data_ptr() - xk.storage_offset() * sz == base and xv.data_ptr() - xv.storage_offset() * sz == base
+    )
+    return "stacked" if stacked else "split"
 
 
 def _inkling_stages_eligible(m, split_inputs: bool):

@@ -106,6 +106,38 @@ def test_compatible_shapes_run(device, s, K, cb):
     assert ran > 0, "no compatible row count"
 
 
+@pytest.mark.parametrize("K", [2, 6])
+@pytest.mark.parametrize("m", [1, 3, 8, 9])
+@pytest.mark.parametrize("out_dtype", [torch.half, torch.float])
+@torch.inference_mode()
+def test_shared_columns(device, K, m, out_dtype):
+    """Grids from one block to one per multiprocessor, forced: many blocks then share each output column and
+    combine their partial sums (through per-block slots up to 8 rows, handed from block to block above). Every
+    grid against the float64 product"""
+    k = n = 1536
+    seed = K * 10 + m
+    g = generator(seed)
+    p = tref.random_packed((k // 16) * (n // 16), K, np.random.default_rng(seed)).reshape(k // 16, n // 16, -1)
+    suh, svh = rand_scale(k, g), rand_scale(n, g)
+    tr = torch.from_numpy(p.copy()).to(device)
+    W = tref.dequant(p, suh, svh, K, "mcg")
+    A = (torch.randn(m, k, generator = g) * 0.5).half()
+    ref = A.double() @ W
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    ran = 0
+    for s in range(1, _n() + 1):
+        if not ext.exl3_gemm_shape_compat(s, m, k, n, K):
+            continue
+        for blocks in (1, 5, 37, sms):
+            C = torch.empty((m, n), dtype = out_dtype, device = device)
+            Ad = A.to(device)
+            r = ext.exl3_gemm(Ad, tr, C, suh.to(device), torch.empty_like(Ad), svh.to(device), s, True, False, blocks)
+            assert r == s
+            _assert_close(C, ref)
+            ran += 1
+    assert ran > 0, "no compatible shape"
+
+
 @torch.inference_mode()
 def test_incompatible_divisibility_rejected(device):
     """A forced shape whose k or n tile does not divide the problem is refused, matching shape_compat"""

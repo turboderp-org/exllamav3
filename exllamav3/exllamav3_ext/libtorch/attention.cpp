@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <numeric>
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -15,6 +16,17 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+
+// Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
+// residual site hands over its three normed mixes)
+static inline bool inputs_stacked(const at::Tensor& x, const at::Tensor& xk, const at::Tensor& xv)
+{
+    const int64_t n = x.numel();
+    return
+        xk.numel() == n && xv.numel() == n &&
+        x.storage().is_alias_of(xk.storage()) && x.storage().is_alias_of(xv.storage()) &&
+        xk.storage_offset() == x.storage_offset() + n && xv.storage_offset() == x.storage_offset() + 2 * n;
+}
 
 BC_Attention::BC_Attention
 (
@@ -156,6 +168,25 @@ BC_Attention::BC_Attention
         qkv_size_n = meta.select(0, 2).contiguous().to(dev);
         qkv_n_stride = meta.select(0, 3).contiguous().to(dev);
         qkv_had_src = meta.select(0, 4).contiguous().to(dev);
+        // Separate query, key and value inputs: a source reads the input of its target (the gate reads the
+        // query's)
+        {
+            auto m = meta.accessor<int, 2>();
+            std::vector<int> map(slices + qkv_num_src, 0);
+            int div = 0, w_max = 0;
+            for (int j = 0; j < slices; ++j)
+            {
+                TORCH_CHECK(m[4][j] >= 0 && m[4][j] < qkv_num_src, "BC_Attention: bad qkv slice source");
+                map[j] = m[4][j];
+                map[slices + m[4][j]] = (m[0][j] == 1 || m[0][j] == 2) ? m[0][j] : 0;
+                qkv_has_rel = qkv_has_rel || m[0][j] == 4;
+                div = std::gcd(div, m[2][j]);
+                w_max = MAX(w_max, m[2][j]);
+            }
+            qkv_had_src_in = at::tensor(map, at::TensorOptions().dtype(at::kInt)).to(dev);
+            TORCH_CHECK(m[2][0] == w_max, "BC_Attention: the first qkv slice has to be a widest one");
+            qkv_n_div = div == w_max ? 0 : div;
+        }
         int width = meta[2][0].item<int>();
         // Sliced mode writes every slice through qkv_c_ptrs, so the carrier is never touched and
         // needs no backing beyond one element: a zero-stride expansion to the shape mgemm checks
@@ -384,9 +415,11 @@ void BC_Attention::configure_slot
                 case 1: base = kv2.select(0, 0).data_ptr(); break;
                 case 2: base = kv2.select(0, 1).data_ptr(); break;
                 case 3: TORCH_CHECK(gate_mode == 2, "BC_Attention: gate slice without a full gate"); base = s.g2.data_ptr(); break;
+                // The relative states are a static of configure_slot_extras, which sets these entries
+                case 4: base = nullptr; break;
                 default: TORCH_CHECK(false, "BC_Attention: bad qkv slice target");
             }
-            ptrs[j] = (int64_t) ((half*) base + target[1][j]);
+            ptrs[j] = base ? (int64_t) ((half*) base + target[1][j]) : 0;
         }
         s.qkv_c_ptrs = at::tensor(ptrs, at::TensorOptions().dtype(at::kLong)).to(s.q.device());
     }
@@ -398,6 +431,7 @@ void BC_Attention::configure_slot
 
     s.graph = std::make_unique<Graph>();
     s.runs = 0;
+    s.in_form = -1;
     s.configured = true;
 }
 
@@ -510,6 +544,19 @@ void BC_Attention::configure_slot_extras
                     s.qsinks.is_contiguous() && s.qsinks.dtype() == at::kFloat && s.qsinks.numel() == R * num_q_heads,
                     "BC_Attention: bad per-query static shapes");
     }
+    TORCH_CHECK(!qkv_has_rel || per_query, "BC_Attention: relative-state slices without per-query terms");
+    if (qkv_has_rel)
+    {
+        // The bundle's relative-state slices write into this slot's static
+        const at::Tensor& meta = qkv_meta.value();
+        auto target = meta.accessor<int, 2>();
+        at::Tensor ptrs = s.qkv_c_ptrs.cpu();
+        auto p = ptrs.accessor<int64_t, 1>();
+        for (int j = 0; j < (int) meta.size(1); ++j)
+            if (target[0][j] == 4)
+                p[j] = (int64_t) ((half*) s.rel_st.data_ptr() + target[1][j]);
+        s.qkv_c_ptrs = ptrs.to(s.q.device());
+    }
 }
 
 // Live split configuration from the current block-table bound (same formula as the python
@@ -548,8 +595,10 @@ void BC_Attention::run_gr
 {
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     int R = bsz * q_len;
-    // Separate key and value inputs: every projection on its own input, so only the q/gate pair can bundle
+    // Separate key and value inputs: every projection on its own input. Three inputs stacked in one tensor
+    // still go through the sliced bundle; otherwise only the q/gate pair can bundle
     const bool split_in = xk.has_value();
+    const bool stacked_in = split_in && inputs_stacked(x, xk.value(), xv.value());
     bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 32 || !k_proj) && !split_in;
     TORCH_CHECK(use_mgemm || (k_proj && (v_proj || use_k_as_v)), "BC_Attention: no k/v projection path for this batch shape");
 
@@ -574,17 +623,19 @@ void BC_Attention::run_gr
     // Q (and gate) projections into the static buffers
     at::Tensor xh_q = xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs});
     bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && !split_in;
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
     if (use_qkv)
     {
         // Q, K, V (and a quantized full gate) as one sliced mgemm; the K/V section below is
-        // skipped. The carrier only supplies the dtype and slice width
-        at::Tensor x3 = x2.view({1, R, hs});
+        // skipped. The carrier only supplies the dtype and slice width. Stacked inputs: the three
+        // slabs from the query input on, each source reading its own
+        at::Tensor x3 = stacked_in ? x.as_strided({3, R, hs}, {(int64_t) R * hs, hs, 1}) : x2.view({1, R, hs});
         at::Tensor xh_b = xh_flat.narrow(0, 0, (int64_t) qkv_num_src * R * hs).view({qkv_num_src, R, hs});
         at::Tensor carrier = qkv_carrier.narrow(1, 0, R);
         exl3_mgemm_gr(x3, qkv_ptrs_trellis.value(), carrier, qkv_ptrs_suh.value(), xh_b, qkv_ptrs_svh.value(),
                       c10::nullopt, c10::nullopt, qkv_K, -1, qkv_mcg, qkv_mul1, -1, -1, 0, graph,
-                      1, qkv_size_n, s.qkv_c_ptrs, qkv_n_stride, qkv_had_src, qkv_num_src);
+                      1, qkv_size_n, s.qkv_c_ptrs, qkv_n_stride, stacked_in ? qkv_had_src_in : qkv_had_src, qkv_num_src,
+                      qkv_n_div);
         if (gate_mode == 2 && g_weight)
             hgemm_gr(x2, g_weight.value(), s.g2, graph);
         if (gate_mode == 3)
@@ -697,7 +748,8 @@ void BC_Attention::run_gr
     if (per_query)
     {
         at::Tensor rel2 = s.rel_st.view({R, -1});
-        exl3_gemm_gr(x2, rel_proj->trellis, rel2, rel_proj->suh, xh_q, rel_proj->svh, -1, rel_proj->mcg, rel_proj->mul1, 0, graph);
+        if (!(use_qkv && qkv_has_rel))
+            exl3_gemm_gr(x2, rel_proj->trellis, rel2, rel_proj->suh, xh_q, rel_proj->svh, -1, rel_proj->mcg, rel_proj->mul1, 0, graph);
         at::Tensor qs2 = s.qsinks.view({R, num_q_heads});
         row_proj_gr(x2, sink_weight, sink_bias, qs2, graph);
     }
@@ -1022,6 +1074,9 @@ void BC_Attention::run_gr
             // compiled with HAS_SINKS), dead arg otherwise
             per_query ? (void*) s.qsinks.data_ptr() : sinks ? (void*) sinks.value().data_ptr() : (void*) s.q.data_ptr(),
         };
+        // The per-query combine takes the gate logits and applies a full gate itself (compiled so by bc_attn.py)
+        if (per_query)
+            args.push_back(gate_mode == 2 ? (void*) s.g2.data_ptr() : (void*) s.q.data_ptr());
         s.k_combine->launch(s.programs, s.k_combine->grid_y, 1, args, stream);
         if (graph)
         {
@@ -1042,7 +1097,7 @@ void BC_Attention::run_gr
         else
             mul_sigmoid_broadcast__gr(s.o4, g3, graph);
     }
-    else if (gate_mode == 2 || gate_mode == 3)
+    else if ((gate_mode == 2 && !per_query) || gate_mode == 3)
         mul_sigmoid__gr(s.o2, s.g2, graph);
 
     // Output projection. With a padded hidden dim the GEMM writes the padded static (N of the
@@ -1090,6 +1145,10 @@ void BC_Attention::run
     TORCH_CHECK(regime == 0 || qsa || kv_conv, "BC_Attention: regime without a QSA indexer or convolutions");
     TORCH_CHECK(xk.has_value() == xv.has_value() && (!xk || (xk.value().is_contiguous() && xv.value().is_contiguous())),
                 "BC_Attention: xk and xv come together, contiguous");
+    // The captured graph holds the projections of one input form
+    const int in_form = !xk ? 0 : (inputs_stacked(x, xk.value(), xv.value()) ? 2 : 1);
+    TORCH_CHECK(s.in_form < 0 || s.in_form == in_form, "BC_Attention: input form changed between runs of a slot");
+    s.in_form = in_form;
 
     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
     // captured, then launched below like every later run, with only the I/O pointers patched.
@@ -1113,6 +1172,7 @@ void BC_Attention::run
 
     int R = bsz * q_len;
     const bool split_in = xk.has_value();
+    const bool stacked_in = split_in && inputs_stacked(x, xk.value(), xv.value());
     bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 32 || !k_proj) && !split_in;
     bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
 
@@ -1127,7 +1187,7 @@ void BC_Attention::run
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
 
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && !split_in;
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
     // (separate inputs are never staged)
     void* xkptr = split_in ? (void*) xk.value().data_ptr() : xptr;
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;
@@ -1171,7 +1231,8 @@ void BC_Attention::run
     // Per-query terms: relative-state projection and sink logits, both from the query input
     if (per_query)
     {
-        params.emplace_back(GP_gemm_A, xptr);
+        if (!(use_qkv && qkv_has_rel))
+            params.emplace_back(GP_gemm_A, xptr);
         params.emplace_back(GP_row_proj_x, xptr);
     }
 

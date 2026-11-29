@@ -12,7 +12,7 @@ from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
 from .short_conv import assign_conv_tails, TailLayerState
 
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
@@ -279,6 +279,7 @@ class Attention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -526,6 +527,7 @@ class Attention(Module):
         # slices (SlicedMultiLinear). Takes precedence over the pairwise bundles at decode. A gate
         # projection must ride along (full, quantized, same K) or there is no bundle
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         # Gate: none, interleaved in q_proj (the bundle writes the full q+g row, deinterleaved
         # after), or a full quantized g_proj riding along; a headwise (fp16) gate excludes it
         gate_ok = self.g_proj is None or (
@@ -556,6 +558,14 @@ class Attention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
+            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            self.multi_qkv_bc = self.multi_qkv
+            rel = getattr(self.rel_bias, "proj", None)
+            if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
+                try:
+                    self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
         if self.multi_qkv is not None:
             mq = self.multi_qkv
             n_q, n_kv = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
@@ -633,6 +643,7 @@ class Attention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -1041,7 +1052,7 @@ class Attention(Module):
 
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
         # One graph instance per cache layer and input form
-        key = id(layer) if xk is None else (id(layer), "split")
+        key = id(layer) if xk is None else (id(layer), split_form(x, xk, xv))
         bca = self.bc_attn.get(key)
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer, split_inputs = xk is not None) or False)

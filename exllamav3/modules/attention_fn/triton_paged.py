@@ -1204,6 +1204,8 @@ def _decode_combine_body(
     ROWS_SUB: tl.constexpr,
     D_SUB: tl.constexpr,
     SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
+    gate,                      # output gate logits, laid out as out
+    HAS_GATE: tl.constexpr,    # out *= sigmoid(gate), in place of an elementwise launch of its own
 ):
     """Flash-decoding phase 2: reduce the per-split partial accumulators. The output row is
     written V_DIM wide per head: with an asymmetric V head dim the padded lanes are dropped
@@ -1277,7 +1279,11 @@ def _decode_combine_body(
     if QCV > 0:
         out_tile = _rot_h32(out_tile, h32, ROWS_SUB, D_SUB)   # 32-wide groups: D_SUB % 32 == 0
     out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * V_DIM
-    tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None] & (offs_d < V_DIM)[None, :])
+    out_mask = valid_row[:, None] & (offs_d < V_DIM)[None, :]
+    if HAS_GATE:
+        g = tl.load(gate + out_base[:, None] + offs_d[None, :], mask=out_mask, other=0.0).to(tl.float32)
+        out_tile = out_tile / (1.0 + tl.exp(-g))
+    tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=out_mask)
 
 
 @triton.jit
@@ -1302,6 +1308,7 @@ def _paged_attn_decode_combine_kernel(
 ):
     _decode_combine_body(
         partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, False,
+        out, False,
     )
 
 
@@ -1325,9 +1332,12 @@ def _paged_attn_decode_combine_kernel_pq(
     ROWS_SUB: tl.constexpr,
     D_SUB: tl.constexpr,
     SINK_ROWS: tl.constexpr,
+    gate,
+    HAS_GATE: tl.constexpr,
 ):
     _decode_combine_body(
         partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, SINK_ROWS,
+        gate, HAS_GATE,
     )
 
 
@@ -1518,7 +1528,7 @@ def paged_attn_triton_decode(
             combine_kernel[(programs, (block_rows // rows_sub) * (hd_pad // d_sub))](
                 partial_o, partial_ml, out, h32,
                 num_splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
-                block_rows, rows_sub, d_sub, *((True,) if sink_rows else ()),
+                block_rows, rows_sub, d_sub, *((True, out, False) if sink_rows else ()),
                 num_warps=4, num_stages=1,
             )
     return out
