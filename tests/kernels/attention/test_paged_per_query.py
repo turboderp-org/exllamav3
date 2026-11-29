@@ -119,3 +119,79 @@ def test_head_sinks_unchanged(device):
         causal = True, sinks = sinks,
     )
     close(o, ref)
+
+
+def make_factored_case(device, bsz, q_len, past, n_kv, group, head_dim, d_rel, extent, seed):
+    g = torch.Generator(device = "cpu").manual_seed(seed)
+    def rnd(*shape, scale = 1.0):
+        return (torch.randn(shape, generator = g) * scale).to(device)
+    n_q = n_kv * group
+    total = past + q_len
+    k_all = rnd(bsz, total, n_kv, head_dim, scale = 0.5).half()
+    v_all = rnd(bsz, total, n_kv, head_dim).half()
+    q = rnd(bsz, q_len, n_q, head_dim, scale = 0.5).half()
+    r_states = rnd(bsz, q_len, n_q, d_rel, scale = 0.8).half()
+    bank_half = rnd(d_rel, extent, scale = 0.8).half()
+    bank_rev = bank_half.flip(-1).contiguous()
+    sinks = rnd(bsz, q_len, n_q, scale = 2.0).float()
+    return q, k_all, v_all, (r_states, bank_half, bank_rev), sinks
+
+
+@pytest.mark.parametrize("window", [-1, 300])
+@pytest.mark.parametrize("d_rel", [16, 24])
+@pytest.mark.parametrize("extent", [64, 400])
+@pytest.mark.parametrize("q_len", [1, 5, 8])
+@pytest.mark.parametrize("num_splits", [1, 8])
+@torch.inference_mode()
+def test_decode_factored(device, window, d_rel, extent, q_len, num_splits):
+    bsz, past, n_kv, group, hd = 2, 700, 2, 3, 128
+    q, k_all, v_all, rel_f, sinks = make_factored_case(
+        device, bsz, q_len, past, n_kv, group, hd, d_rel, extent, 101 + q_len + extent + d_rel,
+    )
+    ref = attn_reference(q, k_all, v_all, hd ** -0.5, True, window, sinks, rel_f)
+    kc, vc, bt, seqlens = paged(k_all, v_all, past, q_len)
+    o = paged_attn_triton_decode(
+        q, k_all[:, past:].contiguous(), v_all[:, past:].contiguous(), kc, vc, bt, seqlens,
+        causal = True, window_size = (window, 0) if window >= 0 else None,
+        sinks = sinks, rel_bias = rel_f, num_splits = num_splits,
+    )
+    close(o, ref)
+
+
+@pytest.mark.parametrize("window", [-1, 300])
+@pytest.mark.parametrize("d_rel", [16, 24])
+@pytest.mark.parametrize("extent", [64, 400])
+@pytest.mark.parametrize("past", [0, 700])
+@pytest.mark.parametrize("append", [True, False])
+@torch.inference_mode()
+def test_prefill_factored(device, window, d_rel, extent, past, append):
+    bsz, q_len, n_kv, group, hd = 2, 333, 2, 3, 128
+    q, k_all, v_all, rel_f, sinks = make_factored_case(
+        device, bsz, q_len, past, n_kv, group, hd, d_rel, extent, 207 + extent + past + d_rel,
+    )
+    ref = attn_reference(q, k_all, v_all, hd ** -0.5, True, window, sinks, rel_f)
+    kc, vc, bt, seqlens = paged(k_all, v_all, past, q_len)
+    k_new, v_new = k_all[:, past:].contiguous(), v_all[:, past:].contiguous()
+    kw = dict(causal = True, window_size = (window, 0) if window >= 0 else None, sinks = sinks, rel_bias = rel_f)
+    if append:
+        o = paged_attn_triton_prefill(q, k_new, v_new, kc, vc, bt, seqlens, **kw)
+    else:
+        o = paged_attn_triton_prefill(q, None, None, kc, vc, bt, seqlens, k_new = k_new, v_new = v_new, **kw)
+    close(o, ref)
+
+
+@pytest.mark.parametrize("window", [-1, 300])
+@pytest.mark.parametrize("q_len", [40, 700])
+@torch.inference_mode()
+def test_no_cache_factored(device, window, q_len):
+    bsz, n_kv, group, hd, d_rel, extent = 2, 2, 3, 128, 16, 400
+    q, k_all, v_all, rel_f, sinks = make_factored_case(
+        device, bsz, q_len, 0, n_kv, group, hd, d_rel, extent, 311 + q_len,
+    )
+    ref = attn_reference(q, k_all, v_all, hd ** -0.5, True, window, sinks, rel_f)
+    o = paged_attn_triton_prefill(
+        q, None, None, None, None, None, None, causal = True,
+        window_size = (window, 0) if window >= 0 else None,
+        sinks = sinks, rel_bias = rel_f, k_new = k_all, v_new = v_all,
+    )
+    close(o, ref)

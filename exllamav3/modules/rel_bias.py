@@ -171,6 +171,7 @@ class RelativeBias(Module):
         self.key_bank = f"{key}.{key_bank}"
         self.bank = None
         self.bank_half = None
+        self.bank_rev = None
 
     @override
     def optimizer_targets(self):
@@ -182,13 +183,15 @@ class RelativeBias(Module):
         bank = self.config.stc.get_tensor(self.key_bank, device, allow_bf16 = True, no_defer = True)
         assert tuple(bank.shape) == (self.d_rel, self.extent), f"{self.key_bank}: unexpected shape {tuple(bank.shape)}"
         self.bank = bank.float().contiguous()
-        self.bank_half = self.bank.half()
+        self.bank_half = self.bank.half().contiguous()
+        self.bank_rev = self.bank_half.flip(-1).contiguous()
 
     @override
     def unload(self):
         super().unload()
         self.bank = None
         self.bank_half = None
+        self.bank_rev = None
 
     @override
     def get_tensors(self):
@@ -197,6 +200,15 @@ class RelativeBias(Module):
     @override
     def weights_numel(self):
         return super().weights_numel() + self.d_rel * self.extent
+
+    def forward_factored(self, x: torch.Tensor, params: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Clipped relative states (bsz, seq, heads, d_rel) fp16 alongside (bank_half, bank_rev), letting
+        the attention kernels compute the bias on the fly without materializing the (bsz, seq, heads, extent) table."""
+        bsz, seq_len, _ = x.shape
+        states = self.proj.forward(x, params)[..., : self.num_heads * self.d_rel]
+        states = states.view(bsz, seq_len, self.num_heads, self.d_rel)
+        r_states = self.clip.clip(states, params)
+        return r_states, self.bank_half, self.bank_rev
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None) -> torch.Tensor:

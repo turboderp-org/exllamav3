@@ -185,7 +185,7 @@ struct BC_Attention
     bool per_query = false;
     std::shared_ptr<BC_LinearEXL3> rel_proj;
     c10::optional<at::Tensor> rel_scale;        // (q heads, d_rel) fp32
-    at::Tensor rel_bank;                        // (d_rel, extent) fp32
+    at::Tensor rel_bank;                        // (d_rel, extent) fp16, reversed along extent for forward loads
     float rel_threshold = 0.0f;
     float rel_log_alpha = 0.0f;
     float rel_log_floor = 0.0f;

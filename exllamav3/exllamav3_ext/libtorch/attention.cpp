@@ -284,6 +284,8 @@ void BC_Attention::set_query_terms
 {
     TORCH_CHECK(_rel_proj && !_rel_proj->bias, "BC_Attention: the relative bias needs a quantized projection without bias");
     TORCH_CHECK(!sinks && !qsa, "BC_Attention: per-query terms with learned sinks or a QSA indexer");
+    TORCH_CHECK(_rel_bank.is_contiguous() && _rel_bank.dtype() == at::kHalf && _rel_bank.dim() == 2,
+                "BC_Attention: rel_bank must be contiguous fp16 (d_rel, extent)");
     per_query = true;
     rel_proj = std::move(_rel_proj);
     rel_scale = std::move(_rel_scale);
@@ -534,13 +536,12 @@ void BC_Attention::configure_slot_extras
     }
     if (per_query)
     {
-        TORCH_CHECK(rel_st && rel && qsinks, "BC_Attention: per-query terms need the rel_st, rel and qsinks statics");
+        TORCH_CHECK(rel_st && qsinks, "BC_Attention: per-query terms need the rel_st and qsinks statics");
         s.rel_st = rel_st.value();
-        s.rel = rel.value();
+        s.rel = rel ? rel.value() : at::Tensor();
         s.qsinks = qsinks.value();
-        const int64_t d_rel = rel_bank.size(0), extent = rel_bank.size(1);
+        const int64_t d_rel = rel_bank.size(0);
         TORCH_CHECK(s.rel_st.is_contiguous() && s.rel_st.dtype() == at::kHalf && s.rel_st.numel() == R * num_q_heads * d_rel &&
-                    s.rel.is_contiguous() && s.rel.dtype() == at::kHalf && s.rel.numel() == R * num_q_heads * extent &&
                     s.qsinks.is_contiguous() && s.qsinks.dtype() == at::kFloat && s.qsinks.numel() == R * num_q_heads,
                     "BC_Attention: bad per-query static shapes");
     }
@@ -819,7 +820,7 @@ void BC_Attention::run_gr
         const bool r_log = rel_log_alpha != 0.0f;
         TORCH_CHECK(!r_log || clip_positions, "BC_Attention: log position scales need the query positions");
         at::Tensor rel3 = s.rel_st.view({R, num_q_heads, -1});
-        head_clip_gr(rel3, rel_scale, r_log ? clip_positions : no_pos, rel_bank, s.rel,
+        head_clip_gr(rel3, rel_scale, r_log ? clip_positions : no_pos, c10::nullopt, rel3,
                      rel_threshold, rel_log_alpha, rel_log_floor, graph);
     }
 
@@ -1046,9 +1047,12 @@ void BC_Attention::run_gr
             (void*) (intptr_t) num_splits,
             (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
         };
-        // Per-query kernels take the relative bias table as one more argument
+        // Per-query kernels take the clipped relative states and reversed fp16 bank
         if (per_query)
-            args.push_back((void*) s.rel.data_ptr());
+        {
+            args.push_back((void*) s.rel_st.data_ptr());
+            args.push_back((void*) rel_bank.data_ptr());
+        }
         // Launched at the split cap so the captured grid never changes; splits at or above the
         // live count exit without storing
         s.k_split->launch(s.programs, s.splits_cap, 1, args, stream);

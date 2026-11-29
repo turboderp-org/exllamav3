@@ -266,7 +266,10 @@ def fn_torch_reference(args: AttnArgs) -> torch.Tensor | None:
         k_buf[seqlens[b] : total] = args.k[b]
         v_buf[seqlens[b] : total] = args.v[b]
         sinks = args.sinks[b : b + 1] if args.sinks is not None and args.sinks.dim() == 3 else args.sinks
-        rel = args.rel_bias[b : b + 1] if args.rel_bias is not None else None
+        if isinstance(args.rel_bias, tuple):
+            rel = (args.rel_bias[0][b : b + 1], args.rel_bias[1])
+        else:
+            rel = args.rel_bias[b : b + 1] if args.rel_bias is not None else None
         out.append(attn_reference(
             args.q[b : b + 1], k_buf[None, :total], v_buf[None, :total],
             args.sm_scale, args.causal, window_left, sinks, rel,
@@ -314,9 +317,16 @@ def attn_reference(
         scores = torch.matmul(q[:, a : b].float().transpose(1, 2), kf) * sm_scale    # (bsz, heads, rows, kv_len)
         dist = (torch.arange(a, b, device = q.device) + (kv_len - q_len))[:, None] - k_pos[None, :]
         if rel_bias is not None:
-            extent = rel_bias.shape[-1]
-            idx = dist.clamp(0, extent - 1).expand(bsz, q_heads, -1, -1)
-            bias = rel_bias[:, a : b].float().transpose(1, 2).gather(-1, idx)
+            if isinstance(rel_bias, tuple):
+                r_st, r_bank = rel_bias[0], rel_bias[1]
+                extent = r_bank.shape[-1]
+                idx = dist.clamp(0, extent - 1).expand(bsz, q_heads, -1, -1)
+                bias_full = torch.matmul(r_st[:, a : b].float(), r_bank.float()).transpose(1, 2)
+                bias = bias_full.gather(-1, idx)
+            else:
+                extent = rel_bias.shape[-1]
+                idx = dist.clamp(0, extent - 1).expand(bsz, q_heads, -1, -1)
+                bias = rel_bias[:, a : b].float().transpose(1, 2).gather(-1, idx)
             scores += bias.masked_fill((dist < 0) | (dist >= extent), 0.0)
         mask = dist < 0 if causal else torch.zeros_like(dist, dtype = torch.bool)
         if window_left >= 0:
