@@ -19,22 +19,22 @@ if ROCM:
     GATE_DOWN_CFG = (16, 64, 4, 1)
     GATE_FINISH_CFG = (16, 64, 4, 1)
 else:
-    GATE_DOWN_CFG = (64, 64, 4, 2)
-    GATE_FINISH_CFG = (32, 64, 4, 1)
+    GATE_DOWN_CFG = (64, 64, 4, 3)
+    GATE_FINISH_CFG = (32, 64, 4, 2)
 
 
 @triton.jit
 def _tanh(x):
-    t = tl.exp(-2.0 * tl.abs(x))
+    t = tl.exp2((-2.0 * 1.4426950408889634) * tl.abs(x))
     r = (1.0 - t) / (1.0 + t)
     return tl.where(x >= 0, r, -r)
 
 
-@triton.jit
+@triton.jit(do_not_specialize = ["rows", "n_a"])
 def _gate_down_kernel(
     a, m,                # (n_a, rows, dim), (gates, rows, dim) fp32
     ra, rm,              # (n_a, rows), (gates, rows) fp32: 1 / rms of the rows
-    down,                # (gates, R, 2 * dim) fp32
+    down,                # (gates, R, 2 * dim) fp16 or fp32
     d,                   # (gates, rows, R) fp32, out
     rows, n_a,
     dim: tl.constexpr,
@@ -57,21 +57,21 @@ def _gate_down_kernel(
         else:
             x = m + (g * rows + om[:, None]) * dim
             sc = tl.load(rm + g * rows + om, mask = vm, other = 0.0)
-        w = down + (g * R + rk[None, :]) * (2 * dim) + src * dim
+        w = down + (g * R + rk[:, None]) * (2 * dim) + src * dim
         for d0 in range(0, dim, BD):
             od = d0 + tl.arange(0, BD)
             xv = tl.load(x + od[None, :], mask = vm[:, None], other = 0.0) * sc[:, None]
-            wt = tl.load(w + od[:, None]).to(tl.float16)
+            wt = tl.trans(tl.load(w + od[None, :]).to(tl.float16))
             xh = xv.to(tl.float16)
-            acc += tl.dot(xh, wt)
-            acc += tl.dot((xv - xh.to(tl.float32)).to(tl.float16), wt)
+            acc = tl.dot(xh, wt, acc)
+            acc = tl.dot((xv - xh.to(tl.float32)).to(tl.float16), wt, acc)
     tl.store(d + (g * rows + om[:, None]) * R + rk[None, :], acc, mask = vm[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize = ["rows", "n_a", "n_w"])
 def _gate_finish_kernel(
     d,                   # (gates, rows, R) fp32
-    forget, gain,        # (gates, R, dim) fp32
+    forget, gain,        # (gates, R, dim) fp16 or fp32
     a, m,                # (n_a, rows, dim), (gates, rows, dim) fp32; m is overwritten with the blended rows
     nw,                  # (n_w, dim) fp32 norm weights
     out,                 # (gates, rows, dim) fp16
@@ -92,15 +92,16 @@ def _gate_finish_kernel(
     df = tl.load(d + (g * rows + om[:, None]) * R + rk[None, :], mask = vm[:, None], other = 0.0)
     dh = df.to(tl.float16)
     dl = (df - dh.to(tl.float32)).to(tl.float16)
+    row_a = a + (ga * rows + om[:, None]) * dim
     row_m = m + (g * rows + om[:, None]) * dim
     ss = tl.zeros((BM,), tl.float32)
     for d0 in range(0, dim, BD):
         od = d0 + tl.arange(0, BD)
         wf = tl.load(forget + (g * R + rk[:, None]) * dim + od[None, :]).to(tl.float16)
         wg = tl.load(gain + (g * R + rk[:, None]) * dim + od[None, :]).to(tl.float16)
-        fv = tl.dot(dh, wf) + tl.dot(dl, wf)
-        gv = tl.dot(dh, wg) + tl.dot(dl, wg)
-        av = tl.load(a + (ga * rows + om[:, None]) * dim + od[None, :], mask = vm[:, None], other = 0.0)
+        fv = tl.dot(dl, wf, tl.dot(dh, wf))
+        gv = tl.dot(dl, wg, tl.dot(dh, wg))
+        av = tl.load(row_a + od[None, :], mask = vm[:, None], other = 0.0)
         mv = tl.load(row_m + od[None, :], mask = vm[:, None], other = 0.0)
         bl = (1.0 - _tanh(fv)) * av + _tanh(gv) * mv
         ss += tl.sum(bl * bl, axis = 1)
@@ -109,11 +110,12 @@ def _gate_finish_kernel(
     # read what another one wrote, so all of them finish writing first
     tl.debug_barrier()
     inv = tl.rsqrt(ss / dim + eps)
+    row_o = out + (g * rows + om[:, None]) * dim
     for d0 in range(0, dim, BD):
         od = d0 + tl.arange(0, BD)
         bl = tl.load(row_m + od[None, :], mask = vm[:, None], other = 0.0)
         wv = tl.load(nw + gw * dim + od)
-        tl.store(out + (g * rows + om[:, None]) * dim + od[None, :], (bl * inv[:, None] * wv[None, :]).to(tl.float16),
+        tl.store(row_o + od[None, :], (bl * inv[:, None] * wv[None, :]).to(tl.float16),
                  mask = vm[:, None])
 
 
@@ -176,11 +178,15 @@ def gate_many(
     # Triton compiles for, and launches on, the current device
     with torch.cuda.device(a.device):
         bm, bd, warps, stages = GATE_DOWN_CFG
+        if not ROCM and rank > 64:
+            stages = min(stages, 2)
         _gate_down_kernel[(triton.cdiv(rows, bm), gates)](
             a, m, rms_a, rms_m, down, d, rows, n_a, dim, rank, bm, bd,
             num_warps = warps, num_stages = stages,
         )
         bm, bd, warps, stages = GATE_FINISH_CFG
+        if not ROCM and rank <= 64 and dim % 128 == 0:
+            bd = 128
         _gate_finish_kernel[(triton.cdiv(rows, bm), gates)](
             d, forget, gain, a, m, norm_w, out, rows, n_a, norm_w.shape[0], dim, rank, float(norm_eps), bm, bd,
             num_warps = warps, num_stages = stages,

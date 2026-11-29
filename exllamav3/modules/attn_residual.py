@@ -214,6 +214,7 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None              # (1 or roles, hidden) fp32
         self.gate_w = None              # down (gates, rank, 2 * hidden), forget, gain (gates, rank, hidden) fp32
+        self.gate_w_fp16 = None         # exact fp16 copy of gate_w for gate_many (halves weight bandwidth)
         self.gate_many = False          # prefill-sized gates through gate_many (weights exact in half precision)
         self.bc = None
         self.bc_scratch = {}
@@ -246,6 +247,7 @@ class AttnResidual(Module):
             for i, g in enumerate(self.gates):
                 g.down, g.forget_t, g.gain_t = (w[i] for w in self.gate_w)
             self.gate_many = gate_weights_exact(*self.gate_w)
+            self.gate_w_fp16 = tuple(w.half().contiguous() for w in self.gate_w) if self.gate_many else None
 
     @override
     def unload(self):
@@ -255,6 +257,7 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None
         self.gate_w = None
+        self.gate_w_fp16 = None
         self.gate_many = False
         self.bc = None
         self.bc_scratch = {}
@@ -383,7 +386,7 @@ class AttnResidual(Module):
                 self.gate_many and rows >= GATE_MANY_ROWS and self.norm_w is not None and
                 gate_many_ok(m.shape[0], rows, self.hidden_size, self.gate_w[0].shape[1])
             ):
-                gate_many(a, m, *self.gate_w, self.norm_w, y, rms_a, rms_m, self.norms[0].rms_norm_eps)
+                gate_many(a, m, *(self.gate_w_fp16 or self.gate_w), self.norm_w, y, rms_a, rms_m, self.norms[0].rms_norm_eps)
             else:
                 # (decode rows: the low-rank products per row in the kernels; more rows: as matrix products)
                 ext.attn_res_gate(
