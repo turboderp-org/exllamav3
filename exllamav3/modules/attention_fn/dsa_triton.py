@@ -627,9 +627,19 @@ def _dsa_indexer_kernel(
     pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, D_i)
     valid_m = offs_m < R
     valid_n = offs_n < T
+
+    # Causal tile early-exit: every valid row in this block has bound <= block_bound,
+    # so tiles strictly past block_bound are all -inf (skip key load and H_i head dots).
+    block_bound = tl.minimum((q_pos0 + tl.minimum((pid_m + 1) * BLOCK_M, R)) // compress_rate, bound_max)
+    if pid_n * BLOCK_N >= block_bound:
+        neg_inf = tl.full((BLOCK_M, BLOCK_N), -float("inf"), scores.dtype.element_ty)
+        tl.store(scores + offs_m[:, None].to(tl.int64) * S_stride + offs_n[None, :], neg_inf,
+                 mask = valid_m[:, None] & valid_n[None, :])
+        return
+
+    offs_d = tl.arange(0, D_i)
 
     if EPP > 0:
         phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
@@ -702,9 +712,17 @@ def _dsa_indexer_fewq_kernel(
     if pid_n * BLOCK_N >= T:
         return
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < T
+    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
+    # Tiles within [bound, T) are causally masked for this query row: fill -inf directly
+    # without loading q/k or running the head dot (scores may hold stale values from a
+    # longer prior context or uninitialized memory).
+    if pid_n * BLOCK_N >= bound:
+        neg_inf = tl.full((BLOCK_N,), -float("inf"), scores.dtype.element_ty)
+        tl.store(scores + r * S_stride + offs_n, neg_inf, mask = valid_n)
+        return
     offs_d = tl.arange(0, D_i)
     offs_h = tl.arange(0, H_pad)
-    valid_n = offs_n < T
     valid_h = offs_h < H_i
 
     qh = tl.load(q_idx + (r * H_i + offs_h)[:, None] * D_i + offs_d[None, :],
@@ -722,7 +740,6 @@ def _dsa_indexer_fewq_kernel(
     wh = tl.load(w + r * H_i + offs_h, mask = valid_h, other = 0.0)
     acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None].to(tl.float32), axis = 0) * scale
 
-    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
     acc = tl.where(offs_n < bound, acc, -float("inf"))
     tl.store(scores + r * S_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
 

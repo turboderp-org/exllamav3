@@ -708,6 +708,19 @@ def _mla_prefill_mha_kernel(
     pid_m = tl.program_id(0)
     head = tl.program_id(1)
 
+    if tile_masked != 0:
+        n_hi = tl.maximum(
+            tl.minimum(tile_len, past0 + tl.minimum((pid_m + 1) * BLOCK_M, s_len) - tile_start),
+            0,
+        )
+    else:
+        n_hi = tile_len
+
+    # Queries strictly before this tile have no causal keys here; if this is an intermediate
+    # tile their running softmax state is unchanged.
+    if n_hi == 0 and tile_init == 0 and tile_final == 0:
+        return
+
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     valid_m = offs_m < s_len
     q_abs = past0 + offs_m
@@ -716,12 +729,6 @@ def _mla_prefill_mha_kernel(
     nope_ok = offs_nope < D_nope
     offs_r = tl.arange(0, D_r if D_r > 0 else 1)
     offs_v = tl.arange(0, D_v)
-
-    qb = q + ((q_row0 + offs_m[:, None]) * n_q_heads + head) * QK_DIM
-    q_n = tl.load(qb + offs_nope[None, :],
-                  mask = valid_m[:, None] & nope_ok[None, :], other = 0.0)
-    if D_r > 0:
-        q_p = tl.load(qb + D_nope + offs_r[None, :], mask = valid_m[:, None], other = 0.0)
 
     sb = head * s_len + offs_m
     if tile_init != 0:
@@ -734,35 +741,42 @@ def _mla_prefill_mha_kernel(
         acc = tl.load(state_acc + sb[:, None] * D_v + offs_v[None, :],
                       mask = valid_m[:, None], other = 0.0)
 
-    for n0 in range(0, tile_len, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
-        in_r = offs_n < tile_len
-
-        kt = tl.load(k_nope + offs_n[None, :] * (n_q_heads * D_nope) + head * D_nope + offs_nope[:, None],
-                     mask = in_r[None, :] & nope_ok[:, None], other = 0.0)
-        scores = tl.dot(q_n, kt)
+    if n_hi > 0:
+        qb = q + ((q_row0 + offs_m[:, None]) * n_q_heads + head) * QK_DIM
+        q_n = tl.load(qb + offs_nope[None, :],
+                      mask = valid_m[:, None] & nope_ok[None, :], other = 0.0)
         if D_r > 0:
-            kt_pe = tl.load(k_pe + offs_n[None, :] * D_r + offs_r[:, None],
-                            mask = in_r[None, :], other = 0.0)
-            scores = tl.dot(q_p, kt_pe, acc = scores)
-        scores = scores * scale
+            q_p = tl.load(qb + D_nope + offs_r[None, :], mask = valid_m[:, None], other = 0.0)
 
-        valid = valid_m[:, None] & in_r[None, :]
-        if tile_masked != 0:
-            valid = valid & ((tile_start + offs_n)[None, :] <= q_abs[:, None])
-        scores = tl.where(valid, scores, -float("inf"))
+        for n0 in range(0, n_hi, BLOCK_N):
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            in_r = offs_n < n_hi
 
-        m_new = tl.maximum(m, tl.max(scores, axis = 1))
-        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
-        l = l * alpha + tl.sum(p, axis = 1)
+            kt = tl.load(k_nope + offs_n[None, :] * (n_q_heads * D_nope) + head * D_nope + offs_nope[:, None],
+                         mask = in_r[None, :] & nope_ok[:, None], other = 0.0)
+            scores = tl.dot(q_n, kt)
+            if D_r > 0:
+                kt_pe = tl.load(k_pe + offs_n[None, :] * D_r + offs_r[:, None],
+                                mask = in_r[None, :], other = 0.0)
+                scores = tl.dot(q_p, kt_pe, acc = scores)
+            scores = scores * scale
 
-        v_t = tl.load(v + offs_n[:, None] * (n_q_heads * D_v) + head * D_v + offs_v[None, :],
-                      mask = in_r[:, None], other = 0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_t.dtype), v_t)
-        m = m_new
+            valid = valid_m[:, None] & in_r[None, :]
+            if tile_masked != 0:
+                valid = valid & ((tile_start + offs_n)[None, :] <= q_abs[:, None])
+            scores = tl.where(valid, scores, -float("inf"))
+
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp(scores - m_exp[:, None])
+            p = tl.where(valid, p, 0.0)
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+
+            v_t = tl.load(v + offs_n[:, None] * (n_q_heads * D_v) + head * D_v + offs_v[None, :],
+                          mask = in_r[:, None], other = 0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v_t.dtype), v_t)
+            m = m_new
 
     if tile_final != 0:
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])

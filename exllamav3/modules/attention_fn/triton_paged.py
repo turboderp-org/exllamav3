@@ -1909,6 +1909,8 @@ def _paged_attn_prefill_kernel(
     q_abs_min = total_k_len - q_len + pid_m * BLOCK_M
     if CAUSAL:
         n_hi = tl.minimum(q_abs_min + BLOCK_M, total_k_len)
+    elif HAS_WINDOW_RIGHT:
+        n_hi = tl.minimum(q_abs_min + BLOCK_M + WINDOW_RIGHT, total_k_len)
     else:
         n_hi = total_k_len
     if NEW_KV == 0:
@@ -3246,6 +3248,8 @@ def _varlen_attn_kernel(
 
     if CAUSAL:
         n_hi = tl.minimum(pid_m * BLOCK_M + BLOCK_M, seg_len)
+    elif WINDOW_RIGHT >= 0:
+        n_hi = tl.minimum(pid_m * BLOCK_M + BLOCK_M + WINDOW_RIGHT, seg_len)
     else:
         n_hi = seg_len
     n_lo = 0
