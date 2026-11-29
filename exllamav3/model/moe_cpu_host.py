@@ -2087,6 +2087,7 @@ class MoeCpuHost:
 
     def _submit_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
                                  streamed, st, counts_h, flat, shifted, neg):
+        from ..modules.moe_batch_recon import RECON_ROWS
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
@@ -2292,8 +2293,9 @@ class MoeCpuHost:
             if recon is not None:
                 # Experts above the batched tier's row cap stay on the per-expert loop (large
                 # slabs pad and stream more than they save in launches)
-                single = [(bi, e) for bi, e in heavy if counts_h[e] > recon.max_rows]
-                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= recon.max_rows]
+                row_cap = min(recon.max_rows, RECON_ROWS)
+                single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
+                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= row_cap]
             else:
                 # No batched tier (EXL3_MOE_STREAM_BATCH_RECON=0 or biased experts): every
                 # heavy expert runs on the per-expert loop below

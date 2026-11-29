@@ -202,6 +202,11 @@ class BatchReconLayer:
         if ragged is None:
             ragged = self.folded and _ragged_kernel(device, (dims_g, dims_u, dims_d))
         self.ragged = bool(ragged) and self.folded and getattr(ext, "HAS_HGEMM_F16ACC", False)
+        # Ragged: an expert with more rows than a group's budget runs as a group of its own, which takes less
+        # than the per-expert path would for the same rows, so no expert is left to that path (unless a row
+        # cap was asked for)
+        if self.ragged and RECON_MAX_ROWS <= 0 and RECON_TILES <= 0:
+            self.max_rows = 1 << 62
         # fp32 gate / up outputs (models whose intermediates overflow fp16, e.g. gemma4): the
         # activation kernels take fp32 in and write the fp16 activation the down GEMM consumes
         self.interm_fp32 = interm_fp32
