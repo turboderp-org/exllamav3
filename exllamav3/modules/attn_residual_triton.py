@@ -152,11 +152,11 @@ def gate_many(
     :param m:
         (gates, rows, dim) fp32 messages, overwritten
     :param down:
-        (gates, rank, 2 * dim) fp32
+        (gates, rank, 2 * dim) fp16 or fp32
     :param forget:
-        (gates, rank, dim) fp32
+        (gates, rank, dim) fp16 or fp32
     :param gain:
-        (gates, rank, dim) fp32
+        (gates, rank, dim) fp16 or fp32
     :param norm_w:
         (1 or gates, dim) fp32 weights of the output norms
     :param out:
