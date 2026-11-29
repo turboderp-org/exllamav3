@@ -179,6 +179,10 @@ class BCAttn:
             h32 = _get_h32(self.device)
         else:
             h32 = g_tensor_cache.get(self.device, (1,), torch.half, "bca_dummy")
+        for name, t in (("cache_k", self.cache_k), ("cache_v", self.cache_v),
+                        ("k_scales", self.k_scales), ("v_scales", self.v_scales), ("h32", h32)):
+            if t is not None:
+                assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
         self.max_pages = self.cache_k.shape[0]
 
         # Padded hidden dim (gpt-oss): the quantized projections' K is the 128-aligned width;
@@ -288,17 +292,26 @@ class BCAttn:
             self.qsa_idx = idx
             self.qsa_layer = qsa_layer
             self.qsa_threshold = idx.sparse_threshold()
+            qsa_q_norm_w = idx.q_layernorm.weight.data.half().contiguous()
+            qsa_k_norm_w = idx.k_layernorm.weight.data.half().contiguous()
+            qsa_raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim)
+            qsa_pool_plane = qsa_layer.pooled.view(-1, idx.head_dim)
+            for name, t in (("qsa_q_norm_w", qsa_q_norm_w), ("qsa_k_norm_w", qsa_k_norm_w),
+                            ("qsa_raw_plane", qsa_raw_plane), ("qsa_pool_plane", qsa_pool_plane),
+                            ("inv_freq", rope.inv_freq if rope is not None else None)):
+                if t is not None:
+                    assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
             self.bc.set_qsa(
                 qk_proj = idx.index_qk_proj.inner.bc,
-                q_norm_w = idx.q_layernorm.weight.data.half().contiguous(),
-                k_norm_w = idx.k_layernorm.weight.data.half().contiguous(),
+                q_norm_w = qsa_q_norm_w,
+                k_norm_w = qsa_k_norm_w,
                 norm_eps = idx.q_layernorm.rms_norm_eps,
                 n_heads = idx.n_heads,
                 head_dim = idx.head_dim,
                 topk = idx.block_topk,
                 compress_ratio = idx.compress_ratio,
-                raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim),
-                pool_plane = qsa_layer.pooled.view(-1, idx.head_dim),
+                raw_plane = qsa_raw_plane,
+                pool_plane = qsa_pool_plane,
             )
         # Inkling2 family: head clips, key / value convolutions, per-query logit terms
         from ..rel_bias import HeadClip
@@ -325,6 +338,7 @@ class BCAttn:
             )
         if self.per_query:
             rb = module.rel_bias
+            assert rb.bank_rev.data_ptr() % 16 == 0, "BC_Attention: rel_bank must be 16-byte aligned"
             sink_w, sink_b = _sink_weights(module)
             self.bc.set_query_terms(
                 rel_proj = rb.proj.inner.bc,
@@ -467,6 +481,8 @@ class BCAttn:
             # Full gate: one (2, R, n) buffer; q is its first slice so the fused q+g mgemm can
             # write both halves in one pass
             gate_a = g_tensor_cache.get(dev, (2, R, qh * hd), torch.half, "bca_qg")
+            if self.per_query and (qh * hd) % 8 == 0:
+                assert gate_a[1].data_ptr() % 16 == 0, "BC_Attention: gate slice must be 16-byte aligned"
             q = gate_a[0].view(bsz, q_len, qh, hd)
         else:
             q = g_tensor_cache.get(dev, (bsz, q_len, qh, hd), torch.half, "bca_q")
@@ -477,6 +493,10 @@ class BCAttn:
                 gate_a = g_tensor_cache.get(dev, (R, 2 * qh * hd), torch.half, "bca_qgi")
                 gate_b = g_tensor_cache.get(dev, (R, qh * hd), torch.half, "bca_g")
         kv = g_tensor_cache.get(dev, (2, R, kvh * hd), torch.half, "bca_kv")
+        if not self.quant:
+            assert kv[0].data_ptr() % 16 == 0, "BC_Attention: k slice must be 16-byte aligned"
+            if hd % 8 == 0:
+                assert kv[1].data_ptr() % 16 == 0, "BC_Attention: v slice must be 16-byte aligned"
         # Attention output in o_proj's input layout: v_head_dim lanes per head (the combine
         # kernel drops the padded V lanes of an asymmetric module)
         o = g_tensor_cache.get(dev, (bsz, q_len, qh, self.v_head_dim), torch.half, "bca_o")
@@ -653,11 +673,11 @@ class BCAttn:
                  "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits),
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False),
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)

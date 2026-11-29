@@ -3338,11 +3338,28 @@ def paged_attn_triton_prefill(
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles) + \
+                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
-            _, args, nw, ns, *_ = prepare(cfg, alloc_partials = False)
-            return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
+            if staging_slices is None:
+                launches = (None,)
+            else:
+                # Sliced staging launches the split form whatever the split count, and from the second slice
+                # on its resume form, which reloads the running accumulator: its own footprint (the reload of
+                # a BLOCK_M x HD_PAD fp32 tile goes through shared memory on some backends)
+                kd_, vd_, w_ = staging_slices[4], staging_slices[5], staging_slices[7]
+                id_bt = _get_identity_bt(q.device, bsz * w_).view(bsz, w_)
+                dummy = _get_dummy_f32(q.device)
+                splits = kv_splits(cfg[0], w_)
+                launches = tuple(
+                    _StagingSlice(kd_, vd_, id_bt, resume * w_ * page_size, resume, splits, dummy, dummy)
+                    for resume in (0, 1)
+                )
+            need = 0
+            for s in launches:
+                _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
+                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
+            return need
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
         if staging_slices is not None:

@@ -34,7 +34,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32
+from ...util.tensor import g_tensor_cache
+from .smem import pick_config, shared_bytes, halving_ladder
+from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
 @triton.jit(do_not_specialize = ["R"])
 def _qsa_stage_kernel(
@@ -96,24 +98,39 @@ def _qsa_pool_update_kernel(
     HALF: tl.constexpr = ROPE_R // 2
     PASS: tl.constexpr = D - ROPE_R
     offs_h = tl.arange(0, HALF)
-    bt = block_table + b * num_pages_per_row
-
-    acc_lo = tl.zeros((HALF,), tl.float32)
-    acc_hi = tl.zeros((HALF,), tl.float32)
     if PASS > 0:
-        acc_ps = tl.zeros((PASS,), tl.float32)
         offs_p = ROPE_R + tl.arange(0, PASS)
-    cnt = 0.0
-    for j in range(P):
-        tok = pool * P + j
-        if tok < t_end:
-            phys = tl.load(bt + tok // page_size)
-            row = raw_plane + (phys * page_size + tok % page_size) * D
-            acc_lo += tl.load(row + offs_h).to(tl.float32)
-            acc_hi += tl.load(row + HALF + offs_h).to(tl.float32)
-            if PASS > 0:
-                acc_ps += tl.load(row + offs_p).to(tl.float32)
-            cnt += 1.0
+    bt = block_table + b * num_pages_per_row
+    # Pools never straddle pages (page_size % P == 0): one scalar page lookup per pool
+    phys0 = tl.load(bt + (pool * P) // page_size)
+    row0 = phys0.to(tl.int64) * page_size + (pool * P) % page_size
+
+    if (P & (P - 1)) == 0:
+        offs_j = tl.arange(0, P)
+        valid_j = (pool * P + offs_j) < t_end
+        rows = row0 + offs_j
+        acc_lo = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_h[None, :],
+                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+        acc_hi = tl.sum(tl.load(raw_plane + rows[:, None] * D + HALF + offs_h[None, :],
+                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+        if PASS > 0:
+            acc_ps = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_p[None, :],
+                                    mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+        cnt = tl.sum(valid_j.to(tl.float32), axis = 0)
+    else:
+        acc_lo = tl.zeros((HALF,), tl.float32)
+        acc_hi = tl.zeros((HALF,), tl.float32)
+        if PASS > 0:
+            acc_ps = tl.zeros((PASS,), tl.float32)
+        cnt = 0.0
+        for j in range(P):
+            if pool * P + j < t_end:
+                row = raw_plane + (row0 + j) * D
+                acc_lo += tl.load(row + offs_h).to(tl.float32)
+                acc_hi += tl.load(row + HALF + offs_h).to(tl.float32)
+                if PASS > 0:
+                    acc_ps += tl.load(row + offs_p).to(tl.float32)
+                cnt += 1.0
 
     # fp32 mean -> fp16 (the norm reads the rounded values, like the eager path)
     m_lo = (acc_lo / cnt).to(tl.float16).to(tl.float32)
@@ -134,8 +151,7 @@ def _qsa_pool_update_kernel(
     r_lo = y_lo * cosv - y_hi * sinv
     r_hi = y_hi * cosv + y_lo * sinv
 
-    phys0 = tl.load(bt + (pool * P) // page_size)
-    prow = pool_plane + (phys0 * (page_size // P) + pool % (page_size // P)) * D
+    prow = pool_plane + (phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)) * D
     tl.store(prow + offs_h, r_lo)
     tl.store(prow + HALF + offs_h, r_hi)
     if PASS > 0:
@@ -170,11 +186,13 @@ def _qsa_sparse_split_kernel(
     PAGED: tl.constexpr = 1,
     QCK: tl.constexpr = 0,   # packed quantized K pages (bits), 0 = fp16
     QCV: tl.constexpr = 0,   # packed quantized V pages (bits), 0 = fp16
+    FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
 ):
     """Gathered GQA flash-decoding phase 1 over an index list, q_len == 1: one program per
     (batch, kv_head, h_block, split), iterating the row's indices instead of the sequential
     kv range. Same partial layout as _paged_attn_decode_split_kernel, so the standard
-    combine kernel reduces the splits."""
+    combine kernel reduces the splits. When FINAL=True (num_splits == 1), normalizes,
+    inverse-rotates (if QCV > 0), and stores fp16 directly to partial_o."""
     pid = tl.program_id(0)
     split = tl.program_id(1)
 
@@ -193,15 +211,21 @@ def _qsa_sparse_split_kernel(
     n_start = split * split_len
     n_end = tl.minimum(n_start + split_len, k_len)
 
+    offs_d = tl.arange(0, head_dim)
+    q_base = (batch.to(tl.int64) * n_q_heads + q_head) * head_dim
+
     if n_start >= n_end:
-        if split < num_splits:
-            ml_base = (pid * num_splits + split) * BLOCK_H * 2
-            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_H,), -float("inf"), tl.float32))
-            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_H,), tl.float32))
+        if FINAL:
+            tl.store(partial_o + q_base[:, None] + offs_d[None, :],
+                     tl.zeros((BLOCK_H, head_dim), tl.float16),
+                     mask = valid_row[:, None])
+        else:
+            if split < num_splits:
+                ml_base = (pid * num_splits + split) * BLOCK_H * 2
+                tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_H,), -float("inf"), tl.float32))
+                tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_H,), tl.float32))
         return
 
-    offs_d = tl.arange(0, head_dim)
-    q_base = (batch * n_q_heads + q_head) * head_dim
     q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask = valid_row[:, None], other = 0.0)
     if QCK > 0:
         # Packed keys live in the H32-rotated domain: rotate q once, scores stay exact
@@ -215,47 +239,59 @@ def _qsa_sparse_split_kernel(
     for n0 in range(n_start, n_end, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         idx = tl.load(indices + batch * K_pad + offs_n, mask = offs_n < n_end, other = -1)
-        valid_n = (idx >= 0) & (offs_n < n_end)
-        idx_c = tl.where(valid_n, idx, 0)
-        if PAGED:
-            phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
-                           mask = valid_n, other = 0)
-            tok = phys * page_size + idx_c % page_size
-        else:
-            tok = idx_c
+        # On the single-split prefill path (FINAL=True), skipping all-(-1) padded tiles
+        # yields ~1.7-2x on padded rows and improves occupancy; on split-decode (FINAL=False,
+        # 1-2 tiles/split) keep the loop branch-free so pipelining stays intact.
+        has_any = (tl.max(idx, axis = 0) >= 0) if FINAL else True
+        if has_any:
+            valid_n = idx >= 0
+            idx_c = tl.where(valid_n, idx, 0)
+            if PAGED:
+                phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
+                               mask = valid_n, other = 0)
+                tok = phys.to(tl.int64) * page_size + idx_c % page_size
+            else:
+                tok = idx_c.to(tl.int64)
 
-        if QCK > 0:
-            k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
-        else:
-            k_ptrs = k_cache + ((tok[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
-            k_tile = tl.load(k_ptrs, mask = valid_n[None, :], other = 0.0)
-        scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+            if QCK > 0:
+                k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
+            else:
+                k_ptrs = k_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                k_tile = tl.trans(tl.load(k_ptrs, mask = valid_n[:, None], other = 0.0))
+            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
-        valid = valid_row[:, None] & valid_n[None, :]
-        scores = tl.where(valid, scores, -float("inf"))
+            valid = valid_row[:, None] & valid_n[None, :]
+            scores = tl.where(valid, scores, -float("inf"))
 
-        m_new = tl.maximum(m, tl.max(scores, axis = 1))
-        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp2(scores - m_exp[:, None])
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
-        l = l * alpha + tl.sum(p, axis = 1)
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
 
+            if QCV > 0:
+                # Rotated-domain values: partials stay rotated when FINAL=False
+                v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+            else:
+                v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+
+    if FINAL:
+        denom = tl.where(l == 0.0, 1.0, l)
+        o_tile = (acc / denom[:, None]).to(tl.float16)
         if QCV > 0:
-            # Rotated-domain values: the partials stay rotated, the combine rotates back
-            v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
-        else:
-            v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-            v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
-        acc *= alpha[:, None]
-        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
-        m = m_new
-
-    if split < num_splits:
-        po_base = (pid * num_splits + split) * BLOCK_H * head_dim
-        tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc)
-        ml_base = (pid * num_splits + split) * BLOCK_H * 2
-        tl.store(partial_ml + ml_base + rows * 2, m)
-        tl.store(partial_ml + ml_base + rows * 2 + 1, l)
+            o_tile = _rot_h32(o_tile, h32, BLOCK_H, head_dim)
+        tl.store(partial_o + q_base[:, None] + offs_d[None, :], o_tile, mask = valid_row[:, None])
+    else:
+        if split < num_splits:
+            po_base = (pid * num_splits + split) * BLOCK_H * head_dim
+            tl.store(partial_o + po_base + rows[:, None] * head_dim + offs_d[None, :], acc)
+            ml_base = (pid * num_splits + split) * BLOCK_H * 2
+            tl.store(partial_ml + ml_base + rows * 2, m)
+            tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
 _sm_counts = {}
@@ -308,32 +344,64 @@ def qsa_sparse_attend_rows(
         and indices.is_contiguous() and k_scales.is_contiguous() and v_scales.is_contiguous()
     assert not paged or (block_table.is_contiguous() and block_table.shape[0] == R)
 
-    splits = max(1, min(2 * _get_sms(dev) // programs, -(-K_pad // (1 * BLOCK_N)), 128))
-    per_split = -(-K_pad // splits)
-    split_len = -(-per_split // BLOCK_N) * BLOCK_N
-    partial_o = torch.empty((programs * splits * BLOCK_H * hd,), dtype = torch.float, device = dev)
-    partial_ml = torch.empty((programs * splits * BLOCK_H * 2,), dtype = torch.float, device = dev)
+    splits = max(1, min(2 * _get_sms(dev) // programs, -(-K_pad // BLOCK_N), 128))
+    final = splits == 1
     o = torch.empty((R, H, hd), dtype = torch.half, device = dev)
+    bt_arg = block_table if paged else indices
+    npr = block_table.shape[1] if paged else 0
+    ps = page_size if paged else 1
 
     # Triton JIT launches on the CURRENT device; with a model split across GPUs this
     # layer's device need not be current
     with torch.cuda.device(dev):
-        _qsa_sparse_split_kernel[(programs, splits)](
-            q, k, v, block_table if paged else indices, indices, partial_o, partial_ml,
-            K_pad, block_table.shape[1] if paged else 0, splits, split_len,
-            k_scales, v_scales, h32,
-            n_q_heads = H, n_kv_heads = kvh, page_size = page_size if paged else 1,
-            head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
-            BLOCK_H = BLOCK_H, BLOCK_N = BLOCK_N, PAGED = 1 if paged else 0,
-            QCK = k_bits, QCV = v_bits,
-            num_warps = 4, num_stages = 2,
+        ladder = [(bn, ns) for ns in (2, 1) for bn in halving_ladder(BLOCK_N)]
+        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, BLOCK_H, ladder[0])
+        dummy_f = _get_dummy_f32(dev)
+        block_n, num_stages = pick_config(
+            dev, "qsa_sparse_split", pick_key, ladder,
+            lambda cfg: shared_bytes(
+                _qsa_sparse_split_kernel,
+                (q, k, v, bt_arg, indices, o if final else dummy_f, dummy_f,
+                 K_pad, npr, splits, K_pad, k_scales, v_scales, h32),
+                n_q_heads = H, n_kv_heads = kvh, page_size = ps,
+                head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
+                BLOCK_H = BLOCK_H, BLOCK_N = cfg[0], PAGED = 1 if paged else 0,
+                QCK = k_bits, QCV = v_bits, FINAL = final,
+                num_warps = 4, num_stages = cfg[1],
+            ),
         )
-        rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)
-        _paged_attn_decode_combine_kernel[(programs, (BLOCK_H // rows_sub) * (hd // d_sub))](
-            partial_o, partial_ml, o, h32, splits, partial_ml,
-            QCV = v_bits, HAS_SINKS = False, q_len = 1, n_q_heads = H, n_kv_heads = kvh,
-            head_dim = hd, HD_PAD = hd, V_DIM = hd, BLOCK_ROWS = BLOCK_H,
-            ROWS_SUB = rows_sub, D_SUB = d_sub,
-            num_warps = 4, num_stages = 1,
-        )
+        per_split = -(-K_pad // splits)
+        split_len = -(-per_split // block_n) * block_n
+        if final:
+            _qsa_sparse_split_kernel[(programs, 1)](
+                q, k, v, bt_arg, indices, o, dummy_f,
+                K_pad, npr, 1, split_len,
+                k_scales, v_scales, h32,
+                n_q_heads = H, n_kv_heads = kvh, page_size = ps,
+                head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
+                BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
+                QCK = k_bits, QCV = v_bits, FINAL = True,
+                num_warps = 4, num_stages = num_stages,
+            )
+        else:
+            partial_o = g_tensor_cache.get_scratch(dev, programs * splits * BLOCK_H * hd, torch.float, "qsa_part_o", R)
+            partial_ml = g_tensor_cache.get_scratch(dev, programs * splits * BLOCK_H * 2, torch.float, "qsa_part_ml", R)
+            _qsa_sparse_split_kernel[(programs, splits)](
+                q, k, v, bt_arg, indices, partial_o, partial_ml,
+                K_pad, npr, splits, split_len,
+                k_scales, v_scales, h32,
+                n_q_heads = H, n_kv_heads = kvh, page_size = ps,
+                head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
+                BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
+                QCK = k_bits, QCV = v_bits, FINAL = False,
+                num_warps = 4, num_stages = num_stages,
+            )
+            rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)
+            _paged_attn_decode_combine_kernel[(programs, (BLOCK_H // rows_sub) * (hd // d_sub))](
+                partial_o, partial_ml, o, h32, splits, partial_ml,
+                QCV = v_bits, HAS_SINKS = False, q_len = 1, n_q_heads = H, n_kv_heads = kvh,
+                head_dim = hd, HD_PAD = hd, V_DIM = hd, BLOCK_ROWS = BLOCK_H,
+                ROWS_SUB = rows_sub, D_SUB = d_sub,
+                num_warps = 4, num_stages = 1,
+            )
     return o

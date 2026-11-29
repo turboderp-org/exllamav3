@@ -241,9 +241,9 @@ class BCMLA:
         k_stage = _compile_kernel(dev, _mla_stage_kernel,
             {n: "*fp16:16" for n in ("q_full", "ckv_kpe", "kv_norm_w", "q_pe", "ckv", "kpe")}
             | {n: "constexpr" for n in (
-                "eps", "n_q_heads", "QK_DIM", "Q_STRIDE", "CKV_STRIDE", "D_nope", "D_c", "D_r")},
+                "eps", "n_q_heads", "QK_DIM", "Q_STRIDE", "CKV_STRIDE", "D_nope", "D_c", "D_r", "BLOCK_H")},
             dict(eps = float(m.norm_eps), n_q_heads = H, QK_DIM = QK, Q_STRIDE = self.w_q,
-                 CKV_STRIDE = self.w_kv, D_nope = D_nope, D_c = D_c, D_r = D_r),
+                 CKV_STRIDE = self.w_kv, D_nope = D_nope, D_c = D_c, D_r = D_r, BLOCK_H = 8),
             4, 2, pointer_range_32 = ROCM)
 
         absorb_bm = min(64, triton.next_power_of_2(max(R, 16)))
@@ -252,10 +252,10 @@ class BCMLA:
         k_absorb = _compile_kernel(dev, _mla_absorb_kernel,
             _absorb_sig
             | {n: "constexpr" for n in (
-                "n_q_heads", "QK_DIM", "Q_STRIDE", "D_nope", "NOPE_PAD", "D_c", "BLOCK_M", "BLOCK_N")},
+                "n_q_heads", "QK_DIM", "Q_STRIDE", "D_nope", "NOPE_PAD", "D_c", "BLOCK_M", "BLOCK_N", "BLOCK_K")},
             dict(n_q_heads = H, QK_DIM = QK, Q_STRIDE = self.w_q, D_nope = D_nope,
                  NOPE_PAD = triton.next_power_of_2(D_nope), D_c = D_c,
-                 BLOCK_M = absorb_bm, BLOCK_N = 128),
+                 BLOCK_M = absorb_bm, BLOCK_N = 128, BLOCK_K = 64),
             4, 2,
             pointer_range_32 = _absorb_range)
 
@@ -316,13 +316,14 @@ class BCMLA:
                  BLOCK_N = block_n),
             n_warps, n_stages, pointer_range_32 = pr32) or None
 
+        combine_bd = min(64, D_c)
         k_combine = dense and _compile_kernel(dev, _mla_decode_combine_kernel,
             {"partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
              "num_splits": "i32"}
             | {n: "constexpr" for n in (
-                "QC", "bsz", "q_len", "n_q_heads", "D_c", "BLOCK_M", "BLOCK_H", "BLOCK_ROWS")},
+                "QC", "bsz", "q_len", "n_q_heads", "D_c", "BLOCK_M", "BLOCK_H", "BLOCK_ROWS", "BLOCK_D")},
             dict(QC = self.k_bits, bsz = bsz, q_len = q_len, n_q_heads = H, D_c = D_c,
-                 BLOCK_M = block_m, BLOCK_H = block_h, BLOCK_ROWS = block_rows),
+                 BLOCK_M = block_m, BLOCK_H = block_h, BLOCK_ROWS = block_rows, BLOCK_D = combine_bd),
             4, 1, pointer_range_32 = ROCM) or None
 
         unfold_bm = min(64, triton.next_power_of_2(max(R, 16)))

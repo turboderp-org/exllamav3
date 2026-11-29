@@ -75,10 +75,49 @@ def _qc_load_cols(qwords, scales, tok, mask_n, g0, G: tl.constexpr,
     garr = tl.arange(0, NG)
     sc = tl.load(scales + tok[:, None] * G + (g0 + garr)[None, :],
                  mask = mask_n[:, None] & (garr < n_g)[None, :], other = 0.0)
-    scx = tl.reshape(tl.broadcast_to(sc[:, :, None], (sc.shape[0], NG, 32)), (sc.shape[0], NG * 32))
     mh = (1 << (BITS - 1)) - 0.5
     inv_m = 1.0 / (1 << (BITS - 1))
-    return ((raw.to(tl.float32) - mh) * (scx.to(tl.float32) * inv_m)).to(tl.float16)
+    sc_f = sc.to(tl.float32) * inv_m
+    scx = tl.reshape(tl.broadcast_to(sc_f[:, :, None], (sc.shape[0], NG, 32)), (sc.shape[0], NG * 32))
+    return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
+
+
+@triton.jit
+def _pool_c_tile(pool_c, pool_s, tok, in_range, cols, c0,
+                 D_c: tl.constexpr, QC: tl.constexpr, NC: tl.constexpr):
+    """(BN, NC) fp16 tile of latent columns strictly within [0, D_c)."""
+    if QC > 0:
+        return _qc_load_cols(pool_c, pool_s, tok, in_range, c0 // 32, D_c // 32, QC, NC // 32)
+    else:
+        return tl.load(pool_c + tok[:, None] * D_c + cols[None, :],
+                       mask = in_range[:, None], other = 0.0)
+
+
+@triton.jit
+def _pool_r_tile(pool_r, tok, in_range, cols, D_c: tl.constexpr, D_r: tl.constexpr):
+    """(BN, NC) fp16 tile of rope columns strictly within [D_c, D_c + D_r)."""
+    return tl.load(pool_r + tok[:, None] * D_r + (cols - D_c)[None, :],
+                   mask = in_range[:, None], other = 0.0)
+
+
+@triton.jit
+def _pool_tile(pool_c, pool_r, pool_s, tok, in_range, cols, c0,
+               D_c: tl.constexpr, D_r: tl.constexpr, QC: tl.constexpr, NC: tl.constexpr):
+    """(BN, NC) fp16 tile of virtual pool rows [c | r], columns c0 + [0, NC) (cols = c0 +
+    arange(NC)); latent part from the fp16 or packed pool, rope part from pool_r."""
+    if c0 + NC <= D_c:
+        t = _pool_c_tile(pool_c, pool_s, tok, in_range, cols, c0, D_c, QC, NC)
+    elif c0 >= D_c:
+        t = _pool_r_tile(pool_r, tok, in_range, cols, D_c, D_r)
+    else:
+        if QC > 0:
+            t = _qc_load_cols(pool_c, pool_s, tok, in_range, c0 // 32, D_c // 32, QC, NC // 32)
+        else:
+            t = tl.load(pool_c + tok[:, None] * D_c + cols[None, :],
+                        mask = in_range[:, None] & (cols < D_c)[None, :], other = 0.0)
+        t += tl.load(pool_r + tok[:, None] * D_r + (cols - D_c)[None, :],
+                     mask = in_range[:, None] & (cols >= D_c)[None, :], other = 0.0)
+    return t
 
 
 @triton.jit
@@ -89,38 +128,48 @@ def _rot_cols(x, h32, cols, D_c: tl.constexpr, ROWS: tl.constexpr, W: tl.constex
 
 
 @triton.jit
-def _pool_tile(pool_c, pool_r, pool_s, tok, in_range, cols, c0,
-               D_c: tl.constexpr, D_r: tl.constexpr, QC: tl.constexpr, NC: tl.constexpr):
-    """(BN, NC) fp16 tile of virtual pool rows [c | r], columns c0 + [0, NC) (cols = c0 +
-    arange(NC)); latent part from the fp16 or packed pool, rope part from pool_r."""
-    if QC > 0:
-        t = _qc_load_cols(pool_c, pool_s, tok, in_range, c0 // 32, D_c // 32, QC, NC // 32)
+def _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
+                 D: tl.constexpr, D_c: tl.constexpr, D_r: tl.constexpr,
+                 QC: tl.constexpr, HP: tl.constexpr, BN: tl.constexpr,
+                 KC: tl.constexpr, KSTAGES: tl.constexpr):
+    """Streamed score dot product over [pool_c | pool_r], split at D_c so latent chunks
+    never touch pool_r and rope chunks never touch pool_c / QC dequant / H32."""
+    scores = tl.zeros((HP, BN), tl.float32)
+    if D_c % KC == 0:
+        for kc in tl.range(0, D_c, KC, num_stages = KSTAGES):
+            kcols = kc + kcols0
+            qk = tl.load(q_rows + kcols[None, :])
+            if QC > 0:
+                qk = _rot_h32(qk, h32, HP, KC)
+            k = _pool_c_tile(pool_c, pool_s, tok, in_range, kcols, kc, D_c, QC, KC)
+            scores = tl.dot(qk, tl.trans(k), acc = scores)
+        for kc in tl.range(D_c, D, KC, num_stages = KSTAGES):
+            kcols = kc + kcols0
+            qk = tl.load(q_rows + kcols[None, :])
+            k = _pool_r_tile(pool_r, tok, in_range, kcols, D_c, D_r)
+            scores = tl.dot(qk, tl.trans(k), acc = scores)
     else:
-        t = tl.load(pool_c + tok[:, None] * D_c + cols[None, :],
-                    mask = in_range[:, None] & (cols < D_c)[None, :], other = 0.0)
-    t += tl.load(pool_r + tok[:, None] * D_r + (cols - D_c)[None, :],
-                 mask = in_range[:, None] & (cols >= D_c)[None, :], other = 0.0)
-    return t
+        for kc in tl.range(0, D, KC, num_stages = KSTAGES):
+            kcols = kc + kcols0
+            qk = tl.load(q_rows + kcols[None, :])
+            if QC > 0:
+                qk = _rot_cols(qk, h32, kcols, D_c, HP, KC)
+            k = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, kcols, kc, D_c, D_r, QC, KC)
+            scores = tl.dot(qk, tl.trans(k), acc = scores)
+    return scores
 
 
 @triton.jit
-def _win_tile(kv_chunk, ring, idx_c, idx_r, mc, mr, cols, D: tl.constexpr):
-    """(BW, len(cols)) fp16 tile of window rows: this step's chunk rows or ring rows."""
-    return tl.load(kv_chunk + idx_c[:, None] * D + cols[None, :], mask = mc[:, None], other = 0.0) \
-         + tl.load(ring + idx_r[:, None] * D + cols[None, :], mask = mr[:, None], other = 0.0)
-
-
-@triton.jit
-def _softmax_step(scores, in_range, m_state, l, acc, v, scale):
-    scores = scores * scale
+def _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e):
+    scores = scores * scale_log2e
     scores = tl.where(in_range[None, :], scores, -float("inf"))
     m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
     m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-    p = tl.exp(scores - m_exp[:, None])
-    p = tl.where(in_range[None, :], p, 0.0)
-    alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp(m_state - m_exp))
+    p = tl.exp2(scores - m_exp[:, None])
+    alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
     l = l * alpha + tl.sum(p, axis = 1)
-    acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+    acc *= alpha[:, None]
+    acc = tl.dot(p.to(tl.float16), v, acc)
     return m_new, l, acc
 
 
@@ -192,19 +241,29 @@ def _dsa_decode_mqa_kernel(
     c0 = dblk * BD
     vcols = c0 + tl.arange(0, BD)
 
-    q_rows = q + (row * H + offs_h)[:, None] * D
-    kcols0 = tl.arange(0, KC)
-
-    # This row's virtual key range [window ++ pool] for this split (same split as upstream)
+    # This row's virtual key range [window ++ pool] for this split (aligned to BLOCK_N)
     if DENSE_POOL:
         n_pool = tl.minimum((q_pos0 + loc + 1) // compress_rate, pool_len)
     else:
         n_pool = k_len
     n_win = win_len if HAS_WINDOW else 0
     n_tot = n_win + n_pool
-    chunk = (n_tot + n_splits - 1) // n_splits
+    chunk = tl.cdiv(tl.cdiv(n_tot, n_splits), BLOCK_N) * BLOCK_N
     j0 = split * chunk
     j1 = tl.minimum(j0 + chunk, n_tot)
+
+    if j0 >= j1:
+        if dblk == 0:
+            pidc = row * HB_C + offs_h // BLOCK_H
+            base = (pidc * n_splits + split) * BLOCK_H + offs_h % BLOCK_H
+            tl.store(ws_ml + base * 2, tl.full((HP,), -float("inf"), tl.float32))
+            tl.store(ws_ml + base * 2 + 1, tl.zeros((HP,), tl.float32))
+        return
+
+    q_rows = q + (row * H + offs_h)[:, None] * D
+    kcols0 = tl.arange(0, KC)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    scale_log2e = scale * LOG2E
 
     m_state = tl.full((HP,), -float("inf"), tl.float32)
     l = tl.zeros((HP,), tl.float32)
@@ -213,64 +272,102 @@ def _dsa_decode_mqa_kernel(
     if HAS_WINDOW:
         q_abs = q_pos0 + loc
         w1 = tl.minimum(j1, n_win)
-        for n0 in tl.range(j0, w1, BLOCK_W, num_stages = 1):
-            offs_j = n0 + tl.arange(0, BLOCK_W)
-            abs_pos = q_abs - offs_j
-            in_range = (offs_j < w1) & (abs_pos >= win_floor)
-            mc = in_range & (abs_pos >= q_pos0)
-            mr = in_range & (abs_pos < q_pos0)
-            idx_c = tl.where(mc, cbase + abs_pos - q_pos0, 0)
-            idx_r = tl.where(mr, abs_pos - ring_beg, 0)
-            # Score reduction streamed over D in a RUNTIME loop: a loop-invariant q would be
-            # kept resident as the WMMA A operand (replicated across half-waves on RDNA3:
-            # 16 x 512 per warp = 256 VGPRs), which is what spilled the upstream kernel
-            scores = tl.zeros((HP, BLOCK_W), tl.float32)
-            for kc in tl.range(0, D, KC, num_stages = KSTAGES):
-                kcols = kc + kcols0
-                qk = tl.load(q_rows + kcols[None, :])
-                k = _win_tile(kv_chunk, ring, idx_c, idx_r, mc, mr, kcols, D)
-                if QC > 0:
-                    qk = _rot_cols(qk, h32, kcols, D_c, HP, KC)
-                    k = _rot_cols(k, h32, kcols, D_c, BLOCK_W, KC)
-                scores = tl.dot(qk, tl.trans(k), acc = scores)
-            v = _win_tile(kv_chunk, ring, idx_c, idx_r, mc, mr, vcols, D)
+        if j0 < w1:
+            hi_excl = q_abs - j0 + 1
+            lo_abs = tl.maximum(q_abs - w1 + 1, win_floor)
+
+            # 1a. This step's kv_chunk rows (unrotated; rotated once after Phase 1 if QC > 0)
+            c_lo = cbase + (tl.maximum(lo_abs, q_pos0) - q_pos0)
+            c_hi = cbase + (hi_excl - q_pos0)
+            for n0 in tl.range(c_lo, c_hi, BLOCK_W, num_stages = 1):
+                offs_w = n0 + tl.arange(0, BLOCK_W)
+                in_range = offs_w < c_hi
+                rows_w = offs_w.to(tl.int64)
+                scores = tl.zeros((HP, BLOCK_W), tl.float32)
+                for kc in tl.range(0, D, KC, num_stages = KSTAGES):
+                    kcols = kc + kcols0
+                    qk = tl.load(q_rows + kcols[None, :])
+                    k = tl.load(kv_chunk + rows_w[:, None] * D + kcols[None, :],
+                                mask = in_range[:, None], other = 0.0)
+                    scores = tl.dot(qk, tl.trans(k), acc = scores)
+                v = tl.load(kv_chunk + rows_w[:, None] * D + vcols[None, :],
+                            mask = in_range[:, None], other = 0.0)
+                m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
+
+            # 1b. Ring history rows
+            r_lo = lo_abs - ring_beg
+            r_hi = tl.minimum(hi_excl, q_pos0) - ring_beg
+            for n0 in tl.range(r_lo, r_hi, BLOCK_W, num_stages = 1):
+                offs_w = n0 + tl.arange(0, BLOCK_W)
+                in_range = offs_w < r_hi
+                rows_w = offs_w.to(tl.int64)
+                scores = tl.zeros((HP, BLOCK_W), tl.float32)
+                for kc in tl.range(0, D, KC, num_stages = KSTAGES):
+                    kcols = kc + kcols0
+                    qk = tl.load(q_rows + kcols[None, :])
+                    k = tl.load(ring + rows_w[:, None] * D + kcols[None, :],
+                                mask = in_range[:, None], other = 0.0)
+                    scores = tl.dot(qk, tl.trans(k), acc = scores)
+                v = tl.load(ring + rows_w[:, None] * D + vcols[None, :],
+                            mask = in_range[:, None], other = 0.0)
+                m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
+
             if QC > 0:
-                v = _rot_cols(v, h32, vcols, D_c, BLOCK_W, BD)
-            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale)
+                if c0 < D_c:
+                    inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+                    acc_r = _rot_h32((acc * inv_l[:, None]).to(tl.float16), h32, HP, BD).to(tl.float32) * l[:, None]
+                    if c0 + BD > D_c:
+                        acc = tl.where((vcols < D_c)[None, :], acc_r, acc)
+                    else:
+                        acc = acc_r
 
     p0 = tl.maximum(j0 - n_win, 0)
     p1 = j1 - n_win
     for n0 in tl.range(p0, p1, BLOCK_N, num_stages = 1):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         if DENSE_POOL:
-            idx = tl.where(offs_n < p1, offs_n, -1)
+            in_range = offs_n < p1
+            idx_s = tl.where(in_range, offs_n, 0)
+            has_any = True
         else:
             idx = tl.load(indices + row * K_pad + offs_n, mask = offs_n < p1, other = -1)
-        in_range = idx >= 0
-        idx_s = tl.where(in_range, idx, 0)
-        phys = tl.load(block_table + bt_row * num_pages_per_row + idx_s // page_size,
-                       mask = in_range, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_mqa: entry idx >= pool_len")
-            tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_mqa: pool page OOB")
-        tok = phys * page_size + idx_s % page_size
-        scores = tl.zeros((HP, BLOCK_N), tl.float32)
-        for kc in tl.range(0, D, KC, num_stages = KSTAGES):
-            kcols = kc + kcols0
-            qk = tl.load(q_rows + kcols[None, :])
-            if QC > 0:
-                qk = _rot_cols(qk, h32, kcols, D_c, HP, KC)
-            k = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, kcols, kc, D_c, D_r, QC, KC)
-            scores = tl.dot(qk, tl.trans(k), acc = scores)
-        v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
-        m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale)
+            in_range = idx >= 0
+            idx_s = tl.where(in_range, idx, 0)
+            has_any = tl.max(idx, axis = 0) >= 0
+        if has_any:
+            if DENSE_POOL and (page_size % BLOCK_N == 0):
+                if (n0 % page_size) + BLOCK_N <= page_size:
+                    phys_s = tl.load(block_table + bt_row * num_pages_per_row + n0 // page_size)
+                    if DEBUG_BOUNDS:
+                        tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_mqa: entry idx >= pool_len")
+                        tl.device_assert((phys_s >= 0) & (phys_s < DEBUG_PAGES), "dsa_mqa: pool page OOB")
+                    tok = phys_s.to(tl.int64) * page_size + (n0 % page_size) + tl.arange(0, BLOCK_N)
+                else:
+                    phys_v = tl.load(block_table + bt_row * num_pages_per_row + idx_s // page_size,
+                                     mask = in_range, other = 0)
+                    if DEBUG_BOUNDS:
+                        tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_mqa: entry idx >= pool_len")
+                        tl.device_assert(tl.where(in_range, (phys_v >= 0) & (phys_v < DEBUG_PAGES), True), "dsa_mqa: pool page OOB")
+                    tok = phys_v.to(tl.int64) * page_size + idx_s % page_size
+            else:
+                phys = tl.load(block_table + bt_row * num_pages_per_row + idx_s // page_size,
+                               mask = in_range, other = 0)
+                if DEBUG_BOUNDS:
+                    tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_mqa: entry idx >= pool_len")
+                    tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_mqa: pool page OOB")
+                tok = phys.to(tl.int64) * page_size + idx_s % page_size
+            scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
+                                  D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
+            v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
+            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
 
     # Partials in the combine's layout: ((row * HB_C + h // BLOCK_H) * S + split) * BLOCK_H
     # + h % BLOCK_H
     pidc = row * HB_C + offs_h // BLOCK_H
     base = (pidc * n_splits + split) * BLOCK_H + offs_h % BLOCK_H
-    tl.store(ws_ml + base * 2, m_state, mask = dblk == 0)
-    tl.store(ws_ml + base * 2 + 1, l, mask = dblk == 0)
+    if dblk == 0:
+        tl.store(ws_ml + base * 2, m_state)
+        tl.store(ws_ml + base * 2 + 1, l)
     tl.store(ws_acc + base[:, None] * D + vcols[None, :], acc)
 
 
@@ -330,51 +427,75 @@ def _dsa_prefill_mqa_kernel(
     q_rows = q + (row * H + offs_h)[:, None] * D
     kcols0 = tl.arange(0, KC)
 
+    LOG2E: tl.constexpr = 1.4426950408889634
+    scale_log2e = scale * LOG2E
     if HAS_SINKS:
-        m_state = tl.load(sinks + offs_h)
+        m_state = tl.load(sinks + offs_h) * LOG2E
         l = tl.full((HP,), 1.0, tl.float32)
     else:
         m_state = tl.full((HP,), -float("inf"), tl.float32)
         l = tl.zeros((HP,), tl.float32)
     acc = tl.zeros((HP, BD), tl.float32)
 
-    # Phase 1: sliding-window rows by absolute position (same addressing as upstream)
+    # Phase 1: sliding-window rows, split into contiguous kv_chunk and ring loops
+    # (unrotated when QC > 0; acc is rotated once before Phase 2)
     if HAS_WINDOW:
         q_abs = q_pos0 + row
         if NC_BLOCK or NC_CHUNK:
             top = q_pos0 + R - 1
         else:
             top = q_abs
-        for n0 in tl.range(0, win_len, BLOCK_W, num_stages = 1):
-            offs_j = n0 + tl.arange(0, BLOCK_W)
-            abs_pos = top - offs_j
-            in_range = (offs_j < win_len) & (abs_pos >= win_floor)
-            if NC_CHUNK:
-                in_range = in_range & ((abs_pos >= q_pos0) | (abs_pos > q_abs - NC_HIST))
-            mc = in_range & (abs_pos >= q_pos0)
-            mr = in_range & (abs_pos < q_pos0)
-            idx_c = tl.where(mc, abs_pos - q_pos0, 0)
-            if NC_BLOCK:
-                ap = tl.where(mr, abs_pos, 0)
-                w_phys = tl.load(block_table + row * num_pages_per_row + ap // page_size,
-                                 mask = mr, other = 0)
-                idx_r = w_phys * page_size + ap % page_size
-            else:
-                idx_r = tl.where(mr, abs_pos - ring_beg, 0)
-            # Score reduction streamed over D in a runtime loop (see module docstring)
+        win_lo = tl.maximum(win_floor, top - win_len + 1)
+
+        # 1a. This chunk's rows
+        c_lo = tl.maximum(win_lo, q_pos0) - q_pos0
+        c_hi = top - q_pos0 + 1
+        for n0 in tl.range(c_lo, c_hi, BLOCK_W, num_stages = 1):
+            offs_w = n0 + tl.arange(0, BLOCK_W)
+            in_range = offs_w < c_hi
+            rows_w = offs_w.to(tl.int64)
             scores = tl.zeros((HP, BLOCK_W), tl.float32)
             for kc in tl.range(0, D, KC, num_stages = KSTAGES):
                 kcols = kc + kcols0
                 qk = tl.load(q_rows + kcols[None, :])
-                k = _win_tile(kv_chunk, ring, idx_c, idx_r, mc, mr, kcols, D)
-                if QC > 0:
-                    qk = _rot_cols(qk, h32, kcols, D_c, HP, KC)
-                    k = _rot_cols(k, h32, kcols, D_c, BLOCK_W, KC)
+                k = tl.load(kv_chunk + rows_w[:, None] * D + kcols[None, :],
+                            mask = in_range[:, None], other = 0.0)
                 scores = tl.dot(qk, tl.trans(k), acc = scores)
-            v = _win_tile(kv_chunk, ring, idx_c, idx_r, mc, mr, vcols, D)
-            if QC > 0:
-                v = _rot_cols(v, h32, vcols, D_c, BLOCK_W, BD)
-            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale)
+            v = tl.load(kv_chunk + rows_w[:, None] * D + vcols[None, :],
+                        mask = in_range[:, None], other = 0.0)
+            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
+
+        # 1b. Ring history rows (linearly addressed at abs_pos - ring_beg, including NC_BLOCK)
+        if NC_CHUNK:
+            r_lo_abs = tl.maximum(win_lo, q_abs - NC_HIST + 1)
+        else:
+            r_lo_abs = win_lo
+        r_hi_abs = tl.minimum(top + 1, q_pos0)
+        r_lo = r_lo_abs - ring_beg
+        r_hi = r_hi_abs - ring_beg
+        for n0 in tl.range(r_lo, r_hi, BLOCK_W, num_stages = 1):
+            offs_w = n0 + tl.arange(0, BLOCK_W)
+            in_range = offs_w < r_hi
+            rows_w = offs_w.to(tl.int64)
+            scores = tl.zeros((HP, BLOCK_W), tl.float32)
+            for kc in tl.range(0, D, KC, num_stages = KSTAGES):
+                kcols = kc + kcols0
+                qk = tl.load(q_rows + kcols[None, :])
+                k = tl.load(ring + rows_w[:, None] * D + kcols[None, :],
+                            mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(qk, tl.trans(k), acc = scores)
+            v = tl.load(ring + rows_w[:, None] * D + vcols[None, :],
+                        mask = in_range[:, None], other = 0.0)
+            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
+
+        if QC > 0:
+            if c0 < D_c:
+                inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+                acc_r = _rot_h32((acc * inv_l[:, None]).to(tl.float16), h32, HP, BD).to(tl.float32) * l[:, None]
+                if c0 + BD > D_c:
+                    acc = tl.where((vcols < D_c)[None, :], acc_r, acc)
+                else:
+                    acc = acc_r
 
     # Phase 2: pool entries -- gathered by index list, or dense with causal bound
     if DENSE_POOL:
@@ -384,45 +505,53 @@ def _dsa_prefill_mqa_kernel(
     for n0 in tl.range(0, n_end, BLOCK_N, num_stages = 1):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         if DENSE_POOL:
-            idx = tl.where(offs_n < n_end, offs_n, -1)
+            in_range = offs_n < n_end
+            idx_s = tl.where(in_range, offs_n, 0)
+            has_any = True
         else:
             idx = tl.load(indices + row * K_pad + offs_n, mask = offs_n < n_end, other = -1)
-        in_range = idx >= 0
-        idx_s = tl.where(in_range, idx, 0)
-        phys = tl.load(block_table + row * num_pages_per_row + idx_s // page_size,
-                       mask = in_range, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_prefill: entry idx >= pool_len")
-            tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_prefill: pool page OOB")
-        tok = phys * page_size + idx_s % page_size
-        scores = tl.zeros((HP, BLOCK_N), tl.float32)
-        for kc in tl.range(0, D, KC, num_stages = KSTAGES):
-            kcols = kc + kcols0
-            qk = tl.load(q_rows + kcols[None, :])
-            if QC > 0:
-                qk = _rot_cols(qk, h32, kcols, D_c, HP, KC)
-            k = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, kcols, kc, D_c, D_r, QC, KC)
-            scores = tl.dot(qk, tl.trans(k), acc = scores)
-        v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
-        m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale)
+            in_range = idx >= 0
+            idx_s = tl.where(in_range, idx, 0)
+            has_any = tl.max(idx, axis = 0) >= 0
+        if has_any:
+            if DENSE_POOL and (page_size % BLOCK_N == 0):
+                phys = tl.load(block_table + row * num_pages_per_row + n0 // page_size)
+                if DEBUG_BOUNDS:
+                    tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_prefill: entry idx >= pool_len")
+                    tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_prefill: pool page OOB")
+                tok = phys.to(tl.int64) * page_size + (n0 % page_size) + tl.arange(0, BLOCK_N)
+            else:
+                phys = tl.load(block_table + row * num_pages_per_row + idx_s // page_size,
+                               mask = in_range, other = 0)
+                if DEBUG_BOUNDS:
+                    tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_prefill: entry idx >= pool_len")
+                    tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_prefill: pool page OOB")
+                tok = phys.to(tl.int64) * page_size + idx_s % page_size
+            scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
+                                  D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
+            v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
+            m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
 
     # Epilogue: normalize, rotate packed-pool columns back, de-rotate the rope pairs, store
     denom = tl.where(l == 0.0, 1.0, l)
     o = acc / denom[:, None]
     if QC > 0:
-        # Latent columns were accumulated in the H32 domain (involutory); rope columns pass
-        o = _rot_cols(o.to(tl.float16), h32, vcols, D_c, HP, BD).to(tl.float32)
+        if c0 < D_c:
+            o_rot = _rot_h32(o.to(tl.float16), h32, HP, BD).to(tl.float32)
+            if c0 + BD > D_c:
+                o = tl.where((vcols < D_c)[None, :], o_rot, o)
+            else:
+                o = o_rot
     if DEROTATE:
-        # GPT-J pairs (2i, 2i+1) of the rope columns at the query's absolute position;
-        # latent pairs get theta 0 (identity)
-        pc = c0 + 2 * tl.arange(0, BD // 2)
-        is_r = pc >= D_c
-        fi = tl.where(is_r, (pc - D_c) // 2, 0)
-        theta = tl.load(derot_inv_freq + fi, mask = is_r, other = 0.0) * (q_pos0 + row)
-        cos = tl.cos(theta)[None, :]
-        sin = tl.sin(theta)[None, :]
-        o_e, o_o = tl.split(tl.reshape(o, (HP, BD // 2, 2)))
-        o = tl.interleave(o_e * cos - o_o * sin, o_o * cos + o_e * sin)
+        if c0 + BD > D_c:
+            pc = c0 + 2 * tl.arange(0, BD // 2)
+            is_r = pc >= D_c
+            fi = tl.where(is_r, (pc - D_c) // 2, 0)
+            theta = tl.load(derot_inv_freq + fi, mask = is_r, other = 0.0) * (q_pos0 + row)
+            cos = tl.cos(theta)[None, :]
+            sin = tl.sin(theta)[None, :]
+            o_e, o_o = tl.split(tl.reshape(o, (HP, BD // 2, 2)))
+            o = tl.interleave(o_e * cos - o_o * sin, o_o * cos + o_e * sin)
 
     if HPG > 0:
         base_h = (offs_h // HPG) * (R * HPG * D) + row * (HPG * D) + (offs_h % HPG) * D

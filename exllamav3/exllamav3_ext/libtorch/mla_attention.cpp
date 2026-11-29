@@ -418,7 +418,8 @@ void BC_MLAttention::run_gr
             (void*) s.ckv.data_ptr(),
             (void*) s.kpe.data_ptr(),
         };
-        s.k_stage->launch(R, 1, 1, args, stream);
+        int stage_gy = (qk_rope_head_dim > 0) ? (1 + CEIL_DIVIDE(num_q_heads, 8)) : 1;
+        s.k_stage->launch(R, stage_gy, 1, args, stream);
     }
 
     // Partial RoPE on the rope halves, in place on the statics; the position sources are patched
@@ -827,7 +828,8 @@ void BC_MLAttention::run_gr
             (void*) h32.data_ptr(),
             (void*) (intptr_t) num_splits,
         };
-        s.k_combine->launch(s.programs, 1, 1, args, stream);
+        int combine_gy = kv_lora_rank / std::min(kv_lora_rank, 64);
+        s.k_combine->launch(s.programs, combine_gy, 1, args, stream);
         if (graph)
         {
             graph->record_param(s.k_combine->handle(), GP_attn_num_splits, 4, 4);
