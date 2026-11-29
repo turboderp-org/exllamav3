@@ -1842,20 +1842,47 @@ def _paged_attn_prefill_kernel(
         v_new_b = v_new
 
     if NEW_KV == 1:
-        # Dual source, everything masked: the boundary at `past` breaks tile alignment, and the
-        # only current user (sliding-window attention) runs fully masked regardless
+        # Dual source: the cached keys run masked (the boundary at `past` breaks their tile alignment)
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
             True, False, BLOCK_N, REL_EXTENT,
         )
-        acc, m, l = _paged_attn_prefill_inner(
-            q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, tl.maximum(s_lo, past), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
-            n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, True, BLOCK_N, REL_EXTENT,
-        )
+        n_new = tl.maximum(s_lo, past)
+        if CAUSAL and HAS_WINDOW_LEFT:
+            # New keys under a causal window (sliding-window attention), in tiles from n_new on: the tiles
+            # between the window's left edge for the last row of the block and the causal edge for the first
+            # are whole for every row and need no masking (a right window never cuts a causal key)
+            n_in = tl.minimum(
+                n_new + tl.cdiv(tl.maximum(q_abs_min + BLOCK_M - 1 - WINDOW_LEFT - n_new, 0), BLOCK_N) * BLOCK_N, s_hi)
+            n_out = n_new + (tl.maximum(tl.minimum(q_abs_min + 1, s_hi) - n_new, 0) // BLOCK_N) * BLOCK_N
+            n_out = tl.minimum(tl.maximum(n_out, n_in), s_hi)
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_new, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+        else:
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_new, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
     elif NEW_KV == 2:
         # Cache known empty: same structure as the cache path, reading the contiguous source
         if CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:

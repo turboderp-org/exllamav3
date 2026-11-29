@@ -725,3 +725,80 @@ void exl3_moe_gather
     );
     cuda_check(cudaPeekAtLastError());
 }
+
+
+// Input rows of a group of the batched tier: whole segments of the sorted assignment list, back to back.
+// Row i of segment b is x[token_sorted[seg_start[b] + i]]. One block per row, which thread 0 resolves
+#define MOE_ROWS_THREADS 128
+
+template <bool VEC>
+__global__ __launch_bounds__(MOE_ROWS_THREADS)
+void exl3_moe_rows_kernel
+(
+    const half* __restrict__ x,
+    const int64_t* __restrict__ token_sorted,
+    const int64_t* __restrict__ seg_start,
+    const int64_t* __restrict__ seg_count,
+    half* __restrict__ out,
+    const int segs,
+    const int dim
+)
+{
+    __shared__ int64_t src_row;
+    if (threadIdx.x == 0)
+    {
+        int64_t r = blockIdx.x;
+        int b = 0;
+        for (; b < segs - 1 && r >= seg_count[b]; ++b) r -= seg_count[b];
+        src_row = token_sorted[seg_start[b] + r];
+    }
+    __syncthreads();
+    const half* s = x + src_row * dim;
+    half* o = out + (int64_t) blockIdx.x * dim;
+    if constexpr (VEC)
+    {
+        const uint4* s4 = (const uint4*) s;
+        uint4* o4 = (uint4*) o;
+        for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = s4[v];
+    }
+    else
+        for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = s[d];
+}
+
+void exl3_moe_rows
+(
+    const at::Tensor& x,
+    const at::Tensor& token_sorted,
+    const at::Tensor& seg_start,
+    const at::Tensor& seg_count,
+    at::Tensor out
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(out, kHalf);
+    TORCH_CHECK_DTYPE(token_sorted, kLong);
+    TORCH_CHECK_DTYPE(seg_start, kLong);
+    TORCH_CHECK_DTYPE(seg_count, kLong);
+    TORCH_CHECK(x.is_contiguous() && x.dim() == 2 && out.is_contiguous() && out.dim() == 2 && out.size(1) == x.size(1),
+                "exl3_moe_rows: x [tokens, dim], out [rows, dim]");
+    TORCH_CHECK(token_sorted.is_contiguous() && seg_start.is_contiguous() && seg_count.is_contiguous() &&
+                seg_start.dim() == 1 && seg_count.dim() == 1 && seg_start.size(0) == seg_count.size(0),
+                "exl3_moe_rows: index tensors must be contiguous, one start and count per segment");
+    int rows = out.size(0);
+    int dim = x.size(1);
+    int segs = seg_start.size(0);
+    if (!rows || !dim) return;
+    TORCH_CHECK(segs > 0, "exl3_moe_rows: no segments");
+    #define ROWS_ARGS                                                                                   \
+        (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(), (const int64_t*) seg_start.data_ptr(),   \
+        (const int64_t*) seg_count.data_ptr(), (half*) out.data_ptr(), segs, dim
+    // 16-byte copies when every row starts on a 16-byte boundary
+    if (dim % 8 == 0 && (uintptr_t) x.data_ptr() % 16 == 0 && (uintptr_t) out.data_ptr() % 16 == 0)
+        exl3_moe_rows_kernel<true><<<rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+    else
+        exl3_moe_rows_kernel<false><<<rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+    #undef ROWS_ARGS
+    cuda_check(cudaPeekAtLastError());
+}

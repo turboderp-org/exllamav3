@@ -63,3 +63,12 @@ void exl3_moe_gather
     const at::Tensor& slot_kind,
     const at::Tensor& weight_sorted
 );
+
+void exl3_moe_rows
+(
+    const at::Tensor& x,                // [tokens (+ sentinel), dim] fp16
+    const at::Tensor& token_sorted,     // token of every sorted assignment
+    const at::Tensor& seg_start,        // (segments,) first sorted assignment of each
+    const at::Tensor& seg_count,        // (segments,) rows of each
+    at::Tensor out                      // [sum of the counts, dim] fp16
+);

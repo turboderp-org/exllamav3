@@ -395,11 +395,8 @@ class BatchReconLayer:
         kd, nd, Kd = self.dims_d
         ptr_g, ptr_u, ptr_d = ptrs
 
-        cnt = meta[2]
-        first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
-        src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
-        tok = tok_ext.index_select(0, src)
-        x = y_ext.index_select(0, tok)
+        x = torch.empty((R, ku), dtype = torch.half, device = dev)
+        ext.exl3_moe_rows(y_ext, tok_ext, meta[1], meta[2], x)
 
         kg, ng = (self.dims_g[0], self.dims_g[1]) if self.gated else (0, 0)
         scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
@@ -432,6 +429,10 @@ class BatchReconLayer:
             return
         d = torch.empty((R, nd), dtype = torch.float, device = dev)
         ext.hgemm_ragged(u, Wd, d, counts)
+        cnt = meta[2]
+        first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
+        src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
+        tok = tok_ext.index_select(0, src)
         ho = out_ext.shape[1]
         d[:, :ho].mul_(w_ext.index_select(0, src).float().unsqueeze(1))
         if DETERMINISTIC:

@@ -79,6 +79,40 @@ def test_gate(device, gates, n_a, dim, rank, n_w, rows, given_rms):
     close(out, ref, 2e-3 if n_w else 5e-5)
 
 
+@pytest.mark.parametrize("gates, n_a", [(1, 1), (3, 1), (3, 3)])
+@pytest.mark.parametrize("dim, rank", [(2304, 64), (256, 16)])
+@pytest.mark.parametrize("shared_norm", [False, True])
+def test_gate_many(device, gates, n_a, dim, rank, shared_norm):
+    """The tiled kernels for prefill-sized inputs (attn_residual_triton.gate_many), weights exact in half
+    precision: against the fp64 form, with no more error than rounding that form to the fp16 output leaves (an
+    operand of the products rounded to fp16 would nearly double it). 300 rows leave part tiles"""
+    from exllamav3.modules.attn_residual_triton import gate_many, gate_many_ok, gate_weights_exact
+    rows = 300
+    n_w = 1 if shared_norm else gates
+    g = torch.Generator().manual_seed(gates * 7 + n_a + dim)
+    a = (torch.randn((n_a, rows, dim), generator = g) * 3).to(device)
+    m = torch.randn((gates, rows, dim), generator = g).to(device)
+    down = (torch.randn((gates, rank, 2 * dim), generator = g) * dim ** -0.5).half().float().to(device)
+    forget = (torch.randn((gates, rank, dim), generator = g) * 0.2).half().float().to(device)
+    gain = (torch.randn((gates, rank, dim), generator = g) * 0.2).half().float().to(device)
+    w = (torch.rand((n_w, dim), generator = g) + 0.5).to(device)
+    assert gate_many_ok(gates, rows, dim, rank) and gate_weights_exact(down, forget, gain)
+    rms_a = torch.rsqrt(a.square().mean(dim = -1) + NORM_EPS)
+    rms_m = torch.rsqrt(m.square().mean(dim = -1) + NORM_EPS)
+    ref = []
+    for i in range(gates):
+        ia = min(i, n_a - 1)
+        a_i, m_i = a[ia].double(), m[i].double()
+        d = torch.cat((a_i * rms_a[ia].double()[:, None], m_i * rms_m[i].double()[:, None]), dim = -1) @ down[i].double().T
+        y = (1.0 - torch.tanh(d @ forget[i].double())) * a_i + torch.tanh(d @ gain[i].double()) * m_i
+        ref.append(rms(y, NORM_EPS) * w[min(i, n_w - 1)].double())
+    ref = torch.stack(ref)
+    out = torch.empty((gates, rows, dim), dtype = torch.half, device = device)
+    gate_many(a, m.clone(), down, forget, gain, w, out, rms_a, rms_m, NORM_EPS)
+    err = lambda y: (y.double() - ref).square().mean().sqrt().item()
+    assert err(out) <= 1.1 * err(ref.half())
+
+
 def test_gate_many_rows_wide_dim(device):
     """A row wider than the many-row kernel covers stays on the per-row kernels"""
     gates, rows, dim, rank = 1, 260, 4104, 8
