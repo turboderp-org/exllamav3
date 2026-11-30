@@ -296,8 +296,17 @@ class CPUPageCache:
                         e = entries[ph]
                         heapq.heappush(heap, (weight(ph), e["access_serial"], e["slot"], ph))
 
-        prune(orphan_roots)
-        prune(roots)
+        if pt is not None and getattr(pt, "aging_lfu", False):
+            # Same global leaf frontier as the GPU tier when aging is on...
+            prune(orphan_roots)
+            prune(roots)
+        else:
+            # ...and the historical per-tree order when it is off
+            serial = lambda h: entries[h]["access_serial"]
+            for root in sorted(orphan_roots, key = serial):
+                prune([root])
+            for root in sorted(roots, key = serial):
+                prune([root])
 
         self._order = deque(order)
         self._order_pops = 0

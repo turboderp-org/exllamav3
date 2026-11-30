@@ -1549,8 +1549,17 @@ class DiskPageCache:
                     if remaining[ph] == 0:
                         heapq.heappush(heap, (weight(ph), pages[ph]["last_access"], ph))
 
-        prune(orphan_roots, True)
-        prune(roots, False)
+        if pt is not None and getattr(pt, "aging_lfu", False):
+            # Same global leaf frontier as the GPU tier when aging is on...
+            prune(orphan_roots, True)
+            prune(roots, False)
+        else:
+            # ...and the historical per-tree order when it is off
+            access = lambda h: pages[h]["last_access"]
+            for root in sorted(orphan_roots, key = access):
+                prune([root], True)
+            for root in sorted(roots, key = access):
+                prune([root], False)
         # Checkpoints whose page is on disk went with their page above; those anchored on a page still in a
         # higher tier only (not on disk) are the last resort, least recently used first
         anchored = [h for h in self.states if h not in pages and self._rooted_elsewhere(h)]

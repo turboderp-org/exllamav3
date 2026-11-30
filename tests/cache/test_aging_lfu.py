@@ -237,8 +237,25 @@ def test_eviction_takes_cold_tails_before_hot_ones():
     assert positions[cold[1]] < positions[hot[1]], "cold tail should go before the hot sequence"
 
 
+def test_aging_off_keeps_the_historical_tree_at_a_time_order():
+    # With aging off the order has to match the pre-PR policy exactly: consume the oldest tree in full before
+    # touching the next one. A leaf appended to the old tree has a higher access serial than the newer tree's
+    # root, so a single global leaf heap would take the newer root first
+    pt = PageTable(None, fake_cache(), aging_lfu = False)
+    a_root = cached_chain(pt, [b"\x40\x01"])[0]
+    b_root = cached_chain(pt, [b"\x41\x01"])[0]
+    a_leaf = cached_chain(pt, [b"\x40\x02"])[0]
+    a_leaf.prev_hash = a_root.phash
+
+    order = list(pt.build_eviction_order())
+    positions = {p.phash: i for i, p in enumerate(order)}
+    assert positions[a_leaf.phash] < positions[a_root.phash] < positions[b_root.phash]
+
+
 class FakePageTable:
     """The CPU/disk tiers only need live-page lookup and hash weights from the page table."""
+
+    aging_lfu = True
 
     def __init__(self, weights = None):
         self.weights = weights or {}

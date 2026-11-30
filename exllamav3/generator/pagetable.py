@@ -794,8 +794,18 @@ class PageTable:
                                               parent.page_index, parent))
 
         # Classes 2 and 3
-        prune(orphan_roots)
-        prune(roots)
+        if self.aging_lfu:
+            # One frontier across all trees, ranked by reuse weight, so an old but hot tree is not eaten just
+            # because it is old. Leaf-first and the parent gating still hold: this only reorders the leaves that
+            # are evictable right now.
+            prune(orphan_roots)
+            prune(roots)
+        else:
+            # Historical policy, unchanged: consume one tree at a time, oldest root first
+            for root in sorted(orphan_roots, key = lambda p: p.access_serial):
+                prune([root])
+            for root in sorted(roots, key = lambda p: p.access_serial):
+                prune([root])
 
         # Last resort
         leftovers = [p for p in self.unreferenced_pages.values() if id(p) not in emitted]
