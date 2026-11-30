@@ -26,6 +26,22 @@ void ngram_gather_cpu
     at::Tensor out
 );
 
+int64_t ngram_gather_start_cpu
+(
+    int64_t fd,
+    int64_t base_offset,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    int64_t uid_base,
+    int64_t num_rows,
+    at::Tensor out
+);
+
+void ngram_gather_wait_cpu
+(
+    int64_t handle
+);
+
 void ngram_dequant
 (
     const at::Tensor& packed,

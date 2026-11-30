@@ -8,6 +8,8 @@
 #include <sys/uio.h>
 #endif
 #include <algorithm>
+#include <cstdint>
+#include <deque>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -90,6 +92,54 @@ int64_t ngram_hash_cpu
 
     py::gil_scoped_release release;
 
+    // Decode fast path: single position (bsz == 1, seq_len == 1) with strictly ascending,
+    // disjoint per-head ranges. Every head lands in its own disjoint range in ascending order,
+    // so uids are already sorted & unique (U == H), inverse[h] == h, and heads[h] == h — no
+    // heap allocation, sort, or upper_bound needed.
+    if (bsz == 1 && seq_len == 1)
+    {
+        bool disjoint = true;
+        for (int64_t h = 1; h < H; ++h)
+        {
+            if (offs[h - 1] + szs[h - 1] > offs[h])
+            {
+                disjoint = false;
+                break;
+            }
+        }
+        if (disjoint)
+        {
+            const int64_t p = ctx;
+            int64_t prev_eos = -1;
+            const int64_t scan_lo = std::max<int64_t>(0, p - (ngram_size - 1));
+            for (int64_t q = p - 1; q >= scan_lo; --q)
+            {
+                if (idp[q] == eos_token)
+                {
+                    prev_eos = q;
+                    break;
+                }
+            }
+            const int64_t seg_start = prev_eos + 1;
+            uint64_t mixed = (uint64_t) idp[p] * (uint64_t) mult[0];
+            for (int64_t s = 1; s < ngram_size; ++s)
+            {
+                int64_t src = (p - s >= seg_start && p - s >= 0) ? idp[p - s] : eos_token;
+                mixed ^= (uint64_t) src * (uint64_t) mult[s];
+                int64_t lo = (s - 1) * heads_per_ngram;
+                for (int64_t h = lo; h < lo + heads_per_ngram; ++h)
+                {
+                    int64_t m = (int64_t) mixed % szs[h];
+                    if (m < 0) m += szs[h];
+                    uids_p[h] = m + offs[h];
+                    inv_p[h] = h;
+                    heads_p[h] = (int32_t) h;
+                }
+            }
+            return H;
+        }
+    }
+
     struct HK { int64_t hash; int64_t idx; };
     std::vector<HK> hk((size_t) n);
 
@@ -161,7 +211,7 @@ constexpr size_t GATHER_INLINE_MAX_RUNS = 64;
 // Reads a cold gather keeps in flight
 constexpr int GATHER_POOL_THREADS = 128;
 
-struct GatherCtx
+struct GatherJob
 {
     int fd;
     int64_t base_offset;
@@ -169,22 +219,23 @@ struct GatherCtx
     int64_t uid_base;
     const int64_t* up;
     uint8_t* op;
+    std::vector<int64_t> uids_owned;
+    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
+    size_t next = 0;                                  // guarded by GatherPool::mx
+    size_t pending = 0;                               // guarded by done_mx
     std::atomic<bool> failed { false };
+    std::mutex done_mx;
+    std::condition_variable done_cv;
 };
 
 struct GatherPool
 {
     std::mutex mx;
     std::condition_variable cv_work;
-    std::condition_variable cv_done;
-    GatherCtx* ctx = nullptr;
-    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
-    size_t next = 0;
-    size_t pending = 0;
+    std::deque<GatherJob*> jobs;
     bool started = false;
-    std::mutex call_mx;
 
-    static void read_span(GatherCtx* c, int64_t i0, int64_t i1)
+    static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
         int64_t i = i0;
         while (i < i1)
@@ -211,20 +262,25 @@ struct GatherPool
         std::unique_lock<std::mutex> lk(mx);
         while (true)
         {
-            cv_work.wait(lk, [&] { return next < tasks.size(); });
-            auto span = tasks[next++];
-            GatherCtx* c = ctx;
+            cv_work.wait(lk, [&] { return !jobs.empty(); });
+            GatherJob* job = jobs.front();
+            size_t idx = job->next++;
+            auto span = job->tasks[idx];
+            if (job->next >= job->tasks.size())
+                jobs.pop_front();
             lk.unlock();
-            read_span(c, span.first, span.second);
+            read_span(job, span.first, span.second);
+            {
+                std::lock_guard<std::mutex> dlk(job->done_mx);
+                if (--job->pending == 0)
+                    job->done_cv.notify_all();
+            }
             lk.lock();
-            if (--pending == 0)
-                cv_done.notify_all();
         }
     }
 
-    void run(GatherCtx* c, std::vector<std::pair<int64_t, int64_t>>& new_tasks)
+    void submit(GatherJob* job)
     {
-        std::lock_guard<std::mutex> call_lock(call_mx);
         std::unique_lock<std::mutex> lk(mx);
         if (!started)
         {
@@ -234,30 +290,51 @@ struct GatherPool
             for (int i = 0; i < GATHER_POOL_THREADS; ++i)
                 std::thread(&GatherPool::worker, this).detach();
         }
-        ctx = c;
-        tasks.swap(new_tasks);
-        next = 0;
-        pending = tasks.size();
+        job->next = 0;
+        job->pending = job->tasks.size();
+        size_t n_tasks = job->tasks.size();
+        jobs.push_back(job);
         // A short task list wakes only as many workers as it has spans
-        if (tasks.size() < (size_t) GATHER_POOL_THREADS)
-            for (size_t i = 0; i < tasks.size(); ++i) cv_work.notify_one();
+        if (n_tasks < (size_t) GATHER_POOL_THREADS)
+            for (size_t i = 0; i < n_tasks; ++i) cv_work.notify_one();
         else
             cv_work.notify_all();
-        // The caller drains the queue too: page-cache-warm gathers (~us per read) then finish
-        // in-line instead of stalling ~100us on worker wake/sleep latency, while cold gathers
-        // still fan out across whichever workers wake in time
-        while (next < tasks.size())
+    }
+
+    void drain_and_wait(GatherJob* job)
+    {
+        // The caller drains any unclaimed tasks too: page-cache-warm gathers (~us per read) then
+        // finish in-line instead of stalling ~100us on worker wake/sleep latency, while cold
+        // gathers still fan out across whichever workers wake in time
+        while (true)
         {
-            auto span = tasks[next++];
-            lk.unlock();
-            read_span(c, span.first, span.second);
-            lk.lock();
-            if (--pending == 0)
-                cv_done.notify_all();
+            std::pair<int64_t, int64_t> span;
+            {
+                std::lock_guard<std::mutex> lk(mx);
+                if (job->next >= job->tasks.size()) break;
+                size_t idx = job->next++;
+                span = job->tasks[idx];
+                if (job->next >= job->tasks.size())
+                {
+                    auto it = std::find(jobs.begin(), jobs.end(), job);
+                    if (it != jobs.end()) jobs.erase(it);
+                }
+            }
+            read_span(job, span.first, span.second);
+            {
+                std::lock_guard<std::mutex> dlk(job->done_mx);
+                if (--job->pending == 0)
+                    job->done_cv.notify_all();
+            }
         }
-        cv_done.wait(lk, [&] { return pending == 0; });
-        tasks.clear();
-        ctx = nullptr;
+        std::unique_lock<std::mutex> dlk(job->done_mx);
+        job->done_cv.wait(dlk, [&] { return job->pending == 0; });
+    }
+
+    void run(GatherJob* job)
+    {
+        submit(job);
+        drain_and_wait(job);
     }
 };
 
@@ -265,6 +342,25 @@ GatherPool* gather_pool()
 {
     static GatherPool* pool = new GatherPool();   // leaked: see note above
     return pool;
+}
+
+static void build_tasks(
+    const std::vector<std::pair<int64_t, int64_t>>& runs,
+    std::vector<std::pair<int64_t, int64_t>>& tasks
+)
+{
+    // One span task per run keeps every cold read in flight at once; past a few tasks per worker,
+    // group whole runs into span tasks so the queue overhead stays negligible (a worker issues its
+    // group's runs sequentially -- pool-width reads still in flight)
+    size_t n_runs = runs.size();
+    const size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
+    size_t group = (n_runs + max_tasks - 1) / max_tasks;
+    tasks.reserve((n_runs + group - 1) / group);
+    for (size_t r = 0; r < n_runs; r += group)
+    {
+        size_t r1 = std::min(n_runs, r + group);
+        tasks.emplace_back(runs[r].first, runs[r1 - 1].first + runs[r1 - 1].second);
+    }
 }
 
 }  // namespace
@@ -291,7 +387,13 @@ void ngram_gather_cpu
 
     py::gil_scoped_release release;
 
-    GatherCtx ctx { (int) fd, base_offset, row_bytes, uid_base, up, op };
+    GatherJob job;
+    job.fd = (int) fd;
+    job.base_offset = base_offset;
+    job.row_bytes = row_bytes;
+    job.uid_base = uid_base;
+    job.up = up;
+    job.op = op;
 
     // Coalesce consecutive rows into runs
     std::vector<std::pair<int64_t, int64_t>> runs;   // (first index, count)
@@ -308,8 +410,8 @@ void ngram_gather_cpu
     if (n_runs == 1)
     {
         // single contiguous read: no pool round trip
-        GatherPool::read_span(&ctx, 0, U);
-        TORCH_CHECK(!ctx.failed.load(), "ngram_gather_cpu: short read");
+        GatherPool::read_span(&job, 0, U);
+        TORCH_CHECK(!job.failed.load(), "ngram_gather_cpu: short read");
         return;
     }
 
@@ -331,24 +433,99 @@ void ngram_gather_cpu
         }
         if (!left) return;
         runs.resize(left);
-        n_runs = left;
     }
     #endif
 
-    // One span task per run keeps every cold read in flight at once; past a few tasks per worker,
-    // group whole runs into span tasks so the queue overhead stays negligible (a worker issues its
-    // group's runs sequentially -- pool-width reads still in flight)
-    std::vector<std::pair<int64_t, int64_t>> tasks;
-    const size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
-    size_t group = (n_runs + max_tasks - 1) / max_tasks;
-    tasks.reserve((n_runs + group - 1) / group);
-    for (size_t r = 0; r < n_runs; r += group)
+    build_tasks(runs, job.tasks);
+    gather_pool()->run(&job);
+    TORCH_CHECK(!job.failed.load(), "ngram_gather_cpu: short read");
+}
+
+int64_t ngram_gather_start_cpu
+(
+    int64_t fd,
+    int64_t base_offset,
+    int64_t row_bytes,
+    const at::Tensor& uids,          // (U) int64 CPU, sorted ascending
+    int64_t uid_base,                // subtracted from uids (shard-local row index)
+    int64_t num_rows,                // valid shard row count [uid_base, uid_base + num_rows)
+    at::Tensor out                   // (U, row_bytes / itemsize) CPU, contiguous
+)
+{
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
+                "ngram_gather_start_cpu: uids must be contiguous int64 CPU");
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_start_cpu: bad out");
+    int64_t U = uids.numel();
+    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+                "ngram_gather_start_cpu: out shape");
+    if (!U || !row_bytes) return 0;
+    const int64_t* up = (const int64_t*) uids.data_ptr();
+    uint8_t* op = (uint8_t*) out.data_ptr();
+
+    // Bounds check in C++ (avoids Python torch.aminmax dispatch per forward)
+    const int64_t uid_end = uid_base + num_rows;
+    for (int64_t i = 0; i < U; ++i)
     {
-        size_t r1 = std::min(n_runs, r + group);
-        tasks.emplace_back(runs[r].first, runs[r1 - 1].first + runs[r1 - 1].second);
+        TORCH_CHECK_INDEX(up[i] >= uid_base && up[i] < uid_end,
+                          "ngram_gather_start_cpu: row index out of range");
     }
-    gather_pool()->run(&ctx, tasks);
-    TORCH_CHECK(!ctx.failed.load(), "ngram_gather_cpu: short read");
+
+    py::gil_scoped_release release;
+
+    std::vector<std::pair<int64_t, int64_t>> runs;
+    runs.reserve(64);
+    for (int64_t i = 0; i < U; )
+    {
+        int64_t j = i + 1;
+        while (j < U && up[j] == up[j - 1] + 1) ++j;
+        runs.emplace_back(i, j - i);
+        i = j;
+    }
+    size_t n_runs = runs.size();
+
+    #ifdef RWF_NOWAIT
+    if (n_runs <= GATHER_INLINE_MAX_RUNS)
+    {
+        size_t left = 0;
+        for (size_t r = 0; r < n_runs; ++r)
+        {
+            int64_t i = runs[r].first;
+            int64_t nbytes = runs[r].second * row_bytes;
+            struct iovec iov { op + i * row_bytes, (size_t) nbytes };
+            ssize_t got = preadv2((int) fd, &iov, 1, (off_t) (base_offset + (up[i] - uid_base) * row_bytes), RWF_NOWAIT);
+            if (got != (ssize_t) nbytes)
+                runs[left++] = runs[r];
+        }
+        if (!left) return 0;   // all rows were page-cache warm and completed inline
+        runs.resize(left);
+    }
+    #endif
+
+    auto* job = new GatherJob();
+    job->fd = (int) fd;
+    job->base_offset = base_offset;
+    job->row_bytes = row_bytes;
+    job->uid_base = uid_base;
+    job->uids_owned.assign(up, up + U);
+    job->up = job->uids_owned.data();
+    job->op = op;
+    build_tasks(runs, job->tasks);
+    gather_pool()->submit(job);
+    return (int64_t) (uintptr_t) job;
+}
+
+void ngram_gather_wait_cpu(int64_t handle)
+{
+    if (!handle) return;
+    auto* job = (GatherJob*) (uintptr_t) handle;
+    bool failed = false;
+    {
+        py::gil_scoped_release release;
+        gather_pool()->drain_and_wait(job);
+        failed = job->failed.load();
+        delete job;
+    }
+    TORCH_CHECK(!failed, "ngram_gather_wait_cpu: short read");
 }
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp

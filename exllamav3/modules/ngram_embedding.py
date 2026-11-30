@@ -89,6 +89,7 @@ class NGramEmbedding(Module):
         self.head_vocab_sizes = None
         self.layer_multipliers = None
         self.codebook = None
+        self._disjoint_heads = False
 
         self.caps.update({"prefer_cpu": True})
 
@@ -135,6 +136,19 @@ class NGramEmbedding(Module):
         # release the loader's handle now rather than at the end of the load
         for f in {stc.tensor_file_map[n] for n in names.values() if n in stc.tensor_file_map}:
             stc.release_file(f)
+        self._check_disjoint_heads()
+
+    def _check_disjoint_heads(self):
+        if self.head_offsets is None or self.head_vocab_sizes is None:
+            self._disjoint_heads = False
+            return
+        offs = self.head_offsets.tolist()
+        szs = self.head_vocab_sizes.tolist()
+        self._disjoint_heads = (
+            len(offs) == self.num_heads
+            and all(s > 0 for s in szs)
+            and all(offs[h - 1] + szs[h - 1] <= offs[h] for h in range(1, len(offs)))
+        )
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -167,6 +181,7 @@ class NGramEmbedding(Module):
                 self.head_vocab_sizes = torch.tensor(self.hash_params[0], dtype = torch.long)
                 self.layer_multipliers = torch.tensor(self.hash_params[1], dtype = torch.long)
                 self.head_offsets = self.head_vocab_sizes.cumsum(0) - self.head_vocab_sizes
+                self._check_disjoint_heads()
             self.scale = RowTable.find(stc, self.key, "scale")
 
         infer_params = getattr(self.config, "infer_params", None)
@@ -256,6 +271,7 @@ class NGramEmbedding(Module):
         module.head_vocab_sizes = consumer.recv(exported["head_vocab_sizes"], cuda = False).long().contiguous()
         module.layer_multipliers = consumer.recv(exported["layer_multipliers"], cuda = False).long().contiguous()
         module.head_bias = consumer.recv(exported["head_bias"], cuda = True) if exported.get("head_bias") is not None else None
+        module._check_disjoint_heads()
         if module.K:
             module.codebook = mul1_codebook(device)
         return module
@@ -346,12 +362,15 @@ class NGramEmbedding(Module):
     # stay inline: their 16-row gathers are already parallel preads.
 
     def _resolve(self, history: torch.Tensor, pin) -> tuple:
+        seq_len = history.shape[1] - self.context_len
         U = ext.ngram_hash_cpu(
-            history, history.shape[1] - self.context_len,
+            history, seq_len,
             self.layer_multipliers, self.head_offsets, self.head_vocab_sizes,
             self.heads_per_ngram, self.boundary_id,
             pin.uids, pin.inverse, pin.heads)
-        return pin.uids[:U], False
+        fast_decode = (history.shape[0] == 1 and seq_len == 1 and self._disjoint_heads)
+        pin.identity_heads = fast_decode
+        return pin.uids[:U], fast_decode
 
     def _decode(self, packed: torch.Tensor, pin, U: int) -> torch.Tensor:
         if not self.K:
@@ -361,7 +380,7 @@ class NGramEmbedding(Module):
                                       lambda r, *_: (r.float() - 127.0).exp2(), packed.device)
                 rows = (rows.view(U, s.shape[1], -1) * s.unsqueeze(-1)).view(U, -1)
             return rows
-        heads = pin.heads[:U].to(packed.device, non_blocking = True)
+        heads = None if pin.identity_heads else pin.heads[:U].to(packed.device, non_blocking = True)
         rows = torch.empty((U, self.head_dim), dtype = torch.half, device = packed.device)
         ext.ngram_dequant(packed, self.K, heads, self.head_bias, rows, False)
         return rows
@@ -377,6 +396,13 @@ class NGramEmbedding(Module):
         if n >= PREFETCH_MIN_TOKENS:
             self.table.prefetch(history, n * self.num_heads, self._resolve)
 
+    def prefetch_decode(self, history: torch.Tensor):
+        """Lightweight C++ async decode prefetch for disk-streamed tables (single token)."""
+        if self.table is None or not self.table.on_disk or history.dim() != 2:
+            return
+        if history.shape[0] == 1 and history.shape[1] - self.context_len == 1:
+            self.table.prefetch_decode(history, self.num_heads, self._resolve)
+
     @override
     def forward(
         self,
@@ -389,8 +415,11 @@ class NGramEmbedding(Module):
         the last seq_len = x.shape[1] - context_len positions, on the module's device.
         """
         out_len = x.shape[1] - self.context_len
-        ids = x.to("cpu", torch.int64).contiguous()
+        ids = x if (x.device.type == "cpu" and x.dtype == torch.int64 and x.is_contiguous()) \
+            else x.to("cpu", torch.int64).contiguous()
         bsz = ids.shape[0]
         H = self.num_heads
         out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device)
-        return out.view(bsz, out_len, H * self.head_dim).to(out_dtype or self.out_dtype or torch.half)
+        target_dtype = out_dtype or self.out_dtype or torch.half
+        out = out.view(bsz, out_len, H * self.head_dim)
+        return out if out.dtype == target_dtype else out.to(target_dtype)

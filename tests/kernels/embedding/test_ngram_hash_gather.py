@@ -333,3 +333,32 @@ def test_ngram_gather_empty_rows(table_file):
     # Zero-byte rows: nothing to read, no-op
     _, fd, base, _, _ = table_file
     ext.ngram_gather_cpu(fd, base, 0, torch.tensor([1, 2], dtype = torch.int64), 0, torch.empty((2, 0), dtype = torch.int16))
+
+
+@pytest.mark.platform("linux")
+@pytest.mark.parametrize("case", ["one", "scattered_16", "scattered_300", "runs_200"])
+def test_ngram_gather_async(table_file, case):
+    _, fd, base, row_bytes, _ = table_file
+    uids = {
+        "one": [1234],
+        "scattered_16": scattered(16, 21),
+        "scattered_300": scattered(300, 22),
+        "runs_200": scattered(200, 23, runs = True),
+    }[case]
+    u = torch.tensor(uids, dtype = torch.int64)
+    out = torch.full((len(uids) + 2, row_bytes // 2), -1, dtype = torch.int16)
+    h = ext.ngram_gather_start_cpu(fd, base, row_bytes, u, 0, ROWS, out)
+    ext.ngram_gather_wait_cpu(h)
+    assert rows_equal(out[: len(uids)], expect_rows(table_file, uids))
+    assert (out[len(uids):] == -1).all()
+
+
+@pytest.mark.platform("linux")
+def test_ngram_gather_async_bounds(table_file):
+    _, fd, base, row_bytes, _ = table_file
+    out = torch.zeros((2, row_bytes // 2), dtype = torch.int16)
+    with pytest.raises(IndexError, match = "out of range"):
+        ext.ngram_gather_start_cpu(fd, base, row_bytes, torch.tensor([0, ROWS], dtype = torch.int64), 0, ROWS, out)
+    with pytest.raises(IndexError, match = "out of range"):
+        ext.ngram_gather_start_cpu(fd, base, row_bytes, torch.tensor([-1, 0], dtype = torch.int64), 0, ROWS, out)
+    ext.ngram_gather_wait_cpu(0)

@@ -374,3 +374,122 @@ def test_ple_forward_streams_empty_dims(device):
     delta, conv_stream = run_forward_streams(t, 1e-6, 0.125, 2)
     check_forward_streams(t, delta, conv_stream, ref_forward_streams(t, 1e-6, 0.125, 2))
     assert_device_ok(device)
+
+
+# ple_forward_streams_decode
+
+@pytest.mark.parametrize("norm_dtype", [torch.half, torch.bfloat16])
+@pytest.mark.parametrize("ksize, dilation", [(4, 3), (4, 2), (2, 1), (1, 3)])
+@pytest.mark.parametrize("with_state", [False, True], ids = ["nostate", "state"])
+@pytest.mark.parametrize("keep_scale", [1.0, 0.0], ids = ["keep1", "keep0"])
+@torch.inference_mode()
+def test_ple_forward_streams_decode(device, norm_dtype, ksize, dilation, with_state, keep_scale):
+    H, D, ple_dim = 4, 256, 64
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    t = make_ple_inputs(device, 1, 1, H, D, ple_dim, ksize, dilation, with_state, norm_dtype, seed = 7)
+    ref = ref_forward_streams(t, eps, gate_scale, dilation)
+
+    streams = t["streams"].clone()
+    win = (ksize - 1) * dilation
+    # Embed state in a wider tensor with trailing history columns (matching PLELayerState)
+    max_history = 5
+    if with_state:
+        full_state = torch.full((H * D, win + max_history), -99.0, dtype = torch.half, device = device)
+        if win > 0:
+            full_state[:, :win].copy_(t["conv_state"][0])
+        cs_arg = full_state
+    else:
+        full_state = None
+        cs_arg = None
+
+    key_buf = torch.empty((1, H * D), dtype = torch.half, device = device)
+    val_buf = torch.empty((1, D), dtype = torch.half, device = device)
+    ext.ple_forward_streams_decode(
+        streams, t["emb"], t["key_w"], t["value_w"],
+        t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+        cs_arg, key_buf, val_buf,
+        eps, 1.0, gate_scale, dilation, keep_scale,
+    )
+
+    if with_state:
+        # Trailing history columns beyond win must be untouched
+        assert (full_state[:, win:] == -99.0).all(), "wrote past win columns of conv_state"
+        if win > 0:
+            exp_state = ref["conv_stream"][0, :, -win:]
+            got_state = full_state[:, :win].double().cpu()
+            err_s = (got_state - exp_state).abs()
+            assert (err_s <= 2 * ULP16 * exp_state.abs() + 2.0 ** -24).all(), \
+                f"updated conv_state off by {err_s.max().item():.3g}"
+
+    got_delta = (streams - t["streams"]).double().cpu()
+    if keep_scale == 0.0:
+        assert (got_delta == 0).all()
+    else:
+        bound = 2 * ULP16 * ref["gated"].abs() + 3 * ULP16 * (ref["conv_abs"] + ref["conv_out"].abs()) + 1e-6
+        err = (got_delta - ref["delta"]).abs()
+        assert (err <= bound).all(), f"decode delta off by {(err - bound).max().item():.3g}"
+
+
+@pytest.mark.parametrize("norm_dtype", [torch.half, torch.bfloat16])
+@pytest.mark.parametrize("norm_bias", [0.0, 1.0])
+@torch.inference_mode()
+def test_ple_forward_streams_decode_convless(device, norm_dtype, norm_bias):
+    """Conv-less mode (DeepSeek-V4.1 Engram) with kv_w sliced into key_w and value_w."""
+    H, D, ple_dim = 4, 256, 64
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    torch.manual_seed(11)
+    streams = torch.randn(1, 1, H, D, dtype = torch.float, device = device) * 2.0
+    emb = torch.randn(1, 1, ple_dim, dtype = torch.half, device = device)
+    kv_w = (torch.randn(ple_dim, H * D + D, device = device) * (ple_dim ** -0.5)).half()
+    norm_key_w = (torch.randn(H * D, device = device) * 0.3).to(norm_dtype)
+    norm_query_w = (torch.randn(H * D, device = device) * 0.3).to(norm_dtype)
+
+    ref_delta = torch.empty_like(streams)
+    ext.ple_forward_streams_fused(streams, emb, kv_w, norm_key_w, norm_query_w, eps, norm_bias, gate_scale, ref_delta)
+
+    out_streams = streams.clone()
+    key_buf = torch.empty((1, H * D), dtype = torch.half, device = device)
+    val_buf = torch.empty((1, D), dtype = torch.half, device = device)
+    ext.ple_forward_streams_decode(
+        out_streams, emb, kv_w.narrow(1, 0, H * D), kv_w.narrow(1, H * D, D),
+        norm_key_w, norm_query_w, None, None, None,
+        key_buf, val_buf, eps, norm_bias, gate_scale, 1, 1.0,
+    )
+    torch.testing.assert_close(out_streams - streams, ref_delta, rtol = 1e-4, atol = 1e-5)
+
+
+@torch.inference_mode()
+def test_ple_forward_streams_decode_multistep(device):
+    """Multiple sequential single-token decode steps match ple_forward_streams over the same sequence."""
+    H, D, ple_dim, ksize, dilation = 4, 512, 128, 4, 3
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    steps = 12
+    t = make_ple_inputs(device, 1, steps, H, D, ple_dim, ksize, dilation, True, torch.half, seed = 13)
+    win = (ksize - 1) * dilation
+
+    cs_ref = t["conv_state"].clone()
+    cs_dec = t["conv_state"][0].clone()
+    key_buf = torch.empty((1, H * D), dtype = torch.half, device = device)
+    val_buf = torch.empty((1, D), dtype = torch.half, device = device)
+
+    for s in range(steps):
+        st_ref = t["streams"][:, s : s + 1].clone()
+        st_dec = st_ref.clone()
+        emb_s = t["emb"][:, s : s + 1].contiguous()
+        delta = torch.empty_like(st_ref)
+        conv_stream = torch.empty((1, H * D, win + 1), dtype = torch.half, device = device)
+        ext.ple_forward_streams(
+            st_ref, emb_s, t["key_w"], t["value_w"],
+            t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+            cs_ref, eps, gate_scale, dilation, delta, conv_stream,
+        )
+        cs_ref = conv_stream[:, :, -win:].contiguous()
+        st_ref.add_(delta)
+
+        ext.ple_forward_streams_decode(
+            st_dec, emb_s, t["key_w"], t["value_w"],
+            t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0,
+        )
+        torch.testing.assert_close(cs_dec, cs_ref[0], rtol = 2 * ULP16, atol = 1e-3)
+        torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)

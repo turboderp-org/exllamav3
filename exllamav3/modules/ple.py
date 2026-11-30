@@ -8,6 +8,7 @@ from .module import Module
 from .linear import Linear
 from .rmsnorm import RMSNorm
 from .ngram_embedding import NGramEmbedding
+from .row_table import PREFETCH_MIN_TOKENS
 from .hyperconnections import hc_flush
 from ..ext import exllamav3_ext as ext
 from ..model.model_tp_alloc import TPAllocation
@@ -134,6 +135,7 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
+_ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
 
 
 class PLELayer(Module):
@@ -244,6 +246,9 @@ class PLELayer(Module):
             self.recurrent_layers = []
             self.tp_recurrent_lookup = {}
             self.conv_w = None
+            self._dec_key_buf = None
+            self._dec_val_buf = None
+            self._dec_history = None
             return
 
         # In a TP worker the submodules arrive prebuilt (imported from the parent process)
@@ -321,6 +326,9 @@ class PLELayer(Module):
         self.tp_recurrent_lookup = {}
 
         self.conv_w = None
+        self._dec_key_buf = None
+        self._dec_val_buf = None
+        self._dec_history = None
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -346,6 +354,9 @@ class PLELayer(Module):
             rl.free()
         super().unload()
         self.conv_w = None
+        self._dec_key_buf = None
+        self._dec_val_buf = None
+        self._dec_history = None
         self.branch_scales = None
 
     @override
@@ -553,7 +564,8 @@ class PLELayer(Module):
                 if keep is not None:
                     delta.mul_(keep[:, t0:t1, None, None])
                 streams[:, t0:t1].add_(delta)
-                cs = conv_stream[:, :, -self.conv_state_len:].contiguous()
+                if len(slabs) > 1:
+                    cs = conv_stream[:, :, -self.conv_state_len:].contiguous()
             return None, conv_stream
         if self.kv_proj is not None and not self.conv_kernel_size \
                 and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \
@@ -669,6 +681,59 @@ class PLELayer(Module):
             "PLELayer requires recurrent states for forwards past position 0"
         return self._history(ids), None, None
 
+    def _prepare_ids_scalar(self, tok: int) -> int:
+        if self.mm_token_id is not None and tok >= FIRST_MM_EMBEDDING_INDEX:
+            tok = self.mm_token_id
+        if self.token_map is not None:
+            tok = int(self.token_map[tok])
+        return tok
+
+    def _build_decode_history(self, raw_tok: int, params: dict):
+        """Zero-allocation (1, ctx + 1) CPU history builder for single-token decode."""
+        ctx = self.ple_embedding.context_len
+        if self._dec_history is None or self._dec_history.shape[1] != ctx + 1:
+            self._dec_history = torch.empty((1, ctx + 1), dtype = torch.int64)
+        tok = self._prepare_ids_scalar(raw_tok)
+        rsg = params.get("recurrent_states")
+        if rsg:
+            layer_instance = (self.layer_idx, params.get("layer_instance", 0))
+            if getattr(rsg[0], "exported", False):
+                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+            else:
+                rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
+            _, id_state = rsl.get_state_tensors()
+            if "recurrent_slots" in params:
+                slot = int(get_for_device(params, "recurrent_slots", "cpu").item())
+            else:
+                slot = rsg[0].slot
+            self._dec_history[0, :ctx].copy_(id_state[slot, :ctx])
+            self._dec_history[0, ctx] = tok
+            return self._dec_history, rsl, slot
+        if params.get("position", 0) != 0:
+            return None, None, None
+        self._dec_history[0, :ctx].fill_(self.ple_embedding.eos_token_id)
+        self._dec_history[0, ctx] = tok
+        return self._dec_history, None, None
+
+    def _can_decode_fast(self, x: torch.Tensor) -> bool:
+        if not _ple_decode_fast or self.head_norm is not None or self.value_norm is not None \
+                or self.branch_scales is not None or x.dtype != torch.float or not x.is_contiguous() \
+                or self.hidden_size % 4 != 0:
+            return False
+        if self.key_proj is not None and self.conv_kernel_size:
+            return (
+                self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16"
+                and self.key_proj.inner.bias is None and self.value_proj.inner.bias is None
+                and self.norm_key.weight.dtype == self.norm_query.weight.dtype
+                and self.norm_key.weight.dtype == self.norm_conv.weight.dtype
+            )
+        if self.kv_proj is not None and not self.conv_kernel_size:
+            return (
+                self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None
+                and self.norm_key.weight.dtype == self.norm_query.weight.dtype
+            )
+        return False
+
     def prefetch(self, input_ids: torch.Tensor, params: dict):
         """
         Called by the model before its first layers are issued: stage the n-gram rows for the
@@ -677,6 +742,17 @@ class PLELayer(Module):
         then overlaps block 0. A history that doesn't match what forward() then builds is simply
         not used, so this can only affect timing, never results.
         """
+        if input_ids.dim() == 2:
+            n = input_ids.shape[0] * input_ids.shape[1]
+            if n < PREFETCH_MIN_TOKENS:
+                tbl = self.ple_embedding.table
+                if tbl is None or not tbl.on_disk or tbl._decode_warm_streak >= 4:
+                    return
+                if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
+                    history, _, _ = self._build_decode_history(int(input_ids.item()), params)
+                    if history is not None:
+                        self.ple_embedding.prefetch_decode(history)
+                return
         history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
         self.ple_embedding.prefetch(history)
 
@@ -712,6 +788,66 @@ class PLELayer(Module):
             # same memory profile (the real n-gram gather is a few hundred rows at most)
             ids = torch.zeros((bsz, seq), dtype = torch.long)
         params.pop("ple_keep_rows", None)
+        save_history = params.get("recurrent_history", False)
+
+        # Single-token decode fast path: avoids redundant _prepare_ids / _state_history allocations,
+        # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + in-place
+        # conv_state shift + in-place streams update into one CUDA kernel.
+        if bsz == 1 and seq == 1 and not save_history and not self.stateless and self._can_decode_fast(x):
+            raw_tok = int(ids.item())
+            keep_scale = 1.0
+            if self.mm_gate_off and self.mm_token_id is not None and raw_tok >= FIRST_MM_EMBEDDING_INDEX:
+                keep_scale = 0.0
+            if self.off_token_id is not None and raw_tok == self.off_token_id:
+                keep_scale = 0.0
+            history, rsl, slot = self._build_decode_history(raw_tok, params)
+            if history is not None:
+                win = self.conv_state_len
+                conv_state_slot = None
+                id_state = None
+                can_in_place_state = True
+                if rsl is not None:
+                    conv_state, id_state = rsl.get_state_tensors()
+                    if win:
+                        if conv_state.device == x.device:
+                            conv_state_slot = conv_state[slot]
+                        else:
+                            can_in_place_state = False
+                if can_in_place_state:
+                    emb = self.ple_embedding.forward(history, params)
+                    if not emb.is_contiguous():
+                        emb = emb.contiguous()
+                    H, D = self.hc_mult, self.hidden_size
+                    hc = H * D
+                    if self._dec_key_buf is None or self._dec_key_buf.device != x.device:
+                        self._dec_key_buf = torch.empty((1, hc), dtype = torch.half, device = x.device)
+                        self._dec_val_buf = torch.empty((1, D), dtype = torch.half, device = x.device)
+                    if self.kv_proj is not None:
+                        kv_w = self.kv_proj.inner.staged_weight()
+                        key_w = kv_w.narrow(1, 0, hc)
+                        value_w = kv_w.narrow(1, hc, D)
+                        norm_conv_w = None
+                        conv_w = None
+                    else:
+                        key_w = self.key_proj.inner.staged_weight()
+                        value_w = self.value_proj.inner.staged_weight()
+                        norm_conv_w = self.norm_conv.weight.data
+                        conv_w = self.conv_w
+                    ext.ple_forward_streams_decode(
+                        x, emb, key_w, value_w,
+                        self.norm_key.weight.data, self.norm_query.weight.data,
+                        norm_conv_w, conv_w, conv_state_slot,
+                        self._dec_key_buf, self._dec_val_buf,
+                        self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
+                        self.gate_scale, self.conv_dilation, keep_scale,
+                    )
+                    if id_state is not None:
+                        ctx = self.ple_embedding.context_len
+                        id_state[slot, :ctx].copy_(history[0, -ctx:])
+                    if self.tp_owner is not None:
+                        self.tp_collect(params["backend"], x)
+                    return x
+
         if self.mm_gate_off and self.mm_token_id is not None and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
             # Rows inside an image span: hashed as the placeholder (context for the text after them) but
             # left untouched themselves
@@ -722,7 +858,6 @@ class PLELayer(Module):
         ids = self._prepare_ids(ids)
         ctx = self.ple_embedding.context_len
         win = self.conv_state_len
-        save_history = params.get("recurrent_history", False)
 
         history, rsl, slots = self._state_history(ids, params)
         if rsl is not None:
