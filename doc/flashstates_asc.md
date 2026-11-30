@@ -16,10 +16,16 @@ middle of a page.
 ## Why it matters
 
 A coding agent resends a growing context on every turn. On a hybrid model (attention + linear-attention /
-SSM layers) a cached prefix is only reusable together with the recurrent state at its exact end. With only
-page-aligned checkpoints, every turn replays up to the previous 256-token boundary plus (because generation
-checkpoints are spaced by `recurrent_checkpoint_interval`) up to that interval. With ASC the next turn
-resumes at the exact token where the previous one stopped.
+SSM layers) a cached prefix is only reusable together with the recurrent state at its exact end. Rolling
+checkpoints (`2f663da`) already leave a state at the last page boundary of a finished job, so every turn
+replays the response's trailing partial page: 0-255 tokens, 127 on average. ASC resumes at the exact token
+where the previous turn stopped.
+
+That is a small win where prefill is fast and a visible one where it isn't. On DeepSeek-V4.1-Flash 1.68 bpw
+across four GPUs with 144 experts on CPU, prefill runs at ~250 tokens/s for both short and long spans
+(measured: 65 new tokens after a 240K cached prefix took 0.28-0.42 s; 240,959 fresh tokens took ~900 s), so a
+trailing page costs roughly one second per turn. A dense model on a single GPU prefills the same page in
+milliseconds, which is why this is opt-in rather than a default.
 
 ## Design
 
@@ -81,7 +87,7 @@ exllamav3 `Generator`:
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `recurrent_frontier_checkpoints` | `True` | Store exact-end checkpoints (needs `cpu_cache_size > 0` for the partial page) |
+| `recurrent_frontier_checkpoints` | `False` | Store exact-end checkpoints (needs `cpu_cache_size > 0` for the partial page) |
 | `recurrent_eviction` | `"lru"` | `"lru"` or `"gds"` |
 | `prefill_cost_coefficients` | `(1.0, 0.0)` | `(D, E)` for `"gds"`; only the ratio matters |
 

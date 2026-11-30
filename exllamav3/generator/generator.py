@@ -69,7 +69,7 @@ class Generator:
         recurrent_checkpoint_interval_pp: int = 32768,
         rolling_checkpoint: bool = True,
         pipelined_prefill: bool = True,
-        recurrent_frontier_checkpoints: bool = True,
+        recurrent_frontier_checkpoints: bool = False,
         recurrent_eviction: str = "lru",
         prefill_cost_coefficients: tuple | list | None = None,
         ngram_match_min: int = 0,
@@ -255,7 +255,10 @@ class Generator:
             falls inside a page (FlashStates' arbitrary state checkpointing). The partially filled page's K/V is
             kept in the CPU page tier under the content hash of the prefix, so the next request that extends
             that exact prefix resumes there instead of replaying up to the previous page boundary. Needs a CPU
-            page tier (cpu_cache_size > 0) for the partial page. Default True on recurrent models
+            page tier (cpu_cache_size > 0) for the partial page. Off by default: it saves at most
+            (page_size - 1) tokens of prefill per turn, which is only worth a pinned page and a state per
+            request end where prefill is slow in absolute terms (heavily offloaded MoE runs at a few hundred
+            tokens/s, so one page is ~1 s; a dense model on a single GPU prefills it in milliseconds)
 
         :param recurrent_eviction:
             Eviction policy for the recurrent cache: "lru" (default) or "gds". "gds" is GreedyDual-Size over the

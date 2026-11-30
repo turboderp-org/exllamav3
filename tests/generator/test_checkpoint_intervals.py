@@ -65,7 +65,7 @@ def test_aligned_prefill_interval_is_kept_regardless_of_chunk_size(interval):
 
 def test_flashstates_defaults():
     gen = make_generator()
-    assert gen.recurrent_frontier_checkpoints is True
+    assert gen.recurrent_frontier_checkpoints is False
     assert gen.recurrent_eviction == "lru"
     assert gen.prefill_cost_coefficients == (1.0, 0.0)
 
