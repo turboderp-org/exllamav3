@@ -12,6 +12,9 @@
 #include "../util.cuh"
 #include "exl3_devctx.cuh"
 #include "exl3_moe_coop.cuh"
+#if !defined(USE_ROCM)
+    #include "exl3_gemv_fp32.cuh"
+#endif
 #include "comp_units/exl3_moe_coop_instances.cuh"
 #include "bits_k.cuh"
 #define EXL3_MOE_COOP_DEFINE_ROT
@@ -86,7 +89,7 @@ static MoeCoopKernel moe_coop_kernel_b(float K_, int cb, bool wide)
 // (one expert's tiles on a 100+ SM device): split k until there is a block per SM, keeping at
 // least 64 k-slices (1024 columns) per split so the partials and their reduction stay cheap.
 // EXL3_MOE_COOP_KSPLIT forces one factor for every stage (testing)
-static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
+static int moe_coop_ksplit_env()
 {
     static int forced = -2;
     if (forced == -2)
@@ -94,6 +97,12 @@ static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device
         const char* env = std::getenv("EXL3_MOE_COOP_KSPLIT");
         forced = env ? atoi(env) : 0;
     }
+    return forced;
+}
+
+static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
+{
+    const int forced = moe_coop_ksplit_env();
     if (forced > 0) return std::min(forced, max_split);
     const int want = CEIL_DIVIDE(DevCtx::instance().get_num_sms(device), std::max(base, 1));
     const int kcap = std::max(kslices / 64, 1);
@@ -146,6 +155,13 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         }
         return;
     }
+#if !defined(USE_ROCM)
+    if (slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
+        exl3_moe_coop_fp32_try_launch(p, K_gu, K_d, cb, device, stream))
+    {
+        return;
+    }
+#endif
     const int nproj = p.gated ? 2 : 1;
     p.a_global = p.bsz > 1;
 

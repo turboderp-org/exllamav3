@@ -49,9 +49,16 @@ __device__ __forceinline__ half2 dq2(const uint32_t* ptr, int t_offset)
     return decode_3inst_2<cb>(w0, w1);
 }
 
+template <int words>
+__device__ __forceinline__ int dq_wrap_idx(int i)
+{
+    return i >= words ? i - words : i;
+}
+
 template <int bits, int cb>
 __device__ __forceinline__ void dq4(const uint32_t* ptr, int t_offset, FragB& frag)
 {
+    constexpr int words = bits * 256 / 32;
     int b0 = (t_offset + 257) * bits - 16;      // start of first word
     int b1 = b0 + 3 * bits;                     // start of last word
     int b2 = b1 + 16;                           // end of last word
@@ -59,8 +66,8 @@ __device__ __forceinline__ void dq4(const uint32_t* ptr, int t_offset, FragB& fr
     int i2 = (b2 - 1) / 32;                     // uint32 containing last bit of last word, may be == i0
     int s2 = (i2 + 1) * 32 - b2;                // shift value to align last word to 32-bit boundary
 
-    uint32_t a = ptr[i0 % (bits * 256 / 32)];
-    uint32_t b = ptr[i2 % (bits * 256 / 32)];
+    uint32_t a = ptr[dq_wrap_idx<words>(i0)];
+    uint32_t b = ptr[dq_wrap_idx<words>(i2)];
     uint32_t w3 = fshift(b, a, s2)            & 0xffff;
     uint32_t w2 = fshift(b, a, s2 + bits)     & 0xffff;
     uint32_t w1 = fshift(b, a, s2 + bits * 2) & 0xffff;
@@ -96,6 +103,7 @@ __device__ __forceinline__ void dq2x2(const uint32_t* ptr, int t_offset, FragB& 
 template <int bits, int cb, int align>
 __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
 {
+    constexpr int words = bits * 256 / 32;
     int b1 = (t_offset + 257) * bits;               // end of first word
     int b0 = b1 - 16;                               // start of first word
     int b2 = b1 + bits * 7;
@@ -103,8 +111,8 @@ __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& fr
     int i2 = (b2 - 1) / 32;                         // uint32 containing last bit of word0, may be == i0
     int s2 = (i2 + 1) * 32 - b2;                    // shift value to align last word to 32-bit boundary
 
-    uint32_t a = ptr[i0 % (bits * 256 / 32)];
-    uint32_t b = ptr[i2 % (bits * 256 / 32)];
+    uint32_t a = ptr[dq_wrap_idx<words>(i0)];
+    uint32_t b = ptr[dq_wrap_idx<words>(i2)];
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     if constexpr (align == 1)
     {
@@ -266,12 +274,12 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     {
         int hi = (e7 - 1) / 32, lo = (e7 - gspan) / 32, s = (hi + 1) * 32 - e7;
-        uint32_t a = ptr[lo % words], b = ptr[hi % words];
+        uint32_t a = ptr[dq_wrap_idx<words>(lo)], b = ptr[dq_wrap_idx<words>(hi)];
         w7 = fshift(b, a, s); w6 = w7 >> (KA + 1); w5 = w6 >> KA; w4 = w5 >> (KA + 1);
     }
     {
         int hi = (e3 - 1) / 32, lo = (e3 - gspan) / 32, s = (hi + 1) * 32 - e3;
-        uint32_t a = ptr[lo % words], b = ptr[hi % words];
+        uint32_t a = ptr[dq_wrap_idx<words>(lo)], b = ptr[dq_wrap_idx<words>(hi)];
         w3 = fshift(b, a, s); w2 = w3 >> (KA + 1); w1 = w2 >> KA; w0 = w1 >> (KA + 1);
     }
     half2 d0d1 = decode_3inst_2<cb>(w0 & 0xffff, w1 & 0xffff);
@@ -282,6 +290,65 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
     frag0[1] = d2d3;
     frag1[0] = d4d5;
     frag1[1] = d6d7;
+}
+
+// 7 bpw (56 uint32/tile): 8 consecutive 16-bit windows span 65 bits, always contained in 3 consecutive
+// words with right-alignment shift in {0, 8, 16, 24}. Replaces 4x dq2x2 (8 modulos + 8 smem loads).
+template <int cb>
+__device__ __forceinline__ void dq8_7bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int i0 = (56 * lane + 1783) >> 5;
+    const int idx0 = i0 >= 56 ? i0 - 56 : i0;
+    const int idx1 = idx0 == 55 ? 0 : idx0 + 1;
+    const int idx2 = idx1 == 55 ? 0 : idx1 + 1;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = ((lane + 1) & 3) << 3;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    const uint32_t hi  = u0 >> sh;
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 21);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 7);
+    BFE16_IMM(w5, lo, 14);
+    w4 = m0 & 0xffffu;
+    BFE16_IMM(w3, m0, 7);
+    BFE16_IMM(w2, m0, 14);
+    BFE16_IMM(w1, mid, 10);
+    FSHF_IMM(w0, mid, hi, 17);
+    w0 &= 0xffffu;
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+// 8 bpw (64 uint32/tile): 8 consecutive 16-bit windows span 72 bits across 3 consecutive words, byte-aligned.
+template <int cb>
+__device__ __forceinline__ void dq8_8bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const uint32_t u0 = ptr[(2 * lane + 63) & 63];
+    const uint32_t u1 = ptr[(2 * lane) & 63];
+    const uint32_t u2 = ptr[(2 * lane + 1) & 63];
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    w7 = u2 & 0xffffu;
+    BFE16_IMM(w6, u2, 8);
+    BFE16_IMM(w5, u2, 16);
+    FSHF_IMM(w4, u2, u1, 24);
+    w4 &= 0xffffu;
+    w3 = u1 & 0xffffu;
+    BFE16_IMM(w2, u1, 8);
+    BFE16_IMM(w1, u1, 16);
+    FSHF_IMM(w0, u1, u0, 24);
+    w0 &= 0xffffu;
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
 }
 
 template <int bits, int cb, bool half_k = false>
@@ -319,12 +386,10 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 7)
     {
-        dq2x2<bits, cb>(ptr, idx, frag0);
-        dq2x2<bits, cb>(ptr, idx + 4, frag1);
+        dq8_7bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 8)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_8bits<cb>(ptr, idx, frag0, frag1);
     }
 }

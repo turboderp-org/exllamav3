@@ -218,12 +218,48 @@ __device__ __forceinline__ void ext8w
     }
     else if constexpr (bits == 7)
     {
-        ext2w<bits>(ptr, t0,     w0, w1);
-        ext2w<bits>(ptr, t0 + 2, w2, w3);
-        ext2w<bits>(ptr, t0 + 4, w4, w5);
-        ext2w<bits>(ptr, t0 + 6, w6, w7);
+        const int lane = t0 >> 3;
+        const int i0 = (56 * lane + 1783) >> 5;
+        const int idx0 = i0 >= 56 ? i0 - 56 : i0;
+        const int idx1 = idx0 == 55 ? 0 : idx0 + 1;
+        const int idx2 = idx1 == 55 ? 0 : idx1 + 1;
+        const uint32_t u0 = ptr[idx0];
+        const uint32_t u1 = ptr[idx1];
+        const uint32_t u2 = ptr[idx2];
+        const int sh = ((lane + 1) & 3) << 3;
+        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, sh);
+        const uint32_t hi  = u0 >> sh;
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 21);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 7);
+        BFE16_IMM(w5, lo, 14);
+        w4 = m0 & 0xffffu;
+        BFE16_IMM(w3, m0, 7);
+        BFE16_IMM(w2, m0, 14);
+        BFE16_IMM(w1, mid, 10);
+        FSHF_IMM(w0, mid, hi, 17);
+        w0 &= 0xffffu;
     }
-    else  // 5, 6, 8
+    else if constexpr (bits == 8)
+    {
+        const int lane = t0 >> 3;
+        const uint32_t u0 = ptr[(2 * lane + 63) & 63];
+        const uint32_t u1 = ptr[(2 * lane) & 63];
+        const uint32_t u2 = ptr[(2 * lane + 1) & 63];
+        w7 = u2 & 0xffffu;
+        BFE16_IMM(w6, u2, 8);
+        BFE16_IMM(w5, u2, 16);
+        FSHF_IMM(w4, u2, u1, 24);
+        w4 &= 0xffffu;
+        w3 = u1 & 0xffffu;
+        BFE16_IMM(w2, u1, 8);
+        BFE16_IMM(w1, u1, 16);
+        FSHF_IMM(w0, u1, u0, 24);
+        w0 &= 0xffffu;
+    }
+    else  // 5, 6
     {
         ext4w<bits>(ptr, t0,     w0, w1, w2, w3);
         ext4w<bits>(ptr, t0 + 4, w4, w5, w6, w7);

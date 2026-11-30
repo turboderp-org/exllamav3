@@ -74,7 +74,7 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
         else                  C_ = (void*) (((half*) C_) + TILESIZE_M * size_n);
         size_m_ -= TILESIZE_M;
 
-        if (size_m_ > 0 || svh)
+        if (size_m_ > 0)
             EXL3_GRID_SYNC();
     }
 
