@@ -101,7 +101,7 @@ void hc_apply
 
 void gr_mix
 (
-    const at::Tensor& streams,
+    at::Tensor streams,
     const c10::optional<at::Tensor>& wstreams,
     const at::Tensor& fn,
     const at::Tensor& upt,
@@ -109,7 +109,9 @@ void gr_mix
     double rms_eps,
     at::Tensor dots,
     c10::optional<at::Tensor> post,
-    at::Tensor mixed
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );
 
 // Tiled deterministic GatedResidual mix for prefill row counts (hc_mix_tiled.cu)

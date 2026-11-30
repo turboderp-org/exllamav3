@@ -6,7 +6,7 @@ from .module import Module
 from .rmsnorm import RMSNorm
 from ..model.config import Config
 from ..ext import exllamav3_ext as ext
-from ..util.backend import HC_FOLD, HC_FOLD_MAX_R
+from ..util.backend import HC_FOLD, HC_FOLD_MAX_R, ROCM
 from ..util.tensor import g_tensor_cache
 from ..util.device_copy import to_device
 from .attention_fn.smem import NoFittingConfig
@@ -455,7 +455,8 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled int8 path is cheaper (flat ~37 us on a PRO 6000 vs 53 us fused at 16 rows)
+    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    DECODE_FOLD_MAX_R = 2       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,
@@ -693,8 +694,6 @@ class GatedResidual(Module):
             except NoFittingConfig:
                 if can_fold:
                     hc_flush(params)
-        elif pend is not None:
-            hc_flush(params)
 
         if R <= self.FUSED_MAX_R:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
@@ -702,55 +701,85 @@ class GatedResidual(Module):
             # on the device: a site's outputs are consumed (block input, apply_) before the
             # next site mixes on the same stream, so one set per device suffices. Cache the
             # sliced views per site (invalidated on cache drop/replacement) to avoid ~380
-            # g_tensor_cache string-key lookups per decode token.
+            # g_tensor_cache string-key lookups per decode token. Two tiny post slots ping-pong
+            # so a folded post_prev from the previous site never aliases this site's post out.
+            y_prev = post_prev = None
+            if pend is not None:
+                can_fold = (
+                    not ROCM and _gr_mix_fast_enable
+                    and R <= self.DECODE_FOLD_MAX_R
+                    and self.rank > 0 and self.rank % 2 == 0
+                    and xw is None and pend[3] is None
+                    and pend[0].data_ptr() == s3.data_ptr()
+                    and pend[0].device == dev and pend[0].shape == streams.shape
+                )
+                if can_fold:
+                    y_prev, post_prev = pend[1], pend[2]
+                    params.pop("hc_pending", None)
+                else:
+                    hc_flush(params)
             M = self.proj_m + 1
             if cached:
                 ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
                 wc = self._ws_cache
                 if wc is not None and wc[0] == ws_key:
-                    dots, post, mixed = wc[1]
+                    dots, post0, post1, mixed = wc[1]
                 else:
                     dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
-                    post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
+                    if self.use_combine:
+                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
+                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
+                    else:
+                        post0 = post1 = None
                     mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
-                    self._ws_cache = (ws_key, (dots, post, mixed))
+                    self._ws_cache = (ws_key, (dots, post0, post1, mixed))
+                if post0 is None:
+                    post = None
+                elif post_prev is not None and post0.data_ptr() == post_prev.data_ptr():
+                    post = post1
+                else:
+                    post = post0
             else:
                 dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
                 post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
                 mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed)
-        elif self.tiled:
-            # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
-            # reuses segments across chunk sizes), never statics
-            def ws(shape, dtype):
-                numel = math.prod(shape)
-                buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
-                return buf[: numel].view(shape)
-            Mpad = self.proj_h.shape[0]
-            proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
-            S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
-            Rpad = -(-R // 64) * 64
-            post = ws((R, H), torch.float) if self.use_combine else None
-            mixed = ws((R, Dh), torch.half)
-            ext.gr_mix_tiled(
-                s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
-                ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((R, H), torch.float),
-                ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
-            )
+            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+                       y_prev, post_prev)
         else:
-            self._require_source_weights("the cuBLAS path")
-            post = torch.empty((R, H), dtype = torch.float, device = dev) \
-                if self.use_combine else None
-            normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
-            ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
-                         self.rms_eps, 0.0, 1.0, False, False, H)
-            dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
-            t = F.silu(dm[:, : self.rank] / H)
-            if self.use_combine:
-                post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-            g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
-            mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
-                     * normed.float().view(R, H, Dh)).mean(dim = -2).half()
+            if pend is not None:
+                hc_flush(params)
+            if self.tiled:
+                # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
+                # reuses segments across chunk sizes), never statics
+                def ws(shape, dtype):
+                    numel = math.prod(shape)
+                    buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
+                    return buf[: numel].view(shape)
+                Mpad = self.proj_h.shape[0]
+                proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
+                S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
+                Rpad = -(-R // 64) * 64
+                post = ws((R, H), torch.float) if self.use_combine else None
+                mixed = ws((R, Dh), torch.half)
+                ext.gr_mix_tiled(
+                    s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                    ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((R, H), torch.float),
+                    ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
+                )
+            else:
+                self._require_source_weights("the cuBLAS path")
+                post = torch.empty((R, H), dtype = torch.float, device = dev) \
+                    if self.use_combine else None
+                normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
+                ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
+                             self.rms_eps, 0.0, 1.0, False, False, H)
+                dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
+                t = F.silu(dm[:, : self.rank] / H)
+                if self.use_combine:
+                    post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
+                g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
+                mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
+                         * normed.float().view(R, H, Dh)).mean(dim = -2).half()
         return post, mixed
 
     def mix(self, streams: torch.Tensor, params: dict):
@@ -788,13 +817,24 @@ class GatedResidual(Module):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
         nxt = self.next_site
-        # Non-TP prefill: defer the residual update into the next linked GatedResidual site's
-        # Triton mix so s3 is read/written in a single pass. Any non-GatedResidual reader, device
-        # boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
-        if (
+        # Non-TP prefill (Triton) and non-TP CUDA decode (R <= DECODE_FOLD_MAX_R): defer the
+        # residual update into the next linked GatedResidual site's mix so hc_apply is fused
+        # (no separate launch or xw copy). Any non-GatedResidual reader, device boundary, or MTP
+        # state tap flushes params["hc_pending"] via hc_flush().
+        can_defer_prefill = (
             R > self.FUSED_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt._use_fast_mix(params)
+        )
+        can_defer_decode = (
+            not ROCM and _gr_mix_fast_enable
+            and R <= self.DECODE_FOLD_MAX_R
+            and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
+            and nxt.rank > 0 and nxt.rank % 2 == 0
+            and "backend" not in params
+        )
+        if (
+            (can_defer_prefill or can_defer_decode)
             and not params.get("export_state_layers")
             and x.is_contiguous() and x.dtype == torch.float
         ):

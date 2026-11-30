@@ -189,19 +189,19 @@ def test_tiled_tables_match_stored(device):
         assert torch.equal(x, y)
 
 
-@pytest.mark.parametrize("D, rank", [(1024, 320), (2560, 320)])     # generic and shape-templated dots kernels
+@pytest.mark.parametrize("D, rank", [(1024, 320), (2560, 320)])     # generic and decode-fast shapes
 def test_weighted_copy_handoff(device, D, rank):
-    # apply_ of one site emits the next site's weighted stream copy; the next mix must use it and agree with the
-    # in-kernel weighting to fp32 rounding, and both with the reference
+    # apply_ of one site emits the next site's weighted stream copy when not folding (R = 3..8, or TP);
+    # the next mix must use it and agree with the in-kernel weighting to fp32 rounding, and both with the reference
     a, b = make_site(device, D, rank, True, seed = 1), make_site(device, D, rank, True, seed = 2)
     GatedResidual.link_sites([a, b])
     assert a.next_site is b and b.next_site is None
-    for R in (1, 3, 8):
+    for R, base_params in ((1, {"backend": True}), (3, {}), (8, {})):
         torch.manual_seed(R)
         x = torch.randn(1, R, 4, D, device = device) * 3.0
         y = torch.randn(1, R, D, device = device, dtype = torch.half)
         post = torch.rand(1, R, 4, device = device) * 2
-        params = {}
+        params = dict(base_params)
         x_ref = x + post.unsqueeze(-1) * y.float().unsqueeze(-2)
         a.apply_(x, y, post, None, params)
         assert rel(x, x_ref) < 1e-6            # (the kernel's update contracts to an FMA)
@@ -210,7 +210,7 @@ def test_weighted_copy_handoff(device, D, rank):
         assert torch.equal(ent[2], x.view(R, 4, D) * b.w_h.float().view(1, 4, D))
         post_h, _, mixed_h = (t.clone() if t is not None else None for t in b.mix(x, params))   # consumes the copy
         assert "gr_weighted" not in params
-        post_k, _, mixed_k = (t.clone() if t is not None else None for t in b.mix(x, {}))       # in-kernel weighting
+        post_k, _, mixed_k = (t.clone() if t is not None else None for t in b.mix(x, dict(base_params)))
         ref_post, ref_mixed = b._mix_ref(x)
         assert rel(mixed_h, ref_mixed.view(R, D)) < 3e-3, R
         assert rel(post_h.view(R, 4), ref_post.view(R, 4)) < 1e-3, R
@@ -228,6 +228,77 @@ def test_weighted_copy_handoff(device, D, rank):
     params = {}
     a.apply_(x, y, torch.rand(1, R, 4, device = device), None, params)
     assert "gr_weighted" not in params
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
+@pytest.mark.parametrize("R", [1, 2])
+def test_decode_folded_apply_and_flush(device, y_dtype, R):
+    # Decode rows (R <= 2, non-TP CUDA): apply_ defers into the next linked GatedResidual's gr_mix,
+    # ping-ponging the static post buffers across chained sites without aliasing, and flushing cleanly
+    # before export_state_norm_keys or explicit hc_flush.
+    D, rank = 2560, 320
+    a = make_site(device, D, rank, True, seed = 20)
+    b = make_site(device, D, rank, True, seed = 21)
+    c = make_site(device, D, rank, True, seed = 22)
+    mixer = make_site(device, D, rank, False, seed = 23)
+    mixer.key = "final_mixer"
+    GatedResidual.link_sites([a, b, c, mixer])
+
+    torch.manual_seed(R + 100)
+    x0 = torch.randn(1, R, 4, D, device = device) * 2.0
+    y1 = torch.randn(1, R, D, device = device, dtype = y_dtype)
+    y2 = torch.randn(1, R, D, device = device, dtype = y_dtype)
+    y3 = torch.randn(1, R, D, device = device, dtype = y_dtype)
+
+    # Reference: unfused TP path (runs eager hc_apply + gr_mix with gr_weighted)
+    x_ref = x0.clone()
+    p_tp = {"backend": True}
+    p1_ref, _, m1_ref = (t.clone() if t is not None else None for t in a.mix(x_ref, p_tp))
+    x_ref = a.apply_(x_ref, y1, p1_ref, None, p_tp)
+    p2_ref, _, m2_ref = (t.clone() if t is not None else None for t in b.mix(x_ref, p_tp))
+    x_ref = b.apply_(x_ref, y2, p2_ref, None, p_tp)
+    p3_ref, _, m3_ref = (t.clone() if t is not None else None for t in c.mix(x_ref, p_tp))
+    x_ref = c.apply_(x_ref, y3, p3_ref, None, p_tp)
+    m4_ref = mixer.forward(x_ref, p_tp).clone()
+
+    # Folded non-TP decode chain (reuses static cached post0/post1 ping-pong slots)
+    x = x0.clone()
+    params = {}
+    p1, _, m1 = a.mix(x, params)
+    assert torch.equal(m1, m1_ref) and torch.equal(p1, p1_ref)
+    x = a.apply_(x, y1, p1, None, params)
+    assert "hc_pending" in params and "gr_weighted" not in params
+    p2, _, m2 = b.mix(x, params)
+    assert "hc_pending" not in params
+    assert p2.data_ptr() != p1.data_ptr()
+    assert rel(m2, m2_ref) < 1e-3 and rel(p2, p2_ref) < 1e-4
+
+    x = b.apply_(x, y2, p2, None, params)
+    assert "hc_pending" in params
+    p3, _, m3 = c.mix(x, params)
+    assert "hc_pending" not in params
+    assert p3.data_ptr() != p2.data_ptr()
+    assert rel(m3, m3_ref) < 1e-3 and rel(p3, p3_ref) < 1e-4
+
+    x = c.apply_(x, y3, p3, None, params)
+    assert "hc_pending" in params
+    m4 = mixer.forward(x, params)
+    assert "hc_pending" not in params
+    assert rel(x, x_ref) < 1e-6
+    assert rel(m4, m4_ref) < 1e-3
+
+    # Determinism across repeated runs
+    x_det = x0.clone()
+    p_det = {}
+    q1, _, _ = a.mix(x_det, p_det)
+    x_det = a.apply_(x_det, y1, q1, None, p_det)
+    q2, _, n2 = b.mix(x_det, p_det)
+    x_det = b.apply_(x_det, y2, q2, None, p_det)
+    q3, _, n3 = c.mix(x_det, p_det)
+    x_det = c.apply_(x_det, y3, q3, None, p_det)
+    n4 = mixer.forward(x_det, p_det)
+    assert torch.equal(x_det, x) and torch.equal(n4, m4)
 
 
 def test_weighted_copy_rejected_when_stale(device):
