@@ -391,6 +391,7 @@ __device__ __forceinline__ void gemv_tile
     const size_t a_row0 = r0_ok ? (size_t) rows[r0] * a_stride2 : 0;
     const half2 hzero = __half2half2(__ushort_as_half(0));
 
+    [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
     [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
     if constexpr (bits == 2)
     {
@@ -478,7 +479,7 @@ __device__ __forceinline__ void gemv_tile
                 FragB f0, f1;
                 if constexpr (!REG)
                 {
-                    dq_dispatch<bits, cb, HALF>(stage + t * TWORDS, lane << 3, f0, f1);
+                    dq_dispatch_pre<bits, cb, HALF>(stage + t * TWORDS, dq_meta, f0, f1);
                 }
                 else if constexpr (bits == 4)
                 {

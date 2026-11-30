@@ -1,8 +1,9 @@
-"""Tests for the FP32-exact high-bit (K=7, 8) streaming mul1 GEMV, multi-GEMM, and single-slot MoE paths."""
+"""Tests for the FP32-exact streaming mul1 GEMV (K=1..8), multi-GEMM (K=1..8), and single-slot MoE (K=5..8) paths."""
 
 import pytest
 import torch
 from exllamav3.ext import exllamav3_ext as ext
+from testlib.isolated import run_isolated
 
 pytestmark = pytest.mark.cuda_only
 
@@ -15,10 +16,15 @@ def _make_quant_mat(k: int, n: int, K: int, device: torch.device, seed: int = 0)
     return trellis, suh, svh
 
 
-@pytest.mark.parametrize("K", [7, 8])
+@pytest.mark.parametrize("K", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("c_fp32", [False, True])
-@pytest.mark.parametrize("k,n", [(2560, 640), (6144, 2560), (128, 128), (512, 1024)])
+@pytest.mark.parametrize("k,n", [(2560, 640), (128, 128), (6144, 2560), (512, 1024)])
 def test_exl3_gemv_fp32_single(K, c_fp32, k, n):
+    # Under default EXL3_INT8_GEMV=2, 256-aligned widths at K <= max_k may take int8 (the order
+    # depends on architecture, K and shape); 128-mod-256 widths (640, 128) and K >= 7 always take
+    # exl3_gemv_fp32 directly.
+    if (n % 256 == 0) and K <= 6:
+        pytest.skip("256-aligned K<=6 covered in test_exl3_gemv_fp32_priority_all_k")
     device = torch.device("cuda:0")
     tr, suh, svh = _make_quant_mat(k, n, K, device, seed=K * 100 + k + n)
     A = torch.randn(1, k, dtype=torch.half, device=device)
@@ -35,7 +41,35 @@ def test_exl3_gemv_fp32_single(K, c_fp32, k, n):
     assert rel.item() < 2e-3, f"K={K} c_fp32={c_fp32} {k}x{n}: rel_L2={rel.item():.6f}"
 
 
-@pytest.mark.parametrize("K", [7, 8])
+def _fp32_priority_worker(k, n, K, c_fp32):
+    import torch
+    from exllamav3.ext import exllamav3_ext as ext
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(K * 131 + k + n)
+    tr = torch.randint(-32768, 32767, (k // 16, n // 16, 16 * K), dtype=torch.int16, generator=g).to(device)
+    suh = (torch.randn(k, generator=g) * 0.5).to(dtype=torch.half, device=device)
+    svh = (torch.randn(n, generator=g) * 0.5).to(dtype=torch.half, device=device)
+    A = torch.randn(1, k, dtype=torch.half, device=device)
+    A_had = torch.empty_like(A)
+    dt = torch.float32 if c_fp32 else torch.half
+    C_ref = torch.empty(1, n, dtype=dt, device=device)
+    C_tst = torch.empty(1, n, dtype=dt, device=device)
+    ext.exl3_gemm(A, tr, C_ref, suh, A_had, svh, 2, False, True, 0)
+    ext.exl3_gemm(A, tr, C_tst, suh, A_had, svh, 0, False, True, 0)
+    torch.cuda.synchronize()
+    rel = (C_ref.float() - C_tst.float()).norm() / C_ref.float().norm().clamp_min(1e-6)
+    return float(rel.item())
+
+
+@pytest.mark.parametrize("K", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("c_fp32", [False, True])
+def test_exl3_gemv_fp32_priority_all_k(K, c_fp32):
+    """EXL3_FP32_GEMV=2 routes 256-aligned m=1 mul1 GEMVs through FP32-exact across K=1..8."""
+    rel = run_isolated(_fp32_priority_worker, 4096, 1024, K, c_fp32, env={"EXL3_FP32_GEMV": "2"})
+    assert rel < 2e-3, f"EXL3_FP32_GEMV=2 K={K} c_fp32={c_fp32}: rel_L2={rel:.6f}"
+
+
+@pytest.mark.parametrize("K", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("c_fp32", [False, True])
 def test_exl3_mgemm_fp32_sliced(K, c_fp32):
     """Sliced multi-matrix bundle with unequal widths (including narrower trailing slice)."""
@@ -93,7 +127,7 @@ def test_exl3_mgemm_fp32_sliced(K, c_fp32):
         assert rel.item() < 2e-3, f"K={K} c_fp32={c_fp32} mat {i}: rel_L2={rel.item():.6f}"
 
 
-@pytest.mark.parametrize("K", [7, 8])
+@pytest.mark.parametrize("K", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("c_fp32", [False, True])
 def test_exl3_mgemm_fp32_unsliced(K, c_fp32):
     """Un-sliced uniform-width multi-matrix bundle (e.g. GatedMLP gate+up)."""
@@ -118,7 +152,7 @@ def test_exl3_mgemm_fp32_unsliced(K, c_fp32):
     assert rel.item() < 2e-3, f"K={K} c_fp32={c_fp32}: rel_L2={rel.item():.6f}"
 
 
-@pytest.mark.parametrize("K", [7, 8])
+@pytest.mark.parametrize("K", [5, 6, 7, 8])
 @pytest.mark.parametrize("gated,act,use_bias,padded,active", [
     (True, 0, False, False, True),   # SILU
     (True, 1, True, False, True),    # GELU

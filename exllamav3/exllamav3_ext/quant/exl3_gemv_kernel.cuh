@@ -79,38 +79,14 @@ __device__ __forceinline__ void mma_ab_h(const FragB& a01, const FragB& a23, con
 #endif
 }
 
-// mul1 codebook pair decode via dp4a byte sum (bit-identical to the vabsdiff4 form)
-__device__ __forceinline__ half2 decode_pair_cb2_dp4a_(uint32_t x0, uint32_t x1)
-{
-    x0 *= 0x83DCD12Du;
-    x1 *= 0x83DCD12Du;
-    uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
-    uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);
-    half2 k_inv_h2 = __half2half2(__ushort_as_half(0x1eee));
-    half2 k_bias_h2 = __half2half2(__ushort_as_half(0xc931));
-    half_uint16 h0((uint16_t) sum0);
-    half_uint16 h1((uint16_t) sum1);
-    return __hfma2(__halves2half2(h0.as_half, h1.as_half), k_inv_h2, k_bias_h2);
-}
-
 template <int cb>
 __device__ __forceinline__ void decode8(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
     uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7, FragB& f0, FragB& f1)
 {
-    if constexpr (cb == 2)
-    {
-        f0[0] = decode_pair_cb2_dp4a_(w0, w1);
-        f0[1] = decode_pair_cb2_dp4a_(w2, w3);
-        f1[0] = decode_pair_cb2_dp4a_(w4, w5);
-        f1[1] = decode_pair_cb2_dp4a_(w6, w7);
-    }
-    else
-    {
-        f0[0] = decode_3inst_2<cb>(w0, w1);
-        f0[1] = decode_3inst_2<cb>(w2, w3);
-        f1[0] = decode_3inst_2<cb>(w4, w5);
-        f1[1] = decode_3inst_2<cb>(w6, w7);
-    }
+    f0[0] = decode_3inst_2<cb>(w0, w1);
+    f0[1] = decode_3inst_2<cb>(w2, w3);
+    f1[0] = decode_3inst_2<cb>(w4, w5);
+    f1[1] = decode_3inst_2<cb>(w6, w7);
 }
 
 // Window extraction from two already-loaded words, same order as dq8_aligned_4bits
@@ -135,7 +111,7 @@ template <int cb>
 __device__ __forceinline__ void dq8_regs_2bits(uint32_t a, uint32_t b, int t_offset, FragB& f0, FragB& f1)
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    b = fshift(b, a, ((~t_offset) & 8) << 1);
+    b = __funnelshift_r(b, a, ((~t_offset) & 8) << 1);
     w7 = b & 0xffff;
     BFE16_IMM(w6, b, 2);
     BFE16_IMM(w5, b, 4);
@@ -152,7 +128,7 @@ template <int cb>
 __device__ __forceinline__ void dq8_regs_3bits(uint32_t a, uint32_t b, int s2, FragB& f0, FragB& f1)
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b, a, s2);
+    w7 = __funnelshift_r(b, a, s2);
     w6 = w7 >> 3;
     w5 = w6 >> 3;
     w4 = w5 >> 3;
@@ -170,17 +146,17 @@ template <int KA, int cb>
 __device__ __forceinline__ void dq8_regs_half(uint32_t a7, uint32_t b7, int s7, uint32_t a3, uint32_t b3, int s3,
                                               FragB& f0, FragB& f1)
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b7, a7, s7);
-    w6 = w7 >> (KA + 1);
-    w5 = w6 >> KA;
-    w4 = w5 >> (KA + 1);
-    w3 = fshift(b3, a3, s3);
-    w2 = w3 >> (KA + 1);
-    w1 = w2 >> KA;
-    w0 = w1 >> (KA + 1);
-    decode8<cb>(w0 & 0xffff, w1 & 0xffff, w2 & 0xffff, w3 & 0xffff,
-                w4 & 0xffff, w5 & 0xffff, w6 & 0xffff, w7 & 0xffff, f0, f1);
+    uint32_t t7 = __funnelshift_r(b7, a7, s7);
+    uint32_t w7 = t7 & 0xffffu;
+    uint32_t w6 = bfe16_const<KA + 1>(t7);
+    uint32_t w5 = bfe16_const<2 * KA + 1>(t7);
+    uint32_t w4 = bfe16_const<3 * KA + 2>(t7);
+    uint32_t t3 = __funnelshift_r(b3, a3, s3);
+    uint32_t w3 = t3 & 0xffffu;
+    uint32_t w2 = bfe16_const<KA + 1>(t3);
+    uint32_t w1 = bfe16_const<2 * KA + 1>(t3);
+    uint32_t w0 = bfe16_const<3 * KA + 2>(t3);
+    decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
 }
 
 }  // namespace exl3_gemv_ns

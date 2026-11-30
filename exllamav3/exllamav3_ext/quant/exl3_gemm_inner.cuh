@@ -292,6 +292,9 @@ void exl3_gemm_kernel_inner
         cp_async_fence();
     };
 
+    // Compact packed lane-constant trellis extraction metadata (1-2 regs, invariant across K and N tiles)
+    const DqLaneMeta<bits, half_k> dq_meta(lane_id);
+
     // Load fragments
     // Ref. for fragment layout:
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-fragments-for-mma-m16n8k16-with-floating-point-type
@@ -301,8 +304,8 @@ void exl3_gemm_kernel_inner
 
         // A fragments (XOR-swizzled shared memory layout)
         {
-            int r = (lane_id % 8) + 8 * ((lane_id / 8) % 2);
-            int base_c = lane_id / 16 + sub_k * 2;
+            int r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
+            int base_c = (lane_id >> 4) + (sub_k << 1);
             #pragma unroll
             for (int m = 0; m < TILEBLOCKS_M; ++m)
             {
@@ -319,7 +322,7 @@ void exl3_gemm_kernel_inner
             int sub_n2 = warp_id * FRAGS_N_PER_WARP / 2 + n2 / 2;
             const uint32_t* shb = (const uint32_t*) (sh1_b_ptr + (sub_k * TILEBLOCKS_N + sub_n2) * TILE_U16);
 
-            dq_dispatch<bits, cb, half_k>(shb, lane_id << 3, frag_b[buf][n2], frag_b[buf][n2 + 1]);
+            dq_dispatch_pre<bits, cb, half_k>(shb, dq_meta, frag_b[buf][n2], frag_b[buf][n2 + 1]);
         }
 
         __syncthreads();

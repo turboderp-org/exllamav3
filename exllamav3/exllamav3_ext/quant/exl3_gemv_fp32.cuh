@@ -6,13 +6,20 @@
 #include "../graph.cuh"
 #include "exl3_moe_coop.cuh"
 
-// Non-cooperative, FP32-exact streaming decode GEMV for high-bit (K = 7, 8) mul1 tensors.
+// Non-cooperative, FP32-exact streaming decode GEMV for integer K = 1..8 mul1 tensors.
 // Zero activation quantization: exploits mul1's affine byte-sum structure directly in fp32
-// (fmaf(a, (float)__dp4a(w * M, 0x01010101u, 0u), acc)), with 3-word modulo-free extraction
-// and 128-column block granularity (works for any size_n % 128 == 0).
-// Env: EXL3_FP32_GEMV=0 disables this path (default: 1).
+// via the IEEE-754 0x4B000000u bit-hack (dp4a.u32.u32(w * M, 0x01010101u, 0x4B000000u) ->
+// __uint_as_float - 8389118.0f, zero I2F). Uses 4-tile register-streaming for K = 1..4
+// (zero SMEM weight staging, 100% immediate shifts) and 3-word cp.async SMEM staging for
+// K = 5..8, with 128-column block granularity (works for any size_n % 128 == 0).
+// Env: EXL3_FP32_GEMV=0 disables this path; 1 (default) handles all eligible calls that
+// exl3_gemv_int8 declines (K > max_k, 128-mod-256 widths, EXL3_INT8_GEMV=0, all m=1 exl3_mgemm,
+// single-slot MoE K = 5..8) and goes ahead of exl3_gemv_int8 at m = 1 where it is the faster
+// kernel for the architecture, K and shape (exl3_gemv_fp32_first); 2 always goes ahead of
+// exl3_gemv_int8 at m = 1.
 
 bool exl3_gemv_fp32_enabled();
+bool exl3_gemv_fp32_first(int device, int K, int size_k, int size_n);
 
 bool exl3_gemv_fp32_try_launch
 (

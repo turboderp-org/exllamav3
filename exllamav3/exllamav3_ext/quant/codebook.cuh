@@ -38,17 +38,20 @@ uint32_t mul_const_u32(uint32_t x)
 __device__ inline half2 decode_mul1_product_2(uint32_t x0, uint32_t x1)
 {
     const uint32_t acc = 0x6400u;  // 0x6400 -> 1024.0 ..  0x67FF -> 2047.0
-    // uint32_t sum0;
-    // uint32_t sum1;
-    // asm ("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(sum0) : "r"(x0), "r"(0), "r"(acc) : );
-    // asm ("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(sum1) : "r"(x1), "r"(0), "r"(acc) : );
     uint32_t sum0 = __dp4a(x0, 0x01010101u, acc);
     uint32_t sum1 = __dp4a(x1, 0x01010101u, acc);
+#if !defined(USE_ROCM)
+    half2_uint32 h01(__byte_perm(sum0, sum1, 0x5410u));
+    half2_uint32 k_inv_h2(0x1eee1eeeu);
+    half2_uint32 k_bias_h2(0xc931c931u);
+    return __hfma2(h01.as_half2, k_inv_h2.as_half2, k_bias_h2.as_half2);
+#else
     half2 k_inv_h2 = __half2half2(__ushort_as_half(0x1eee));  //  0.00677 = 1/147.7
     half2 k_bias_h2 = __half2half2(__ushort_as_half(0xc931));  // -10.39 = (-1024.0 - 510.0) * k_inv_h
     half_uint16 h0((uint16_t) sum0);
     half_uint16 h1((uint16_t) sum1);
     return __hfma2(__halves2half2(h0.as_half, h1.as_half), k_inv_h2, k_bias_h2);
+#endif
 }
 
 // Ditto mcg (cb 1)

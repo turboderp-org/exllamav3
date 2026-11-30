@@ -10,29 +10,80 @@
 #include "../compat.cuh"
 #include <cstdlib>
 #include <set>
+#include <map>
 #include <algorithm>
 
 static int _exl3_gemv_fp32_mode = -1;
 
-bool exl3_gemv_fp32_enabled()
+static int exl3_gemv_fp32_mode()
 {
     if (_exl3_gemv_fp32_mode < 0)
     {
         const char* e = std::getenv("EXL3_FP32_GEMV");
         _exl3_gemv_fp32_mode = e ? atoi(e) : 1;
     }
-    return _exl3_gemv_fp32_mode != 0;
+    return _exl3_gemv_fp32_mode;
+}
+
+bool exl3_gemv_fp32_enabled()
+{
+    return exl3_gemv_fp32_mode() != 0;
+}
+
+// Whether an m == 1 call tries the FP32-exact GEMV ahead of exl3_gemv_int8. Mode 2 always does.
+// The default mode orders the two per architecture, K and shape: the int8 kernels do less work
+// per weight and stay ahead where the launch is compute-bound (low K on large matrices), while
+// FP32-exact leads on small matrices and from the K at which the weight stream is memory-bound.
+// Architectures this was not measured on keep the int8 path first.
+bool exl3_gemv_fp32_first(int device, int K, int size_k, int size_n)
+{
+    const int mode = exl3_gemv_fp32_mode();
+    if (mode != 1) return mode >= 2;
+    const int cc = DevCtx::instance().get_cc(device);
+    const int64_t elems = (int64_t) size_k * size_n;
+    const int64_t small = (int64_t) 13 << 20;
+    const int64_t medium = (int64_t) 38 << 20;
+    if (cc == CC_AMPERE) return K >= 4 || elems <= small;
+    if (cc == CC_ADA) return K >= 2 || elems <= medium;
+    if (cc == CC_BLACKWELL) return K >= 3 || (K == 2 ? size_n <= 8192 : elems <= medium);
+    return false;
 }
 
 namespace exl3_gemv_fp32_ns {
 
-constexpr int THREADS = 128;                    // 4 warps x 32 cols = 128 cols per block
-constexpr int D_PIPE = 4;                       // cp.async pipeline depth (k-rows)
-constexpr int MAX_KC_PER_SLICE = 64;            // <= 32 KB sh_ah -> total smem <= 40 KB (fits in 48 KB default)
+constexpr int THREADS = 128;                    // 4 warps = 128 cols per block
+constexpr int D_PIPE = 4;                       // cp.async pipeline depth (k-rows, K >= 5)
+constexpr int MAX_KC_PER_SLICE = 64;            // hard cap: <= 32 KB sh_ah -> total smem <= 40 KB
+constexpr int PREF_KC_PER_SLICE = 16;           // preferred cap: <= 8 KB sh_ah -> total smem <= 16 KB (>= 6 blk/SM)
 constexpr int COUNTERS_CAP = 8192;              // up to 1M total output columns
 constexpr size_t WS_WORDS = WORKSPACE_SIZE / sizeof(int);
 constexpr size_t PARTIALS_CAP = WS_WORDS - COUNTERS_CAP;
 constexpr float R_SCALE = 0.088388347648f;      // 1/sqrt(128)
+
+// Exact mul1 (cb == 2) constants matching codebook.cuh:
+//   w = k_inv * (1024 + byte_sum) + k_bias
+//     = K_INV * (byte_sum - 510) + K_RESID
+// IEEE-754 FP32 bit-hack: 0x4B000000u = 2^23 = 8388608.0f (ULP = 1.0f).
+// dp4a.u32.u32(w * MUL1_M, 0x01010101u, 0x4B000000u) produces exact float(8388608 + byte_sum)
+// with ZERO I2F; subtracting 8389118.0f on the 32-wide FP32 pipe gives exact float(byte_sum - 510).
+constexpr uint32_t MUL1_M  = 0x83DCD12Du;
+constexpr uint32_t MAGIC_U = 0x4B000000u;
+constexpr float    MAGIC_F = 8389118.0f;
+constexpr float    K_INV   = 0.00676727294921875f;  // __ushort_as_half(0x1eee)
+constexpr float    K_RESID = -0.0018157958984375f;  // __ushort_as_half(0xc931) + 1534.0f * K_INV
+
+__device__ __forceinline__ uint32_t dp4a_uu(uint32_t a, uint32_t b, uint32_t c)
+{
+    uint32_t d;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+__device__ __forceinline__ float mul1_w_fp32(uint32_t w)
+{
+    uint32_t fb = dp4a_uu(w * MUL1_M, 0x01010101u, MAGIC_U);
+    return __uint_as_float(fb) - MAGIC_F;
+}
 
 __device__ __forceinline__ void shuffle_had_f4x32(float& v0, float& v1, float& v2, float& v3, int lane)
 {
@@ -64,6 +115,9 @@ __device__ __forceinline__ void had128_reg(float& v0, float& v1, float& v2, floa
     v3 = h3 * R_SCALE;
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// K in {5, 6, 7, 8}: 3-word modulo-free extraction from cp.async SMEM-staged tile pairs
+
 template <int bits>
 struct LaneExtConst
 {
@@ -74,7 +128,25 @@ template <int bits>
 __device__ __forceinline__ LaneExtConst<bits> make_lane_const(int lane)
 {
     LaneExtConst<bits> c;
-    if constexpr (bits == 7)
+    if constexpr (bits == 5)
+    {
+        // b_end = 40*lane + 1320; raw_i2 = (b_end - 1) >> 5 in [41..79] -> wraps once by -40 into [1..39]
+        const int i2 = ((40 * lane + 1319) >> 5) - 40;
+        c.idx2 = i2;
+        c.idx1 = i2 - 1;
+        c.idx0 = c.idx1 ? c.idx1 - 1 : 39;
+        c.sh   = (24 - (lane << 3)) & 31;
+    }
+    else if constexpr (bits == 6)
+    {
+        // b_end = 48*lane + 1584; raw_i2 = (b_end - 1) >> 5 in [49..95] -> wraps once by -48 into [1..47]
+        const int i2 = ((48 * lane + 1583) >> 5) - 48;
+        c.idx2 = i2;
+        c.idx1 = i2 - 1;
+        c.idx0 = c.idx1 ? c.idx1 - 1 : 47;
+        c.sh   = (lane & 1) ? 0 : 16;
+    }
+    else if constexpr (bits == 7)
     {
         const int i0 = (56 * lane + 1783) >> 5;
         c.idx0 = i0 >= 56 ? i0 - 56 : i0;
@@ -104,7 +176,37 @@ __device__ __forceinline__ void ext8_fast
     const uint32_t u0 = ptr[lc.idx0];
     const uint32_t u1 = ptr[lc.idx1];
     const uint32_t u2 = ptr[lc.idx2];
-    if constexpr (bits == 7)
+    if constexpr (bits == 5)
+    {
+        const uint32_t lo  = __funnelshift_r(u2, u1, lc.sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, lc.sh);
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 20);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 5);
+        BFE16_IMM(w5, lo, 10);
+        BFE16_IMM(w4, lo, 15);
+        w3 = m0 & 0xffffu;
+        BFE16_IMM(w2, m0, 5);
+        BFE16_IMM(w1, m0, 10);
+        BFE16_IMM(w0, m0, 15);
+    }
+    else if constexpr (bits == 6)
+    {
+        const uint32_t lo  = __funnelshift_r(u2, u1, lc.sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, lc.sh);
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 18);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 6);
+        BFE16_IMM(w5, lo, 12);
+        w4 = m0 & 0xffffu;
+        BFE16_IMM(w3, m0, 6);
+        BFE16_IMM(w2, m0, 12);
+        BFE16_IMM(w1, mid, 4);
+        BFE16_IMM(w0, mid, 10);
+    }
+    else if constexpr (bits == 7)
     {
         const uint32_t lo  = __funnelshift_r(u2, u1, lc.sh);
         const uint32_t mid = __funnelshift_r(u1, u0, lc.sh);
@@ -147,16 +249,14 @@ __device__ __forceinline__ void mul1_tile_step
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     ext8_fast<bits>(blk, lc, w0, w1, w2, w3, w4, w5, w6, w7);
-    w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
-    w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
-    acc0 = fmaf(a01.x, (float) __dp4a(w0, 0x01010101u, 0u), acc0);
-    acc0 = fmaf(a01.y, (float) __dp4a(w1, 0x01010101u, 0u), acc0);
-    acc0 = fmaf(a89.x, (float) __dp4a(w2, 0x01010101u, 0u), acc0);
-    acc0 = fmaf(a89.y, (float) __dp4a(w3, 0x01010101u, 0u), acc0);
-    acc1 = fmaf(a01.x, (float) __dp4a(w4, 0x01010101u, 0u), acc1);
-    acc1 = fmaf(a01.y, (float) __dp4a(w5, 0x01010101u, 0u), acc1);
-    acc1 = fmaf(a89.x, (float) __dp4a(w6, 0x01010101u, 0u), acc1);
-    acc1 = fmaf(a89.y, (float) __dp4a(w7, 0x01010101u, 0u), acc1);
+    acc0 = fmaf(a01.x, mul1_w_fp32(w0), acc0);
+    acc0 = fmaf(a01.y, mul1_w_fp32(w1), acc0);
+    acc0 = fmaf(a89.x, mul1_w_fp32(w2), acc0);
+    acc0 = fmaf(a89.y, mul1_w_fp32(w3), acc0);
+    acc1 = fmaf(a01.x, mul1_w_fp32(w4), acc1);
+    acc1 = fmaf(a01.y, mul1_w_fp32(w5), acc1);
+    acc1 = fmaf(a89.x, mul1_w_fp32(w6), acc1);
+    acc1 = fmaf(a89.y, mul1_w_fp32(w7), acc1);
 }
 
 // Pipelined pair-of-tiles accumulation for one warp (32 output columns) over nrows k-rows.
@@ -175,7 +275,7 @@ __device__ __forceinline__ void gemv_pair_accum
 {
     constexpr int TWORDS = 8 * bits;
     constexpr int PAIRWORDS = 2 * TWORDS;
-    constexpr int CHUNKS = PAIRWORDS / 4;   // 28 for K=7, 32 for K=8
+    constexpr int CHUNKS = PAIRWORDS / 4;   // 20/24/28/32 for K=5/6/7/8
 
     const LaneExtConst<bits> lc = make_lane_const<bits>(lane);
     const int c2 = 2 * (lane & 3);
@@ -208,6 +308,268 @@ __device__ __forceinline__ void gemv_pair_accum
     ia1 += __shfl_xor_sync(0xffffffffu, ia1, 1); ia1 += __shfl_xor_sync(0xffffffffu, ia1, 2);
     ib0 += __shfl_xor_sync(0xffffffffu, ib0, 1); ib0 += __shfl_xor_sync(0xffffffffu, ib0, 2);
     ib1 += __shfl_xor_sync(0xffffffffu, ib1, 1); ib1 += __shfl_xor_sync(0xffffffffu, ib1, 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// K in {1, 2, 3, 4}: 4-tile-per-warp register-streaming accumulation (zero SMEM weight staging,
+// 100% compile-time immediate shifts, 1 __shfl_sync per 32 weights, zero shuffle reductions).
+// 4 warps = 2 warps along N (64 cols each -> 128 cols) x 2 warps along K (splitting nrows in half).
+
+template <int SHIFT>
+__device__ __forceinline__ void ext8_k1_imm
+(
+    uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
+)
+{
+    uint32_t v;
+    if constexpr (SHIFT == 0) v = b;
+    else v = __funnelshift_r(b, a, SHIFT);
+    w7 = v & 0xffffu;
+    BFE16_IMM(w6, v, 1);
+    BFE16_IMM(w5, v, 2);
+    BFE16_IMM(w4, v, 3);
+    BFE16_IMM(w3, v, 4);
+    BFE16_IMM(w2, v, 5);
+    BFE16_IMM(w1, v, 6);
+    BFE16_IMM(w0, v, 7);
+}
+
+template <int SHIFT16>
+__device__ __forceinline__ void ext8_k2_imm
+(
+    uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
+)
+{
+    uint32_t v;
+    if constexpr (SHIFT16) FSHF_IMM(v, b, a, 16);
+    else v = b;
+    w7 = v & 0xffffu;
+    BFE16_IMM(w6, v, 2);
+    BFE16_IMM(w5, v, 4);
+    BFE16_IMM(w4, v, 6);
+    BFE16_IMM(w3, v, 8);
+    BFE16_IMM(w2, v, 10);
+    BFE16_IMM(w1, v, 12);
+    BFE16_IMM(w0, v, 14);
+}
+
+template <int S2>
+__device__ __forceinline__ void ext8_k3_imm
+(
+    uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
+)
+{
+    uint32_t t_hi, t_lo;
+    if constexpr (S2 == 0) t_hi = b;
+    else t_hi = __funnelshift_r(b, a, S2);
+    if constexpr (S2 + 12 >= 32) t_lo = a >> (S2 + 12 - 32);
+    else t_lo = __funnelshift_r(b, a, S2 + 12);
+    w7 = t_hi & 0xffffu;
+    BFE16_IMM(w6, t_hi, 3);
+    BFE16_IMM(w5, t_hi, 6);
+    BFE16_IMM(w4, t_hi, 9);
+    w3 = t_lo & 0xffffu;
+    BFE16_IMM(w2, t_lo, 3);
+    BFE16_IMM(w1, t_lo, 6);
+    BFE16_IMM(w0, t_lo, 9);
+}
+
+__device__ __forceinline__ void ext8_k4_imm
+(
+    uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
+)
+{
+    uint32_t s;
+    FSHF_IMM(s, b, a, 20);
+    w7 = b & 0xffffu;
+    BFE16_IMM(w6, b, 4);
+    BFE16_IMM(w5, b, 8);
+    BFE16_IMM(w4, b, 12);
+    BFE16_IMM(w3, b, 16);
+    w2 = s & 0xffffu;
+    BFE16_IMM(w1, s, 4);
+    BFE16_IMM(w0, s, 8);
+}
+
+__device__ __forceinline__ void accum8_fp32
+(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7,
+    float a0, float a1, float a2, float a3,
+    float& fa0, float& fa1
+)
+{
+    fa0 = fmaf(a0, mul1_w_fp32(w0), fa0);
+    fa0 = fmaf(a1, mul1_w_fp32(w1), fa0);
+    fa0 = fmaf(a2, mul1_w_fp32(w2), fa0);
+    fa0 = fmaf(a3, mul1_w_fp32(w3), fa0);
+    fa1 = fmaf(a0, mul1_w_fp32(w4), fa1);
+    fa1 = fmaf(a1, mul1_w_fp32(w5), fa1);
+    fa1 = fmaf(a2, mul1_w_fp32(w6), fa1);
+    fa1 = fmaf(a3, mul1_w_fp32(w7), fa1);
+}
+
+template <int bits>
+__device__ __forceinline__ void gemv_4tile_accum
+(
+    const uint32_t* __restrict__ B32,
+    size_t row_stride,
+    const float* __restrict__ sh_ah,
+    float* __restrict__ sh_red,
+    int kb0,
+    int nrows,
+    int nb128,
+    int warp,
+    int lane
+)
+{
+    constexpr int TWORDS = 8 * bits;
+    const int wn = warp & 1;
+    const int wk = warp >> 1;
+    const int mid = nrows >> 1;
+    const int r_begin = wk ? mid : 0;
+    const int r_end   = wk ? nrows : mid;
+
+    const int tile_base = nb128 * 8 + wn * 4;
+    const uint32_t* bp = B32 + (size_t) (kb0 + r_begin) * row_stride + (size_t) tile_base * TWORDS;
+    const int prev_lane = (lane & 24) | ((lane + 7) & 7);
+
+    float fa0 = 0.0f, fa1 = 0.0f;
+
+    if constexpr (bits == 1)
+    {
+        const uint32_t* bp1 = bp + lane;
+        uint32_t r0 = r_begin < r_end ? __ldcs(bp1) : 0u;
+        uint32_t r1 = (r_begin + 1) < r_end ? __ldcs(bp1 + row_stride) : 0u;
+        for (int r = r_begin; r < r_end; ++r)
+        {
+            uint32_t r2 = (r + 2) < r_end ? __ldcs(bp1 + (size_t) (r - r_begin + 2) * row_stride) : 0u;
+            uint32_t prev = __shfl_sync(0xffffffffu, r0, prev_lane);
+            const float4* af4 = (const float4*) (sh_ah + (r << 4));
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            {
+                float4 p0 = af4[0], p2 = af4[2];
+                ext8_k1_imm<24>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.x, p0.y, p2.x, p2.y, fa0, fa1);
+                ext8_k1_imm<16>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.z, p0.w, p2.z, p2.w, fa0, fa1);
+            }
+            {
+                float4 p1 = af4[1], p3 = af4[3];
+                ext8_k1_imm<8>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.x, p1.y, p3.x, p3.y, fa0, fa1);
+                ext8_k1_imm<0>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.z, p1.w, p3.z, p3.w, fa0, fa1);
+            }
+            r0 = r1; r1 = r2;
+        }
+    }
+    else if constexpr (bits == 2)
+    {
+        const uint2* bp2 = (const uint2*) bp + lane;
+        const size_t stride2 = row_stride >> 1;
+        uint2 r0 = r_begin < r_end ? __ldcs(bp2) : make_uint2(0u, 0u);
+        uint2 r1 = (r_begin + 1) < r_end ? __ldcs(bp2 + stride2) : make_uint2(0u, 0u);
+        for (int r = r_begin; r < r_end; ++r)
+        {
+            uint2 r2 = (r + 2) < r_end ? __ldcs(bp2 + (size_t) (r - r_begin + 2) * stride2) : make_uint2(0u, 0u);
+            uint32_t prev = __shfl_sync(0xffffffffu, r0.y, prev_lane);
+            const float4* af4 = (const float4*) (sh_ah + (r << 4));
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            {
+                float4 p0 = af4[0], p2 = af4[2];
+                ext8_k2_imm<1>(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.x, p0.y, p2.x, p2.y, fa0, fa1);
+                ext8_k2_imm<0>(r0.x, r0.x, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.z, p0.w, p2.z, p2.w, fa0, fa1);
+            }
+            {
+                float4 p1 = af4[1], p3 = af4[3];
+                ext8_k2_imm<1>(r0.x, r0.y, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.x, p1.y, p3.x, p3.y, fa0, fa1);
+                ext8_k2_imm<0>(r0.y, r0.y, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.z, p1.w, p3.z, p3.w, fa0, fa1);
+            }
+            r0 = r1; r1 = r2;
+        }
+    }
+    else if constexpr (bits == 3)
+    {
+        auto ld3 = [&] (int i, uint32_t& a, uint32_t& b, uint32_t& c)
+        {
+            const uint32_t* p = bp + (size_t) i * row_stride + 3 * lane;
+            a = __ldcs(p);
+            b = __ldcs(p + 1);
+            c = __ldcs(p + 2);
+        };
+        uint32_t a0 = 0, b0 = 0, c0 = 0, a1 = 0, b1 = 0, c1 = 0;
+        if (r_begin < r_end) ld3(0, a0, b0, c0);
+        if (r_begin + 1 < r_end) ld3(1, a1, b1, c1);
+        for (int r = r_begin; r < r_end; ++r)
+        {
+            uint32_t a2 = 0, b2 = 0, c2 = 0;
+            if (r + 2 < r_end) ld3(r - r_begin + 2, a2, b2, c2);
+            uint32_t prev = __shfl_sync(0xffffffffu, c0, prev_lane);
+            const float4* af4 = (const float4*) (sh_ah + (r << 4));
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            {
+                float4 p0 = af4[0], p2 = af4[2];
+                ext8_k3_imm<8>(prev, a0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.x, p0.y, p2.x, p2.y, fa0, fa1);
+                ext8_k3_imm<16>(a0, b0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.z, p0.w, p2.z, p2.w, fa0, fa1);
+            }
+            {
+                float4 p1 = af4[1], p3 = af4[3];
+                ext8_k3_imm<24>(b0, c0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.x, p1.y, p3.x, p3.y, fa0, fa1);
+                ext8_k3_imm<0>(b0, c0, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.z, p1.w, p3.z, p3.w, fa0, fa1);
+            }
+            a0 = a1; b0 = b1; c0 = c1; a1 = a2; b1 = b2; c1 = c2;
+        }
+    }
+    else  // bits == 4
+    {
+        const uint4* bp4 = (const uint4*) bp + lane;
+        const size_t stride4 = row_stride >> 2;
+        uint4 r0 = r_begin < r_end ? __ldcs(bp4) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 r1 = (r_begin + 1) < r_end ? __ldcs(bp4 + stride4) : make_uint4(0u, 0u, 0u, 0u);
+        for (int r = r_begin; r < r_end; ++r)
+        {
+            uint4 r2 = (r + 2) < r_end ? __ldcs(bp4 + (size_t) (r - r_begin + 2) * stride4) : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t prev = __shfl_sync(0xffffffffu, r0.w, prev_lane);
+            const float4* af4 = (const float4*) (sh_ah + (r << 4));
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            {
+                float4 p0 = af4[0], p2 = af4[2];
+                ext8_k4_imm(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.x, p0.y, p2.x, p2.y, fa0, fa1);
+                ext8_k4_imm(r0.x, r0.y, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p0.z, p0.w, p2.z, p2.w, fa0, fa1);
+            }
+            {
+                float4 p1 = af4[1], p3 = af4[3];
+                ext8_k4_imm(r0.y, r0.z, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.x, p1.y, p3.x, p3.y, fa0, fa1);
+                ext8_k4_imm(r0.z, r0.w, w0, w1, w2, w3, w4, w5, w6, w7);
+                accum8_fp32(w0, w1, w2, w3, w4, w5, w6, w7, p1.z, p1.w, p3.z, p3.w, fa0, fa1);
+            }
+            r0 = r1; r1 = r2;
+        }
+    }
+
+    const int col0 = wn * 64 + (lane >> 3) * 16 + (lane & 7);
+    sh_red[wk * 128 + col0]     = fa0;
+    sh_red[wk * 128 + col0 + 8] = fa1;
 }
 
 // Block-local input rotation of nchunks 128-element chunks starting at chunk kc0 into sh_ah,
@@ -259,7 +621,9 @@ __device__ __forceinline__ float stage_input_had
         local_sum += __shfl_xor_sync(0xffffffffu, local_sum, o);
     if (lane == 0) sh_wsum[warp] = local_sum;
     __syncthreads();
-    return sh_wsum[0] + sh_wsum[1] + sh_wsum[2] + sh_wsum[3];
+    float total_sum = sh_wsum[0] + sh_wsum[1] + sh_wsum[2] + sh_wsum[3];
+    __syncthreads();
+    return total_sum;
 }
 
 template <bool c_fp32>
@@ -295,8 +659,9 @@ __device__ __forceinline__ void store_had128_out
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Single-matrix GEMV kernel (m == 1, mul1, K in {7, 8}).
+// Single-matrix GEMV kernel (m == 1, mul1, K in {1..8}).
 // First 6 params match GP_gemm_* patching slots (0..5); A_had is an unused patch host.
+// Zero static SMEM (sh_wsum aliases sh_extra; sh_last aliases sh_ah[0] after accumulation).
 
 template <int bits, bool c_fp32>
 __global__ __launch_bounds__(THREADS)
@@ -337,74 +702,113 @@ void exl3_gemv_fp32_kernel
 
     extern __shared__ uint32_t smem[];
     float* sh_ah = (float*) smem;
-    uint32_t* sh_b = smem + max_kc * 128;
-    __shared__ float sh_wsum[4];
-    __shared__ int sh_last;
+    uint32_t* sh_extra = smem + max_kc * 128;
 
-    const float sum_a = stage_input_had(A, suh, sh_ah, sh_wsum, kc0, nchunks, 0, warp, lane);
-
-    const int nbp = nb128 * 4 + warp;
+    const float sum_a = stage_input_had(A, suh, sh_ah, (float*) sh_extra, kc0, nchunks, 0, warp, lane);
+    const float aff = K_RESID * sum_a;
     const size_t row_stride = (size_t) (size_n >> 4) * TWORDS;
-    const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) nbp * PAIRWORDS;
-    uint32_t* sb = sh_b + warp * (D_PIPE * PAIRWORDS);
 
-    float ia0, ia1, ib0, ib1;
-    gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
-
-    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
-    const float k_bias = __half2float(__ushort_as_half(0xc931));
-    const float aff    = (1024.0f * k_inv + k_bias) * sum_a;
-
-    if (ksplit == 1)
+    if constexpr (bits <= 4)
     {
+        float* sh_red = (float*) sh_extra;
+        gemv_4tile_accum<bits>((const uint32_t*) B, row_stride, sh_ah, sh_red, kb0, nrows, nb128, warp, lane);
         __syncthreads();
-        if ((lane & 3) == 0)
+        const float val = fmaf(K_INV, sh_red[tid] + sh_red[128 + tid], aff);
+        if (ksplit == 1)
         {
-            const int cA = warp * 32 + (lane >> 2);
-            sh_ah[cA]      = k_inv * ia0 + aff;
-            sh_ah[cA + 8]  = k_inv * ia1 + aff;
-            sh_ah[cA + 16] = k_inv * ib0 + aff;
-            sh_ah[cA + 24] = k_inv * ib1 + aff;
+            sh_ah[tid] = val;
+            __syncthreads();
+            if (warp == 0)
+                store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
+            return;
         }
+        int* counters = ws;
+        float* partials = (float*) (ws + COUNTERS_CAP);
+        partials[(size_t) slice * size_n + nb128 * 128 + tid] = val;
+        __threadfence();
         __syncthreads();
-        if (warp == 0)
-            store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
+        if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
+        __syncthreads();
+        const int is_last = ((int*) sh_ah)[0];
+        __syncthreads();
+        if (is_last)
+        {
+            float s = 0.0f;
+            const int col = nb128 * 128 + tid;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + (size_t) sl * size_n + col);
+            sh_ah[tid] = s;
+            __syncthreads();
+            if (warp == 0)
+            {
+                store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
+                if (lane == 0) counters[nb128] = 0;
+            }
+        }
         return;
     }
+    else
+    {
+        const int nbp = nb128 * 4 + warp;
+        const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) nbp * PAIRWORDS;
+        uint32_t* sb = sh_extra + warp * (D_PIPE * PAIRWORDS);
 
-    int* counters = ws;
-    float* partials = (float*) (ws + COUNTERS_CAP);
-    if ((lane & 3) == 0)
-    {
-        const int nA = (nbp * 2) * 16 + (lane >> 2);
-        float* p = partials + (size_t) slice * size_n;
-        p[nA]      = k_inv * ia0 + aff;
-        p[nA + 8]  = k_inv * ia1 + aff;
-        p[nA + 16] = k_inv * ib0 + aff;
-        p[nA + 24] = k_inv * ib1 + aff;
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) sh_last = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
-    __syncthreads();
-    if (sh_last)
-    {
-        float s = 0.0f;
-        const int col = nb128 * 128 + tid;
-        for (int sl = 0; sl < ksplit; ++sl)
-            s += __ldcg(partials + (size_t) sl * size_n + col);
-        sh_ah[tid] = s;
-        __syncthreads();
-        if (warp == 0)
+        float ia0, ia1, ib0, ib1;
+        gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
+
+        if (ksplit == 1)
         {
-            store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
-            if (lane == 0) counters[nb128] = 0;
+            __syncthreads();
+            if ((lane & 3) == 0)
+            {
+                const int cA = warp * 32 + (lane >> 2);
+                sh_ah[cA]      = fmaf(K_INV, ia0, aff);
+                sh_ah[cA + 8]  = fmaf(K_INV, ia1, aff);
+                sh_ah[cA + 16] = fmaf(K_INV, ib0, aff);
+                sh_ah[cA + 24] = fmaf(K_INV, ib1, aff);
+            }
+            __syncthreads();
+            if (warp == 0)
+                store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
+            return;
+        }
+
+        int* counters = ws;
+        float* partials = (float*) (ws + COUNTERS_CAP);
+        if ((lane & 3) == 0)
+        {
+            const int nA = (nbp * 2) * 16 + (lane >> 2);
+            float* p = partials + (size_t) slice * size_n;
+            p[nA]      = fmaf(K_INV, ia0, aff);
+            p[nA + 8]  = fmaf(K_INV, ia1, aff);
+            p[nA + 16] = fmaf(K_INV, ib0, aff);
+            p[nA + 24] = fmaf(K_INV, ib1, aff);
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
+        __syncthreads();
+        const int is_last = ((int*) sh_ah)[0];
+        __syncthreads();
+        if (is_last)
+        {
+            float s = 0.0f;
+            const int col = nb128 * 128 + tid;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + (size_t) sl * size_n + col);
+            sh_ah[tid] = s;
+            __syncthreads();
+            if (warp == 0)
+            {
+                store_had128_out<c_fp32>(sh_ah, svh, C, nb128 * 128 + lane * 4, lane);
+                if (lane == 0) counters[nb128] = 0;
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Multi-matrix / sliced GEMV kernel (m == 1, bszm_in == 1, mul1, K in {7, 8}).
+// Multi-matrix / sliced GEMV kernel (m == 1, bszm_in == 1, mul1, K in {1..8}).
 // First 4 params match GP_mgemm_* patching slots (0..3); C/indices/weights are patch hosts when unused.
 
 template <int bits, bool c_fp32>
@@ -470,75 +874,115 @@ void exl3_mgemm_fp32_kernel
 
     extern __shared__ uint32_t smem[];
     float* sh_ah = (float*) smem;
-    uint32_t* sh_b = smem + max_kc * 128;
-    __shared__ float sh_wsum[4];
-    __shared__ int sh_last;
+    uint32_t* sh_extra = smem + max_kc * 128;
 
-    const float sum_a = stage_input_had(A, suh, sh_ah, sh_wsum, kc0, nchunks, 0, warp, lane);
-
-    const int local_nbp = local_nb128 * 4 + warp;
+    const float sum_a = stage_input_had(A, suh, sh_ah, (float*) sh_extra, kc0, nchunks, 0, warp, lane);
+    const float aff = K_RESID * sum_a;
     const size_t row_stride = (size_t) (n_stride >> 4) * TWORDS;
-    const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) local_nbp * PAIRWORDS;
-    uint32_t* sb = sh_b + warp * (D_PIPE * PAIRWORDS);
 
-    float ia0, ia1, ib0, ib1;
-    gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
-
-    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
-    const float k_bias = __half2float(__ushort_as_half(0xc931));
-    const float aff    = (1024.0f * k_inv + k_bias) * sum_a;
-
-    if (ksplit == 1)
+    if constexpr (bits <= 4)
     {
+        float* sh_red = (float*) sh_extra;
+        gemv_4tile_accum<bits>((const uint32_t*) B, row_stride, sh_ah, sh_red, kb0, nrows, local_nb128, warp, lane);
         __syncthreads();
-        if ((lane & 3) == 0)
+        const float val = fmaf(K_INV, sh_red[tid] + sh_red[128 + tid], aff);
+        if (ksplit == 1)
         {
-            const int cA = warp * 32 + (lane >> 2);
-            sh_ah[cA]      = k_inv * ia0 + aff;
-            sh_ah[cA + 8]  = k_inv * ia1 + aff;
-            sh_ah[cA + 16] = k_inv * ib0 + aff;
-            sh_ah[cA + 24] = k_inv * ib1 + aff;
+            sh_ah[tid] = val;
+            __syncthreads();
+            if (warp == 0)
+                store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
+            return;
         }
+        int* counters = ws;
+        float* partials = (float*) (ws + COUNTERS_CAP);
+        const size_t total_n = (size_t) total_nb128 * 128;
+        partials[(size_t) k_slice * total_n + g_nb128 * 128 + tid] = val;
+        __threadfence();
         __syncthreads();
-        if (warp == 0)
-            store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
+        if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[g_nb128], 1) == ksplit - 1) ? 1 : 0;
+        __syncthreads();
+        const int is_last = ((int*) sh_ah)[0];
+        __syncthreads();
+        if (is_last)
+        {
+            float s = 0.0f;
+            const int g_col = g_nb128 * 128 + tid;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + (size_t) sl * total_n + g_col);
+            sh_ah[tid] = s;
+            __syncthreads();
+            if (warp == 0)
+            {
+                store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
+                if (lane == 0) counters[g_nb128] = 0;
+            }
+        }
         return;
     }
+    else
+    {
+        const int local_nbp = local_nb128 * 4 + warp;
+        const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) local_nbp * PAIRWORDS;
+        uint32_t* sb = sh_extra + warp * (D_PIPE * PAIRWORDS);
 
-    int* counters = ws;
-    float* partials = (float*) (ws + COUNTERS_CAP);
-    const size_t total_n = (size_t) total_nb128 * 128;
-    if ((lane & 3) == 0)
-    {
-        const int g_col = g_nb128 * 128 + warp * 32 + (lane >> 2);
-        float* p = partials + (size_t) k_slice * total_n;
-        p[g_col]      = k_inv * ia0 + aff;
-        p[g_col + 8]  = k_inv * ia1 + aff;
-        p[g_col + 16] = k_inv * ib0 + aff;
-        p[g_col + 24] = k_inv * ib1 + aff;
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) sh_last = (atomicAdd(&counters[g_nb128], 1) == ksplit - 1) ? 1 : 0;
-    __syncthreads();
-    if (sh_last)
-    {
-        float s = 0.0f;
-        const int g_col = g_nb128 * 128 + tid;
-        for (int sl = 0; sl < ksplit; ++sl)
-            s += __ldcg(partials + (size_t) sl * total_n + g_col);
-        sh_ah[tid] = s;
-        __syncthreads();
-        if (warp == 0)
+        float ia0, ia1, ib0, ib1;
+        gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
+
+        if (ksplit == 1)
         {
-            store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
-            if (lane == 0) counters[g_nb128] = 0;
+            __syncthreads();
+            if ((lane & 3) == 0)
+            {
+                const int cA = warp * 32 + (lane >> 2);
+                sh_ah[cA]      = fmaf(K_INV, ia0, aff);
+                sh_ah[cA + 8]  = fmaf(K_INV, ia1, aff);
+                sh_ah[cA + 16] = fmaf(K_INV, ib0, aff);
+                sh_ah[cA + 24] = fmaf(K_INV, ib1, aff);
+            }
+            __syncthreads();
+            if (warp == 0)
+                store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
+            return;
+        }
+
+        int* counters = ws;
+        float* partials = (float*) (ws + COUNTERS_CAP);
+        const size_t total_n = (size_t) total_nb128 * 128;
+        if ((lane & 3) == 0)
+        {
+            const int g_col = g_nb128 * 128 + warp * 32 + (lane >> 2);
+            float* p = partials + (size_t) k_slice * total_n;
+            p[g_col]      = fmaf(K_INV, ia0, aff);
+            p[g_col + 8]  = fmaf(K_INV, ia1, aff);
+            p[g_col + 16] = fmaf(K_INV, ib0, aff);
+            p[g_col + 24] = fmaf(K_INV, ib1, aff);
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[g_nb128], 1) == ksplit - 1) ? 1 : 0;
+        __syncthreads();
+        const int is_last = ((int*) sh_ah)[0];
+        __syncthreads();
+        if (is_last)
+        {
+            float s = 0.0f;
+            const int g_col = g_nb128 * 128 + tid;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + (size_t) sl * total_n + g_col);
+            sh_ah[tid] = s;
+            __syncthreads();
+            if (warp == 0)
+            {
+                store_had128_out<c_fp32>(sh_ah, svh, C_out, local_nb128 * 128 + lane * 4, lane);
+                if (lane == 0) counters[g_nb128] = 0;
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Single-slot (slots == 1) fused MoE / shared-expert kernels (mul1, K_gu / K_d in {7, 8}).
+// Single-slot (slots == 1) fused MoE / shared-expert kernels (mul1, K_gu / K_d in {5, 6, 7, 8}).
 // Matches exl3_moe_coop_kernel.cuh semantics (gated/ungated, all activations, optional biases,
 // padded H/H_out, expert range & routing weight).
 
@@ -635,10 +1079,9 @@ void exl3_moe_coop_fp32_a_kernel(const MoeCoopParams p, int* __restrict__ ws, in
     extern __shared__ uint32_t smem[];
     float* sh_ah = (float*) smem;
     uint32_t* sh_b = smem + max_kc * 128;
-    __shared__ float sh_wsum[4];
-    __shared__ int sh_last;
 
-    const float sum_a = stage_input_had(p.x, suh, sh_ah, sh_wsum, kc0, nchunks, p.H, warp, lane);
+    const float sum_a = stage_input_had(p.x, suh, sh_ah, (float*) sh_b, kc0, nchunks, p.H, warp, lane);
+    const float aff = K_RESID * sum_a;
 
     const int nbp = nb128 * 4 + warp;
     const size_t row_stride = (size_t) (p.I >> 4) * TWORDS;
@@ -648,10 +1091,6 @@ void exl3_moe_coop_fp32_a_kernel(const MoeCoopParams p, int* __restrict__ ws, in
     float ia0, ia1, ib0, ib1;
     gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
 
-    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
-    const float k_bias = __half2float(__ushort_as_half(0xc931));
-    const float aff    = (1024.0f * k_inv + k_bias) * sum_a;
-
     int* counters = ws;
     float* partials = (float*) (ws + COUNTERS_CAP);
     if ((lane & 3) == 0)
@@ -659,16 +1098,18 @@ void exl3_moe_coop_fp32_a_kernel(const MoeCoopParams p, int* __restrict__ ws, in
         const int nA = (nbp * 2) * 16 + (lane >> 2);
         const int slot_off = (p.gated ? (is_up * ksplit) : 0) + slice;
         float* dst = partials + (size_t) slot_off * p.I;
-        dst[nA]      = k_inv * ia0 + aff;
-        dst[nA + 8]  = k_inv * ia1 + aff;
-        dst[nA + 16] = k_inv * ib0 + aff;
-        dst[nA + 24] = k_inv * ib1 + aff;
+        dst[nA]      = fmaf(K_INV, ia0, aff);
+        dst[nA + 8]  = fmaf(K_INV, ia1, aff);
+        dst[nA + 16] = fmaf(K_INV, ib0, aff);
+        dst[nA + 24] = fmaf(K_INV, ib1, aff);
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0) sh_last = (atomicAdd(&counters[nb128], 1) == nproj * ksplit - 1) ? 1 : 0;
+    if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[nb128], 1) == nproj * ksplit - 1) ? 1 : 0;
     __syncthreads();
-    if (sh_last)
+    const int is_last = ((int*) sh_ah)[0];
+    __syncthreads();
+    if (is_last)
     {
         const int col = nb128 * 128 + tid;
         float sg = 0.0f, su = 0.0f;
@@ -686,7 +1127,7 @@ void exl3_moe_coop_fp32_a_kernel(const MoeCoopParams p, int* __restrict__ ws, in
                 su += __ldcg(partials + (size_t) sl * p.I + col);
         }
         float* sh_g = sh_ah;
-        float* sh_u = (float*) sh_b;    // sh_b is always >= 128 floats
+        float* sh_u = (float*) sh_b;    // sh_b is always >= 128 floats for K >= 5
         sh_g[tid] = sg;
         sh_u[tid] = su;
         __syncthreads();
@@ -786,8 +1227,7 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
     extern __shared__ uint32_t smem[];
     float* sh_ah = (float*) smem;
     uint32_t* sh_b = smem + sh_ah_words;
-    __shared__ float sh_wsum[4];
-    __shared__ int sh_last;
+    float* sh_wsum = (float*) sh_b;
 
     // act_out is already Hadamard-rotated by Stage A; load into sh_ah and sum
     const int nel = nrows << 4;
@@ -804,6 +1244,8 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
     if (lane == 0) sh_wsum[warp] = local_sum;
     __syncthreads();
     const float sum_a = sh_wsum[0] + sh_wsum[1] + sh_wsum[2] + sh_wsum[3];
+    __syncthreads();
+    const float aff = K_RESID * sum_a;
 
     const uint16_t* B_d = (const uint16_t*) p.d_trellis[local];
     const int nbp = nb128 * 4 + warp;
@@ -813,10 +1255,6 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
 
     float ia0, ia1, ib0, ib1;
     gemv_pair_accum<bits>(bp, row_stride, sh_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
-
-    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
-    const float k_bias = __half2float(__ushort_as_half(0xc931));
-    const float aff    = (1024.0f * k_inv + k_bias) * sum_a;
 
     auto finish_chunk = [&] ()
     {
@@ -856,10 +1294,10 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
         if ((lane & 3) == 0)
         {
             const int cA = warp * 32 + (lane >> 2);
-            sh_ah[cA]      = k_inv * ia0 + aff;
-            sh_ah[cA + 8]  = k_inv * ia1 + aff;
-            sh_ah[cA + 16] = k_inv * ib0 + aff;
-            sh_ah[cA + 24] = k_inv * ib1 + aff;
+            sh_ah[cA]      = fmaf(K_INV, ia0, aff);
+            sh_ah[cA + 8]  = fmaf(K_INV, ia1, aff);
+            sh_ah[cA + 16] = fmaf(K_INV, ib0, aff);
+            sh_ah[cA + 24] = fmaf(K_INV, ib1, aff);
         }
         __syncthreads();
         finish_chunk();
@@ -872,16 +1310,18 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
     {
         const int nA = (nbp * 2) * 16 + (lane >> 2);
         float* dst = partials + (size_t) slice * p.Ho;
-        dst[nA]      = k_inv * ia0 + aff;
-        dst[nA + 8]  = k_inv * ia1 + aff;
-        dst[nA + 16] = k_inv * ib0 + aff;
-        dst[nA + 24] = k_inv * ib1 + aff;
+        dst[nA]      = fmaf(K_INV, ia0, aff);
+        dst[nA + 8]  = fmaf(K_INV, ia1, aff);
+        dst[nA + 16] = fmaf(K_INV, ib0, aff);
+        dst[nA + 24] = fmaf(K_INV, ib1, aff);
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0) sh_last = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
+    if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
     __syncthreads();
-    if (sh_last)
+    const int is_last = ((int*) sh_ah)[0];
+    __syncthreads();
+    if (is_last)
     {
         float s = 0.0f;
         const int col = nb128 * 128 + tid;
@@ -895,10 +1335,67 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Per-device fixed-size workspace and carveout cache
+// Kernel dispatch tables, per-device workspace and carveout cache
+
+static void* select_gemv_fp32_kernel(int K, bool c_fp32)
+{
+    switch (K)
+    {
+        case 1: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<1, true> : (void*) exl3_gemv_fp32_kernel<1, false>;
+        case 2: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<2, true> : (void*) exl3_gemv_fp32_kernel<2, false>;
+        case 3: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<3, true> : (void*) exl3_gemv_fp32_kernel<3, false>;
+        case 4: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<4, true> : (void*) exl3_gemv_fp32_kernel<4, false>;
+        case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<5, true> : (void*) exl3_gemv_fp32_kernel<5, false>;
+        case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<6, true> : (void*) exl3_gemv_fp32_kernel<6, false>;
+        case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<7, true> : (void*) exl3_gemv_fp32_kernel<7, false>;
+        case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<8, true> : (void*) exl3_gemv_fp32_kernel<8, false>;
+        default: return nullptr;
+    }
+}
+
+static void* select_mgemm_fp32_kernel(int K, bool c_fp32)
+{
+    switch (K)
+    {
+        case 1: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<1, true> : (void*) exl3_mgemm_fp32_kernel<1, false>;
+        case 2: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<2, true> : (void*) exl3_mgemm_fp32_kernel<2, false>;
+        case 3: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<3, true> : (void*) exl3_mgemm_fp32_kernel<3, false>;
+        case 4: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<4, true> : (void*) exl3_mgemm_fp32_kernel<4, false>;
+        case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<5, true> : (void*) exl3_mgemm_fp32_kernel<5, false>;
+        case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<6, true> : (void*) exl3_mgemm_fp32_kernel<6, false>;
+        case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<7, true> : (void*) exl3_mgemm_fp32_kernel<7, false>;
+        case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<8, true> : (void*) exl3_mgemm_fp32_kernel<8, false>;
+        default: return nullptr;
+    }
+}
+
+static void* select_moe_a_fp32_kernel(int K)
+{
+    switch (K)
+    {
+        case 5: return (void*) exl3_moe_coop_fp32_a_kernel<5>;
+        case 6: return (void*) exl3_moe_coop_fp32_a_kernel<6>;
+        case 7: return (void*) exl3_moe_coop_fp32_a_kernel<7>;
+        case 8: return (void*) exl3_moe_coop_fp32_a_kernel<8>;
+        default: return nullptr;
+    }
+}
+
+static void* select_moe_b_fp32_kernel(int K)
+{
+    switch (K)
+    {
+        case 5: return (void*) exl3_moe_coop_fp32_b_kernel<5>;
+        case 6: return (void*) exl3_moe_coop_fp32_b_kernel<6>;
+        case 7: return (void*) exl3_moe_coop_fp32_b_kernel<7>;
+        case 8: return (void*) exl3_moe_coop_fp32_b_kernel<8>;
+        default: return nullptr;
+    }
+}
 
 static int* fp32_ws[MAX_DEVICES] = {};
 static std::set<void*> fp32_attr_set[MAX_DEVICES];
+static std::map<std::pair<void*, size_t>, int> fp32_occ_cache[MAX_DEVICES];
 
 static int* get_ws(int device)
 {
@@ -920,6 +1417,26 @@ static void set_carveout(int device, void* fn)
     }
 }
 
+static int get_occ_blocks(int device, void* fn, size_t smem)
+{
+    auto key = std::make_pair(fn, smem);
+    auto it = fp32_occ_cache[device].find(key);
+    if (it != fp32_occ_cache[device].end()) return it->second;
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, THREADS, smem);
+    occ = std::max(occ, 1);
+    fp32_occ_cache[device][key] = occ;
+    return occ;
+}
+
+static size_t gemv_fp32_smem(int max_kc, int K)
+{
+    const size_t sh_extra_bytes = (K <= 4)
+        ? (size_t) 256 * sizeof(float)
+        : (size_t) 4 * D_PIPE * (2 * 8 * K) * sizeof(uint32_t);
+    return (size_t) max_kc * 128 * sizeof(float) + sh_extra_bytes;
+}
+
 // Pick balanced ksplit: aim for target_blocks across nb128 chunks while keeping per-slice
 // chunk counts balanced (avoiding 1-vs-2 chunk imbalance) and respecting smem & workspace bounds.
 static int pick_ksplit_chunks(int kchunks, int nb128, int target_blocks, size_t max_ks_ws)
@@ -936,6 +1453,72 @@ static int pick_ksplit_chunks(int kchunks, int nb128, int target_blocks, size_t 
     int max_kc = CEIL_DIVIDE(kchunks, ks_want);
     int ks = CEIL_DIVIDE(kchunks, max_kc);
     return std::max(min_ks, std::min(ks, max_ks));
+}
+
+// Wave-aware ksplit refinement for single-matrix and multi-matrix GEMV: uses exact
+// cudaOccupancyMaxActiveBlocksPerMultiprocessor to avoid partial SMEM tail waves
+// (e.g. 448 blocks on 328-slot Ampere or 896 blocks on 850-slot RTX 5090).
+static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K, int num_sms, size_t max_ks_ws)
+{
+    const int min_ks = CEIL_DIVIDE(kchunks, MAX_KC_PER_SLICE);
+    const int max_ks = std::min(kchunks, (int) std::min(max_ks_ws, (size_t) 32));
+    if (max_ks < min_ks) return 0;
+
+    const int ks0 = pick_ksplit_chunks(kchunks, nb128, 3 * num_sms, max_ks_ws);
+    if (ks0 <= 0) return 0;
+
+    const int max_kc0 = CEIL_DIVIDE(kchunks, ks0);
+    const int cap0 = get_occ_blocks(device, fn, gemv_fp32_smem(max_kc0, K)) * num_sms;
+    const int grid0 = nb128 * ks0;
+
+    // If ks0 already fits in 1 full wave, optionally increase to PREF_KC_PER_SLICE ONLY if it STILL
+    // fits in 1 single wave (boosts occupancy/MLP for K <= 5 on Ada/Blackwell without creating a tail wave).
+    if (grid0 <= cap0)
+    {
+        if (max_kc0 > PREF_KC_PER_SLICE)
+        {
+            const int pref_want = std::min(CEIL_DIVIDE(kchunks, PREF_KC_PER_SLICE), max_ks);
+            const int pref_kc = CEIL_DIVIDE(kchunks, pref_want);
+            const int pref_ks = std::max(min_ks, std::min(CEIL_DIVIDE(kchunks, pref_kc), max_ks));
+            const int cap_p = get_occ_blocks(device, fn, gemv_fp32_smem(pref_kc, K)) * num_sms;
+            if (pref_ks > ks0 && nb128 * pref_ks <= cap_p)
+                return pref_ks;
+        }
+        return ks0;
+    }
+
+    // ks0 spills across multiple waves (e.g. Ampere 8192x28672: 448 blocks on 328/410 slots).
+    // Search higher balanced splits up to max_ks to find a 1-wave fit or a much fuller multi-wave fill.
+    int best_ks = ks0;
+    int best_waves = CEIL_DIVIDE(grid0, cap0);
+    float best_score = ((float) grid0 / (float) (best_waves * cap0))
+                     * ((float) kchunks / (float) (ks0 * max_kc0));
+
+    const int hi_ks = std::min(max_ks, std::max(ks0 * 3, CEIL_DIVIDE(kchunks, PREF_KC_PER_SLICE)));
+    int last_ks = ks0;
+    for (int cand = ks0 + 1; cand <= hi_ks; ++cand)
+    {
+        const int mc = CEIL_DIVIDE(kchunks, cand);
+        const int ks = CEIL_DIVIDE(kchunks, mc);
+        if (ks <= last_ks || ks > max_ks) continue;
+        last_ks = ks;
+
+        const int cap = get_occ_blocks(device, fn, gemv_fp32_smem(mc, K)) * num_sms;
+        const int grid = nb128 * ks;
+        const int waves = CEIL_DIVIDE(grid, cap);
+        const float eff = (float) grid / (float) (waves * cap);
+        const float k_eff = (float) kchunks / (float) (ks * mc);
+        const float score = eff * k_eff;
+
+        if ((waves == 1 && best_waves > 1) ||
+            ((waves == 1) == (best_waves == 1) && score > best_score + 0.05f))
+        {
+            best_ks = ks;
+            best_waves = waves;
+            best_score = score;
+        }
+    }
+    return best_ks;
 }
 
 }  // namespace exl3_gemv_fp32_ns
@@ -961,7 +1544,7 @@ bool exl3_gemv_fp32_try_launch
 )
 {
     using namespace exl3_gemv_fp32_ns;
-    if (size_m != 1 || cb != 2 || half_k || (K != 7 && K != 8)) return false;
+    if (size_m != 1 || cb != 2 || half_k || K < 1 || K > 8) return false;
     if (!suh_ptr || !svh_ptr) return false;
     if ((size_k % 128) != 0 || (size_n % 128) != 0) return false;
     if (!exl3_gemv_fp32_enabled()) return false;
@@ -971,19 +1554,17 @@ bool exl3_gemv_fp32_try_launch
     const int kchunks = size_k >> 7;
     if (nb128 <= 0 || kchunks <= 0 || nb128 > COUNTERS_CAP) return false;
 
+    void* fn = select_gemv_fp32_kernel(K, c_fp32);
+    if (!fn) return false;
+    set_carveout(device, fn);
+
     const int num_sms = DevCtx::instance().get_num_sms(device);
     const size_t max_ks_ws = PARTIALS_CAP / (size_t) size_n;
-    const int ksplit = pick_ksplit_chunks(kchunks, nb128, 3 * num_sms, max_ks_ws);
+    const int ksplit = pick_ksplit_wave(device, fn, kchunks, nb128, K, num_sms, max_ks_ws);
     if (ksplit <= 0) return false;
 
     const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
-    const size_t sh_b_bytes = (size_t) 4 * D_PIPE * (2 * 8 * K) * sizeof(uint32_t);
-    const size_t smem = (size_t) max_kc * 128 * sizeof(float) + sh_b_bytes;
-
-    void* fn = nullptr;
-    if (K == 7) fn = c_fp32 ? (void*) exl3_gemv_fp32_kernel<7, true> : (void*) exl3_gemv_fp32_kernel<7, false>;
-    else        fn = c_fp32 ? (void*) exl3_gemv_fp32_kernel<8, true> : (void*) exl3_gemv_fp32_kernel<8, false>;
-    set_carveout(device, fn);
+    const size_t smem = gemv_fp32_smem(max_kc, K);
 
     int* ws = get_ws(device);
     int grid = nb128 * ksplit;
@@ -1045,7 +1626,7 @@ bool exl3_mgemm_fp32_try_launch
     using namespace exl3_gemv_fp32_ns;
     if (size_m != 1 || bszm_in != 1 || bszm_out <= 0) return false;
     if (indices_ptr || weights_ptr) return false;
-    if (cb != 2 || half_k || (K != 7 && K != 8)) return false;
+    if (cb != 2 || half_k || K < 1 || K > 8) return false;
     if ((size_k % 128) != 0 || (size_n % 128) != 0) return false;
     if (!exl3_gemv_fp32_enabled()) return false;
     if (DevCtx::instance().get_cc(device) < CC_AMPERE) return false;
@@ -1055,20 +1636,18 @@ bool exl3_mgemm_fp32_try_launch
     const int kchunks = size_k >> 7;
     if (total_nb128 <= 0 || kchunks <= 0 || total_nb128 > COUNTERS_CAP) return false;
 
+    void* fn = select_mgemm_fp32_kernel(K, c_fp32);
+    if (!fn) return false;
+    set_carveout(device, fn);
+
     const int num_sms = DevCtx::instance().get_num_sms(device);
     const size_t total_n = (size_t) total_nb128 * 128;
     const size_t max_ks_ws = PARTIALS_CAP / total_n;
-    const int ksplit = pick_ksplit_chunks(kchunks, total_nb128, 3 * num_sms, max_ks_ws);
+    const int ksplit = pick_ksplit_wave(device, fn, kchunks, total_nb128, K, num_sms, max_ks_ws);
     if (ksplit <= 0) return false;
 
     const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
-    const size_t sh_b_bytes = (size_t) 4 * D_PIPE * (2 * 8 * K) * sizeof(uint32_t);
-    const size_t smem = (size_t) max_kc * 128 * sizeof(float) + sh_b_bytes;
-
-    void* fn = nullptr;
-    if (K == 7) fn = c_fp32 ? (void*) exl3_mgemm_fp32_kernel<7, true> : (void*) exl3_mgemm_fp32_kernel<7, false>;
-    else        fn = c_fp32 ? (void*) exl3_mgemm_fp32_kernel<8, true> : (void*) exl3_mgemm_fp32_kernel<8, false>;
-    set_carveout(device, fn);
+    const size_t smem = gemv_fp32_smem(max_kc, K);
 
     int* ws = get_ws(device);
     int grid = total_nb128 * ksplit;
@@ -1122,7 +1701,7 @@ bool exl3_moe_coop_fp32_try_launch
     const BitsK bk_gu = bits_from_K(K_gu);
     const BitsK bk_d  = bits_from_K(K_d);
     if (bk_gu.half || bk_d.half) return false;
-    if ((bk_gu.bits != 7 && bk_gu.bits != 8) || (bk_d.bits != 7 && bk_d.bits != 8)) return false;
+    if (bk_gu.bits < 5 || bk_gu.bits > 8 || bk_d.bits < 5 || bk_d.bits > 8) return false;
 
     const int nproj = p.gated ? 2 : 1;
     const int nb128_i = p.I >> 7;
@@ -1165,8 +1744,9 @@ bool exl3_moe_coop_fp32_try_launch
     const size_t smem_b = (size_t) sh_ah_b * sizeof(float)
                         + (size_t) 4 * D_PIPE * (2 * 8 * bk_d.bits) * sizeof(uint32_t);
 
-    void* fn_a = (bk_gu.bits == 7) ? (void*) exl3_moe_coop_fp32_a_kernel<7> : (void*) exl3_moe_coop_fp32_a_kernel<8>;
-    void* fn_b = (bk_d.bits  == 7) ? (void*) exl3_moe_coop_fp32_b_kernel<7> : (void*) exl3_moe_coop_fp32_b_kernel<8>;
+    void* fn_a = select_moe_a_fp32_kernel(bk_gu.bits);
+    void* fn_b = select_moe_b_fp32_kernel(bk_d.bits);
+    if (!fn_a || !fn_b) return false;
     set_carveout(device, fn_a);
     set_carveout(device, fn_b);
 

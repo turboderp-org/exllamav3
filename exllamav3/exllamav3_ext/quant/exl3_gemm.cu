@@ -220,11 +220,23 @@ int exl3_gemm_gr
     }
 #endif
 
+#if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
+        exl3_gemv_fp32_first(device, K, size_k, size_n) &&
+        exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                  size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                  device, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 0;
+    }
+#endif
+
     // Experimental fused int8-activation GEMV path (EXL3_INT8_GEMV=1) for mul1 tensors. Rows are
     // processed as successive GEMV launches, so this is only sensible for small m (the reconstruct
     // threshold keeps m <= 144 in practice). Not graph-capturable yet; graphed callers fall through
     // to the regular kernel.
-    if (mul1 && exl3_gemv_int8_enabled())
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && mul1 && exl3_gemv_int8_enabled())
     {
         if (exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
             return 0;
