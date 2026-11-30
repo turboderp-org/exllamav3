@@ -613,6 +613,7 @@ void exl3_moe
 // slots (handled elsewhere), 1 = slots hold weighted outputs (fused kernel), 2 = slots hold
 // unweighted outputs (batched reconstruct tier), multiplied by the routing weight here. The slot
 // of assignment a = token * topk + k is slot_base[e] + (inv_order[a] - expert_start[e]).
+template <bool VEC>
 __global__ void exl3_moe_gather_kernel
 (
     float* __restrict__ output_state,
@@ -664,12 +665,37 @@ __global__ void exl3_moe_gather_kernel
     __syncthreads();
     const int n = nslots;
     if (n == 0) return;
-    for (int col = threadIdx.x; col < hidden_dim; col += blockDim.x)
+    if constexpr (VEC)
     {
-        float sum = 0.0f;
-        for (int k = 0; k < n; ++k)
-            sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
-        output_state[(int64_t) token * hidden_dim + col] += sum;
+        const int dim4 = hidden_dim / 4;
+        const float4* scratch4 = (const float4*) output_scratch;
+        float4* out4 = (float4*) (output_state + (int64_t) token * hidden_dim);
+        for (int v = threadIdx.x; v < dim4; v += blockDim.x)
+        {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int k = 0; k < n; ++k)
+            {
+                float4 x = scratch4[slots[k] * dim4 + v];
+                float w = wts[k];
+                s0 += x.x * w;
+                s1 += x.y * w;
+                s2 += x.z * w;
+                s3 += x.w * w;
+            }
+            float4 cur = out4[v];
+            cur.x += s0; cur.y += s1; cur.z += s2; cur.w += s3;
+            out4[v] = cur;
+        }
+    }
+    else
+    {
+        for (int col = threadIdx.x; col < hidden_dim; col += blockDim.x)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < n; ++k)
+                sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
+            output_state[(int64_t) token * hidden_dim + col] += sum;
+        }
     }
 }
 
@@ -710,25 +736,32 @@ void exl3_moe_gather
     int num_experts = slot_kind.size(0);
     TORCH_CHECK(slot_base.size(0) >= num_experts && expert_start.size(0) >= num_experts, "exl3_moe_gather: table sizes");
     TORCH_CHECK(topk <= MOE_GATHER_MAX_TOPK, "exl3_moe_gather: top-k too large");
-    int threads = MAX(MIN(hidden_dim, 1024), 32);
-    exl3_moe_gather_kernel<<<tokens, threads, 0, stream>>>
-    (
-        (float*) output_state.data_ptr(),
-        (const float*) output_scratch.data_ptr(),
-        (const int64_t*) flat_expert.data_ptr(),
-        (const int64_t*) inv_order.data_ptr(),
-        (const int64_t*) expert_start.data_ptr(),
-        (const int64_t*) slot_base.data_ptr(),
-        (const int64_t*) slot_kind.data_ptr(),
-        (const half*) weight_sorted.data_ptr(),
+    const bool vec = (hidden_dim % 4 == 0)
+        && ((uintptr_t) output_state.data_ptr() % 16 == 0)
+        && ((uintptr_t) output_scratch.data_ptr() % 16 == 0);
+    #define GATHER_ARGS \
+        (float*) output_state.data_ptr(), (const float*) output_scratch.data_ptr(), \
+        (const int64_t*) flat_expert.data_ptr(), (const int64_t*) inv_order.data_ptr(), \
+        (const int64_t*) expert_start.data_ptr(), (const int64_t*) slot_base.data_ptr(), \
+        (const int64_t*) slot_kind.data_ptr(), (const half*) weight_sorted.data_ptr(), \
         hidden_dim, topk, num_experts
-    );
+    if (vec)
+    {
+        int threads = MAX(MIN(hidden_dim / 4, 512), MAX(32, topk));
+        exl3_moe_gather_kernel<true><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+    }
+    else
+    {
+        int threads = MAX(MIN(hidden_dim, 1024), MAX(32, topk));
+        exl3_moe_gather_kernel<false><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+    }
+    #undef GATHER_ARGS
     cuda_check(cudaPeekAtLastError());
 }
 
 
-// Input rows of a group of the batched tier: whole segments of the sorted assignment list, back to back.
-// Row i of segment b is x[token_sorted[seg_start[b] + i]]. One block per row, which thread 0 resolves
+// Input rows of a group of the batched tier: whole segments of the sorted assignment list, back to back
+// (cmax == 0) or padded to cmax rows per segment with zeros past each segment's count (cmax > 0).
 #define MOE_ROWS_THREADS 128
 
 template <bool VEC>
@@ -765,13 +798,56 @@ void exl3_moe_rows_kernel
         for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = s[d];
 }
 
+template <bool VEC>
+__global__ __launch_bounds__(MOE_ROWS_THREADS)
+void exl3_moe_rows_padded_kernel
+(
+    const half* __restrict__ x,
+    const int64_t* __restrict__ token_sorted,
+    const int64_t* __restrict__ seg_start,
+    const int64_t* __restrict__ seg_count,
+    half* __restrict__ out,
+    const int cmax,
+    const int dim
+)
+{
+    const int b = blockIdx.x / cmax;
+    const int r = blockIdx.x - b * cmax;
+    half* o = out + (int64_t) blockIdx.x * dim;
+    if (r < seg_count[b])
+    {
+        const int64_t src_row = token_sorted[seg_start[b] + r];
+        const half* s = x + src_row * dim;
+        if constexpr (VEC)
+        {
+            const uint4* s4 = (const uint4*) s;
+            uint4* o4 = (uint4*) o;
+            for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = s4[v];
+        }
+        else
+            for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = s[d];
+    }
+    else
+    {
+        if constexpr (VEC)
+        {
+            uint4* o4 = (uint4*) o;
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = z;
+        }
+        else
+            for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = __float2half(0.0f);
+    }
+}
+
 void exl3_moe_rows
 (
     const at::Tensor& x,
     const at::Tensor& token_sorted,
     const at::Tensor& seg_start,
     const at::Tensor& seg_count,
-    at::Tensor out
+    at::Tensor out,
+    int64_t cmax
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -786,19 +862,40 @@ void exl3_moe_rows
     TORCH_CHECK(token_sorted.is_contiguous() && seg_start.is_contiguous() && seg_count.is_contiguous() &&
                 seg_start.dim() == 1 && seg_count.dim() == 1 && seg_start.size(0) == seg_count.size(0),
                 "exl3_moe_rows: index tensors must be contiguous, one start and count per segment");
-    int rows = out.size(0);
+    TORCH_CHECK(cmax >= 0, "exl3_moe_rows: negative cmax");
+    int64_t rows = out.size(0);
     int dim = x.size(1);
     int segs = seg_start.size(0);
     if (!rows || !dim) return;
     TORCH_CHECK(segs > 0, "exl3_moe_rows: no segments");
-    #define ROWS_ARGS                                                                                   \
-        (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(), (const int64_t*) seg_start.data_ptr(),   \
-        (const int64_t*) seg_count.data_ptr(), (half*) out.data_ptr(), segs, dim
-    // 16-byte copies when every row starts on a 16-byte boundary
-    if (dim % 8 == 0 && (uintptr_t) x.data_ptr() % 16 == 0 && (uintptr_t) out.data_ptr() % 16 == 0)
-        exl3_moe_rows_kernel<true><<<rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+    const bool vec = (dim % 8 == 0)
+        && ((uintptr_t) x.data_ptr() % 16 == 0)
+        && ((uintptr_t) out.data_ptr() % 16 == 0);
+    if (cmax > 0)
+    {
+        TORCH_CHECK(rows == (int64_t) segs * cmax, "exl3_moe_rows: padded out must have segs * cmax rows");
+        #define PADDED_ARGS                                                                                 \
+            (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(),                           \
+            (const int64_t*) seg_start.data_ptr(), (const int64_t*) seg_count.data_ptr(),                   \
+            (half*) out.data_ptr(), (int) cmax, dim
+        if (vec)
+            exl3_moe_rows_padded_kernel<true><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(PADDED_ARGS);
+        else
+            exl3_moe_rows_padded_kernel<false><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(PADDED_ARGS);
+        #undef PADDED_ARGS
+    }
     else
-        exl3_moe_rows_kernel<false><<<rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
-    #undef ROWS_ARGS
+    {
+        #define ROWS_ARGS                                                                                   \
+            (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(),                           \
+            (const int64_t*) seg_start.data_ptr(), (const int64_t*) seg_count.data_ptr(),                   \
+            (half*) out.data_ptr(), segs, dim
+        // 16-byte copies when every row starts on a 16-byte boundary
+        if (vec)
+            exl3_moe_rows_kernel<true><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+        else
+            exl3_moe_rows_kernel<false><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+        #undef ROWS_ARGS
+    }
     cuda_check(cudaPeekAtLastError());
 }

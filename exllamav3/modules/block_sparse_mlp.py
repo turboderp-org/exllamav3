@@ -1028,19 +1028,29 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         each group accumulates into fhs_ext (rows + 1, the last row a padding sink). Returns the
         set of experts handled."""
         rows = y.shape[0]
-        y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
-        tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
-        w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
+        if scratch is not None:
+            # Slot mode: exl3_moe_rows handles padded zeros directly and exl3_moe_gather applies weights,
+            # so no sentinel-extended copies of y / token_sorted / weight_sorted are needed
+            y_ext = y if y.is_contiguous() else y.contiguous()
+            tok_ext = token_sorted
+            w_ext = weight_sorted
+        else:
+            y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
+            tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
+            w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
         starts = [0]
         for c in expert_count_list:
             starts.append(starts[-1] + c)
+        layer_meta = recon.pack_groups_meta(groups, starts, expert_count_list)
         handled = set()
         slot = None
         if scratch is not None:
             # groups were laid out after the fused slots, in plan order, each as recon.layout gives it
             slot = sum(c for c in expert_count_list[:self.num_local_experts or self.num_experts]
                        if 0 < c <= self.fused_rows) if self.fused_mode_buffers is not None else 0
+        off = 0
         for grp in groups:
+            B = len(grp)
             out_slab = None
             if scratch is not None:
                 rows_g = recon.layout([expert_count_list[e] for e in grp])[1]
@@ -1049,7 +1059,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             recon.run_group(
                 y_ext, fhs_ext, tok_ext, w_ext,
                 grp, [starts[e] for e in grp], [expert_count_list[e] for e in grp],
-                out_slab = out_slab)
+                out_slab = out_slab, meta_d = layer_meta[:, off : off + B])
+            off += B
             handled.update(grp)
         return handled
 

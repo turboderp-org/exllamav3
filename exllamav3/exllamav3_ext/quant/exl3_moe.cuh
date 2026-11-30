@@ -70,5 +70,6 @@ void exl3_moe_rows
     const at::Tensor& token_sorted,     // token of every sorted assignment
     const at::Tensor& seg_start,        // (segments,) first sorted assignment of each
     const at::Tensor& seg_count,        // (segments,) rows of each
-    at::Tensor out                      // [sum of the counts, dim] fp16
+    at::Tensor out,                     // [sum of counts, dim] (cmax == 0) or [segments * cmax, dim] fp16
+    int64_t cmax = 0                    // 0 = ragged back-to-back; > 0 = padded to cmax rows per segment (zeros past count)
 );

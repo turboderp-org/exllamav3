@@ -316,3 +316,25 @@ def test_empty_hgemm(device, dtype, m, k, n):
     with pytest.raises(RuntimeError, match = "incompatible shapes"):
         ext.hgemm_batched(a3, b3[:1], c3)
     _device_still_works(device)
+
+
+@pytest.mark.parametrize("dim", [256, 260])   # vectorized (dim % 8 == 0) and scalar fallback
+@torch.inference_mode()
+def test_exl3_moe_rows_padded(device, dim):
+    gen = torch.Generator().manual_seed(dim)
+    tokens = 64
+    x = torch.randn((tokens, dim), generator = gen).half().to(device)
+    starts = torch.tensor([0, 5, 19, 20], dtype = torch.long, device = device)
+    counts = torch.tensor([5, 14, 1, 9], dtype = torch.long, device = device)
+    total = int(counts.sum().item())
+    tok_sorted = torch.randint(0, tokens, (total,), generator = gen, dtype = torch.long).to(device)
+    cmax = int(counts.max().item())
+    B = len(counts)
+    out = torch.full((B, cmax, dim), 7.0, dtype = torch.half, device = device)
+    ext.exl3_moe_rows(x, tok_sorted, starts, counts, out.view(B * cmax, dim), cmax)
+    for b in range(B):
+        s, c = int(starts[b]), int(counts[b])
+        assert torch.equal(out[b, :c], x.index_select(0, tok_sorted[s : s + c]))
+        if c < cmax:
+            assert (out[b, c:] == 0).all()
+    _device_still_works(device)

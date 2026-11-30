@@ -349,7 +349,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
     m.def("exl3_moe", &exl3_moe, "exl3_moe");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
-    m.def("exl3_moe_rows", &exl3_moe_rows, "exl3_moe_rows");
+    m.def("exl3_moe_rows", &exl3_moe_rows, "exl3_moe_rows",
+          py::arg("x"), py::arg("token_sorted"), py::arg("seg_start"), py::arg("seg_count"),
+          py::arg("out"), py::arg("cmax") = 0);
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
