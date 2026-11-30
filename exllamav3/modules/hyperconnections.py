@@ -6,7 +6,7 @@ from .module import Module
 from .rmsnorm import RMSNorm
 from ..model.config import Config
 from ..ext import exllamav3_ext as ext
-from ..util.backend import HC_FOLD
+from ..util.backend import HC_FOLD, HC_FOLD_MAX_R
 from ..util.tensor import g_tensor_cache
 from ..util.device_copy import to_device
 from .attention_fn.smem import NoFittingConfig
@@ -26,7 +26,7 @@ _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
 _hc_fold = HC_FOLD
-_HC_FOLD_MAX_R = 32
+_HC_FOLD_MAX_R = HC_FOLD_MAX_R
 
 
 def hc_flush(params: dict):
@@ -486,6 +486,8 @@ class GatedResidual(Module):
         self.rank = 0
         self.tiled = False          # prefill mixes take the tiled deterministic kernel
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
+        self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
+        self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
 
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
@@ -548,6 +550,7 @@ class GatedResidual(Module):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
         self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
+        self._ws_cache = self._xw_cache = None
 
     @override
     def get_tensors(self):
@@ -697,17 +700,24 @@ class GatedResidual(Module):
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
             # workspaces from the per-device static cache, shared by every GatedResidual site
             # on the device: a site's outputs are consumed (block input, apply_) before the
-            # next site mixes on the same stream, so one set per device suffices and no
-            # per-site statics are needed. Sized by numel, so a rebuilt proj_h with another rank
-            # simply lands in a different bucket; nearby R share a backing via slices.
-            def ws(numel, dtype, tag):
-                if cached:
-                    return g_tensor_cache.get_bucketed(dev, numel, dtype, tag)
-                return torch.empty((numel,), dtype = dtype, device = dev)
+            # next site mixes on the same stream, so one set per device suffices. Cache the
+            # sliced views per site (invalidated on cache drop/replacement) to avoid ~380
+            # g_tensor_cache string-key lookups per decode token.
             M = self.proj_m + 1
-            dots = ws(R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
-            post = ws(R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
-            mixed = ws(R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+            if cached:
+                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
+                wc = self._ws_cache
+                if wc is not None and wc[0] == ws_key:
+                    dots, post, mixed = wc[1]
+                else:
+                    dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
+                    post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
+                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+                    self._ws_cache = (ws_key, (dots, post, mixed))
+            else:
+                dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
+                post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
             ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed)
         elif self.tiled:
             # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
@@ -795,7 +805,13 @@ class GatedResidual(Module):
         # the device: the copy is consumed by the very next mix on the stream.
         xw = None
         if nxt is not None and R <= self.FUSED_MAX_R and nxt.w_h is not None and nxt.w_h.device == x.device:
-            xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
+            xw_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, self.hc_mult, self.hidden_size, x.device)
+            xc = self._xw_cache
+            if xc is not None and xc[0] == xw_key:
+                xw = xc[1]
+            else:
+                xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
+                self._xw_cache = (xw_key, xw)
         ext.hc_apply(
             x3,
             y2.contiguous(),
