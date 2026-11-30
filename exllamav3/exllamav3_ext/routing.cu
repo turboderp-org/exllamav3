@@ -1652,7 +1652,8 @@ void routing_std_logits
     at::Tensor topk_indices,
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
-    const bool use_topk
+    const bool use_topk,
+    const c10::optional<at::Tensor>& bias
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1662,10 +1663,13 @@ void routing_std_logits
     TORCH_CHECK_SHAPES(scores, 0, topk_weights, 0, 1);
     TORCH_CHECK_SHAPES(topk_indices, 1, topk_weights, 1, 1);
     TORCH_CHECK_SHAPES_OPT(per_expert_scale, 0, scores, 1, 1);
-    TORCH_CHECK_DTYPE(scores, kHalf);
+    const bool f32 = scores.scalar_type() == at::kFloat;
+    TORCH_CHECK(f32 || scores.scalar_type() == at::kHalf, "routing_std_logits: scores must be float16 or float32");
     TORCH_CHECK_DTYPE(topk_indices, kLong);
     TORCH_CHECK_DTYPE(topk_weights, kHalf);
     TORCH_CHECK_DTYPE_OPT(per_expert_scale, kBFloat16);
+    TORCH_CHECK_DTYPE_OPT(bias, kHalf);
+    TORCH_CHECK_SHAPES_OPT(bias, 0, scores, 1, 1);
 
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
@@ -1681,21 +1685,39 @@ void routing_std_logits
     int num_threads = num_warps * 32;
 
     TORCH_CHECK(use_topk || K <= 16, "routing_std_logits: radix-sort kernel supports K <= 16");
+    TORCH_CHECK(use_topk || (!f32 && !bias.has_value()), "routing_std_logits: radix-sort kernel requires half scores without bias");
     if (bsz == 0) return;
     if (use_topk)
     {
         size_t shmem = (num_experts + num_warps) * sizeof(float);
-        routing_std_topk_kernel<half><<<bsz, num_threads, shmem, stream>>>
-        (
-            (const half*) scores.data_ptr(),
-            (int64_t*) topk_indices.data_ptr(),
-            (half*) topk_weights.data_ptr(),
-            (const bfloat16*) OPTPTR(per_expert_scale),
-            nullptr,
-            num_experts,
-            K,
-            bsz
-        );
+        if (f32)
+        {
+            routing_std_topk_kernel<float><<<bsz, num_threads, shmem, stream>>>
+            (
+                (const float*) scores.data_ptr(),
+                (int64_t*) topk_indices.data_ptr(),
+                (half*) topk_weights.data_ptr(),
+                (const bfloat16*) OPTPTR(per_expert_scale),
+                (const half*) OPTPTR(bias),
+                num_experts,
+                K,
+                bsz
+            );
+        }
+        else
+        {
+            routing_std_topk_kernel<half><<<bsz, num_threads, shmem, stream>>>
+            (
+                (const half*) scores.data_ptr(),
+                (int64_t*) topk_indices.data_ptr(),
+                (half*) topk_weights.data_ptr(),
+                (const bfloat16*) OPTPTR(per_expert_scale),
+                (const half*) OPTPTR(bias),
+                num_experts,
+                K,
+                bsz
+            );
+        }
     }
     else
     {
