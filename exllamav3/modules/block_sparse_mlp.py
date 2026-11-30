@@ -1097,7 +1097,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         router's weights have arrived; the CPU offload state, which can change later, is checked per call"""
         ok = (
             self.bc is not None and self.is_quantized and not self.config.infer_params.no_reconstruct and
-            self.routing_gate is not None and self.router_type == "dots" and
+            self.routing_gate is not None and self.router_type in ("dots", "std", "std_bias") and
             self.router_pre_norm is None and self.routed_pre_norm is None and self.routed_post_norm is None and
             self.latent_in is None and self.latent_out is None and
             not self.alt_residual_channel and self.routing_device is None and not self.tp_reduce and
@@ -1107,10 +1107,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if ok:
             cfg = self.routing_cfg
             _gate_t(cfg)
-            self.bc.set_router(
-                cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
-                ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb,
-            )
+            if self.router_type == "dots":
+                self.bc.set_router(
+                    cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
+                    ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb, 0, None,
+                )
+            else:
+                self.bc.set_router(
+                    cfg.gate_tensor,
+                    cfg.router_bias if self.router_type == "std_bias" else None,
+                    1.0, cfg.gate_tensor_t, 0, cfg.gate_i8, cfg.gate_sb, 1, cfg.per_expert_scale,
+                )
         return ok
 
 

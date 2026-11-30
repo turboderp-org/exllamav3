@@ -183,11 +183,13 @@ struct BC_BlockSparseMLP
     );
 
     // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
-    // decode-sized step, the routing kernels (routing_ds3_nogroup, into the caller's buffers) followed by
-    // the expert launches of run_bszN
+    // decode-sized step, the routing kernels (router_mode 0 = routing_ds3_nogroup, 1 = routing_std,
+    // into the caller's buffers) followed by the expert launches of run_bszN
     bool has_router = false;
+    int router_mode = 0;    // 0: dots (routing_ds3_nogroup), 1: std / std_bias (routing_std)
     at::Tensor router_gate;
     c10::optional<at::Tensor> router_bias;
+    c10::optional<at::Tensor> router_per_expert_scale;
     c10::optional<at::Tensor> router_gate_t;
     c10::optional<at::Tensor> router_gate_i8;
     c10::optional<at::Tensor> router_gate_sb;
@@ -202,7 +204,9 @@ struct BC_BlockSparseMLP
         c10::optional<at::Tensor> gate_t,
         int act_fn,
         c10::optional<at::Tensor> gate_i8,
-        c10::optional<at::Tensor> gate_sb
+        c10::optional<at::Tensor> gate_sb,
+        int mode = 0,
+        c10::optional<at::Tensor> per_expert_scale = c10::nullopt
     );
 
     void run_bszN_routed

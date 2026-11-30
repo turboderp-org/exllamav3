@@ -119,7 +119,9 @@ void BC_BlockSparseMLP::set_router
     c10::optional<at::Tensor> gate_t,
     int act_fn,
     c10::optional<at::Tensor> gate_i8,
-    c10::optional<at::Tensor> gate_sb
+    c10::optional<at::Tensor> gate_sb,
+    int mode,
+    c10::optional<at::Tensor> per_expert_scale
 )
 {
     router_gate = std::move(gate);
@@ -129,6 +131,8 @@ void BC_BlockSparseMLP::set_router
     router_act = act_fn;
     router_gate_i8 = std::move(gate_i8);
     router_gate_sb = std::move(gate_sb);
+    router_mode = mode;
+    router_per_expert_scale = std::move(per_expert_scale);
     has_router = true;
 }
 
@@ -141,8 +145,16 @@ void BC_BlockSparseMLP::run_bszN_routed
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
-    routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
-                        router_gate_t, router_act, router_gate_i8, router_gate_sb);
+    if (router_mode == 1)
+    {
+        routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
+                    router_gate_t, router_bias, router_gate_i8, router_gate_sb);
+    }
+    else
+    {
+        routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
+                            router_gate_t, router_act, router_gate_i8, router_gate_sb);
+    }
     run_bszN(y, selected_experts, routing_weights);
 }
 
