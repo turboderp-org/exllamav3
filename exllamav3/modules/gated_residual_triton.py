@@ -279,86 +279,89 @@ def gr_mix_triton(
     M_PAD = triton.next_power_of_2(M)
     has_apply = y_prev is not None
 
-    dm_h = _ws(dev, (H, R, M), torch.float)
-    rmr = _ws(dev, (R, H), torch.float)
-    t_buf = _ws(dev, (R, rank), torch.half)
-    post = _ws(dev, (R, H), torch.float) if use_combine else None
-    mixed = _ws(dev, (R, D), torch.half)
+    # Triton compiles for and launches on torch's current device, which need not be the tensors'
+    # device across a layer split
+    with torch.cuda.device(dev):
+        dm_h = _ws(dev, (H, R, M), torch.float)
+        rmr = _ws(dev, (R, H), torch.float)
+        t_buf = _ws(dev, (R, rank), torch.half)
+        post = _ws(dev, (R, H), torch.float) if use_combine else None
+        mixed = _ws(dev, (R, D), torch.half)
 
-    y_arg = y_prev if has_apply else s3
-    p_arg = post_prev if has_apply else rmr
-    y_dtype_key = y_prev.dtype if has_apply else torch.float
+        y_arg = y_prev if has_apply else s3
+        p_arg = post_prev if has_apply else rmr
+        y_dtype_key = y_prev.dtype if has_apply else torch.float
 
-    # Kernel 1 tile selection (cached per architecture + shape bucket via smem.pick_config)
-    r_bucket = 0 if R <= 1024 else 1
-    if ROCM:
-        dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
-    elif r_bucket == 0:
-        dots_cands = [(16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
-    elif has_apply:
-        dots_cands = [(32, 64, 8, 2), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 2), (16, 32, 4, 1)]
-    else:
-        dots_cands = [(64, 32, 8, 3), (64, 32, 8, 2), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 1)]
-    if D % 64 != 0:
-        dots_cands = [c for c in dots_cands if c[1] <= 32]
+        # Kernel 1 tile selection (cached per architecture + shape bucket via smem.pick_config)
+        r_bucket = 0 if R <= 1024 else 1
+        if ROCM:
+            dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
+        elif r_bucket == 0:
+            dots_cands = [(16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
+        elif has_apply:
+            dots_cands = [(32, 64, 8, 2), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 2), (16, 32, 4, 1)]
+        else:
+            dots_cands = [(64, 32, 8, 3), (64, 32, 8, 2), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 1)]
+        if D % 64 != 0:
+            dots_cands = [c for c in dots_cands if c[1] <= 32]
 
-    bm1, bk1, nw1, ns1 = pick_config(
-        dev, "gr_dots_split_h",
-        (H, D, M, Mpad, has_apply, y_dtype_key, r_bucket),
-        dots_cands,
-        lambda c: shared_bytes(
-            _gr_dots_split_h_kernel,
-            (s3, y_arg, p_arg, w_h, proj_h, dm_h, rmr, R,
-             rms_eps, H, D, M, Mpad, M_BLOCKS, has_apply, c[0], c[1]),
-            num_warps = c[2], num_stages = c[3],
-        ),
-    )
+        bm1, bk1, nw1, ns1 = pick_config(
+            dev, "gr_dots_split_h",
+            (H, D, M, Mpad, has_apply, y_dtype_key, r_bucket),
+            dots_cands,
+            lambda c: shared_bytes(
+                _gr_dots_split_h_kernel,
+                (s3, y_arg, p_arg, w_h, proj_h, dm_h, rmr, R,
+                 rms_eps, H, D, M, Mpad, M_BLOCKS, has_apply, c[0], c[1]),
+                num_warps = c[2], num_stages = c[3],
+            ),
+        )
 
-    _gr_dots_split_h_kernel[(H, triton.cdiv(R, bm1))](
-        s3, y_arg, p_arg, w_h, proj_h, dm_h, rmr, R,
-        rms_eps, H, D, M, Mpad, M_BLOCKS, has_apply, bm1, bk1,
-        num_warps = nw1, num_stages = ns1,
-    )
+        _gr_dots_split_h_kernel[(H, triton.cdiv(R, bm1))](
+            s3, y_arg, p_arg, w_h, proj_h, dm_h, rmr, R,
+            rms_eps, H, D, M, Mpad, M_BLOCKS, has_apply, bm1, bk1,
+            num_warps = nw1, num_stages = ns1,
+        )
 
-    # Kernel 2: reduce dm_h across H -> t (fp16) + post (fp32)
-    bm_red = 16
-    _gr_reduce_latent_kernel[(triton.cdiv(R, bm_red),)](
-        dm_h, t_buf, post if use_combine else rmr, R,
-        H, rank, M, M_PAD, use_combine, bm_red,
-        num_warps = 4,
-    )
+        # Kernel 2: reduce dm_h across H -> t (fp16) + post (fp32)
+        bm_red = 16
+        _gr_reduce_latent_kernel[(triton.cdiv(R, bm_red),)](
+            dm_h, t_buf, post if use_combine else rmr, R,
+            H, rank, M, M_PAD, use_combine, bm_red,
+            num_warps = 4,
+        )
 
-    # Unpack upx_h (H, D // 4, RANK, 4) -> transient coalesced up_t (H, RANK, D)
-    up_t = _ws(dev, (H, rank, D), torch.half)
-    up_t.copy_(upx_h.permute(0, 2, 1, 3).reshape(H, rank, D))
+        # Unpack upx_h (H, D // 4, RANK, 4) -> transient coalesced up_t (H, RANK, D)
+        up_t = _ws(dev, (H, rank, D), torch.half)
+        up_t.copy_(upx_h.permute(0, 2, 1, 3).reshape(H, rank, D))
 
-    # Kernel 3: fused 4-stream gate + stream blend
-    g_bucket = 0 if R <= 64 else (1 if R <= 256 else 2)
-    if ROCM:
-        bm_g = 16 if g_bucket == 0 else 32
-        gate_cands = [(bm_g, 32, 32, 4, 1)]
-    elif g_bucket == 0:
-        gate_cands = [(16, 32, 32, 4, 3), (16, 32, 32, 4, 2), (16, 32, 32, 4, 1)]
-    elif g_bucket == 1:
-        gate_cands = [(32, 32, 32, 4, 3), (32, 32, 32, 4, 2), (32, 32, 32, 4, 1)]
-    else:
-        gate_cands = [(64, 32, 32, 4, 3), (64, 32, 32, 4, 2), (32, 32, 32, 4, 2), (32, 32, 32, 4, 1)]
+        # Kernel 3: fused 4-stream gate + stream blend
+        g_bucket = 0 if R <= 64 else (1 if R <= 256 else 2)
+        if ROCM:
+            bm_g = 16 if g_bucket == 0 else 32
+            gate_cands = [(bm_g, 32, 32, 4, 1)]
+        elif g_bucket == 0:
+            gate_cands = [(16, 32, 32, 4, 3), (16, 32, 32, 4, 2), (16, 32, 32, 4, 1)]
+        elif g_bucket == 1:
+            gate_cands = [(32, 32, 32, 4, 3), (32, 32, 32, 4, 2), (32, 32, 32, 4, 1)]
+        else:
+            gate_cands = [(64, 32, 32, 4, 3), (64, 32, 32, 4, 2), (32, 32, 32, 4, 2), (32, 32, 32, 4, 1)]
 
-    bm2, bd2, bk2, nw2, ns2 = pick_config(
-        dev, "gr_gate_4stream",
-        (H, D, rank, g_bucket),
-        gate_cands,
-        lambda c: shared_bytes(
-            _gr_gate_4stream_kernel,
-            (t_buf, up_t, s3, rmr, w_h, mixed, R, H, D, rank, c[0], c[1], c[2], 8),
-            num_warps = c[3], num_stages = c[4],
-        ),
-    )
+        bm2, bd2, bk2, nw2, ns2 = pick_config(
+            dev, "gr_gate_4stream",
+            (H, D, rank, g_bucket),
+            gate_cands,
+            lambda c: shared_bytes(
+                _gr_gate_4stream_kernel,
+                (t_buf, up_t, s3, rmr, w_h, mixed, R, H, D, rank, c[0], c[1], c[2], 8),
+                num_warps = c[3], num_stages = c[4],
+            ),
+        )
 
-    _gr_gate_4stream_kernel[(triton.cdiv(R, bm2) * (D // bd2),)](
-        t_buf, up_t, s3, rmr, w_h, mixed, R,
-        H, D, rank, bm2, bd2, bk2, 8,
-        num_warps = nw2, num_stages = ns2,
-    )
+        _gr_gate_4stream_kernel[(triton.cdiv(R, bm2) * (D // bd2),)](
+            t_buf, up_t, s3, rmr, w_h, mixed, R,
+            H, D, rank, bm2, bd2, bk2, 8,
+            num_warps = nw2, num_stages = ns2,
+        )
 
     return post, mixed
