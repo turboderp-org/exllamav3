@@ -52,11 +52,30 @@ bc_attn_enable = os.environ.get("EXL3_BC_ATTN", "1") != "0"
 
 # EXL3_BC_ATTN_TRACE=1: print build/decline per module/layer (activation check for A/B tests)
 _bc_trace = os.environ.get("EXL3_BC_ATTN_TRACE", "0") != "0"
+# EXL3_TP_BC_CONV=1: tensor-parallel ranks take the graph path for modules with key / value convolutions too
+# (Inkling2), over the conv tails of the rank's shard. Off by default: a rank's step then runs eagerly
+_tp_conv = os.environ.get("EXL3_TP_BC_CONV", "0") != "0"
 
-def _trace_build(m, result, kind):
+def _trace_build(m, result, kind, split_inputs = False):
     if _bc_trace:
+        why = ""
+        if result is None:
+            why = ": QSA indexer" if not _qsa_module_eligible(m) else \
+                  ": Inkling stages (clips, convolutions, per-query terms, separate inputs)" \
+                      if not _inkling_stages_eligible(m, split_inputs) else \
+                  ": module (projections, gates, norms, dims)" if not _module_eligible(m, split_inputs) else \
+                  ": cache layer or state"
         print(f" -- BC-{kind}: {'built' if result is not None else 'DECLINED'}"
-              f" layer {getattr(m, 'layer_idx', '?')} device {m.device}")
+              f" layer {getattr(m, 'layer_idx', '?')} device {m.device}{why}")
+
+_traced_steps = set()
+
+def trace_step(m, why: str):
+    """EXL3_BC_ATTN_TRACE: a step of a module that leaves the graph path for the eager one, once per cause
+    (the builders report a module that has no graph path at all)"""
+    if _bc_trace and (id(m), why) not in _traced_steps:
+        _traced_steps.add((id(m), why))
+        print(f" -- BC step eager: layer {getattr(m, 'layer_idx', '?')} device {m.device}: {why}", flush = True)
 
 MAX_BSZ = 8
 MAX_QLEN = 16
@@ -756,7 +775,8 @@ class BCAttn:
         if self.slot_widths.get((bsz, q_len, regime), ...) != skey:
             try:
                 self._configure(bsz, q_len, causal, regime)
-            except BCKernelTooLarge:
+            except BCKernelTooLarge as e:
+                trace_step(self.module, str(e))
                 return None   # eager path sizes its own tiles
             self.slot_widths[(bsz, q_len, regime)] = skey
         # The decode kernels are compiled with 16-byte divisibility on their pointers (vectorized
@@ -926,13 +946,15 @@ def _module_eligible(m, split_inputs: bool = False):
 def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
     """Per-call arguments of the Inkling2-family stages for BCAttn.step: the layer's conv tails, the batch's
     slots in them and the conv mode, and the query positions for log position scales. None when the step
-    cannot take the graph path (convolutions without recurrent states)."""
+    cannot take the graph path (convolutions without recurrent states, or on a tensor-parallel rank without
+    EXL3_TP_BC_CONV)."""
     a = {}
     if getattr(m, "k_conv", None) is not None:
         rsg = params.get("recurrent_states")
-        if not rsg or rsg[0].exported:
+        if not rsg or (rsg[0].exported and not _tp_conv):
+            trace_step(m, "tensor-parallel rank without EXL3_TP_BC_CONV" if rsg else "convolutions without recurrent states")
             return None
-        a["conv_state"] = rsg[0].cache.get_recurrent_layer((m.layer_idx, params.get("layer_instance") or 0)).tails.buf
+        a["conv_state"] = m.k_conv.tails(params).buf
         a["conv_slots"] = get_for_device(params, "recurrent_slots", m.device)
         history = bool(params.get("recurrent_history"))
         a["conv_mode"] = 2 if history and params.get("recurrent_spec_step") else 1 if history else 0
@@ -942,6 +964,24 @@ def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
         from ..rel_bias import query_positions_cached
         a["clip_positions"] = query_positions_cached(params, bsz, seqlen, torch.device(m.device))
     return a
+
+
+def tp_head_unit(m, channel_width: int, channels_to_split: int) -> tuple[int, int]:
+    """
+    EXL3_TP_BC_CONV: tensor-parallel allocation unit of a module's K/V heads (heads per unit, units) that
+    keeps the graph path eligible on its ranks. The graph reads a shard's relative-bias states from the first
+    column of its projection, so the projection has to be cut where the shard's heads begin: on the 128-channel
+    boundaries EXL3 tensors split on. Unchanged where the heads do not divide that way (a rank whose cut falls
+    inside a block steps eagerly)
+    """
+    rb = getattr(m, "rel_bias", None)
+    if not _tp_conv or rb is None:
+        return channel_width, channels_to_split
+    n = m.num_q_heads // m.num_kv_heads * rb.d_rel
+    cw, cs = channel_width, channels_to_split
+    while (cw * n) % 128 != 0 and cs % 2 == 0:
+        cw, cs = cw * 2, cs // 2
+    return (cw, cs) if (cw * n) % 128 == 0 else (channel_width, channels_to_split)
 
 
 def build_bc_swa(module, layer_state, split_inputs: bool = False):
@@ -957,7 +997,7 @@ def build_bc_swa(module, layer_state, split_inputs: bool = False):
         k_states.device == torch.device(m.device) and
         m.kv_state_size % PAGE_SIZE == 0
     ):
-        _trace_build(m, None, "swa")
+        _trace_build(m, None, "swa", split_inputs)
         return None
     k_pages = k_states.view(-1, PAGE_SIZE, m.num_kv_heads, m.head_dim)
     v_pages = v_states.view(-1, PAGE_SIZE, m.num_kv_heads, m.head_dim)
@@ -990,7 +1030,7 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
             layer.raw_k.device == torch.device(m.device)
         ))
     ):
-        _trace_build(m, None, "attn")
+        _trace_build(m, None, "attn", split_inputs)
         return None
     if isinstance(layer, CacheLayer_quant):
         bca = BCAttn(m, layer.qk, layer.qv, layer.sk, layer.sv, layer.k_bits, layer.v_bits,

@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 from ..model.config import Config
+from ..model.model_tp_alloc import TPAllocation
 from ..util.tensor import to2, get_for_device, g_tensor_cache
 from ..ext import exllamav3_ext as ext
 from . import Module, RMSNorm
@@ -32,6 +33,9 @@ from .attn_residual_triton import gate_many, gate_many_ok, gate_weights_exact
 #
 # AttnResidual implements the site interface TransformerBlock uses for hyperconnections (attn_hc / mlp_hc:
 # mix_norm before the sublayer, apply_ after it).
+#
+# Tensor-parallel: the stack is replicated like a residual stream, and so is everything here. Every rank mixes
+# its own copy, the sublayers reduce their outputs across the ranks, and every rank folds the same output in.
 
 SLOT_STATE = 0
 SLOT_BLOCKS = 1
@@ -43,6 +47,9 @@ BC_MAX_QLEN = 16
 
 # Rows from which the message gates run as tiled kernels (gate_many)
 GATE_MANY_ROWS = 257
+
+# Rows up to which ext.attn_res_gate runs its row kernels (ARG_WIDE_ROWS); above, matrix products
+GATE_KERNEL_ROWS = 256
 
 
 def stack_slots(max_blocks: int) -> int:
@@ -70,6 +77,22 @@ class ExpandBlockStates(Module):
         stack = torch.zeros((bsz, seq_len, stack_slots(self.max_blocks), dim), dtype = torch.float, device = x.device)
         stack[:, :, SLOT_STATE] = x
         return stack
+
+    def tp_export(self, plan, producer):
+        return {
+            "cls": ExpandBlockStates,
+            "kwargs": {
+                "key": self.key,
+                "max_blocks": self.max_blocks,
+            },
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        module = ExpandBlockStates(config = None, **exported["kwargs"])
+        module.device = local_context["device"]
+        return module
 
 
 class MessageGate(Module):
@@ -126,6 +149,40 @@ class MessageGate(Module):
         forget = torch.tanh(torch.matmul(d, self.forget_t))
         gain = torch.tanh(torch.matmul(d, self.gain_t))
         return (1.0 - forget) * x + gain * message
+
+    @override
+    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
+        tpa = TPAllocation(
+            key = self.key,
+            storage_per_device = self.weights_numel() * torch.float.itemsize,
+        )
+        return [tpa]
+
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": MessageGate,
+            "kwargs": {
+                "key": self.key,
+                "hidden_size": self.hidden_size,
+                "rank": self.rank,
+                "rms_norm_eps": self.rms_norm_eps,
+            },
+            "down": producer.send(self.down),
+            "forget_t": producer.send(self.forget_t),
+            "gain_t": producer.send(self.gain_t),
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        consumer = local_context["consumer"]
+        module = MessageGate(config = None, **exported["kwargs"])
+        module.device = local_context["device"]
+        module.down = consumer.recv(exported["down"], cuda = True)
+        module.forget_t = consumer.recv(exported["forget_t"], cuda = True)
+        module.gain_t = consumer.recv(exported["gain_t"], cuda = True)
+        return module
 
 
 class AttnResidual(Module):
@@ -239,6 +296,10 @@ class AttnResidual(Module):
                     self.stored[k] = stc.get_tensor(k, device, allow_bf16 = True, no_defer = True)
                 rows.append(self.stored[k][row].float())
             self.msg_queries = torch.stack(rows).contiguous()
+        self.load_local(device)
+
+    def load_local(self, device):
+        """Kernel forms over the queries, norms and gates in place"""
         on_cuda = torch.device(device).type == "cuda"
         self.use_kernels = bool(self.norms) and self.fuse_norms and self.queries is not None and on_cuda
         if self.gates and on_cuda:
@@ -382,7 +443,22 @@ class AttnResidual(Module):
             )
             assert a.shape[0] in (1, m.shape[0])
             y = torch.empty((m.shape[0], bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
-            if (
+            if "backend" in params and rows > GATE_KERNEL_ROWS:
+                # Tensor-parallel: every rank gates its own copy of the stack, and replicated decisions read
+                # the result (MoE routing), so the ranks must agree to the bit on any mix of devices. The
+                # matrix products round by device, and the tiled kernels (gate_many) accumulate on the tensor
+                # cores; the row kernels do not, and take the rows a slice at a time
+                y_rows = y.view(m.shape[0], rows, self.hidden_size)
+                for i in range(0, rows, GATE_KERNEL_ROWS):
+                    j = min(i + GATE_KERNEL_ROWS, rows)
+                    y_ = torch.empty((m.shape[0], j - i, self.hidden_size), dtype = torch.half, device = x.device)
+                    ext.attn_res_gate(
+                        a[:, i : j].contiguous(), m[:, i : j].contiguous(), *self.gate_w, self.norm_w, y_,
+                        gate_eps, self.norms[0].rms_norm_eps,
+                        rms_a = rms_a[:, i : j].contiguous(), rms_m = rms_m[:, i : j].contiguous(),
+                    )
+                    y_rows[:, i : j] = y_
+            elif (
                 self.gate_many and rows >= GATE_MANY_ROWS and self.norm_w is not None and
                 gate_many_ok(m.shape[0], rows, self.hidden_size, self.gate_w[0].shape[1])
             ):
@@ -449,7 +525,7 @@ class AttnResidual(Module):
             rsg = params.get("recurrent_states")
             if not rsg:
                 return False
-            state = rsg[0].cache.get_recurrent_layer((conv.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            state = conv.tails(params).buf
             slots = get_for_device(params, "recurrent_slots", self.device)
             history = bool(params.get("recurrent_history"))
             mode = 2 if history and params.get("recurrent_spec_step") else 1 if history else 0
@@ -505,3 +581,66 @@ class AttnResidual(Module):
         # (Model.get_additional_compiled_tensors)
         return {k: (v.half() if v.dtype == torch.bfloat16 else v).contiguous()
                 for k, v in self.stored.items() if k.startswith(self.key + ".")}
+
+    @override
+    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
+        # Every rank carries its own copy of the stack
+        tpa = TPAllocation(
+            key = self.key,
+            overhead_per_device = stack_slots(self.max_blocks) * self.hidden_size * torch.float.itemsize,
+        )
+        return super().make_tp_allocation(options) + [tpa]
+
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+
+        def _export(child):
+            nonlocal producer
+            return child.tp_export(plan, producer) if child is not None else None
+
+        return {
+            "cls": AttnResidual,
+            "kwargs": {
+                "key": self.key,
+                "hidden_size": self.hidden_size,
+                "max_blocks": self.max_blocks,
+                "num_blocks": self.num_blocks,
+                "queries": self.key_queries,
+                "message_queries": self.message_queries,
+                "push_block": self.push_block,
+                "loop_entry": self.loop_entry,
+                "loop_entry_block": self.loop_entry_block,
+                "loop_num_blocks": self.loop_num_blocks,
+                "mix_eps": self.mix_eps,
+                "out_dtype": self.out_dtype,
+            },
+            "norms": [_export(n) for n in self.norms],
+            "gates": [_export(g) for g in self.gates],
+            "conv": _export(self.conv),
+            # Queries load from the tensor collection, which TP children don't have
+            "queries": producer.send(self.queries),
+            "msg_queries": producer.send(self.msg_queries),
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        consumer = local_context["consumer"]
+        device = local_context["device"]
+
+        def _import(child):
+            nonlocal plan
+            return child["cls"].tp_import(local_context, child, plan) if child else None
+
+        module = AttnResidual(
+            config = None,
+            **exported["kwargs"],
+            norms = [_import(n) for n in exported["norms"]],
+            gates = [_import(g) for g in exported["gates"]],
+            conv = _import(exported["conv"]),
+        )
+        module.device = device
+        module.queries = consumer.recv(exported["queries"], cuda = True)
+        module.msg_queries = consumer.recv(exported["msg_queries"], cuda = True)
+        module.load_local(device)
+        return module

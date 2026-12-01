@@ -122,6 +122,39 @@ class HeadClip(Module):
             return to2(self.forward_reference(x, params), out_dtype, self.out_dtype)
         return to2(self.clip(x, params), out_dtype, self.out_dtype)
 
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": HeadClip,
+            "kwargs": {
+                "key": self.key,
+                "threshold": self.threshold,
+                "scaled": self.scaled,
+                "log_alpha": self.log_alpha,
+                "log_floor": self.log_floor,
+                "out_dtype": self.out_dtype,
+            },
+            "scale": producer.send(self.scale),
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        return HeadClip.tp_import_split(local_context, exported, plan, None)
+
+    @staticmethod
+    def tp_import_split(local_context, exported, plan, split):
+        """split: (first, last) heads, None for all of them"""
+        module = HeadClip(config = None, **exported["kwargs"])
+        module.device = local_context["device"]
+        scale = local_context["consumer"].recv(exported["scale"], cuda = True)
+        if scale is not None and split is not None:
+            # One row of scales per head
+            first, last = split
+            scale = scale.view(-1, scale.shape[-1])[first : last].contiguous()
+        module.scale = scale
+        return module
+
 
 # Rows above which the bias table is a matrix product; decode-sized steps take ext.head_clip's bank projection,
 # one launch with the clip
@@ -134,6 +167,9 @@ class RelativeBias(Module):
     small state (d_rel wide, clipped like the queries), which mixes a trained bank of bias-over-distance
     profiles into one bias per backward distance: (bsz, seq, heads, extent), entry d for the key d positions
     back. Keys further back than the extent get none. Nothing is stored per key.
+
+    Tensor-parallel: split by query head with the attention module it belongs to (tp_import_split). The bank is
+    shared by the heads and goes to every rank that has any.
     """
 
     def __init__(
@@ -145,17 +181,18 @@ class RelativeBias(Module):
         d_rel: int,
         extent: int,
         clip: HeadClip,
-        key_proj: str,
-        key_bank: str,
+        key_proj: str | None = None,
+        key_bank: str | None = None,
         qmap: str | None = None,
         select_hq_bits: int = 0,
         qbits_key: str = "bits",
+        proj: Linear | Module | None = None,
     ):
         super().__init__(config, key, None)
         self.num_heads = num_heads
         self.d_rel = d_rel
         self.extent = extent
-        self.proj = Linear(
+        self.proj = proj or Linear(
             config,
             f"{key}.{key_proj}",
             hidden_size,
@@ -165,10 +202,13 @@ class RelativeBias(Module):
             select_hq_bits = select_hq_bits,
             qbits_key = qbits_key,
         )
+        # First of this module's states in the projection's output: a tensor-parallel shard's projection is cut
+        # on 128-channel blocks, which may start ahead of its first head
+        self.proj_first = 0
         self.clip = clip
         self.register_submodule(self.proj)
         self.register_submodule(self.clip)
-        self.key_bank = f"{key}.{key_bank}"
+        self.key_bank = f"{key}.{key_bank}" if key_bank else None
         self.bank = None
         self.bank_half = None
         self.bank_rev = None
@@ -205,7 +245,7 @@ class RelativeBias(Module):
         """Clipped relative states (bsz, seq, heads, d_rel) fp16 alongside (bank_half, bank_rev), letting
         the attention kernels compute the bias on the fly without materializing the (bsz, seq, heads, extent) table."""
         bsz, seq_len, _ = x.shape
-        states = self.proj.forward(x, params)[..., : self.num_heads * self.d_rel]
+        states = self.proj.forward(x, params)[..., self.proj_first : self.proj_first + self.num_heads * self.d_rel]
         states = states.view(bsz, seq_len, self.num_heads, self.d_rel)
         r_states = self.clip.clip(states, params)
         return r_states, self.bank_half, self.bank_rev
@@ -213,7 +253,7 @@ class RelativeBias(Module):
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
-        states = self.proj.forward(x, params)[..., : self.num_heads * self.d_rel]
+        states = self.proj.forward(x, params)[..., self.proj_first : self.proj_first + self.num_heads * self.d_rel]
         states = states.view(bsz, seq_len, self.num_heads, self.d_rel)
         if not states.is_cuda:
             return torch.matmul(self.clip.forward_reference(states, params), self.bank).to(out_dtype or torch.half)
@@ -222,3 +262,42 @@ class RelativeBias(Module):
             table = torch.matmul(self.clip.clip(states, params).view(-1, self.d_rel), self.bank_half)
             return to2(table.view(bsz, seq_len, self.num_heads, self.extent), out_dtype)
         return to2(self.clip.clip(states, params, bank = self.bank), out_dtype)
+
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": RelativeBias,
+            "kwargs": {
+                "key": self.key,
+                "hidden_size": self.proj.in_features,
+                "d_rel": self.d_rel,
+                "extent": self.extent,
+            },
+            "proj": self.proj.tp_export(plan, producer),
+            "clip": self.clip.tp_export(plan, producer),
+            "bank": producer.send(self.bank),
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import_split(local_context, exported, plan, split):
+        """split: (first, last) query heads"""
+        first, last = split
+        d_rel = exported["kwargs"]["d_rel"]
+        # EXL3 tensors split on 128-channel boundaries, and a head's d_rel states need not end on one: the rank
+        # takes the blocks its heads' states fall in
+        lo = first * d_rel // 128 * 128
+        hi = min(-(-last * d_rel // 128) * 128, exported["proj"]["kwargs"]["out_features"])
+        module = RelativeBias(
+            config = None,
+            **exported["kwargs"],
+            num_heads = last - first,
+            clip = exported["clip"]["cls"].tp_import_split(local_context, exported["clip"], plan, split),
+            proj = exported["proj"]["cls"].tp_import_split(local_context, exported["proj"], plan, (True, lo, hi)),
+        )
+        module.proj_first = first * d_rel - lo
+        module.device = local_context["device"]
+        module.bank = local_context["consumer"].recv(exported["bank"], cuda = True)
+        module.bank_half = module.bank.half().contiguous()
+        module.bank_rev = module.bank_half.flip(-1).contiguous()
+        return module

@@ -404,7 +404,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.prefill_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.prefill_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -476,7 +476,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.forward_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -751,8 +751,6 @@ class Model(Model_TPMixin, Model_LSMixin):
                 else:
                     if not self.caps.get("supports_tp"):
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                    if self.layer_map():
-                        raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
                     # CPU expert offload hooks into a module's load onto a CUDA device. The TP loader
                     # stages modules on the CPU and the workers rebuild them from the export, so a
                     # requested offload would be dropped without notice and every expert would land

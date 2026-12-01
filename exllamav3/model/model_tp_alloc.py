@@ -11,6 +11,29 @@ def top_k_mask_(lst, k):
             lst[i] = 0
 
 
+# Layers of a cache on a tensor-parallel rank. A module files its layer of each cache (K/V pages, recurrent
+# state) in a lookup by cache id. A module that runs more than once per forward (layer instances, see
+# Model.prepare_layer_map) has one layer per instance: the first under the cache id like any other module's, the
+# later ones under (cache id, instance)
+
+def tp_layer_key(cache_id: int, instance: int | None = None):
+    return (cache_id, instance) if instance else cache_id
+
+
+def tp_layer_instances(lookup: dict, cache_id: int) -> list:
+    """A cache's layers in a module's lookup, in instance order"""
+    layers = [lookup[cache_id]]
+    while (cache_id, len(layers)) in lookup:
+        layers.append(lookup[cache_id, len(layers)])
+    return layers
+
+
+def tp_add_layer(lookup: dict, cache_id: int, layer):
+    """File a cache's layer for the next instance: a module's layers arrive in instance order"""
+    instance = len(tp_layer_instances(lookup, cache_id)) if cache_id in lookup else 0
+    lookup[tp_layer_key(cache_id, instance)] = layer
+
+
 class TPAllocation:
 
     def __init__(

@@ -1103,6 +1103,12 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+### `EXL3_TP_BC_CONV` (default: `0`)
+
+Opt-in for Inkling 2 under tensor parallelism: enables the graph-captured C++ decode attention step
+(`BC_Attention`) on layers with K/V convolutions by staging convolution tails per rank. `0` keeps
+the eager Python path.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

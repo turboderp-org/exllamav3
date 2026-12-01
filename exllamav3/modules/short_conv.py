@@ -12,16 +12,16 @@ from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
     mp_cache_recurrent_clear,
+    mp_recurrent_layers,
     new_checkpoint_handle,
     host_copy,
 )
+from ..model.model_tp_alloc import tp_layer_key
 
 
 
 def mp_cache_short_conv_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens):
-    recurrent_modules = local_context["recurrent_modules"]
-    for module in recurrent_modules:
-        l = module.tp_recurrent_lookup[cache_id]
+    for l in mp_recurrent_layers(local_context, cache_id):
         l.rewind(slot, last_history, num_tokens)
 
 
@@ -465,6 +465,10 @@ class CausalConv(Module):
     Recurrent state: the last inputs, in the channel range [tail_offset, tail_offset + channels) of the layer's
     ConvTailBank. The module that owns the layer's recurrent state assigns the range and is found through
     layer_idx; without recurrent states in params the sequence starts from zeros.
+
+    Tensor-parallel: a convolution on head-wise projections is split by head with the module that owns them
+    (tp_import_split), one on a hidden state is replicated like the state (tp_import). Either way its tails are
+    in the bank of the rank's shard of the owning module, found through that module's tp_recurrent_lookup.
     """
 
     def __init__(
@@ -494,6 +498,7 @@ class CausalConv(Module):
         self.out_dtype = out_dtype
         self.scale = (2 * kernel_size + 1 if dynamic else kernel_size + 1) ** -0.5
         self.tail_offset = 0
+        self.tp_recurrent_lookup = {}
         self.weight = None          # (channels, kernel) fp32 in conv1d order (the last tap is the current
                                     # token), residual and scale folded in
         self.dyn_proj = None        # (heads * kernel, dyn_features) fp32, scale folded in
@@ -538,6 +543,14 @@ class CausalConv(Module):
     @override
     def weights_numel(self):
         return self.kernel_size * self.channels + (self.num_heads * self.kernel_size * self.dyn_features if self.dynamic else 0)
+
+    def tails(self, params: dict) -> ConvTailBank:
+        """The layer's tail bank for the recurrent states and the layer instance of a forward"""
+        rsg = params["recurrent_states"]
+        instance = params.get("layer_instance") or 0
+        if rsg[0].exported:
+            return self.tp_recurrent_lookup[tp_layer_key(rsg[0].cache, instance)].tails
+        return rsg[0].cache.get_recurrent_layer((self.layer_idx, instance)).tails
 
     def _dyn_taps(self, dyn_input: torch.Tensor, bsz: int, seq_len: int) -> torch.Tensor:
         """(bsz, seq, heads, kernel) tap offsets by backward distance"""
@@ -585,7 +598,7 @@ class CausalConv(Module):
         dyn = self._dyn_taps(dyn_input, bsz, seq_len).contiguous() if self.dynamic else None
 
         if rsg:
-            state = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            state = self.tails(params).buf
             slots = get_for_device(params, "recurrent_slots", self.device)
             history = bool(params.get("recurrent_history"))
             incremental = history and bool(params.get("recurrent_spec_step"))
@@ -615,7 +628,7 @@ class CausalConv(Module):
             x = x.half()
         x = x.contiguous()
         if rsg:
-            state = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            state = self.tails(params).buf
             slots = get_for_device(params, "recurrent_slots", self.device)
             offset = self.tail_offset
         else:
@@ -624,13 +637,59 @@ class CausalConv(Module):
         ext.causal_conv1d_into_stack(x, state, slots, self.weight, stack, push_slot = push_slot, state_offset = offset)
         return True
 
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": CausalConv,
+            "kwargs": {
+                "key": self.key,
+                "layer_idx": self.layer_idx,
+                "channels": self.channels,
+                "kernel_size": self.kernel_size,
+                "dynamic": self.dynamic,
+                "dyn_features": self.dyn_features,
+                "num_heads": self.num_heads,
+                "out_dtype": self.out_dtype,
+            },
+            # As loaded: residual and scale folded in
+            "weight": producer.send(self.weight),
+            "dyn_proj": producer.send(self.dyn_proj),
+            "device": self.device,
+        }
 
-def assign_conv_tails(convs: list | None) -> list:
-    """Give every CausalConv of one layer its channel range in the layer's tail bank"""
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        return CausalConv.tp_import_split(local_context, exported, plan, None)
+
+    @staticmethod
+    def tp_import_split(local_context, exported, plan, split):
+        """split: (first, last) heads of a convolution on head-wise projections, None for all of it. The static
+        taps are per channel, head-major; the dynamic taps are projected per head"""
+        consumer = local_context["consumer"]
+        kwargs = dict(exported["kwargs"])
+        if split is None:
+            rows = taps = {}
+        else:
+            first, last = split
+            width = kwargs["channels"] // kwargs["num_heads"]
+            kwargs.update(channels = (last - first) * width, num_heads = last - first)
+            rows = dict(slice_dim = 0, first = first * width, last = last * width)
+            taps = dict(slice_dim = 0, first = first * kwargs["kernel_size"], last = last * kwargs["kernel_size"])
+        module = CausalConv(config = None, **kwargs)
+        module.device = local_context["device"]
+        module.weight = consumer.recv(exported["weight"], cuda = True, **rows)
+        module.dyn_proj = consumer.recv(exported["dyn_proj"], cuda = True, **taps)
+        return module
+
+
+def assign_conv_tails(convs: list | None, tp_recurrent_lookup: dict) -> list:
+    """Give every CausalConv of one layer its channel range in the layer's tail bank, and the lookup a
+    tensor-parallel rank's shard of the owning module files the layer's states in"""
     convs = [c for c in (convs or []) if c is not None]
     offset = 0
     for c in convs:
         c.tail_offset = offset
+        c.tp_recurrent_lookup = tp_recurrent_lookup
         offset += c.channels
     assert len({c.kernel_size for c in convs}) <= 1, "the convolutions of a layer share one tail bank"
     return convs
@@ -689,3 +748,13 @@ class TailLayerState:
 
     def unstash(self, slot, stashed, cache_pos = 0):
         self.tails.unstash(slot, stashed[0])
+
+    def tp_export(self, plan):
+        return {
+            "cls": TailLayerState,
+            "args": {
+                "cache_id": self.cache_id,
+                "max_history": self.max_history,
+                "max_batch_size": self.max_batch_size,
+            }
+        }
