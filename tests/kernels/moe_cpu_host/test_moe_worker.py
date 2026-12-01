@@ -57,7 +57,7 @@ def make_layers(seed: int = 1):
                 lists += [[], [], []]
                 continue
             lists += [[v[i].contiguous() for v in ex[p]] for i in range(3)]
-        h = ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0 if spec["gated"] else 2, 0.0, 0)
+        h = ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0 if spec["gated"] else 2, 0.0, 0.0, 0)
         out.append((h, ex, spec["gated"]))
     return out
 
@@ -427,12 +427,12 @@ def _empty_forward_worker():
                               "selected and weights (rows, top_k)")
     res["bad_out"] = raises(lambda: ext.exl3_moe_cpu_forward(h, x, sel, w, sentinel_rows(1), 2),
                             "x and out must be (rows, hidden_size)")
-    res["no_experts"] = raises(lambda: ext.exl3_moe_cpu_make_layer(*([[]] * 12), 0, 0.0, 0),
+    res["no_experts"] = raises(lambda: ext.exl3_moe_cpu_make_layer(*([[]] * 12), 0, 0.0, 0.0, 0),
                                "exl3_moe_cpu_make_layer: no experts")
     z = torch.zeros(0, H // 16, 64, dtype = torch.int16)
     s0, sh = torch.zeros(0, dtype = torch.half), torch.ones(H, dtype = torch.half)
     res["empty_dim"] = raises(lambda: ext.exl3_moe_cpu_make_layer([], [], [], [z], [s0], [sh], [z], [s0], [sh],
-                                                                  [], [], [], 2, 0.0, 0),
+                                                                  [], [], [], 2, 0.0, 0.0, 0),
                               "CPU MoE: empty expert weight dimension")
     return res
 

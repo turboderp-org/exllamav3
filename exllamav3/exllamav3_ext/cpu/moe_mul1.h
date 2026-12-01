@@ -13,7 +13,7 @@
 // fuse into integer dot products (see exl3_moe_cpu_forward for the math).
 //
 // Current limits: mul1 codebook only, K in [1, 8] or a half-integer rate 1.5 / 2.5 / 3.5. Gated experts with silu/gelu/swiglu_oai
-// (act_limit) or gateless with relu2; optional per-expert biases (uniform per projection).
+// (act_limit), swiglu_softcap (act_limit, act_limit2) or gateless with relu2; optional per-expert biases (uniform per projection).
 
 struct MoeCpuMatrix
 {
@@ -45,8 +45,9 @@ struct MoeCpuLayer
     int num_experts;
     int hidden_size;      // k of gate/up, n of down (unpadded handling is the caller's problem)
     int interm_size;      // n of gate/up, k of down
-    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai
-    float act_limit;      // swiglu_oai clamp
+    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai, 5 = swiglu_softcap
+    float act_limit;      // silu/gelu/swiglu_oai clamp; swiglu_softcap: cap of the gate's linear factor
+    float act_limit2;     // swiglu_softcap: cap of the up projection
 };
 
 // Register a layer: per-expert tensor lists (CPU, contiguous). Returns a handle.
@@ -66,6 +67,7 @@ int64_t exl3_moe_cpu_make_layer
     const std::vector<at::Tensor>& down_bias,
     int64_t activation,
     double act_limit,
+    double act_limit2,
     int64_t swizzled        // caller repacked each trellis tensor with exl3_moe_cpu_swizzle_group
 );
 

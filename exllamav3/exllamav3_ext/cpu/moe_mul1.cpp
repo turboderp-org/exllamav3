@@ -3285,6 +3285,20 @@ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size
             }
             break;
         }
+        case 5: {
+            // Inkling2 softcapped swiglu: softcap(g) * sigmoid(g) * softcap(u) with softcap(x, c) =
+            // c * tanh(x / c), c = act_limit for the gate and act_limit2 for the up path. The
+            // sigmoid sees the raw gate (matching softcap_swiglu_kernel_* on the GPU)
+            const float lg = L.act_limit, lu = L.act_limit2;
+            const float rg = 1.0f / lg, ru = 1.0f / lu;
+            for (size_t i = 0; i < count; ++i) {
+                const float gv = g[i];
+                const float gc = lg * std::tanh(gv * rg);
+                const float uc = lu * std::tanh(u[i] * ru);
+                g[i] = gc * uc / (1.0f + std::exp(std::min(-gv, exp_max)));
+            }
+            break;
+        }
         default:
             for (size_t i = 0; i < count; ++i) {
                 const float uv = u[i] > 0.0f ? u[i] : 0.0f;
@@ -3856,6 +3870,7 @@ int64_t exl3_moe_cpu_make_layer
     const std::vector<at::Tensor>& down_bias,
     int64_t activation,
     double act_limit,
+    double act_limit2,
     int64_t swizzled
 )
 {
@@ -3866,13 +3881,16 @@ int64_t exl3_moe_cpu_make_layer
     const bool gated = !gate_trellis.empty();
     TORCH_CHECK(E > 0, "exl3_moe_cpu_make_layer: no experts");
     TORCH_CHECK(down_trellis.size() == E && (!gated || gate_trellis.size() == E), "expert count mismatch");
-    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3) : activation == 2, "gated experts take silu/gelu/swiglu_oai, gateless take relu2");
+    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3 || activation == 5) : activation == 2,
+                "gated experts take silu/gelu/swiglu_oai/swiglu_softcap, gateless take relu2");
+    TORCH_CHECK(activation != 5 || (act_limit > 0.0 && act_limit2 > 0.0), "swiglu_softcap: both limits must be positive");
     TORCH_CHECK(gate_bias.empty() || gate_bias.size() == E, "gate bias count mismatch");
     TORCH_CHECK(up_bias.empty() || up_bias.size() == E, "up bias count mismatch");
     TORCH_CHECK(down_bias.empty() || down_bias.size() == E, "down bias count mismatch");
     layer->num_experts = static_cast<int>(E);
     layer->activation = static_cast<int>(activation);
     layer->act_limit = static_cast<float>(act_limit);
+    layer->act_limit2 = static_cast<float>(act_limit2);
     for (size_t e = 0; e < E; ++e) {
         if (gated) {
             layer->gates.push_back(make_matrix(gate_trellis[e], gate_suh[e], gate_svh[e],
@@ -4239,7 +4257,7 @@ int64_t exl3_moe_cpu_make_layer(
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
-    int64_t, double, int64_t) { NO_MOE_CPU(); return 0; }
+    int64_t, double, double, int64_t) { NO_MOE_CPU(); return 0; }
 void exl3_moe_cpu_free_layer(int64_t) {}
 void exl3_moe_cpu_forward_raw(int64_t, const at::Half*, const int32_t*, const at::Half*, float*, int, int, int) { NO_MOE_CPU(); }
 void exl3_moe_cpu_forward(int64_t, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t) { NO_MOE_CPU(); }

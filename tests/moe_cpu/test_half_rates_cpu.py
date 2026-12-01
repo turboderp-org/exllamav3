@@ -36,7 +36,7 @@ def cpu_case(K, swizzled, gen):
     lists = []
     for p in ("g", "u", "d"):
         lists += [[packed(e[0]) for e in ex[p]], [e[1].contiguous() for e in ex[p]], [e[2].contiguous() for e in ex[p]]]
-    h = ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0, 0.0, 1 if swizzled else 0)
+    h = ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0, 0.0, 0.0, 1 if swizzled else 0)
     out = torch.empty((T, CPU_H), dtype = torch.float32)
     ext.exl3_moe_cpu_forward(h, x.contiguous(), sel.contiguous(), w.contiguous(), out, 4)
     ext.exl3_moe_cpu_free_layer(h)

@@ -493,7 +493,33 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a 
     "slice of every eligible layer's experts, whole-layer offload takes entire layers — pick one"
 
 
+# Gated activations the CPU worker implements (gateless experts take relu2)
+_CPU_GATED_ACTS = ("silu", "gelu", "swiglu_oai", "swiglu_softcap")
+
+
 class BlockSparseMLP_CPU:
+
+    def _cpu_incompatible(self, split: bool) -> str | None:
+        """Why the CPU worker cannot take this layer's routed experts, as far as the module's own
+        configuration tells (the checkpoint probes in load_cpu_offload / load_cpu_split cover the
+        rest); None when nothing here rules it out"""
+        sliced = self.num_local_experts is not None and self.num_local_experts != self.num_experts
+        if sliced or (split and self.routing_first is not None):
+            return "the layer holds a slice of its experts"
+        if not (self.activation_fn in _CPU_GATED_ACTS if self.gated else self.activation_fn == "relu2"):
+            return f"the {self.activation_fn} activation of {'gated' if self.gated else 'gateless'} experts " \
+                   f"is not implemented on the CPU"
+        return None
+
+    def _cpu_skip_warn(self, mode: str, reason: str):
+        """Report a requested offload the layer's configuration rules out. Once per component and
+        reason: these hold for every layer of a model alike"""
+        ip = self.config.infer_params
+        tag = (getattr(ip, "moe_cpu_component", "text"), mode, reason)
+        warned = getattr(ip, "moe_cpu_skip_warned", ())
+        if tag not in warned:
+            ip.moe_cpu_skip_warned = (*warned, tag)
+            print(f" !! {self.key}: {reason}, CPU {mode} skipped (and for every other layer like it)")
 
     def _cpu_init_state(self):
         self._split_spares = 0
@@ -514,11 +540,12 @@ class BlockSparseMLP_CPU:
         if (
             budget > 0 and
             ip.moe_cpu_offload_assigned.get(comp, 0) < budget and
-            device is not None and torch.device(device).type == "cuda" and
-            (self.num_local_experts is None or self.num_local_experts == self.num_experts) and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2")
+            device is not None and torch.device(device).type == "cuda"
         ):
-            if self.load_cpu_offload(device, **kwargs):
+            reason = self._cpu_incompatible(split = False)
+            if reason is not None:
+                self._cpu_skip_warn("offload", reason)
+            elif self.load_cpu_offload(device, **kwargs):
                 ip.moe_cpu_offload_assigned[comp] = ip.moe_cpu_offload_assigned.get(comp, 0) + 1
                 return True
 
@@ -551,11 +578,12 @@ class BlockSparseMLP_CPU:
         if (
             0 < split_k < self.num_experts and
             self.cpu_split_first is None and
-            device is not None and torch.device(device).type == "cuda" and
-            self.num_local_experts == self.num_experts and self.routing_first is None and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2")
+            device is not None and torch.device(device).type == "cuda"
         ):
-            if self.load_cpu_split(device, split_k, **kwargs):
+            reason = self._cpu_incompatible(split = True)
+            if reason is not None:
+                self._cpu_skip_warn("split", reason)
+            elif self.load_cpu_split(device, split_k, **kwargs):
                 ip.moe_cpu_split_assigned = getattr(ip, "moe_cpu_split_assigned", 0) + 1
 
     def cpu_post_load(self):
@@ -846,12 +874,13 @@ class BlockSparseMLP_CPU:
             [l.key for l in self.gates] if self.gated else [],
             [l.key for l in self.ups],
             [l.key for l in self.downs],
-            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}[self.activation_fn],
+            self.activation_fn_idx,
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
             proj_dims = dict(g = gd, u = ud, d = dd),
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
+            act_limit2 = float(self.act_limit2 or 0.0),
         )
         self.cpu_offload = True
         print(f" -- CPU-offloaded experts (worker): {self.key}")
@@ -985,12 +1014,13 @@ class BlockSparseMLP_CPU:
             [l.key for l in self.gates[wfirst:]] if self.gated else [],
             [l.key for l in self.ups[wfirst:]],
             [l.key for l in self.downs[wfirst:]],
-            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}[self.activation_fn],
+            self.activation_fn_idx,
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
             proj_dims = dict(g = gd, u = ud, d = dd),
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
+            act_limit2 = float(self.act_limit2 or 0.0),
         )
 
         self._split_wfirst = wfirst

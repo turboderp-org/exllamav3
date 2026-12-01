@@ -97,7 +97,7 @@ def run(K, shared, per_call, swizzled = False, peaked = False):
     lists = []
     for p in ("g", "u", "d"):
         lists += [[packed(v[0]) for v in ex[p]], [v[1].contiguous() for v in ex[p]], [v[2].contiguous() for v in ex[p]]]
-    h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], 0, 0.0, 1 if swizzled else 0)
+    h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], 0, 0.0, 0.0, 1 if swizzled else 0)
     out = torch.empty((T, H), dtype = torch.float32)
     for a in range(0, T, per_call):
         o = torch.empty((min(per_call, T - a), H), dtype = torch.float32)
@@ -189,7 +189,7 @@ def _mixed_chunks(K):
         lists = []
         for p in ("g", "u", "d"):
             lists += [[packed(v[0]) for v in ex[p]], [v[1].contiguous() for v in ex[p]], [v[2].contiguous() for v in ex[p]]]
-        h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], 0, 0.0, int(swizzled))
+        h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], 0, 0.0, 0.0, int(swizzled))
         try:
             batch = torch.empty((T, H), dtype = torch.float32)
             ext.exl3_moe_cpu_forward(h, x, sel, w, batch, 4)
@@ -234,9 +234,9 @@ def test_tiers_agree():
                 assert torch.equal(v, base[k]), f"tier {t} differs from {tiers[0]} at {k}"
 
 
-@pytest.mark.parametrize("activation, act_limit", [(0, 0.0), (3, 7.0)])
+@pytest.mark.parametrize("activation, act_limit, act_limit2", [(0, 0.0, 0.0), (3, 7.0, 0.0), (5, 4.0, 25.0)])
 @pytest.mark.parametrize("per_call", (1, len(SEL)))
-def test_deep_saturation_is_finite(activation, act_limit, per_call):
+def test_deep_saturation_is_finite(activation, act_limit, act_limit2, per_call):
     """Pre-activations past -88.7, where exp() of their negative is infinite in fp32, give zero"""
     K = 4
     gen = torch.Generator().manual_seed(5)
@@ -250,7 +250,7 @@ def test_deep_saturation_is_finite(activation, act_limit, per_call):
     lists = []
     for p in ("g", "u", "d"):
         lists += [[v[0].contiguous() for v in ex[p]], [v[1].contiguous() for v in ex[p]], [v[2].contiguous() for v in ex[p]]]
-    h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], activation, act_limit, 0)
+    h = ext.exl3_moe_cpu_make_layer(*lists, ex["gb"], ex["ub"], [], activation, act_limit, act_limit2, 0)
     out = torch.empty((T, H), dtype = torch.float32)
     for a in range(0, T, per_call):
         o = torch.empty((min(per_call, T - a), H), dtype = torch.float32)
@@ -267,6 +267,8 @@ def test_deep_saturation_is_finite(activation, act_limit, per_call):
         u = linear(ex, "u", e, xd, K)
         if activation == 0:
             a_ = F.silu(g) * u
+        elif activation == 5:
+            a_ = act_limit * torch.tanh(g / act_limit) * torch.sigmoid(g) * act_limit2 * torch.tanh(u / act_limit2)
         else:
             g = g.clamp(max = act_limit)
             a_ = (u.clamp(-act_limit, act_limit) + 1.0) * g * torch.sigmoid(1.702 * g)

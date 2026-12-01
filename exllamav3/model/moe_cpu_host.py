@@ -855,7 +855,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
                     [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
                     biases(g), biases(u), biases(d),
-                    spec["activation"], spec["act_limit"],
+                    spec["activation"], spec["act_limit"], spec["act_limit2"],
                     1 if swz else 0,
                 )
                 layer_views.append((g, u, d))
@@ -1225,7 +1225,7 @@ class MoeCpuHost:
                   flush = True)
 
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None, interm_fp32 = False):
+                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -1242,7 +1242,9 @@ class MoeCpuHost:
         self._spawn()
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
-            activation = activation, act_limit = act_limit,
+            # activation: BlockSparseMLP.activation_fn_idx (0 silu, 1 gelu, 2 gateless relu2, 3 swiglu_oai,
+            # 5 swiglu_softcap, which takes act_limit for the gate and act_limit2 for the up projection)
+            activation = activation, act_limit = act_limit, act_limit2 = act_limit2,
             hi = hi, ho = ho, topk = topk,
             num_experts = len(up_keys),
             proj_dims = proj_dims,
@@ -1807,6 +1809,10 @@ class MoeCpuHost:
             gf = g.float().clamp(max = lim)
             uf = u.float().clamp(-lim, lim)
             return ((uf + 1.0) * gf * torch.sigmoid(1.702 * gf)).half()
+        if act == 5:
+            a = torch.empty(g.shape, dtype = torch.half, device = g.device)
+            ext.softcap_swiglu_mul(g, u, a, spec["act_limit"], spec["act_limit2"])
+            return a
         uf = torch.nn.functional.relu(u.float())
         return (uf * uf).half()
 
@@ -2015,10 +2021,10 @@ class MoeCpuHost:
 
     def _stream_fused_t(self, spec, aux, h):
         """Fused-kernel row capacity for a streamed layer, 0 when the layer isn't eligible
-        (same rule as support_fused on the GPU side: silu/gelu gated or relu2 gateless, no
-        per-expert biases, no padded dims)"""
+        (same rule as support_fused on the GPU side: silu/gelu/swiglu_softcap gated or relu2
+        gateless, no per-expert biases, no padded dims)"""
         return TUNING.stream_fused_t if (
-            spec["activation"] in (0, 1, 2) and spec["hi"] == h and spec["ho"] == h
+            spec["activation"] in (0, 1, 2, 5) and spec["hi"] == h and spec["ho"] == h
             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
         ) else 0
 
@@ -2036,7 +2042,8 @@ class MoeCpuHost:
                       for p in (("g", "u", "d") if gated else ("u", "d"))}
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
-                spec["activation"], spec["act_limit"], device, scales)
+                spec["activation"], spec["act_limit"], device, scales,
+                act_limit2 = spec["act_limit2"])
             st["recon"][layer_idx] = recon
         return recon
 
@@ -2284,7 +2291,8 @@ class MoeCpuHost:
                         tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
                         tblt[6], tblt[7], tblt[8],
                         False, True, False, True, False, True,
-                        float(spec["act_limit"] or 0.0), 0.0, n_act, None, None, lo, hi, mt, None
+                        float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
+                        n_act, None, None, lo, hi, mt, None
                     )
 
             # Heavy tier: batched reconstruct (groups of experts, a handful of launches per
