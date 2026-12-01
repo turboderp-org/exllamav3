@@ -122,6 +122,15 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_TP_GR_MIX_FAST` (default: `0`)
+
+Tensor-parallel ranks take the prefill fast path of `EXL3_GR_MIX_FAST` as well: fp16 tensor-core
+Triton kernels for prefill-sized gated-residual mixes, with each site's residual update folded into
+the next site's mix. The ranks replicate the gated residual, and on identical GPUs the same kernels
+with the same inputs give the same bits on every rank, so the replicated routing stays identical
+across ranks (check with `EXL3_TP_ROUTING_CHECK=1`). Decode-sized mixes are not affected. Leave it
+off when the ranks run on different GPU models.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
