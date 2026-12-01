@@ -86,14 +86,27 @@ class BCDsa:
         self.slot = rs.slot
         slot = rs.slot
 
-        # Companions must exist (deferred-safe: built at first fused forward, which has
-        # already happened by the time decode reaches here)
+        # Companions must exist (build lazily if prefill did not visit the eager decode path)
+        if self.has_comp and not m.compressor.fused_ready:
+            m.compressor._build_fused()
+        if self.has_idx and not m.indexer.fused_ready:
+            m.indexer._build_fused()
+        if not m.woa_multi_ready:
+            m._build_woa_multi()
         if self.has_comp and m.compressor.bc is None:
             raise RuntimeError("compressor BC missing")
         if self.has_idx and m.indexer.bc is None:
             raise RuntimeError("indexer BC missing")
         if m.wo_a_multi is None:
             raise RuntimeError("wo_a multilinear missing")
+        o_gate = getattr(m, "o_gate", None)
+        if o_gate is not None and (_exl3_bc(o_gate) is None or o_gate.out_features != o_gate.out_features_unpadded):
+            raise RuntimeError("o_gate non-exl3 or padded")
+        vha_mix_h = getattr(m, "vha_mix_h", None)
+        if getattr(m, "vha_tp_rank", 0) > 0:
+            raise RuntimeError("sharded TP VHA not supported in BC_DSV4Attention")
+        self.has_o_gate = o_gate is not None
+        self.has_vha_mix = vha_mix_h is not None
         for lin in [m.q_a, m.q_b, m.wkv, m.wo_b] + ([m.idx_wq_b] if self.has_idx else []):
             if _exl3_bc(lin) is None:
                 raise RuntimeError(f"non-exl3 projection {lin.key}")
@@ -120,12 +133,13 @@ class BCDsa:
             store[key] = (
                 torch.zeros(1, dtype = torch.int32, device = self.device),
                 torch.zeros(1, dtype = torch.int32, device = self.device),
-                torch.zeros(2, dtype = torch.int32, pin_memory = True),
+                [torch.zeros(2, dtype = torch.int32, pin_memory = True) for _ in range(8)],
+                [0],        # ring cursor for pinned staging (host can run ahead of replay stream)
                 [-1, -1],   # host mirror (pos, ring_beg)
                 torch.zeros(num_pages, dtype = torch.int32, device = self.device),
                 [-1, -1],   # bt mirror (state serial, pos)
             )
-        self.pos_dev, self.rb_dev, self.pos_pin, self.pos_mirror, self.bt_st, self.bt_mirror \
+        self.pos_dev, self.rb_dev, self.pos_pins, self.pos_pin_i, self.pos_mirror, self.bt_st, self.bt_mirror \
             = store[key]
 
         mu = m.wo_a_multi
@@ -197,6 +211,8 @@ class BCDsa:
             self.fan["n"] if self.fan else None,
             self.fan["idx"] if self.fan else None,
             *self._pool_quant_args(kl, (MAX_QLEN // self.m_rate + 1, self.head_dim), "bcd_stage"),
+            _exl3_bc(o_gate) if self.has_o_gate else None,
+            vha_mix_h if self.has_vha_mix else None,
         )
         self.scores_max = -(-cap // 128) * 128
 
@@ -324,11 +340,13 @@ class BCDsa:
                 outs += [mgc_idx[0], mgc_idx[1]]
             fan_c = torch.tensor([o.data_ptr() for o in outs], dtype = torch.long, device = dev)
             fan_ah = st((len(outs), seq, self.hidden), torch.half, "bcd_fanah")
+        ogate_st = st((seq, G * self.o_lora), torch.half, "bcd_ogate") if self.has_o_gate else None
+        vha_out = st((G, seq, hpg * hd), torch.half, "bcd_vhaout") if self.has_vha_mix else None
         self.bc.configure_slot(
             seq, regime, x_st, qa_st, qres_st, q_st, kv_st, xh_a, xh_b,
             mgc_comp, mgc_idx, qidx_st, wts_st, scores_st, indices_st,
             ws_ml, ws_acc, attn_out, woa_c, woa_t, woa_xh, y_st,
-            k_split, k_combine, k_fewq, fan_c, fan_ah)
+            k_split, k_combine, k_fewq, fan_c, fan_ah, ogate_st, vha_out)
 
     def run(self, x, rs, rsl, bt_row = None):
         """x (1, seq, hidden) fp16 contiguous, bt_row (1, npr) i32 device block-table row of
@@ -367,10 +385,12 @@ class BCDsa:
 
         # One 8-byte host write per step per job, shared by every layer
         if self.pos_mirror[0] != pos or self.pos_mirror[1] != win_beg:
-            self.pos_pin[0] = pos
-            self.pos_pin[1] = win_beg
-            self.pos_dev.copy_(self.pos_pin[0:1], non_blocking = True)
-            self.rb_dev.copy_(self.pos_pin[1:2], non_blocking = True)
+            pin = self.pos_pins[self.pos_pin_i[0]]
+            self.pos_pin_i[0] = (self.pos_pin_i[0] + 1) % len(self.pos_pins)
+            pin[0] = pos
+            pin[1] = win_beg
+            self.pos_dev.copy_(pin[0:1], non_blocking = True)
+            self.rb_dev.copy_(pin[1:2], non_blocking = True)
             self.pos_mirror[0] = pos
             self.pos_mirror[1] = win_beg
 
@@ -417,8 +437,18 @@ class BCDsaBatch:
         self.epp = kl.epp if self.has_comp else PAGE_SIZE
         self.kp = -(-m.index_topk // 32) * 32 if self.has_idx else 32
 
+        if not m.woa_multi_ready:
+            m._build_woa_multi()
         if m.wo_a_multi is None:
             raise RuntimeError("wo_a multilinear missing")
+        o_gate = getattr(m, "o_gate", None)
+        if o_gate is not None and (_exl3_bc(o_gate) is None or o_gate.out_features != o_gate.out_features_unpadded):
+            raise RuntimeError("o_gate non-exl3 or padded")
+        vha_mix_h = getattr(m, "vha_mix_h", None)
+        if getattr(m, "vha_tp_rank", 0) > 0:
+            raise RuntimeError("sharded TP VHA not supported in BC_DSV4BatchAttention")
+        self.has_o_gate = o_gate is not None
+        self.has_vha_mix = vha_mix_h is not None
         for lin in [m.q_b, m.wo_b] + ([m.idx_wq_b] if self.has_idx else []):
             if _exl3_bc(lin) is None:
                 raise RuntimeError(f"non-exl3 projection {lin.key}")
@@ -526,6 +556,8 @@ class BCDsaBatch:
             self.fan2["mcg"] if self.fan2 else False,
             self.fan2["mul1"] if self.fan2 else False,
             *BCDsa._pool_quant_args(self, kl, (self.MAX_B, MAX_S // self.m_rate + 1, self.head_dim), "bcdb_stage"),
+            _exl3_bc(o_gate) if self.has_o_gate else None,
+            vha_mix_h if self.has_vha_mix else None,
         )
         cap = kl.capacity if self.has_comp else PAGE_SIZE
         self.scores_max = -(-cap // 128) * 128
@@ -643,11 +675,13 @@ class BCDsaBatch:
             fan2_c = torch.tensor([q_st.data_ptr(), qidx_st.data_ptr()],
                                   dtype = torch.long, device = dev)
             fan2_ah = st((2, R, self.q_lora), torch.half, "bcdb_fan2ah")
+        ogate_st = st((R, G * self.o_lora), torch.half, "bcdb_ogate") if self.has_o_gate else None
+        vha_out = st((G, R, hpg * hd), torch.half, "bcdb_vhaout") if self.has_vha_mix else None
         self.bc.configure_slot(
             B, S, x_st, qa_st, qres_st, q_st, kv_st, xh_b,
             mgc_comp, mgc_idx, qidx_st, wts_st, scores_st, indices_st,
             ws_ml, ws_acc, attn_out, woa_c, woa_t, woa_xh, y_st,
-            fan_c, fan_ah, k_split, k_combine, k_fewq, fan2_c, fan2_ah)
+            fan_c, fan_ah, k_split, k_combine, k_fewq, fan2_c, fan2_ah, ogate_st, vha_out)
 
     def run(self, x, B, S, pos_l, floor_l, beg_l, ec_l, slot_l, bt):
         """x (B, S, hidden) fp16 contiguous, bt (rows, npr) i32 device batch block table.

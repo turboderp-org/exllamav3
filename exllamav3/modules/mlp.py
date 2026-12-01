@@ -1003,11 +1003,12 @@ class GatedMLP(Module):
     def tp_import(local_context, exported, plan, **kwargs):
         key = exported["kwargs"]["key"]
         device = local_context["device"]
-        first, last, unit = plan[key]
         num_slices = len(exported["gates"])
-
-        if first >= last:
-            num_slices = 0
+        replicated = key not in plan
+        if not replicated:
+            first, last, unit = plan[key]
+            if first >= last:
+                num_slices = 0
 
         def _import_i_split(name, i, split):
             nonlocal exported, plan
@@ -1019,7 +1020,16 @@ class GatedMLP(Module):
             return exported[name][i]["cls"].tp_import(local_context, exported[name][i], plan) \
                 if exported.get(name) else None
 
-        if num_slices == 1:
+        if replicated:
+            module = GatedMLP(
+                config = None,
+                **exported["kwargs"],
+                gates = [_import_i("gates", i) for i in range(num_slices)],
+                ups = [_import_i("ups", i) for i in range(num_slices)],
+                downs = [_import_i("downs", i) for i in range(num_slices)],
+            )
+
+        elif num_slices == 1:
             assert unit == "channels"
             gu_split = (True, first, last)
             d_split = (False, first, last)

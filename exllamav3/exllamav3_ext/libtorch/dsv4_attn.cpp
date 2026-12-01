@@ -6,6 +6,7 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../add.cuh"
+#include "../activation.cuh"
 #include "../norm.cuh"
 #include "../rope.cuh"
 #include "../quant/exl3_gemm.cuh"
@@ -35,7 +36,9 @@ void BC_DSV4Attention::configure_slot
     std::shared_ptr<TritonKernel> k_combine,
     std::shared_ptr<TritonKernel> k_fewq,
     c10::optional<at::Tensor> fan_c_ptrs,
-    c10::optional<at::Tensor> fan_ahad
+    c10::optional<at::Tensor> fan_ahad,
+    c10::optional<at::Tensor> ogate_st,
+    c10::optional<at::Tensor> vha_out_st
 )
 {
     Slot& s = slot(seq, regime);
@@ -64,6 +67,8 @@ void BC_DSV4Attention::configure_slot
     s.k_fewq = k_fewq;
     s.fan_c_ptrs = std::move(fan_c_ptrs);
     s.fan_ahad = std::move(fan_ahad);
+    s.ogate_st = std::move(ogate_st);
+    s.vha_out_st = std::move(vha_out_st);
     s.graph = std::make_unique<Graph>();
     s.configured = true;
 }
@@ -109,6 +114,9 @@ void BC_DSV4Attention::run_gr
     }
     exl3_gemm_gr(s.qres_st, q_b->trellis, s.q_st, q_b->suh, s.xh_b, q_b->svh,
                  -1, q_b->mcg, q_b->mul1, 0, graph);
+    if (o_gate)
+        exl3_gemm_gr(s.qres_st, o_gate->trellis, s.ogate_st.value(), o_gate->suh, s.xh_b, o_gate->svh,
+                     -1, o_gate->mcg, o_gate->mul1, 0, graph);
 
     // Fused head norms + partial rope, positions from the device scalar
     {
@@ -289,9 +297,47 @@ void BC_DSV4Attention::run_gr
         }
     }
 
+    // Optional VHA head mixing (ERNIE 5.5): o[h] <- sum_g vha_mix[h, g] * o[g] before wo_a
+    at::Tensor woa_in = s.attn_out_st;   // (G, seq, hpg * hd)
+    if (vha_mix.has_value())
+    {
+        at::Tensor V = s.vha_out_st.value();
+        if (seq == 1)
+        {
+            // (G, 1, hpg * hd) is already contiguous (num_q_heads, head_dim)
+            hgemm_gr(vha_mix.value(), s.attn_out_st.view({num_q_heads, D}),
+                     V.view({num_q_heads, D}), graph);
+            woa_in = V;
+        }
+        else
+        {
+            int gw = (num_q_heads / o_groups) * D;
+            {
+                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                if (graph)
+                    sg.emplace(c10::cuda::getStreamFromExternal(
+                        graph->capture_stream, s.woa_xh.device().index()));
+                s.woa_xh.view({(int64_t) seq, (int64_t) o_groups, (int64_t) gw})
+                    .copy_(s.attn_out_st.transpose(0, 1));
+            }
+            at::Tensor src_r = s.woa_xh.view({(int64_t) seq, (int64_t) num_q_heads, (int64_t) D});
+            at::Tensor dst_r = V.view({(int64_t) seq, (int64_t) num_q_heads, (int64_t) D});
+            for (int r = 0; r < seq; ++r)
+                hgemm_gr(vha_mix.value(), src_r.select(0, r), dst_r.select(0, r), graph);
+            {
+                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                if (graph)
+                    sg.emplace(c10::cuda::getStreamFromExternal(
+                        graph->capture_stream, s.attn_out_st.device().index()));
+                s.attn_out_st.copy_(V.view({(int64_t) seq, (int64_t) o_groups, (int64_t) gw}).transpose(0, 1));
+            }
+            woa_in = s.attn_out_st;
+        }
+    }
+
     // Grouped o_proj: wo_a as an 8-expert mgemm over the group-major attention output
     {
-        at::Tensor A = s.attn_out_st;    // (G, seq, hpg * hd)
+        at::Tensor A = woa_in;           // (G, seq, hpg * hd)
         at::Tensor C = s.woa_c_st;       // (G, seq, o_lora)
         at::Tensor ah = s.woa_xh.view({o_groups, seq, A.size(2)});
         c10::optional<at::Tensor> mi = woa_indices;
@@ -315,6 +361,8 @@ void BC_DSV4Attention::run_gr
         }
         wo_b_in = s.woa_t_st;
     }
+    if (o_gate)
+        mul_sigmoid__gr(wo_b_in, s.ogate_st.value(), graph);
     at::Tensor wo_b_xh = s.woa_xh.view({-1}).narrow(0, 0, wo_b_in.numel()).view({(int64_t) seq, (int64_t) o_groups * o_lora});
     exl3_gemm_gr(wo_b_in, wo_b->trellis, s.y_st, wo_b->suh, wo_b_xh, wo_b->svh, -1, wo_b->mcg, wo_b->mul1, 0, graph);
 
@@ -344,7 +392,9 @@ void BC_DSV4BatchAttention::configure_slot
     std::shared_ptr<TritonKernel> k_combine,
     std::shared_ptr<TritonKernel> k_fewq,
     c10::optional<at::Tensor> fan2_c_ptrs,
-    c10::optional<at::Tensor> fan2_ahad
+    c10::optional<at::Tensor> fan2_ahad,
+    c10::optional<at::Tensor> ogate_st,
+    c10::optional<at::Tensor> vha_out_st
 )
 {
     Slot& s = slot(B, S);
@@ -374,6 +424,8 @@ void BC_DSV4BatchAttention::configure_slot
     s.k_fewq = k_fewq;
     s.fan2_c_ptrs = std::move(fan2_c_ptrs);
     s.fan2_ahad = std::move(fan2_ahad);
+    s.ogate_st = std::move(ogate_st);
+    s.vha_out_st = std::move(vha_out_st);
     s.graph = std::make_unique<Graph>();
     s.configured = true;
 }
@@ -432,6 +484,9 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
     else
         exl3_gemm_gr(s.qres_st, q_b->trellis, s.q_st, q_b->suh, s.xh_b, q_b->svh,
                      -1, q_b->mcg, q_b->mul1, 0, graph);
+    if (o_gate)
+        exl3_gemm_gr(s.qres_st, o_gate->trellis, s.ogate_st.value(), o_gate->suh, s.xh_b, o_gate->svh,
+                     -1, o_gate->mcg, o_gate->mul1, 0, graph);
 
     // Fused head norms + partial rope, per-job base positions from the state array
     {
@@ -589,9 +644,46 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
         s.k_combine->launch(R * hb, CEIL_DIVIDE(D, 128), 1, args, stream);
     }
 
+    // Optional VHA head mixing (ERNIE 5.5) before wo_a
+    at::Tensor woa_in = s.attn_out_st;
+    if (vha_mix.has_value())
+    {
+        at::Tensor V = s.vha_out_st.value();
+        if (R == 1)
+        {
+            hgemm_gr(vha_mix.value(), s.attn_out_st.view({num_q_heads, D}),
+                     V.view({num_q_heads, D}), graph);
+            woa_in = V;
+        }
+        else
+        {
+            int gw = (num_q_heads / o_groups) * D;
+            {
+                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                if (graph)
+                    sg.emplace(c10::cuda::getStreamFromExternal(
+                        graph->capture_stream, s.woa_xh.device().index()));
+                s.woa_xh.view({(int64_t) R, (int64_t) o_groups, (int64_t) gw})
+                    .copy_(s.attn_out_st.transpose(0, 1));
+            }
+            at::Tensor src_r = s.woa_xh.view({(int64_t) R, (int64_t) num_q_heads, (int64_t) D});
+            at::Tensor dst_r = V.view({(int64_t) R, (int64_t) num_q_heads, (int64_t) D});
+            for (int r = 0; r < R; ++r)
+                hgemm_gr(vha_mix.value(), src_r.select(0, r), dst_r.select(0, r), graph);
+            {
+                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                if (graph)
+                    sg.emplace(c10::cuda::getStreamFromExternal(
+                        graph->capture_stream, s.attn_out_st.device().index()));
+                s.attn_out_st.copy_(V.view({(int64_t) R, (int64_t) o_groups, (int64_t) gw}).transpose(0, 1));
+            }
+            woa_in = s.attn_out_st;
+        }
+    }
+
     // Grouped o_proj
     {
-        at::Tensor A = s.attn_out_st;
+        at::Tensor A = woa_in;
         at::Tensor C = s.woa_c_st;
         at::Tensor ah = s.woa_xh.view({o_groups, R, A.size(2)});
         c10::optional<at::Tensor> mi = woa_indices;
@@ -609,6 +701,8 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
         s.woa_t_st.view({(int64_t) R, (int64_t) o_groups, (int64_t) o_lora})
             .copy_(s.woa_c_st.transpose(0, 1));
     }
+    if (o_gate)
+        mul_sigmoid__gr(s.woa_t_st, s.ogate_st.value(), graph);
     // wo_b as a plain gemm: the eager first instance of the graph protocol autotunes the
     // shape, capture records the tuned kernel (BC_MLP::run_bsz1 pattern)
     at::Tensor wo_b_xh = s.woa_xh.view({-1}).narrow(0, 0, s.woa_t_st.numel()).view({(int64_t) R, (int64_t) o_groups * o_lora});

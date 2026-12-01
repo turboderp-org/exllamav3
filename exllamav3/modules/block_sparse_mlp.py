@@ -234,6 +234,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.routing_device = routing_device
         self.has_shared_experts = shared_experts is not None
         self.shared_tp_owner = None
+        self.shared_tp_replicated = False
         self.routed_tp_owner = None
 
         self.routed_scaling_factor = routed_scaling_factor
@@ -1784,7 +1785,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     dtype = final_hidden_states.dtype,
                     device = self.device,
                 )
-            if pre_norm_reduce:
+            if pre_norm_reduce and not self.shared_tp_replicated:
                 if self.shared_tp_owner is not None:
                     params["backend"].broadcast(y, self.shared_tp_owner)
                 else:
@@ -1947,10 +1948,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         tpa_list = [tpa]
         if self.shared_experts:
             sh = self.shared_experts.make_tp_allocation(options)
-            if self.shared_coop_ok():
-                for t in sh:
-                    t.max_devices = 1
-            tpa_list += sh
+            if self.latent_out is not None and getattr(self.latent_out, "nonlinear", False):
+                # Nonlinear latent_out reduces routed outputs in latent space ahead of
+                # shared_experts; replicating the small shared_experts MLP on every rank
+                # eliminates a second full-width all_reduce per MoE layer.
+                tpa.storage_per_device += sum(t.storage_per_device + t.storage_to_split for t in sh)
+            else:
+                if self.shared_coop_ok():
+                    for t in sh:
+                        t.max_devices = 1
+                tpa_list += sh
         return tpa_list
 
 
@@ -2074,11 +2081,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # shared_coop_ok) is absent on the others: its contribution enters the reduction from
         # the owner alone
         sh_present = True
+        sh_replicated = False
         if exported.get("shared_experts") is not None:
             sh_key = exported["shared_experts"]["kwargs"]["key"]
             if sh_key in plan:
                 sh_first, sh_last, _ = plan[sh_key]
                 sh_present = sh_last > sh_first
+            else:
+                sh_replicated = True
         module = BlockSparseMLP(
             config = None,
             **exported["kwargs"],
@@ -2116,9 +2126,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # Routed and shared experts are allocated separately; only when one rank owns both
             # is the trailing collective a plain broadcast
             module.has_shared_experts = exported.get("shared_experts") is not None
+            module.shared_tp_replicated = sh_replicated
             module.routed_tp_owner = module.tp_single_owner(local_context, key)
             owner_keys = [key]
-            if module.has_shared_experts:
+            if module.has_shared_experts and not sh_replicated:
                 sh_key = exported["shared_experts"]["kwargs"]["key"]
                 module.shared_tp_owner = module.tp_single_owner(local_context, sh_key)
                 owner_keys.append(sh_key)

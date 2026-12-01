@@ -271,7 +271,9 @@ class Ernie5_5HCAAttention(DSV4Attention):
 
     @override
     def _allow_bc_dsa(self) -> bool:
-        return False
+        # C++ BC_DSV4Attention / BC_DSV4BatchAttention natively handle local vha_mix + o_gate;
+        # decline only if VHA is sharded across TP ranks (vha_tp_rank > 0).
+        return self.vha_tp_rank == 0
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -423,9 +425,19 @@ class Ernie5_5HCAAttention(DSV4Attention):
 
     def make_tp_allocation(self, options: dict):
         tpas = super().make_tp_allocation(options)
+        tpa = tpas[0]
         if self.o_gate is not None:
-            tpas[0].storage_to_split += self.o_gate.storage_size()
-            tpas[0].recons_temp = max(tpas[0].recons_temp, self.o_gate.recons_size())
+            tpa.storage_to_split += self.o_gate.storage_size()
+            tpa.recons_temp = max(tpa.recons_temp, self.o_gate.recons_size())
+        # Place each ERNIE HCA layer whole on one rank (round-robin across GPUs, like DSA):
+        # eliminates the mid-attention VHA all_reduce, avoids duplicating KV/compressor state,
+        # turns output reduction into a single broadcast, and keeps BC_DSV4Attention CUDA graphs
+        # active under TP.
+        tpa.storage_to_split += tpa.storage_per_device
+        tpa.storage_per_device = 0
+        tpa.channel_width = self.o_groups
+        tpa.channels_to_split = 1
+        tpa.max_devices = 1
         return tpas
 
     def tp_export(self, plan, producer):
