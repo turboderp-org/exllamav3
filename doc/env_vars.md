@@ -674,6 +674,16 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_TP_ROUTING_FAST` (default: `0`)
+
+Tensor-parallel ranks take the prefill routing path of `EXL3_ROUTING_FAST` as well: the fp16-to-fp32
+GEMM followed by `ext.routing_std_logits` for calls of more than 64 rows on fp32-logit std routers.
+Every rank routes locally from the same replicated residual through the same deterministic kernels,
+so on identical GPUs the ranks still select the same experts; `EXL3_TP_ROUTING_CHECK=1` compares
+each rank's selection against the routing rank's broadcast. Decode-sized calls keep the scalar
+kernel either way. Leave it off when the ranks run on different GPU models, where the GEMM can round
+differently per device.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
