@@ -532,6 +532,7 @@ class SlidingAttention(Module):
                 qmap =  qmap + ".o" if qmap is not None else None,
                 out_dtype = out_dtype,
                 select_hq_bits = select_hq_bits,
+                qbits_key = qbits_key,
                 qgroup = key + ".o" if qmap is not None else None,
                 trim_padded_out = True,
             )
@@ -581,6 +582,7 @@ class SlidingAttention(Module):
                 out_dtype = torch.half,
                 pad_to = 1,
                 select_hq_bits = select_hq_bits,
+                qbits_key = qbits_key,
             )
             self.headwise_gate = not full_gate
             self.register_submodule(self.g_proj)
