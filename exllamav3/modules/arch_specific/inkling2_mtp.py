@@ -119,7 +119,11 @@ class Inkling2DraftInput(Module):
         bsz, seqlen = x.shape
         assert seqlen == 1, "Inkling2 drafter: one anchor token per block"
         p = {}
-        for m in self.attached_model().modules[:self.embed_modules]:
+        # A tensor-parallel target keeps its modules in its ranks. The embedding modules are whole on each of
+        # them, and the output device's run in this process
+        target = self.attached_model()
+        modules = target.tp_output_rank_modules() if target.loaded_tp else target.modules
+        for m in modules[:self.embed_modules]:
             x = m.forward(m.prepare_for_device(x, p), p)
         x = to_device(x, self.device).to(self.out_dtype)
         mask = self.mask.to(x.dtype).view(1, 1, -1).expand(bsz, self.block_size - 1, -1)

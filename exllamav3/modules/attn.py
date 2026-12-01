@@ -9,10 +9,11 @@ from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
-from ..model.model_tp_alloc import TPAllocation
+from ..model.model_tp_alloc import TPAllocation, tp_add_layer, tp_layer_key
 from ..util import profile_opt
 import os
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import tp_head_unit as _tp_head_unit, trace_step as _bc_trace_step
 from .short_conv import assign_conv_tails, TailLayerState
 
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
@@ -251,8 +252,14 @@ class Attention(Module):
         assert sink_proj is None or key_sinks is None, "Attn: learned and projected sinks are exclusive"
         for m in (k_conv, v_conv, rel_bias, sink_proj):
             self.register_submodule(m)
-        self.conv_tails = assign_conv_tails(conv_tails)
         self.recurrent_layers = []
+        self.tp_recurrent_lookup = {}
+        self.conv_tails = assign_conv_tails(conv_tails, self.tp_recurrent_lookup)
+        # (ahead of the zero-head return: a tensor-parallel rank with none of the layer's heads still carries
+        # the tails of the block's own convolutions)
+        if self.conv_tails:
+            self.caps.update({"recurrent_cache": True})
+            self.layer_state_cls = TailLayerState
 
         # Runtime and TP bookkeeping; set before the zero-head early return below (forward(), unload()
         # and the TP import glue touch these on ranks that hold none of this layer's heads)
@@ -441,9 +448,6 @@ class Attention(Module):
         self.caps.update({
             "kv_cache": True
         })
-        if self.conv_tails:
-            self.caps.update({"recurrent_cache": True})
-            self.layer_state_cls = TailLayerState
 
 
     @override
@@ -459,14 +463,16 @@ class Attention(Module):
 
     def load_local(self, device, **kwargs):
 
+        # Conv tails
+        for rl in self.recurrent_layers:
+            rl.alloc(device)
+
         if self.num_kv_heads == 0:
             return
 
         # Cache
         for cl in self.cache_layers:
             cl.alloc(device)
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -659,6 +665,8 @@ class Attention(Module):
     ) -> torch.Tensor:
 
         if self.num_kv_heads == 0:
+            # (separate query, key and value inputs: any of them has the shape)
+            x = x[0] if isinstance(x, tuple) else x[:, :, 0] if x.dim() == 4 else x
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
@@ -1041,6 +1049,7 @@ class Attention(Module):
         # Separate query, key and value inputs: the first is the query input
         xs = x if isinstance(x, tuple) else (x,)
         if cache is None or any(t.dtype != torch.float16 or not t.is_contiguous() for t in xs):
+            _bc_trace_step(self, "no cache" if cache is None else "input not contiguous fp16")
             return None
         if params.get("sim_kvq") is not None:
             return None
@@ -1186,9 +1195,10 @@ class Attention(Module):
     ):
         cache = params.get("cache")
         # In TP child processes the cache param arrives as an opaque id; resolve it to the local split
-        # CacheLayer before anything (like the BC-attn graph path) inspects it
+        # CacheLayer (of this pass, in a layer that runs more than once) before anything (like the BC-attn
+        # graph path) inspects it
         if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
+            cache = self.tp_cache_lookup[tp_layer_key(cache, params.get("layer_instance"))]
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
         position = params.get("position", 0)
@@ -1316,8 +1326,12 @@ class Attention(Module):
         storage += self.k_proj.storage_size()
         storage += self.v_proj.storage_size() if self.v_proj else 0
         storage += self.o_proj.storage_size()
+        if self.rel_bias is not None:
+            storage += self.rel_bias.proj.storage_size()
         for cl in self.cache_layers:
             storage += cl.storage_size()
+        for rl in self.recurrent_layers:
+            storage += rl.storage_size()
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
@@ -1352,6 +1366,7 @@ class Attention(Module):
                 channels_to_split //= 2
             assert (channel_width * self.head_dim) % 128 == 0, \
                 "Model's K/V heads cannot divide into 128-channel tensors"
+            channel_width, channels_to_split = _tp_head_unit(self, channel_width, channels_to_split)
         # TODO: Account for flash-attn temp VRAM usage
         tpa = TPAllocation(
             key = self.key,
@@ -1416,6 +1431,12 @@ class Attention(Module):
                 "kv_proj",
                 "o_proj",
                 "g_proj",
+                # Inkling2 family: split with the heads on import. The other convolutions of conv_tails belong
+                # to the block's sites and travel with them (see TransformerBlock.tp_import)
+                "k_conv",
+                "v_conv",
+                "rel_bias",
+                "sink_proj",
             )},
             # QSA indexer (Qwen3.8): replicated whole on the owning rank
             "qsa_indexer": _export(self.qsa_indexer),
@@ -1424,6 +1445,9 @@ class Attention(Module):
             "device": self.device,
             "cache_layers": [
                 cl.tp_export(plan) for cl in self.cache_layers
+            ],
+            "recurrent_layers": [
+                rl.tp_export(plan) for rl in self.recurrent_layers
             ],
             "n_gqa": self.num_q_heads // self.num_kv_heads,
             # For TP-aware span_heads norm
@@ -1495,6 +1519,14 @@ class Attention(Module):
             assert num_kv_heads == exported["num_kv_heads"], "QSA attention layers run whole on one device"
             qsa_indexer = _import("qsa_indexer")
 
+        # Inkling2 family: key / value convolutions by K/V head, relative bias and projected sinks (one logit
+        # each) by query head. Their tails share this module's bank with those of the convolutions the caller
+        # imported with the block's sites (conv_tails), which a rank without heads carries alone
+        k_conv = _import_split("k_conv", (first, last) if num_kv_heads else None)
+        v_conv = _import_split("v_conv", (first, last) if num_kv_heads else None)
+        rel_split = (first * n_gqa, last * n_gqa) if num_kv_heads else None
+        sink_split = (True, first * n_gqa, last * n_gqa) if num_kv_heads else None
+
         module = Attention(
             config = None,
             **exported["kwargs"],
@@ -1511,6 +1543,11 @@ class Attention(Module):
             kv_proj = _import_split("kv_proj", kv_split),
             o_proj = _import_split("o_proj", o_split),
             g_proj = _import_split("g_proj", qh_split),
+            k_conv = k_conv,
+            v_conv = v_conv,
+            rel_bias = _import_split("rel_bias", rel_split),
+            sink_proj = _import_split("sink_proj", sink_split),
+            conv_tails = [k_conv, v_conv, *kwargs.get("conv_tails", ())],
         )
 
         # Attention sinks are one logit per query head; each rank keeps its local head range
@@ -1520,6 +1557,7 @@ class Attention(Module):
                 exported["sinks"], cuda = True, slice_dim = 0, first = first * n_gqa, last = last * n_gqa
             )
 
+        # A cache's layers, one per pass of a layer that runs more than once, arrive in instance order
         if num_kv_heads:
             cache_layers = exported["cache_layers"]
             if len(cache_layers):
@@ -1527,7 +1565,13 @@ class Attention(Module):
                 for cl in exported["cache_layers"]:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    tp_add_layer(module.tp_cache_lookup, cl["args"]["cache_id"], cli)
+
+        if module.caps.get("recurrent_cache"):
+            for rl in exported["recurrent_layers"]:
+                rli = module.layer_state_cls(module, **rl["args"])
+                module.recurrent_layers.append(rli)
+                tp_add_layer(module.tp_recurrent_lookup, rl["args"]["cache_id"], rli)
 
         module.device = device
         # This rank's kv heads within the layer's full head range: what the CPU/disk cache tiers need to place

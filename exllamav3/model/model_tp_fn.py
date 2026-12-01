@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 from .model_tp_shared import SMProducer, SMConsumer
+from .model_tp_alloc import tp_layer_instances
 from ..ext import exllamav3_ext as ext
 from functools import lru_cache
 from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
@@ -211,16 +212,25 @@ def mp_model_append_gather(local_context: dict):
     return None
 
 
+def mp_set_fwd_modules(local_context: dict, fwd_modules: list):
+    """
+    Used by TP loader for relayered models: the forward order as (module index, layer instance), see
+    Model_TPMixin.tp_fwd_modules
+    """
+    local_context["fwd_modules"] = fwd_modules
+
+
 def mp_model_forward(
     local_context: dict,
     shared_input: dict,
     params: dict,
-    last_kv_module_idx: int,
+    last_kv_module: tuple[int, int],
     prefill: bool,
     single_idx: int,
 ):
     """
-    Forward pass for parallel slice of a model
+    Forward pass for parallel slice of a model. last_kv_module is the (module index, layer instance) a prefill
+    ends on
     """
     # Warmup passes (Model.warmup) run every rank independently with collectives stubbed out
     warmup = bool(params.get("tp_warmup"))
@@ -231,7 +241,12 @@ def mp_model_forward(
     if not _no_fwd_barrier and not warmup:
         backend.fwd_barrier()
 
-    modules = local_context["modules"] if single_idx is None else [local_context["modules"][single_idx]]
+    modules = local_context["modules"]
+    # Modules in forward order with the layer instance of each visit: as loaded, or by a relayered model's map
+    if single_idx is not None:
+        fwd_modules = [(single_idx, 0)]
+    else:
+        fwd_modules = local_context.get("fwd_modules") or [(idx, 0) for idx in range(len(modules))]
     consumer = local_context["inf_consumer"]
 
     for tensor_param in [
@@ -270,19 +285,21 @@ def mp_model_forward(
     if stream_hash:
         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
 
-    for idx, module in enumerate(modules):
+    for idx, instance in fwd_modules:
+        module = modules[idx]
+        params["layer_instance"] = instance
         logits_layer = module.caps.get("logits_output")
         if logits_layer and (num := params.get("last_tokens_only")):
             x = x[..., -num:, :].contiguous()
         if prefill:
-            params["prefill"] = (idx == last_kv_module_idx)
+            params["prefill"] = (idx, instance) == last_kv_module
         x = module.prepare_for_device(x, params)
         x = module.forward(x, params)
         if stream_hash and x is not None:
             import hashlib
             h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
-        if prefill and idx == last_kv_module_idx:
+        if prefill and (idx, instance) == last_kv_module:
             backend.end_cpu_reduce_jobs()
             del params["prefill"]
             return None
@@ -458,8 +475,8 @@ def mp_cache_page_copy(
     """
     kv_modules = local_context["kv_modules"]
     for idx, module in enumerate(kv_modules):
-        cache_layer = module.tp_cache_lookup[cache_id]
-        cache_layer.copy_page(cache_layer, from_page, to_page, num_tokens)
+        for cache_layer in tp_layer_instances(module.tp_cache_lookup, cache_id):
+            cache_layer.copy_page(cache_layer, from_page, to_page, num_tokens)
 
 
 def mp_rotate_cache_pages(
@@ -477,8 +494,8 @@ def mp_rotate_cache_pages(
 
     cache_tensors = []
     for idx, module in enumerate(kv_modules):
-        cache_layer = module.tp_cache_lookup[cache_id]
-        cache_tensors += cache_layer.get_tensors()
+        for cache_layer in tp_layer_instances(module.tp_cache_lookup, cache_id):
+            cache_tensors += cache_layer.get_tensors()
 
     for cache in cache_tensors:
         buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
@@ -555,7 +572,8 @@ def mp_cpu_cache_tensors(local_context: dict, cache_ids: list[int]):
     cache_tensors = []
     for cache_id in cache_ids:
         for module in local_context["kv_modules"]:
-            cache_tensors += [t for t in module.tp_cache_lookup[cache_id].get_tensors() if t is not None]
+            for layer in tp_layer_instances(module.tp_cache_lookup, cache_id):
+                cache_tensors += [t for t in layer.get_tensors() if t is not None]
     return cache_tensors
 
 
@@ -618,11 +636,15 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
     i = 0
     for cache_id in cache_ids:
         for module in local_context["kv_modules"]:
-            layer = module.tp_cache_lookup[cache_id]
             heads = module.num_kv_heads
             first = getattr(module, "tp_kv_first", 0)
             total = getattr(module, "tp_kv_total", heads)
-            for idx, t in enumerate([t for t in layer.get_tensors() if t is not None]):
+            # (a module that runs more than once: the tensors of its layer instances, numbered through)
+            tensors = [
+                t for layer in tp_layer_instances(module.tp_cache_lookup, cache_id)
+                for t in layer.get_tensors() if t is not None
+            ]
+            for idx, t in enumerate(tensors):
                 nbytes = t[0].numel() * t.element_size()
                 rows = PAGE_SIZE if t.dim() >= 2 and t.shape[1] == PAGE_SIZE else 1
                 lrb = nbytes // rows
@@ -713,9 +735,8 @@ class DiskRankWorker:
         mm = np.memmap(path, dtype = np.uint8, mode = "r+" if write else "r", offset = data_offset, shape = (image_size,))
         stashed_in = lc["recurrent_cache"][cp_handle] if write else None
         stashed_out = []
-        for i, module in enumerate(lc["recurrent_modules"]):
-            layer = module.tp_recurrent_lookup[cache_id]
-            entry = plan[module.key]
+        for i, (key, layer) in enumerate(_recurrent_layers(lc, cache_id)):
+            entry = plan[key]
             if write:
                 tensors = []
                 pack_stash(stashed_in[i], tensors)
@@ -768,10 +789,18 @@ def mp_disk_set_layout(local_context: dict, image_size: int, layout: list[dict])
     local_context["disk_worker"] = DiskRankWorker(pool, layout, image_size, local_context["device"], local_context)
 
 
-# Checkpoints: a stash on a rank is a list, one entry per recurrent module, of tensors in whatever containers
+# Checkpoints: a stash on a rank is a list, one entry per recurrent layer, of tensors in whatever containers
 # the layer's stash() returns. The disk tier stores a checkpoint in a canonical layout as well: each stashed
 # tensor at full width, with the rank's part described by the layer state's tp_stash_pieces() (a split
 # dimension and (local start, local end, canonical start) pieces; None for a tensor every rank holds whole).
+
+def _recurrent_layers(local_context: dict, cache_id: int):
+    """This rank's recurrent layers of a cache as (key, layer), in the order of a stash: by module, then by
+    layer instance for a module that runs more than once (the later instances' keys carry the instance)"""
+    for module in local_context["recurrent_modules"]:
+        for instance, layer in enumerate(tp_layer_instances(module.tp_recurrent_lookup, cache_id)):
+            yield (f"{module.key}:{instance}" if instance else module.key), layer
+
 
 def pack_stash(obj, tensors: list) -> object:
     """JSON-able description of a stash with its tensors replaced by indices into `tensors`; container types
@@ -818,17 +847,16 @@ def _layer_pieces(layer, n: int):
 
 
 def mp_disk_state_describe(local_context: dict, cache_id: int, cp_handle: int) -> list[dict]:
-    """This rank's part of a stashed checkpoint: per recurrent module its key, the stash's container
+    """This rank's part of a stashed checkpoint: per recurrent layer its key, the stash's container
     structure and, per tensor, the local shape, dtype and split specification"""
     stashed = local_context["recurrent_cache"][cp_handle]
     out = []
-    for module, s in zip(local_context["recurrent_modules"], stashed):
-        layer = module.tp_recurrent_lookup[cache_id]
+    for (key, layer), s in zip(_recurrent_layers(local_context, cache_id), stashed):
         tensors = []
         struct = pack_stash(s, tensors)
         specs = _layer_pieces(layer, len(tensors))
         out.append({
-            "key": module.key,
+            "key": key,
             "struct": struct,
             "tensors": [
                 {"shape": list(t.shape), "dtype": str(t.dtype).removeprefix("torch."), "split": spec}
