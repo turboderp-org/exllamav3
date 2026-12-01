@@ -122,6 +122,15 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_ROCM_GR_DECODE` (default: `0`)
+
+ROCm, single GPU: fold a gated-residual site's residual update into the next site's mix at decode
+row counts (one or two rows), as `EXL3_GR_MIX_FAST` does on CUDA. The folded mix runs the decode
+kernels of `gr_mix` instead of the RDNA dot kernels and saves the separate `hc_apply` launch per
+site. Mixes without a pending update, and every mix on tensor-parallel ranks (which never defer the
+update), keep the RDNA kernels. The two kernel families sum in a different order, so outputs can
+differ from the default in the last bits.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:

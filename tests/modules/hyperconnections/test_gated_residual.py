@@ -7,6 +7,7 @@ shape fallback, source-weight release, the per-call int8 table derivation, and t
 linked sites.
 """
 
+import os
 import pytest
 import torch
 
@@ -230,7 +231,8 @@ def test_weighted_copy_handoff(device, D, rank):
     assert "gr_weighted" not in params
 
 
-@pytest.mark.cuda_only
+@pytest.mark.skipif(torch.version.hip is not None and os.environ.get("EXL3_ROCM_GR_DECODE", "0") != "1",
+                    reason = "ROCm folds decode sites only with EXL3_ROCM_GR_DECODE=1")
 @pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
 @pytest.mark.parametrize("R", [1, 2])
 def test_decode_folded_apply_and_flush(device, y_dtype, R):

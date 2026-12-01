@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include "hc_mix.cuh"
 #include <c10/cuda/CUDAGuard.h>
@@ -1544,9 +1545,12 @@ void gr_mix
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
 #if defined(USE_ROCM)
-    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below
-    const bool fast = false;
-    (void) smem_dec;
+    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below. With EXL3_ROCM_GR_DECODE=1, a mix that
+    // carries the previous site's deferred residual update (single GPU, one or two rows) takes the folded decode
+    // kernels below instead, which saves the separate hc_apply launch; unfolded mixes keep the RDNA kernels, which
+    // are faster here on their own
+    static const bool rocm_gr_decode = [] { const char* e = std::getenv("EXL3_ROCM_GR_DECODE"); return e && e[0] == '1'; }();
+    const bool fast = rocm_gr_decode && yp_p != nullptr && R <= 2 && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
 #else
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
 #endif

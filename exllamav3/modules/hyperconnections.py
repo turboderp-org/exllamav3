@@ -21,6 +21,8 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
+# EXL3_ROCM_GR_DECODE=1: on ROCm too, fold a decode site's residual update into the next site's gr_mix (see hc_mix.cu)
+_rocm_gr_decode = os.environ.get("EXL3_ROCM_GR_DECODE", "0") == "1"
 
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
@@ -706,7 +708,7 @@ class GatedResidual(Module):
             y_prev = post_prev = None
             if pend is not None:
                 can_fold = (
-                    not ROCM and _gr_mix_fast_enable
+                    (not ROCM or _rocm_gr_decode) and _gr_mix_fast_enable
                     and R <= self.DECODE_FOLD_MAX_R
                     and self.rank > 0 and self.rank % 2 == 0
                     and xw is None and pend[3] is None
@@ -827,7 +829,7 @@ class GatedResidual(Module):
             and nxt._use_fast_mix(params)
         )
         can_defer_decode = (
-            not ROCM and _gr_mix_fast_enable
+            (not ROCM or _rocm_gr_decode) and _gr_mix_fast_enable
             and R <= self.DECODE_FOLD_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0
