@@ -108,3 +108,17 @@ class DraftConfidenceCalibrator:
         k = below[-1] if below else populated[0]
         tested, accepted = self.bins[k]
         return accepted / tested
+
+    def reach_cut(self, scores: list[float], floor: int = 0) -> int:
+        """
+        Number of leading positions of a drafted block worth verifying, from their confidence scores. A
+        position only yields a token if every one before it is accepted, so the block ends where the running
+        product of the conditional estimates (the probability that the position contributes) falls below the
+        target confidence, and not before `floor` positions. The whole block while no statistics are available.
+        """
+        reach = 1.0
+        for i, score in enumerate(scores):
+            reach *= self.estimate(score)
+            if reach < self.confidence and i >= floor:
+                return i
+        return len(scores)

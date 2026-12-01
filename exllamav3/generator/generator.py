@@ -471,6 +471,18 @@ class Generator:
         # leaving the calibrator inert
         self.draft_calibrator = None
         self._draft_conf_round = None
+        # EXL3_ADAPTIVE_DRAFT: confidence-calibrated truncation on, whatever the caller passed, with a drafted
+        # block cut by the probability that a position yields a token instead of position by position (see
+        # iterate_draftmodel_dflash_gen). A value between 0 and 1 is the target, 1 keeps draft_confidence
+        _ad = os.environ.get("EXL3_ADAPTIVE_DRAFT", "0").strip()
+        self.adaptive_draft = _ad not in ("", "0") and self.draft_model is not None and self.num_draft_tokens > 0
+        if self.adaptive_draft:
+            self.dynamic_draft = True
+            try:
+                if 0.0 < float(_ad) < 1.0:
+                    draft_confidence = float(_ad)
+            except ValueError:
+                pass
         if self.dynamic_draft and self.draft_model is not None:
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
@@ -1520,12 +1532,20 @@ class Generator:
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
-            thr = self.draft_calibrator.threshold()
-            below = conf[:, :window] < thr
-            any_below = below.any(dim = 1)
-            first_below = below.int().argmax(dim = 1)
-            cuts = torch.where(any_below, first_below, torch.full_like(first_below, window))
-            w_used = int(cuts.max().item())
+            if self.adaptive_draft:
+                # EXL3_ADAPTIVE_DRAFT: every verified position costs the target a row (on a MoE target, the
+                # experts that row alone routes to), and it only pays off if everything before it is accepted.
+                # So the block is cut like a drafting loop is stopped, where a position stops being likely to
+                # yield a token, though never to fewer than 3 positions
+                cal = self.draft_calibrator
+                w_used = max(cal.reach_cut(row, min(3, window)) for row in conf[:, :window].tolist())
+            else:
+                thr = self.draft_calibrator.threshold()
+                below = conf[:, :window] < thr
+                any_below = below.any(dim = 1)
+                first_below = below.int().argmax(dim = 1)
+                cuts = torch.where(any_below, first_below, torch.full_like(first_below, window))
+                w_used = int(cuts.max().item())
             self._draft_conf_round = {"ids": ids_full, "conf": conf, "window": w_used}
             if w_used == 0:
                 return None
