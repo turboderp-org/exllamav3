@@ -20,6 +20,7 @@ on:
           - windows_smoke
           - cu132
           - torch_212_213
+          - temp_win_t212
           - rocm
           - sdist
 
@@ -99,6 +100,10 @@ jobs:
           elif target == "torch_212_213":
               # Temporary: just the new Torch 2.12 / 2.13 wheels
               combos = [c for c in combos if c["cuda"] and c["torch"] in torches_cu13]
+          elif target == "temp_win_t212":
+              # Temporary: the two Windows CUDA 13.2 / Torch 2.12 wheels still missing from the release
+              combos = [c for c in combos if c["os"] == "windows-2022" and c["cuda"] == "13.2.0"
+                        and c["torch"] == "2.12.0" and c["pyver"] in ("3.10", "3.12")]
           elif target == "rocm":
               combos = [c for c in combos if c["rocm"]]
 
