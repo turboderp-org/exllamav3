@@ -246,6 +246,7 @@ class Linear(Module):
                 pad1 = (self.out_features,) if not self.is_sliced else None
                 pad2 = (self.in_features, self.out_features) if not self.is_sliced else None
                 scale_q = self.config.stc.get_tensor(key + ".scale", dev, optional = True, no_defer = True)
+                e8m0_dtypes = (torch.uint8, torch.float8_e8m0fnu)
                 if scale_q is None and self.config.stc.has_tensor(key + ".weight_scale"):
                     # MiMo-V2 routed experts: same E8M0 block grid, named "weight_scale" and
                     # stored as U8 exponent bytes. Only 2D uint8 scales route here; float
@@ -254,11 +255,21 @@ class Linear(Module):
                     ws_q = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
                     if ws_q is not None and ws_q.dim() == 2 and ws_q.dtype == torch.uint8:
                         scale_q = ws_q
+                if scale_q is None and self.config.stc.has_tensor(key + ".weight_scale_inv"):
+                    # ERNIE 5.5 routed experts: gpt-oss-style packed FP4 with the E8M0 grid
+                    # named "weight_scale_inv" and stored as float8_e8m0fnu. The F32
+                    # "weight_scale_inv" of 128x128-blockwise FP8 checkpoints must NOT route
+                    # here (handled by apply_fp8_scales_inv_ below), hence the dtype guard.
+                    # View float8_e8m0fnu as uint8 so PackedSegment keeps 1-byte exponent storage
+                    # and routes through the uint8 E8M0 kernel path.
+                    ws_q = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, optional = True, no_defer = True)
+                    if ws_q is not None and ws_q.dim() == 2 and ws_q.dtype in e8m0_dtypes:
+                        scale_q = ws_q.view(torch.uint8) if ws_q.dtype == torch.float8_e8m0fnu else ws_q
                 if scale_q is not None and scale_q.dim() == 2:
                     # DeepSeek-V4 style: fp8/fp4 blocks + E8M0 scale grid, checkpoint
                     # orientation (out, in); dequant first, then orient/pad like a plain load
                     w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True, arena = False)
-                    if self._packed_source() and self.transposed_load and scale_q.dtype == torch.uint8 \
+                    if self._packed_source() and self.transposed_load and scale_q.dtype in e8m0_dtypes \
                             and packed_fmt(w_raw) is not None:
                         # Conversion: keep the bytes packed, dequantize per use (LinearFP16Packed)
                         return self._make_packed([PackedSegment(w_raw, scale_q, packed_fmt(w_raw))], None)
@@ -501,8 +512,11 @@ class Linear(Module):
                         return self._make_packed([seg], bias)
                 if scale_q is not None and scale_q.dim() == 2:
                     weight = self.dequant_e8m0_blocks_(weight, scale_q)
-            weight = weight[self.frange[0] : self.frange[1]].contiguous()
-            weight = self.pad_out(weight)
+            weight = weight[self.frange[0] : self.frange[1]]
+            # pad_out orients (in, out); the fused tensor is (out, in) until the transpose
+            if self.ftranspose_after_load:
+                weight = weight.T.contiguous()
+            weight = self.pad_out(weight.contiguous())
             if self.fdequant is None:
                 bias = self.config.stc.get_tensor(
                     self.fkey + ".bias",
@@ -513,8 +527,7 @@ class Linear(Module):
             if bias is not None:
                 bias = bias[self.frange[0] : self.frange[1]].contiguous()
                 bias = self.pad_out(bias)
-            if self.ftranspose_after_load:
-                weight = weight.T.contiguous()
+            # (transpose already applied above, before pad_out)
             self.inner = LinearFP16(
                 self.in_features,
                 self.out_features,
