@@ -42,7 +42,7 @@
 
 struct BC_Attention
 {
-    static constexpr int MAX_BSZ = 8;
+    static constexpr int MAX_BSZ = 32;
     static constexpr int MAX_QLEN = 16;
     static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
 

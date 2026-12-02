@@ -57,6 +57,11 @@ MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
 HC_FOLD = _env("EXL3_HC_FOLD", 1, 1) != "0"
 HC_FOLD_MAX_R = 32 if ROCM else 8
 
+# Batch limit of the decode paths that run a layer's attention, GDN, MLP or MoE as one C++ call. Has to match
+# MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit and MAX_BSZN of mlp.h; the ROCm mirrors of those are
+# still sized for 8
+DECODE_MAX_BSZ = 8 if ROCM else 32
+
 # Split-decode attention (triton_paged.py, bc_attn.py): AMD's Triton backend runs the split kernel at
 # 8 warps / 1 stage without spilling to scratch, where 4 / 2 does. gfx1100 is measured separately: at
 # head_dim <= 128 a 32-key tile at 2 warps / 2 stages beats the 8192 / head_dim tile across context

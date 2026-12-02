@@ -8,7 +8,7 @@ namespace py = pybind11;
 #include "linear.h"
 #include "../graph.cuh"
 
-#define MAX_BSZN 8   // must match MAX_BSZN in blocksparse_mlp.h / BlockSparseMLP.py
+#define MAX_BSZN 32   // must match MAX_BSZN in blocksparse_mlp.h / BlockSparseMLP.py
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
