@@ -1989,6 +1989,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 "n_group": self.n_group,
                 "topk_group": self.topk_group,
                 "act_limit": self.act_limit,
+                "act_limit2": self.act_limit2,
                 "alt_residual_channel": self.alt_residual_channel,
                 "key_tid2eid": self.tid2eid_key,
                 "key_e_score_bias_vl": self.e_score_bias_vl_key,
