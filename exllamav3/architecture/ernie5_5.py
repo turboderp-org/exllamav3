@@ -11,6 +11,7 @@ from ..modules.ernie_dsa import Ernie5_5DSAAttention
 from ..modules.attn import prepare_for_attn
 from ..modules.block_sparse_mlp_routing import RoutingCFG
 from ..ext import exllamav3_ext as ext
+from ..util.device_copy import to_device
 from ..util.rope import RopeSettings, RopeStyle
 from ..util.tensor import g_tensor_cache
 
@@ -56,9 +57,10 @@ class Ernie5_5Config(Config):
         model_classes: dict | None = None,
         **kwargs,
     ):
+        from .ernie5_5_mtp import Ernie5_5MTPModel
         super().__init__(
             directory,
-            model_classes or {"text": Ernie5_5Model},
+            model_classes or {"text": Ernie5_5Model, "mtp": Ernie5_5MTPModel},
             **kwargs
         )
 
@@ -116,6 +118,23 @@ class Ernie5_5Config(Config):
         self.activation_situ_beta = self.read_cfg(float, "activation_situ_beta", 4.0)
         self.activation_situ_linear_beta = self.read_cfg(float, "activation_situ_linear_beta", 25.0)
         self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", False)
+
+        # Bundled DSpark drafter (model.mtp.* namespace)
+        self.dspark_block_size = self.read_cfg(int, "dspark_block_size", 0)
+        self.dspark_noise_token_id = self.read_cfg(int, "dspark_noise_token_id", 0)
+        self.dspark_markov_rank = self.read_cfg(int, "dspark_markov_rank", 256)
+        self.dspark_target_layer_ids = self.read_cfg(list, "dspark_target_layer_ids", [])
+        # Generator drafter convention (dflash flow): block_size counts the seed position
+        self.block_size = self.dspark_block_size + 1
+        n_mtp = 0
+        while any(
+            self.stc.has_tensor(f"model.mtp.{n_mtp}.self_attn.linear_kv_proj.{t}")
+            for t in ("weight", "trellis")
+        ):
+            n_mtp += 1
+        self.num_mtp_layers = n_mtp
+        if self.num_mtp_layers == 0 or self.dspark_block_size == 0:
+            self.model_classes.pop("mtp", None)
 
     def layer_type(self, ratio: int) -> str:
         assert ratio in _RATIO_TO_TYPE, f"Ernie5_5: unsupported compress_ratio {ratio}"
@@ -714,16 +733,28 @@ class Ernie5_5Head(Linear):
             module.mm_ts = consumer.recv(exported["mm_ts"], cuda = True)
         return module
 
+    def forward_raw(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        return super().forward(x, params, out_dtype)
+
+    def apply_multimax(self, lf: torch.Tensor) -> torch.Tensor:
+        if self.mm_ranges is None:
+            return lf
+        r = self.mm_ranges if self.mm_ranges.device == lf.device else to_device(self.mm_ranges, lf.device)
+        t = self.mm_ts if self.mm_ts.device == lf.device else to_device(self.mm_ts, lf.device)
+        return (
+            lf
+            + t[0] * (r[0] - lf).relu()
+            + t[1] * (lf - r[1]).relu()
+            + t[2] * (r[2] - lf).relu().square()
+            + t[3] * (lf - r[3]).relu().square()
+        )
+
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
-        logits = super().forward(x, params, out_dtype)
+        logits = self.forward_raw(x, params, out_dtype)
         if self.mm_ranges is None:
             return logits
-        lf = logits.float()
-        r, t = self.mm_ranges, self.mm_ts
-        lf = lf + t[0] * (r[0] - lf).relu() + t[1] * (lf - r[1]).relu() \
-               + t[2] * (r[2] - lf).relu().square() + t[3] * (lf - r[3]).relu().square()
-        return lf.to(logits.dtype)
+        return self.apply_multimax(logits.float()).to(logits.dtype)
 
 
 class Ernie5_5Model(Model):
