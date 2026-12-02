@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ....util.backend import compute_capability
+
 PACK_BLOCK = 64
 
 
@@ -57,29 +59,38 @@ def _syrk_packed_kernel(
 
     # The MMA accumulator truncates when chained over the whole token range (relative error ~1e-5 with a
     # negative bias). Chaining only FLUSH rows and adding the partial into a separate fp32 accumulator with
-    # a rounded add keeps the result at fp32-GEMM accuracy. FLUSH must exceed BK, or the compiler folds the
-    # add back into the chain
+    # a rounded add keeps the result at fp32-GEMM accuracy. FLUSH must be a multiple of and exceed BK, or
+    # the compiler folds the add back into the chain. Unrolling the FLUSH inner loop statically removes the
+    # conditional flush branch and avoids a Triton sm_100/sm_103 tcgen05/TMEM miscompilation where zeroing
+    # part inside scf.if drops the TMEM zero-store and double-counts the final <=FLUSH rows on even
+    # ceil(T / BK).
     acc = tl.zeros((B, B), dtype = tl.float32)
-    part = tl.zeros((B, B), dtype = tl.float32)
-    for k0 in range(0, T, BK):
-        kk = k0 + offs_k
-        mask_k = kk < T
-        if HAS_MASK:
-            mask_k = mask_k & (tl.load(mask_ptr + kk, mask = mask_k, other = 0) != 0)
-        a = tl.load(x_ptr + kk[:, None] * stride_t + offs_i[None, :], mask = mask_k[:, None] & mask_i[None, :], other = 0.0)
-        b = tl.load(x_ptr + kk[:, None] * stride_t + offs_j[None, :], mask = mask_k[:, None] & mask_j[None, :], other = 0.0)
-        if IEEE:
-            part = tl.dot(tl.trans(a), b, part, input_precision = "ieee")
-        else:
-            part = tl.dot(tl.trans(a), b, part)
-        if (k0 // BK) % (FLUSH // BK) == (FLUSH // BK) - 1:
-            acc += part
-            part = tl.zeros((B, B), dtype = tl.float32)
-    acc += part
+    for k0 in range(0, T, FLUSH):
+        part = tl.zeros((B, B), dtype = tl.float32)
+        for k1 in tl.static_range(0, FLUSH, BK):
+            kk = k0 + k1 + offs_k
+            mask_k = kk < T
+            if HAS_MASK:
+                mask_k = mask_k & (tl.load(mask_ptr + kk, mask = mask_k, other = 0) != 0)
+            a = tl.load(x_ptr + kk[:, None] * stride_t + offs_i[None, :], mask = mask_k[:, None] & mask_i[None, :], other = 0.0)
+            b = tl.load(x_ptr + kk[:, None] * stride_t + offs_j[None, :], mask = mask_k[:, None] & mask_j[None, :], other = 0.0)
+            if IEEE:
+                part = tl.dot(tl.trans(a), b, part, input_precision = "ieee")
+            else:
+                part = tl.dot(tl.trans(a), b, part)
+        acc += part
 
     oi = tl.arange(0, B)
     out = out_ptr + pid.to(tl.int64) * B * B + oi[:, None] * B + oi[None, :]
     tl.store(out, tl.load(out) + acc)
+
+
+def _num_stages(device: torch.device) -> int:
+    # Datacenter Blackwell (sm_100 / sm_103) hits Triton tcgen05/mbarrier pipeliner deadlocks under
+    # multi-stage async software pipelining; num_stages=1 lowers to synchronous tcgen05.mma without
+    # materializing a temporary (n, n) matrix.
+    cap = compute_capability(device)
+    return 1 if cap in ((10, 0), (10, 3)) else _NUM_STAGES
 
 
 def accumulate_(packed: torch.Tensor, x: torch.Tensor, row_mask: torch.Tensor | None = None):
@@ -104,7 +115,7 @@ def accumulate_(packed: torch.Tensor, x: torch.Tensor, row_mask: torch.Tensor | 
         _syrk_packed_kernel[(num_blocks(n),)](
             x, row_mask if has_mask else x, packed, T, n, -(-n // PACK_BLOCK), x.stride(0),
             B = PACK_BLOCK, BK = _BK, FLUSH = _FLUSH, IEEE = x.dtype == torch.float, HAS_MASK = has_mask,
-            num_warps = _NUM_WARPS, num_stages = _NUM_STAGES,
+            num_warps = _NUM_WARPS, num_stages = _num_stages(packed.device),
         )
 
 
