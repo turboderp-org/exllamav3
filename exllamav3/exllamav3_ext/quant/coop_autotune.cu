@@ -319,11 +319,10 @@ void set_kernel_attr_once(void* kernel, size_t smem)
     int device;
     cuda_check(cudaGetDevice(&device));
 
-    auto key = std::make_tuple(device, kernel, smem);
-    if (attr_set.find(key) != attr_set.end()) return;
-
+    // Apply on every call: caching per (device,kernel,smem) left the dynamic-smem
+    // attribute unset on later launches with identical keys on gfx1100, causing
+    // "CUDA error: invalid argument" (hipErrorInvalidValue) at launch time.
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-    attr_set.insert(key);
 }
 
 // Candidates in one autotune session share the same input tensors, so back-to-back timed launches
