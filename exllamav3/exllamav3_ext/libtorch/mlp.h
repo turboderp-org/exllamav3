@@ -8,12 +8,9 @@ namespace py = pybind11;
 #include "linear.h"
 #include "../graph.cuh"
 
-// Must match MAX_BSZN in block_sparse_mlp.py / mlp.py, i.e. DECODE_MAX_BSZ (util/backend.py), which is 8 on ROCm
-#if defined(USE_ROCM)
-#define MAX_BSZN 8
-#else
+// Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
+// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
 #define MAX_BSZN 32
-#endif
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
