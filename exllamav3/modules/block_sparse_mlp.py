@@ -11,7 +11,7 @@ from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -45,7 +45,6 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
-MAX_BSZN = DECODE_MAX_BSZ  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
 
 @dataclass
 class FusedBuffers:
@@ -601,7 +600,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # graph loop's TEMP_ROWS_GRAPH requirement is larger, sharing the one cache entry per name
         # (g_tensor_cache is exact-shape-keyed and never evicts -- growing a differently-shaped
         # second entry under the same name would silently double memory forever)
-        bszn_rows = self._bszn_max() * numex
+        bszn_rows = self._bszn_cap() * numex
 
         temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, bszn_rows), Hi), torch.half, "moe1_temp_hidden")
         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
@@ -1091,9 +1090,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         super().unload()
 
 
-    def _bszn_max(self) -> int:
-        # Rows of the fused decode kernels: one slot per (row, pick), at most 256 slots a launch
+    def _bszn_cap(self) -> int:
+        # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
+        # slots a launch
         return min(MAX_BSZN, 256 // self.num_experts_per_tok)
+
+    def _bszn_max(self) -> int:
+        # Rows that take the fused decode kernels
+        return min(DECODE_MAX_BSZ, self._bszn_cap())
 
     def _bc_route_arm(self) -> bool:
         """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
