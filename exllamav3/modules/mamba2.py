@@ -219,11 +219,15 @@ class Mamba2(Module):
         return [[self.in_proj.optimizer_targets()]]
 
 
-    def load_local(self, device, **kwargs):
+    def load_local(self, device, alloc_recurrent = True, **kwargs):
         if self.num_k_heads == 0:
             return
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
+
+        # Recurrent states (skipped when rebuilding the BC after pinning: the pool is already
+        # allocated and owned by the cache, and re-allocating it would transiently double it)
+        if alloc_recurrent:
+            for rl in self.recurrent_layers:
+                rl.alloc(device)
 
         # Derived tensors are allocated here so the BC below can hold references, but filled on
         # the first forward pass (deferred loading: the source tensors aren't materialized yet)
@@ -272,6 +276,22 @@ class Mamba2(Module):
                 padded_out = self.bc_padded_out,
                 dt_first = self.tp_dt_first,
             )
+
+
+    @override
+    def pin_linears(self):
+        # Pinning swaps the in_proj / o_proj inner handles; the BC_Mamba2 built by load_local
+        # holds their BC objects directly and would keep reading freed memory after the trellis
+        # moves to the pinned arena (same contract as GatedDeltaNet.pin_linears). Rebuild it
+        # against the pinned linears; the state pool is already allocated, so skip its
+        # allocation.
+        super().pin_linears()
+        if self.device is None:
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        self.load_local(device, alloc_recurrent = False)
 
 
     @override

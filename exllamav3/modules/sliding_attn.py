@@ -611,14 +611,17 @@ class SlidingAttention(Module):
         return [[q, k + v, o]]
 
 
-    def load_local(self, device, **kwargs):
+    def load_local(self, device, alloc_state = True, **kwargs):
 
         if self.num_kv_heads == 0:
             return
 
-        # Recurrent states
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
+        # Recurrent states (skipped when rebuilding the bundles after pinning: the window
+        # state pool is already allocated and owned by the cache, and re-allocating it would
+        # transiently double it)
+        if alloc_state:
+            for rl in self.recurrent_layers:
+                rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -733,6 +736,21 @@ class SlidingAttention(Module):
                 self.q_norm_tensor = self.q_norm.weight.data
                 self.k_norm_tensor = self.k_norm.weight.data
 
+
+    @override
+    def pin_linears(self):
+        # Pinning swaps the child linears' native handles; the fused q/kv/qg bundles built by
+        # load_local captured the original VRAM trellis addresses in their pointer tables and
+        # would keep reading freed memory after the trellis moves to the pinned arena (same
+        # contract as Attention.pin_linears). Rebuild them against the pinned linears; the
+        # window state pool is already allocated, so skip its allocation.
+        super().pin_linears()
+        if self.device is None:
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        self.load_local(device, alloc_state = False)
 
 
     @override
