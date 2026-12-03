@@ -118,16 +118,22 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
 #define EXL3_GEMM_SHAPE_5     32,     32,    128,     3,     3
 #define EXL3_GEMM_SHAPE_6     48,     32,    128,     3,     3
 #define EXL3_GEMM_SHAPE_7     64,     32,    128,     3,     3
+// Wide / single-pass medium-batch tiles (m = 32..144): shape 8 doubles N-width at m = 32
+// (halving A reloads and column locks); shape 9 runs a single weight pass up to m = 128 with
+// TILESIZE_K = 16 (256 threads, zero threadblock_reduce, 255-reg cap)
+#define EXL3_GEMM_SHAPE_8     32,     32,    256,     3,     2
+#define EXL3_GEMM_SHAPE_9    128,     16,    128,     3,     2
 
-#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64
-#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32
-#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128
-#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512
+#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 128
+#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 32, 16
+#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 256, 128
+#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 512, 256
 
-#define EXL3_GEMM_NUM_SHAPES 7
+#define EXL3_GEMM_NUM_SHAPES 9
 #define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
     X(1, __VA_ARGS__) X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__) \
-    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__)
+    X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__) \
+    X(8, __VA_ARGS__) X(9, __VA_ARGS__)
 
 #endif
 

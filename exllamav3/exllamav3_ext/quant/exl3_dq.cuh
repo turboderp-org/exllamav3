@@ -417,7 +417,7 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
 }
 
-// Compact packed lane-constant extraction metadata (1-2 regs) for hot loops calling
+// Compact packed lane-constant extraction metadata (1 reg) for hot loops calling
 // dq_dispatch repeatedly with idx = lane_id << 3 (exl3_gemm_inner, reconstruct_had_tile,
 // exl3_moe_coop_kernel). Hoists expensive non-pow2 wrap/index/shift math (K = 3, 5, 6, 7
 // and half-integer rates) while keeping K = 1, 2, 4, 8 zero-overhead (trivial bitwise ops).
@@ -425,13 +425,11 @@ template <int bits, bool half_k = false>
 struct DqLaneMeta
 {
     uint32_t p0;
-    uint32_t p1;
 
     __device__ __forceinline__ DqLaneMeta(int lane_id)
     {
         const int t_offset = lane_id << 3;
         p0 = (uint32_t) lane_id;
-        p1 = 0u;
         if constexpr (half_k)
         {
             constexpr int bits2 = 2 * bits + 1;
@@ -457,21 +455,21 @@ struct DqLaneMeta
             uint32_t s0 = (uint32_t) ((-b2) & 31);
             p0 = i0 | (i1 << 5) | (s0 << 10);
         }
-        else if constexpr (bits == 5 || bits == 6)
+        else if constexpr (bits == 5)
         {
-            constexpr int words = bits * 256 / 32;
-            const int b0a = (t_offset + 257) * bits - 16;
-            const int b2a = b0a + 3 * bits + 16;
-            uint32_t a0 = (uint32_t) dq_wrap_idx<words>(b0a >> 5);
-            uint32_t b0 = (uint32_t) dq_wrap_idx<words>((b2a - 1) >> 5);
-            uint32_t s0 = (uint32_t) ((-b2a) & 31);
-            const int b0b = (t_offset + 261) * bits - 16;
-            const int b2b = b0b + 3 * bits + 16;
-            uint32_t a1 = (uint32_t) dq_wrap_idx<words>(b0b >> 5);
-            uint32_t b1 = (uint32_t) dq_wrap_idx<words>((b2b - 1) >> 5);
-            uint32_t s1 = (uint32_t) ((-b2b) & 31);
-            p0 = a0 | (b0 << 6) | (s0 << 12);
-            p1 = a1 | (b1 << 6) | (s1 << 12);
+            const uint32_t idx2 = (uint32_t) (((40 * lane_id + 1319) >> 5) - 40);
+            const uint32_t idx1 = idx2 - 1u;
+            const uint32_t idx0 = idx1 ? idx1 - 1u : 39u;
+            const uint32_t sh   = (uint32_t) ((24 - (lane_id << 3)) & 31);
+            p0 = idx0 | (idx1 << 6) | (idx2 << 12) | (sh << 18);
+        }
+        else if constexpr (bits == 6)
+        {
+            const uint32_t idx2 = (uint32_t) (((48 * lane_id + 1583) >> 5) - 48);
+            const uint32_t idx1 = idx2 - 1u;
+            const uint32_t idx0 = idx1 ? idx1 - 1u : 47u;
+            const uint32_t sh   = (lane_id & 1) ? 0u : 16u;
+            p0 = idx0 | (idx1 << 6) | (idx2 << 12) | (sh << 18);
         }
         else if constexpr (bits == 7)
         {
@@ -536,20 +534,43 @@ __device__ __forceinline__ void dq_dispatch_pre
         w1 = (t3 >> 6) & 0xffffu;
         w0 = (t3 >> 9) & 0xffffu;
     }
-    else if constexpr (bits == 5 || bits == 6)
+    else if constexpr (bits == 5)
     {
-        const uint32_t a0 = ptr[m.p0 & 63u], b0 = ptr[(m.p0 >> 6) & 63u];
-        const int s0 = (int) ((m.p0 >> 12) & 31u);
-        w3 = __funnelshift_r(b0, a0, s0)     & 0xffffu;
-        w2 = fshift(b0, a0, s0 + bits)       & 0xffffu;
-        w1 = fshift(b0, a0, s0 + bits * 2)   & 0xffffu;
-        w0 = fshift(b0, a0, s0 + bits * 3)   & 0xffffu;
-        const uint32_t a1 = ptr[m.p1 & 63u], b1 = ptr[(m.p1 >> 6) & 63u];
-        const int s1 = (int) ((m.p1 >> 12) & 31u);
-        w7 = __funnelshift_r(b1, a1, s1)     & 0xffffu;
-        w6 = fshift(b1, a1, s1 + bits)       & 0xffffu;
-        w5 = fshift(b1, a1, s1 + bits * 2)   & 0xffffu;
-        w4 = fshift(b1, a1, s1 + bits * 3)   & 0xffffu;
+        const uint32_t u0 = ptr[m.p0 & 63u];
+        const uint32_t u1 = ptr[(m.p0 >> 6) & 63u];
+        const uint32_t u2 = ptr[(m.p0 >> 12) & 63u];
+        const int sh = (int) ((m.p0 >> 18) & 31u);
+        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, sh);
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 20);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 5);
+        BFE16_IMM(w5, lo, 10);
+        BFE16_IMM(w4, lo, 15);
+        w3 = m0 & 0xffffu;
+        BFE16_IMM(w2, m0, 5);
+        BFE16_IMM(w1, m0, 10);
+        BFE16_IMM(w0, m0, 15);
+    }
+    else if constexpr (bits == 6)
+    {
+        const uint32_t u0 = ptr[m.p0 & 63u];
+        const uint32_t u1 = ptr[(m.p0 >> 6) & 63u];
+        const uint32_t u2 = ptr[(m.p0 >> 12) & 63u];
+        const int sh = (int) ((m.p0 >> 18) & 31u);
+        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, sh);
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 18);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 6);
+        BFE16_IMM(w5, lo, 12);
+        w4 = m0 & 0xffffu;
+        BFE16_IMM(w3, m0, 6);
+        BFE16_IMM(w2, m0, 12);
+        BFE16_IMM(w1, mid, 4);
+        BFE16_IMM(w0, mid, 10);
     }
     else  // bits == 7
     {
