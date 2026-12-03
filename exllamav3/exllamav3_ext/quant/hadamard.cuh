@@ -34,3 +34,26 @@ void had_r_128_batch
     int rows_per_expert,
     const float scale
 );
+
+#if !defined(USE_ROCM)
+// Fused input 128-point Hadamard (with optional pre_scale suh) + per-row amax + symmetric int8 quant.
+void had_r_128_quant_int8
+(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    const at::Tensor& row_scales,
+    const c10::optional<at::Tensor>& pre_scale,
+    const float scale
+);
+
+// Fused int32 -> fp32 * (row_scales[m] * w_scale) + output 128-point Hadamard + optional post_scale svh -> fp16/fp32.
+// output may be column-sliced (stride(0) >= cols, stride(1) == 1).
+void had_r_128_dequant_int32
+(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    const at::Tensor& row_scales,
+    const c10::optional<at::Tensor>& post_scale,
+    const float w_scale
+);
+#endif

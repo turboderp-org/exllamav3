@@ -9,9 +9,16 @@ from ...util import profile_opt
 
 AUTO_RECONSTRUCT_THRESHOLD = 144
 MAX_RECONSTRUCT_SLICE_N = 32768
+INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 RECONSTRUCT_SLICE_GRANULARITY_N = 128
 
 no_fused_reconstruct = os.environ.get("EXL3_NO_FUSED_RECONSTRUCT", "0") != "0"
+# Experimental INT8 Tensor-Core prefill path (CUDA-only, mul1 codebook):
+#   0: disabled (default)
+#   1: custom mma.m16n8k32 GEMM with fused Hadamard epilogue (zero int32 scratch, L2-sized N-slices)
+#   2: cublasLtMatmul INT8->INT32 + separate Hadamard dequant (L2-sized N-slices, for A/B comparison)
+int8_prefill_mode = int(os.environ.get("EXL3_INT8_PREFILL", "0"))
+int8_prefill_max_k = float(os.environ.get("EXL3_INT8_PREFILL_MAX_K", "5"))
 
 class LinearEXL3:
 
@@ -172,6 +179,51 @@ class LinearEXL3:
         y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = x.device)
 
         y_ = y.view(rows, self.out_features)
+
+        if (
+            int8_prefill_mode != 0
+            and getattr(ext, "HAS_INT8_PREFILL", False)
+            and self.mul1
+            and not self.mcg
+            and self.K <= int8_prefill_max_k
+            and self.in_features % 128 == 0
+            and self.out_features % 128 == 0
+            and x.dtype == torch.half
+        ):
+            xc = x if x.is_contiguous() else x.contiguous()
+            xq = g_tensor_cache.get_scratch(xc.device, rows * self.in_features, torch.int8, "int8_xq", rows).view(rows, self.in_features)
+            row_scales = g_tensor_cache.get_scratch(xc.device, rows, torch.float32, "int8_rs", rows)
+            ext.had_r_128_quant_int8(xc, xq, row_scales, self.suh, 1.0)
+
+            max_slice = max(128, (INT8_RECONSTRUCT_SLICE_N // 128) * 128)
+            if self.out_features <= max_slice:
+                slice_n = self.out_features
+            else:
+                # Balanced slices (128-aligned) to avoid a tiny SM-starving tail slice
+                n_slices = (self.out_features + max_slice - 1) // max_slice
+                slice_n = ((self.out_features + n_slices - 1) // n_slices + 127) // 128 * 128
+            max_n = min(self.out_features, slice_n)
+            wq_ = g_tensor_cache.get_scratch(self.trellis.device, max_n * self.in_features, torch.int8, "int8_wq", rows)
+            use_fused_igemm = (int8_prefill_mode == 1)
+            c_i32_ = None if use_fused_igemm else g_tensor_cache.get_scratch(xc.device, rows * max_n, torch.int32, "int8_c32", rows)
+
+            for n_start in range(0, self.out_features, slice_n):
+                n_end = min(n_start + slice_n, self.out_features)
+                n_slice = n_end - n_start
+                wq = wq_[:self.in_features * n_slice].view(n_slice, self.in_features)
+                w_scale = ext.reconstruct_int8_slice(wq, self.trellis, self.K, False, True, n_start)
+                y_slice = y_ if (n_start == 0 and n_end == self.out_features) else y_[:, n_start:n_end]
+                svh_slice = self.svh if (n_start == 0 and n_end == self.out_features) else self.svh[n_start:n_end]
+                if use_fused_igemm:
+                    ext.igemm_had_dequant(xq, wq, y_slice, row_scales, svh_slice, w_scale)
+                else:
+                    c_i32 = c_i32_[:rows * n_slice].view(rows, n_slice)
+                    ext.igemm_recon(xq, wq, c_i32)
+                    ext.had_r_128_dequant_int32(c_i32, y_slice, row_scales, svh_slice, w_scale)
+
+            if self.bias is not None:
+                y += self.bias
+            return y
 
         # Fused path: reconstruct emits ORIGINAL-basis weights (both Hadamards + sign
         # vectors folded into the memory-bound reconstruct kernel), so the gemm runs on the
