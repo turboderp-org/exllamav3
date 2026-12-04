@@ -95,6 +95,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
+    m.attr("HAS_INT8_PREFILL") = cuda_only;     // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, had_r_128_dequant_int32
     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
 
     m.def("stloader_read", &stloader_read, "stloader_read");
@@ -247,6 +248,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm_ragged", &hgemm_ragged, "hgemm_ragged");
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");
+    m.def("igemm_recon", &igemm_recon, "igemm_recon");
+    m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
+    m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
+    m.def("had_r_128_quant_int8", &had_r_128_quant_int8, "had_r_128_quant_int8");
+    m.def("act_mul_had_r_128_quant_int8", &act_mul_had_r_128_quant_int8, "act_mul_had_r_128_quant_int8");
+    m.def("had_r_128_dequant_int32", &had_r_128_dequant_int32, "had_r_128_dequant_int32");
     m.def("fa75_fwd", &fa75_fwd, "fa75_fwd");
     m.def("fa75_fwd_slice", &fa75_fwd_slice, "fa75_fwd_slice");
 #endif

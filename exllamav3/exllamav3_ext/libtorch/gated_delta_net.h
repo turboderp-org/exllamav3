@@ -107,8 +107,9 @@ struct BC_GatedDeltaNet
 // shape gets its own lazily-configured Slot with exact-size scratch statics
 struct BC_GatedDeltaNetSplit
 {
-    static constexpr int MAX_BSZ = 8;
+    static constexpr int MAX_BSZ = 32;
     static constexpr int MAX_QLEN = 16;
+    static constexpr int MAX_R = 128;   // rows of a slot: bsz * seqlen
 
     std::shared_ptr<BC_LinearEXL3> qkv_proj;
     std::shared_ptr<BC_LinearEXL3> z_proj;

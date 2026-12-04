@@ -3,6 +3,7 @@ from typing_extensions import override
 import torch
 from ..model.config import Config
 from ..util.tensor import to2, get_for_device, g_tensor_cache
+from ..util.backend import DECODE_MAX_BSZ
 from ..ext import exllamav3_ext as ext
 from . import Module, RMSNorm
 from .short_conv import CausalConv
@@ -38,8 +39,9 @@ SLOT_BLOCKS = 1
 NUM_PREV = 2
 
 # Decode-sized steps run each half of a site as one call (ext.BC_AttnResidual)
-BC_MAX_BSZ = 8
+BC_MAX_BSZ = DECODE_MAX_BSZ
 BC_MAX_QLEN = 16
+BC_MAX_ROWS = 128
 
 # Rows from which the message gates run as tiled kernels (gate_many)
 GATE_MANY_ROWS = 257
@@ -364,7 +366,7 @@ class AttnResidual(Module):
         tuple of them, one per role"""
         bsz, seq_len = x.shape[:2]
         rows = bsz * seq_len
-        if bsz <= BC_MAX_BSZ and seq_len <= BC_MAX_QLEN:
+        if bsz <= BC_MAX_BSZ and seq_len <= BC_MAX_QLEN and rows <= BC_MAX_ROWS:
             y = self._bc_mix(x, later_pass, True)
             return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))
         self._norm_weights()
@@ -437,7 +439,7 @@ class AttnResidual(Module):
         conv = self.conv
         if not (
             x.is_cuda and y.dim() == 3 and y.dtype == torch.float and x.dtype == torch.float and
-            y.shape[0] <= BC_MAX_BSZ and y.shape[1] <= BC_MAX_QLEN and
+            y.shape[0] <= BC_MAX_BSZ and y.shape[1] <= BC_MAX_QLEN and y.shape[0] * y.shape[1] <= BC_MAX_ROWS and
             x.is_contiguous() and y.is_contiguous() and
             not ("quant_preserve" in params or "capture" in params) and
             (conv is None or (not conv.dynamic and conv.weight is not None))
@@ -490,7 +492,7 @@ class AttnResidual(Module):
         x = x.float()
         if x.is_cuda:
             x = x.contiguous()
-            if x.shape[0] <= BC_MAX_BSZ and x.shape[1] <= BC_MAX_QLEN and not self.norms:
+            if x.shape[0] <= BC_MAX_BSZ and x.shape[1] <= BC_MAX_QLEN and x.shape[0] * x.shape[1] <= BC_MAX_ROWS and not self.norms:
                 y = self._bc_mix(x, False, False)[0]
             else:
                 y = self._mix_kernel(x, self.src_slots, self.queries, False)[0]

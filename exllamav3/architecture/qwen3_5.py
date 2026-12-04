@@ -31,6 +31,9 @@ def read_qwen3_5_layer_types(config: Config, text_config_path: str, num_layers: 
     if layer_types is not None:
         assert len(layer_types) == num_layers, \
             "Length of text_config->layer_types key doesn't match number of hidden layers"
+        # "indexed_attention": what transformers renames the QSA full-attention layers of the qwen4 family to, and
+        # writes back when it saves a config
+        layer_types = ["full_attention" if t == "indexed_attention" else t for t in layer_types]
         for t in layer_types:
             if t not in ["linear_attention", "full_attention"]:
                 raise ValueError(f"Unknown layer type in text_config->layer_types: {t}")

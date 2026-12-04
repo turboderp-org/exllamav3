@@ -14,6 +14,7 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 |---|---|---|---|
 | `EXL3_QKV_SLICE` | `1` | `0` | the RDNA multi-matrix GEMV has no sliced form |
 | `EXL3_INT8_GEMV` | `2` | `0` | the RDNA fdot2 GEMVs are faster at these shapes |
+| `EXL3_INT8_PREFILL` | `1` | `0` | CUDA-only `mma.m16n8k32` INT8 prefill path (`sm_80+`) |
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
@@ -361,17 +362,50 @@ pins it on every device.
 
 ### `EXL3_NO_FUSED_RECONSTRUCT` (default: `0`)
 
-Set to disable original-basis weight reconstruction on the hgemm prefill path. Long inputs to
-EXL3 linears run reconstruct-then-GEMM; by default the reconstruct kernel emits the weights in
-the original basis. Both 128-point Hadamard transforms and the sign vectors are folded into
-the (memory-bound) reconstruct kernel's shared-memory epilogue, so the GEMM runs on the raw
-input and the standalone input/output Hadamard launches disappear (previously ~14% of
+Set to disable original-basis weight reconstruction on the fp16 hgemm prefill path (used when
+`EXL3_INT8_PREFILL=0`, on ROCm/Turing, for non-`mul1` layers, or above `EXL3_INT8_PREFILL_MAX_K`).
+Long inputs to EXL3 linears run reconstruct-then-GEMM; by default the fp16 reconstruct kernel emits
+the weights in the original basis. Both 128-point Hadamard transforms and the sign vectors are
+folded into the (memory-bound) reconstruct kernel's shared-memory epilogue, so the GEMM runs on the
+raw input and the standalone input/output Hadamard launches disappear (previously ~14% of
 long-chunk prefill GPU time; ~+6-7% prefill throughput on DeepSeek-V4-Flash). The fused kernel
 does k·n-proportional extra work while the saved Hadamard traffic scales with rows·(k+n), so it
 engages at 1024+ input rows (breakeven is ~400–900 depending on shape); below that, and for the
 per-expert MoE dequant path (small row counts per expert), the rotated-basis pipeline
 (input Hadamard → GEMM → output Hadamard) is kept. Set to `1` to force the rotated-basis
 pipeline everywhere, for A/B testing.
+
+### `EXL3_INT8_PREFILL` (default: `1` on CUDA `sm_80+`, `0` on ROCm; CUDA only)
+
+INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
+`EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
+path is taken (chunk rows > 144 or forced reconstruct). Weights are reconstructed directly to
+symmetric `int8` with a fixed per-tensor scale derived from the `mul1` codebook, activations are
+Hadamard-rotated and per-row quantized to `int8` (fused directly into `silu_mul`/`gelu_mul`/
+`relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores. Layers
+above `EXL3_INT8_PREFILL_MAX_K` (e.g. `lm_head` at 6–8 bpw), legacy `mcg`/`3inst` tensors, and
+`sm_75` (Turing) devices automatically fall back to the fp16 reconstruct path.
+
+- `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
+- `1` (default on CUDA `sm_80+`): custom `mma.sync.aligned.m16n8k32` INT8 GEMM (`igemm_had_dequant`)
+  with the 128-point output Hadamard, dequantization scales, and `svh` sign vector fused into the
+  shared-memory epilogue. Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3×
+  long-chunk prefill speedup across Ampere, Ada, and Blackwell with negligible quality delta
+  (`KL ~ 0.001–0.002`, `|ΔPPL| < 0.3%`).
+- `2`: `cublasLtMatmul` (`int8 × int8 → int32`) followed by a standalone Hadamard dequantization
+  kernel (`had_r_128_dequant_int32`), requiring an `int32` scratch buffer; kept for A/B comparison.
+
+### `EXL3_INT8_PREFILL_MAX_K` (default: `5`)
+
+Highest EXL3 bitrate `K` (integer or half-integer) eligible for `EXL3_INT8_PREFILL`. Layers with
+`K` above this cap (such as high-bitrate `lm_head` projections at 6–8 bpw) remain on the fp16
+reconstruct path. Set up to `8` to test higher bitrates on the INT8 path.
+
+### `EXL3_INT8_SLICE_N` (default: `32768`)
+
+Maximum column slice width (rounded down to a multiple of 128) used when slicing wide matrices on
+the `EXL3_INT8_PREFILL` path. Matrices wider than this limit are split into balanced 128-aligned
+slices to bound the `int8` weight scratch buffer (and `int32` accumulator buffer in mode `2`).
 
 ### `EXLLAMAV3_TUNE_CACHE` (default: platform cache dir)
 
