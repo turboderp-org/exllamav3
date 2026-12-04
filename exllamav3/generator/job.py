@@ -677,9 +677,20 @@ class Job:
         # If another referenced page has the same hash, switch to referencing that instead
         if new_hash in self.pagetable.referenced_pages:
             new_serial = page.access_serial
+            other = self.pagetable.referenced_pages[new_hash]
+            if other.kv_position != PAGE_SIZE:
+                # A job with this page in its prompt holds it under the same hash and hasn't ingested it yet
+                # (prompts take turns while other jobs generate): complete its page from this one
+                self.pipeline_flush()
+                for c in (self.generator.cache, self.generator.draft_cache):
+                    if c is not None:
+                        c.copy_page(c, page.page_index, other.page_index, PAGE_SIZE)
+                other.sequence.copy_(page_ids)
+                other.prev_hash = last_hash
+                other.kv_position = PAGE_SIZE
+                other.can_revert = False
             page.sub_ref()
-            page = self.pagetable.referenced_pages[new_hash]
-            assert page.kv_position == PAGE_SIZE
+            page = other
             seq.allocated_pages[page_idx] = page
             seq.build_block_index_tensor()
             page.add_ref(new_serial)

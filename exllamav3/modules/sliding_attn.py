@@ -8,7 +8,7 @@ from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
@@ -1211,7 +1211,7 @@ class SlidingAttention(Module):
         # its right window covers the whole block (the only keys past a row are the block's own)
         if (
             _bc_attn_enable and non_causal_spans is None and (causal or self.window_right >= seqlen - 1) and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
+            _bc_slot_ok(bsz, seqlen)
         ):
             rsg = params.get("recurrent_states")
             if rsg is not None:

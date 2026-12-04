@@ -25,6 +25,7 @@ def _triton_version() -> tuple[int, int, int]:
 
 TRITON_VERSION = _triton_version()
 TRITON_ABOVE_3_4_0 = TRITON_VERSION >= (3, 4, 0)
+TRITON_ABOVE_3_8_0 = TRITON_VERSION >= (3, 8, 0)
 
 # Triton >= 3.4 can persist autotune results in its own cache dir; fla enables this by default
 SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).parameters
@@ -158,6 +159,10 @@ class DeviceKind:
         self.max_shared_mem = get_max_shared_mem(idx)
         self.hopper = IS_NVIDIA and p.major == 9
         self.blackwell = IS_NVIDIA and p.major in (10, 12)
+        # Triton before 3.8 races at 8 warps on Blackwell (triton-lang/triton#10590,
+        # fla-org/flash-linear-attention#1327): identical inputs give differing outputs, so the
+        # kernels fla guards leave their 8-warp configs out there (fla 0.6.0)
+        self.warp8_race = self.blackwell and not TRITON_ABOVE_3_8_0
 
     def shared_mem(self, arch: str = "none") -> bool:
         """True if this device has at least the shared memory fla associates with `arch`
