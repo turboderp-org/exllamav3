@@ -243,6 +243,158 @@ void routing_gemv_kernel
         scores[row] = __float2half_rn(sum);
 }
 
+#if !defined(USE_ROCM)
+// High-occupancy fixed-order multi-row router GEMV: scores (R, E) = x (R, k) @ gate_t (E, k)^T.
+// 4 warps (128 threads) per expert block => E * ceil(R / RB) blocks = 1024+ warps at E = 256,
+// saturating both 82-SM Ampere and 170-SM Blackwell GPUs with 16-byte (uint4 = 8 half) coalesced
+// loads. Fixed per-thread FMA chain + warp shuffle + fixed-order warp sum in SMEM guarantees exact
+// bit-for-bit identity across all row counts R >= 1 and across all CUDA architectures.
+#define RGEMV_ROWS_WARPS 4
+#define RGEMV_ROWS_THREADS (RGEMV_ROWS_WARPS * 32)
+
+template <typename OUT_T, int RB, bool VEC16>
+__global__ __launch_bounds__(RGEMV_ROWS_THREADS)
+void routing_gemv_rows_kernel
+(
+    const half* __restrict__ x,         // (R, k)
+    const half* __restrict__ gate_t,    // (E, k)
+    OUT_T* __restrict__ scores,         // (R, E)
+    const int k,
+    const int E,
+    const int R_arg
+)
+{
+    const int row_e = blockIdx.x;
+    if (row_e >= E) return;
+    const int r0 = blockIdx.y * RB;
+    const int R = (RB == 1) ? 1 : min(RB, R_arg - r0);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float sum[RB];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r) sum[r] = 0.0f;
+
+    if constexpr (VEC16)
+    {
+        const int k8 = k >> 3;
+        const uint4* x8 = (const uint4*) (x + (size_t) r0 * k);
+        const uint4* w8 = (const uint4*) (gate_t + (size_t) row_e * k);
+        for (int j = tid; j < k8; j += RGEMV_ROWS_THREADS)
+        {
+            uint4 wv = w8[j];
+            const half2* wh = (const half2*) &wv;
+            float2 wf0 = __half22float2(wh[0]);
+            float2 wf1 = __half22float2(wh[1]);
+            float2 wf2 = __half22float2(wh[2]);
+            float2 wf3 = __half22float2(wh[3]);
+            #pragma unroll
+            for (int r = 0; r < RB; ++r)
+            {
+                if (RB == 1 || r < R)
+                {
+                    uint4 xv = x8[(size_t) r * k8 + j];
+                    const half2* xh = (const half2*) &xv;
+                    float2 xf0 = __half22float2(xh[0]);
+                    float2 xf1 = __half22float2(xh[1]);
+                    float2 xf2 = __half22float2(xh[2]);
+                    float2 xf3 = __half22float2(xh[3]);
+                    sum[r] = fmaf(xf0.x, wf0.x, sum[r]);
+                    sum[r] = fmaf(xf0.y, wf0.y, sum[r]);
+                    sum[r] = fmaf(xf1.x, wf1.x, sum[r]);
+                    sum[r] = fmaf(xf1.y, wf1.y, sum[r]);
+                    sum[r] = fmaf(xf2.x, wf2.x, sum[r]);
+                    sum[r] = fmaf(xf2.y, wf2.y, sum[r]);
+                    sum[r] = fmaf(xf3.x, wf3.x, sum[r]);
+                    sum[r] = fmaf(xf3.y, wf3.y, sum[r]);
+                }
+            }
+        }
+    }
+    else
+    {
+        const int k2 = k >> 1;
+        const half2* x2 = (const half2*) (x + (size_t) r0 * k);
+        const half2* w2 = (const half2*) (gate_t + (size_t) row_e * k);
+        for (int j = tid; j < k2; j += RGEMV_ROWS_THREADS)
+        {
+            float2 wf = __half22float2(w2[j]);
+            #pragma unroll
+            for (int r = 0; r < RB; ++r)
+            {
+                if (RB == 1 || r < R)
+                {
+                    float2 xf = __half22float2(x2[(size_t) r * k2 + j]);
+                    sum[r] = fmaf(xf.x, wf.x, sum[r]);
+                    sum[r] = fmaf(xf.y, wf.y, sum[r]);
+                }
+            }
+        }
+    }
+
+    __shared__ float sh_sum[RGEMV_ROWS_WARPS][RB];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r)
+    {
+        if (RB == 1 || r < R)
+        {
+            float s = sum[r];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, offset);
+            if (lane == 0) sh_sum[warp][r] = s;
+        }
+    }
+    __syncthreads();
+
+    if (tid < R)
+    {
+        const int r = tid;
+        float s = sh_sum[0][r];
+        #pragma unroll
+        for (int w = 1; w < RGEMV_ROWS_WARPS; ++w)
+            s += sh_sum[w][r];
+        const size_t idx = (size_t) (r0 + r) * E + row_e;
+        if constexpr (std::is_same_v<OUT_T, float>) scores[idx] = s;
+        else                                        scores[idx] = __float2half_rn(s);
+    }
+}
+
+template <typename OUT_T>
+static void launch_routing_gemv_rows
+(
+    const half* x,
+    const half* gate_t,
+    OUT_T* scores,
+    int k,
+    int E,
+    int R,
+    cudaStream_t stream
+)
+{
+    const bool vec16 = ((k & 7) == 0) && !(((uintptr_t) x | (uintptr_t) gate_t) & 15);
+    #define LAUNCH_R(RB_, VEC_) \
+        routing_gemv_rows_kernel<OUT_T, RB_, VEC_><<<dim3(E, CEIL_DIVIDE(R, RB_)), RGEMV_ROWS_THREADS, 0, stream>>> \
+            (x, gate_t, scores, k, E, R)
+    if (vec16)
+    {
+        if (R == 1)      LAUNCH_R(1, true);
+        else if (R == 2) LAUNCH_R(2, true);
+        else if (R <= 4) LAUNCH_R(4, true);
+        else             LAUNCH_R(8, true);
+    }
+    else
+    {
+        if (R == 1)      LAUNCH_R(1, false);
+        else if (R == 2) LAUNCH_R(2, false);
+        else if (R <= 4) LAUNCH_R(4, false);
+        else             LAUNCH_R(8, false);
+    }
+    #undef LAUNCH_R
+}
+#endif
+
 void routing_gemv
 (
     const at::Tensor& hidden,
@@ -254,19 +406,19 @@ void routing_gemv
     cudaStream_t stream
 )
 {
-    // Single rows take the fixed-order FMA GEMV (exact on every architecture, and the fastest);
-    // with the int8 gate available every other row count takes the deterministic int8
-    // tensor-core projection (routing_gemm.cu), so tensor-parallel ranks of any sm_80+
-    // architecture routing on identical streams select identical experts (the int8 kernels
-    // need cp.async and mma.m16n8k32, both sm_80+). Pre-Ampere devices fall back to cuBLAS,
-    // which is device-dependent — uniform per-arch fleets still agree with each other
+    // Single rows and small decode/spec-dec batches (R <= 8 on CUDA) take the fixed-order FMA GEMV
+    // (exact on every architecture, bit-identical to R == 1, and 1 launch instead of 3); larger row
+    // counts with the int8 gate available take the deterministic int8 tensor-core projection
+    // (routing_gemm.cu), so tensor-parallel ranks of any sm_80+ architecture routing on identical
+    // streams select identical experts. Pre-Ampere devices fall back to cuBLAS.
     int k = hidden.size(-1);
     int E = scores.size(-1);
 
     // Empty hidden dim: the projection is an empty sum
     if (k == 0) { scores.zero_(); return; }
 
-    bool bsz1 = hidden.numel() == k;
+    int64_t R = hidden.numel() / k;
+    bool bsz1 = (R == 1);
 
 #if defined(USE_ROCM)
     // RDNA: the m = 1..8 router GEMV (rocm/routing_gemv_rdna.cuh). It reads the weights once per row block, so
@@ -274,6 +426,18 @@ void routing_gemv
     // both are fixed-order and agree across devices
     if (gate_t.has_value() && (!gate_i8.has_value() || hidden.numel() / k <= 3) &&
         routing_gemv_rdna_try(hidden, gate_t.value(), scores, stream)) return;
+#else
+    if (R <= 8 && gate_t.has_value() &&
+        hidden.is_contiguous() && gate_t.value().is_contiguous() && scores.is_contiguous() &&
+        !(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.value().data_ptr()) & 3))
+    {
+        launch_routing_gemv_rows<half>(
+            (const half*) hidden.data_ptr(),
+            (const half*) gate_t.value().data_ptr(),
+            (half*) scores.data_ptr(),
+            k, E, (int) R, stream);
+        return;
+    }
 #endif
 
     if (!bsz1 && gate_i8.has_value() && gate_sb.has_value() && routing_gemm_det_fits(hidden, gate_i8.value(), gate_sb.value(), scores))
@@ -914,6 +1078,15 @@ static void routing_proj_f32
     TORCH_CHECK(!(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr()) & 3),
                 "routing_proj_f32: hidden dim must be even and the operands 4-byte aligned");
     if (R == 0) return;
+#if !defined(USE_ROCM)
+    launch_routing_gemv_rows<float>(
+        (const half*) hidden.data_ptr(),
+        (const half*) gate_t.data_ptr(),
+        (float*) scores.data_ptr(),
+        k, E, (int) R, stream);
+    cuda_check(cudaPeekAtLastError());
+    return;
+#else
     if (R == 1)
     {
         routing_gemv_f32_kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
@@ -936,6 +1109,7 @@ static void routing_proj_f32
         );
     }
     cuda_check(cudaPeekAtLastError());
+#endif
 }
 
 

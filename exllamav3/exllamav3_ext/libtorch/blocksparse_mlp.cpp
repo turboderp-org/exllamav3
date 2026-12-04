@@ -93,10 +93,11 @@ void BC_BlockSparseMLP::run_bszN
     // Shared experts run through their own multi-row graph first (same stream); the kernel adds
     // the result into the routed sum, through the sigmoid gate when there is one
     c10::optional<at::Tensor> sh_o;
-    if (sh_coop)
+    if (sh_coop && (num_tokens == 1 || !shared_experts))
     {
-        // One-expert fused launch at the shared expert's own bit width (expert 0, weight 1);
-        // the sigmoid gate, if any, is applied by the routed launch when it merges the result
+        // One-expert fused launch at single-token decode (exl3_moe_coop_fp32 at K >= 5 / dp4a at
+        // K <= 4); for num_tokens > 1, the CUDA-graphed BC_GatedMLP beats the generic cooperative
+        // shared-expert launch on K = 8 (and avoids the extra exl3_moe_coop_rot_kernel launch).
         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
         exl3_moe_coop_run(sh_coop_p, sh_K_gu, sh_K_d, sh_cb, y, sh_sel.slice(0, 0, num_tokens), sh_rw.slice(0, 0, num_tokens), c10::nullopt);
         sh_o = out_d_sh_n;

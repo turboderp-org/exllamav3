@@ -688,12 +688,14 @@ class PLELayer(Module):
             tok = int(self.token_map[tok])
         return tok
 
-    def _build_decode_history(self, raw_tok: int, params: dict):
-        """Zero-allocation (1, ctx + 1) CPU history builder for single-token decode."""
+    def _build_decode_history(self, raw_toks: list[int], params: dict):
+        """Zero-allocation (1, ctx + seq) CPU history builder for small-seq decode (seq <= 8)."""
         ctx = self.ple_embedding.context_len
-        if self._dec_history is None or self._dec_history.shape[1] != ctx + 1:
-            self._dec_history = torch.empty((1, ctx + 1), dtype = torch.int64)
-        tok = self._prepare_ids_scalar(raw_tok)
+        seq = len(raw_toks)
+        need = ctx + seq
+        if self._dec_history is None or self._dec_history.shape[1] < need:
+            self._dec_history = torch.empty((1, max(need, ctx + 8)), dtype = torch.int64)
+        hist = self._dec_history[:, :need]
         rsg = params.get("recurrent_states")
         if rsg:
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
@@ -706,14 +708,16 @@ class PLELayer(Module):
                 slot = int(get_for_device(params, "recurrent_slots", "cpu").item())
             else:
                 slot = rsg[0].slot
-            self._dec_history[0, :ctx].copy_(id_state[slot, :ctx])
-            self._dec_history[0, ctx] = tok
-            return self._dec_history, rsl, slot
+            hist[0, :ctx].copy_(id_state[slot, :ctx])
+            for i, rt in enumerate(raw_toks):
+                hist[0, ctx + i] = self._prepare_ids_scalar(rt)
+            return hist, rsl, slot
         if params.get("position", 0) != 0:
             return None, None, None
-        self._dec_history[0, :ctx].fill_(self.ple_embedding.eos_token_id)
-        self._dec_history[0, ctx] = tok
-        return self._dec_history, None, None
+        hist[0, :ctx].fill_(self.ple_embedding.eos_token_id)
+        for i, rt in enumerate(raw_toks):
+            hist[0, ctx + i] = self._prepare_ids_scalar(rt)
+        return hist, None, None
 
     def _can_decode_fast(self, x: torch.Tensor) -> bool:
         if not _ple_decode_fast or self.head_norm is not None or self.value_norm is not None \
@@ -749,7 +753,7 @@ class PLELayer(Module):
                 if tbl is None or not tbl.on_disk or tbl._decode_warm_streak >= 4:
                     return
                 if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
-                    history, _, _ = self._build_decode_history(int(input_ids.item()), params)
+                    history, _, _ = self._build_decode_history([int(input_ids.item())], params)
                     if history is not None:
                         self.ple_embedding.prefetch_decode(history)
                 return
@@ -790,63 +794,74 @@ class PLELayer(Module):
         params.pop("ple_keep_rows", None)
         save_history = params.get("recurrent_history", False)
 
-        # Single-token decode fast path: avoids redundant _prepare_ids / _state_history allocations,
+        # Small-seq decode fast path (seq <= 8): avoids redundant _prepare_ids / _state_history allocations,
         # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + in-place
         # conv_state shift + in-place streams update into one CUDA kernel.
-        if bsz == 1 and seq == 1 and not save_history and not self.stateless and self._can_decode_fast(x):
-            raw_tok = int(ids.item())
-            keep_scale = 1.0
-            if self.mm_gate_off and self.mm_token_id is not None and raw_tok >= FIRST_MM_EMBEDDING_INDEX:
-                keep_scale = 0.0
-            if self.off_token_id is not None and raw_tok == self.off_token_id:
-                keep_scale = 0.0
-            history, rsl, slot = self._build_decode_history(raw_tok, params)
-            if history is not None:
-                win = self.conv_state_len
-                conv_state_slot = None
-                id_state = None
-                can_in_place_state = True
-                if rsl is not None:
-                    conv_state, id_state = rsl.get_state_tensors()
-                    if win:
-                        if conv_state.device == x.device:
-                            conv_state_slot = conv_state[slot]
+        if bsz == 1 and 1 <= seq <= 8 and not save_history and not self.stateless and self._can_decode_fast(x):
+            raw_toks = [int(ids.item())] if seq == 1 else [int(v) for v in ids[0].tolist()]
+            keep_flags = []
+            for rt in raw_toks:
+                ks = 1.0
+                if self.mm_gate_off and self.mm_token_id is not None and rt >= FIRST_MM_EMBEDDING_INDEX:
+                    ks = 0.0
+                if self.off_token_id is not None and rt == self.off_token_id:
+                    ks = 0.0
+                keep_flags.append(ks)
+            uniform_keep = all(ks == keep_flags[0] for ks in keep_flags)
+            if uniform_keep:
+                keep_scale = keep_flags[0]
+                history, rsl, slot = self._build_decode_history(raw_toks, params)
+                if history is not None:
+                    win = self.conv_state_len
+                    conv_state_slot = None
+                    id_state = None
+                    can_in_place_state = True
+                    if rsl is not None:
+                        conv_state, id_state = rsl.get_state_tensors()
+                        if win:
+                            if conv_state.device == x.device:
+                                conv_state_slot = conv_state[slot]
+                            else:
+                                can_in_place_state = False
+                    elif seq > 1 and win > 0:
+                        can_in_place_state = False
+                    if can_in_place_state:
+                        emb = self.ple_embedding.forward(history, params)
+                        if not emb.is_contiguous():
+                            emb = emb.contiguous()
+                        H, D = self.hc_mult, self.hidden_size
+                        hc = H * D
+                        if self._dec_key_buf is None or self._dec_key_buf.device != x.device or self._dec_key_buf.shape[0] < seq:
+                            cap = max(seq, 8)
+                            self._dec_key_buf = torch.empty((cap, hc), dtype = torch.half, device = x.device)
+                            self._dec_val_buf = torch.empty((cap, D), dtype = torch.half, device = x.device)
+                        key_buf = self._dec_key_buf[:seq]
+                        val_buf = self._dec_val_buf[:seq]
+                        if self.kv_proj is not None:
+                            kv_w = self.kv_proj.inner.staged_weight()
+                            key_w = kv_w.narrow(1, 0, hc)
+                            value_w = kv_w.narrow(1, hc, D)
+                            norm_conv_w = None
+                            conv_w = None
                         else:
-                            can_in_place_state = False
-                if can_in_place_state:
-                    emb = self.ple_embedding.forward(history, params)
-                    if not emb.is_contiguous():
-                        emb = emb.contiguous()
-                    H, D = self.hc_mult, self.hidden_size
-                    hc = H * D
-                    if self._dec_key_buf is None or self._dec_key_buf.device != x.device:
-                        self._dec_key_buf = torch.empty((1, hc), dtype = torch.half, device = x.device)
-                        self._dec_val_buf = torch.empty((1, D), dtype = torch.half, device = x.device)
-                    if self.kv_proj is not None:
-                        kv_w = self.kv_proj.inner.staged_weight()
-                        key_w = kv_w.narrow(1, 0, hc)
-                        value_w = kv_w.narrow(1, hc, D)
-                        norm_conv_w = None
-                        conv_w = None
-                    else:
-                        key_w = self.key_proj.inner.staged_weight()
-                        value_w = self.value_proj.inner.staged_weight()
-                        norm_conv_w = self.norm_conv.weight.data
-                        conv_w = self.conv_w
-                    ext.ple_forward_streams_decode(
-                        x, emb, key_w, value_w,
-                        self.norm_key.weight.data, self.norm_query.weight.data,
-                        norm_conv_w, conv_w, conv_state_slot,
-                        self._dec_key_buf, self._dec_val_buf,
-                        self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
-                        self.gate_scale, self.conv_dilation, keep_scale,
-                    )
-                    if id_state is not None:
-                        ctx = self.ple_embedding.context_len
-                        id_state[slot, :ctx].copy_(history[0, -ctx:])
-                    if self.tp_owner is not None:
-                        self.tp_collect(params["backend"], x)
-                    return x
+                            key_w = self.key_proj.inner.staged_weight()
+                            value_w = self.value_proj.inner.staged_weight()
+                            norm_conv_w = self.norm_conv.weight.data
+                            conv_w = self.conv_w
+                        ext.ple_forward_streams_decode(
+                            x, emb, key_w, value_w,
+                            self.norm_key.weight.data, self.norm_query.weight.data,
+                            norm_conv_w, conv_w, conv_state_slot,
+                            key_buf, val_buf,
+                            self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
+                            self.gate_scale, self.conv_dilation, keep_scale,
+                        )
+                        if id_state is not None:
+                            ctx = self.ple_embedding.context_len
+                            id_state[slot, :ctx].copy_(history[0, -ctx:])
+                        if self.tp_owner is not None:
+                            self.tp_collect(params["backend"], x)
+                        return x
 
         if self.mm_gate_off and self.mm_token_id is not None and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
             # Rows inside an image span: hashed as the placeholder (context for the text after them) but
