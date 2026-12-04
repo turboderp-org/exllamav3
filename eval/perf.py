@@ -69,16 +69,34 @@ def workload_ids(pos, length):
     return _workload_ids[:, a : a + length]
 
 
-def prev_ids(model, pos, start):
+# -batched: rows of a batch read the token stream this far apart, so no two rows decode the same text
+BATCH_SIZES = [1, 2, 4, 8, 16, 32]
+ROW_STRIDE = 1024
+
+def row_ids(pos, length, bsz = 1):
+    return torch.cat([workload_ids(pos + b * ROW_STRIDE, length) for b in range(bsz)], dim = 0)
+
+
+def prev_ids(model, pos, start, bsz = 1):
     # Models that hash each token with the ids before it (caps "prev_ids") take those from the caller
     n = model.caps.get("prev_ids", 0)
     if not n:
         return None
-    out = torch.full((1, n), -1, dtype = torch.long)
+    out = torch.full((bsz, n), -1, dtype = torch.long)
     m = min(n, start)
     if m:
-        out[:, n - m:] = workload_ids(pos - m, m)
+        out[:, n - m:] = row_ids(pos - m, m, bsz)
     return out
+
+
+def shared_context_table(args, length, bsz):
+    # Block table for bsz rows that share the pages of one context, the way the generator
+    # deduplicates a common prefix. Each row decodes into a page of its own past max_length
+    shared = torch.arange(length // 256, dtype = torch.int32).repeat(bsz, 1)
+    own = args.max_length // 256 + torch.arange(bsz, dtype = torch.int32).unsqueeze(1)
+    table = torch.cat([shared, own], dim = 1)
+    table._static_dev_cache = True
+    return table
 
 
 def get_lengths(max_length):
@@ -152,44 +170,59 @@ def measure_generate(args, model, cache, warmup = False):
     progress = 0
     results = {}
     spread = {}
-    seqlens = [1, 2, 3, 4] if args.spec_dec else [1]
-    unit = "it" if args.spec_dec else "tokens"
+    # One column per variant: -sd sweeps the tokens per step, -batched the rows per step
+    if args.batched:
+        variants = BATCH_SIZES
+        label, unit, sep, width = "B", "", "  ", 9
+    else:
+        variants = [1, 2, 3, 4] if args.spec_dec else [1]
+        label, unit, sep, width = "S", " it/s" if args.spec_dec else " tokens/s", ",   ", 10
+    label_width = len(str(variants[-1]))
     max_progress = len(lengths)
     with (ProgressBar("Warmup" if warmup else "Generate", max_progress) as pb):
         for length in lengths:
-            for seqlen in seqlens:
+            for variant in variants:
+                seqlen, bsz = (1, variant) if args.batched else (variant, 1)
+                steps = 100 // seqlen
+                block_table = shared_context_table(args, length, bsz) if args.batched else None
                 rates = []
                 for rep in range(1 if warmup else args.decode_reps):
-                    recurrent = [cache.get_test_state(length)] if is_recurrent else None
+                    recurrent = [cache.get_test_state(length) for _ in range(bsz)] if is_recurrent else None
                     torch.cuda.synchronize()
                     with Timer() as t:
-                        for i in range(100 // seqlen):
+                        for i in range(steps):
                             params = {
                                 "attn_mode": "flash_attn",
                                 "cache": cache,
-                                "past_len": length + i * seqlen,
-                                "batch_shape": (1, max(length + 256, 256)),
                                 "recurrent_states": recurrent,
-                                "prev_ids": prev_ids(model, ids_offset + length + i, length + i * seqlen),
+                                "prev_ids": prev_ids(model, ids_offset + length + i, length + i * seqlen, bsz),
                             }
-                            logits = model.forward(workload_ids(ids_offset + length + i, seqlen), params)
+                            if args.batched:
+                                params["block_table"] = block_table
+                                params["cache_seqlens"] = torch.tensor([length + i], dtype = torch.int32).repeat(bsz)
+                            else:
+                                params["past_len"] = length + i * seqlen
+                                params["batch_shape"] = (1, max(length + 256, 256))
+                            logits = model.forward(row_ids(ids_offset + length + i, seqlen, bsz), params)
                             sample = torch.argmax(logits)
                             sample = sample.cpu()  # force sync
                             del logits
                     if is_recurrent:
-                        recurrent[0].free()
-                    rates.append((100 // seqlen) / t.interval)
-                results[seqlen, length] = sum(rates) / len(rates)
-                spread[seqlen, length] = (min(rates), max(rates))
+                        for state in recurrent:
+                            state.free()
+                    rates.append(steps * bsz / t.interval)
+                results[variant, length] = sum(rates) / len(rates)
+                spread[variant, length] = (min(rates), max(rates))
 
             if not warmup:
                 print(
                     f"Context {length: 6}: " +
-                    ",   ".join([
-                        f"S={col_gray}{seqlen} {col_green}{results[seqlen, length]:10.2f}{col_default} {unit}/s" +
-                        (f" {col_gray}[{spread[seqlen, length][0]:.2f} - {spread[seqlen, length][1]:.2f}]{col_default}"
+                    sep.join([
+                        f"{label}={col_gray}{variant:<{label_width}} "
+                        f"{col_green}{results[variant, length]:{width}.2f}{col_default}{unit}" +
+                        (f" {col_gray}[{spread[variant, length][0]:.2f} - {spread[variant, length][1]:.2f}]{col_default}"
                          if args.decode_reps > 1 else "")
-                        for seqlen in seqlens
+                        for variant in variants
                     ])
                 )
 
@@ -208,6 +241,15 @@ def main(args):
     if args.max_length > args.cache_size:
         args.max_length = args.cache_size
         print(f" !! max_length cannot exceed cache size, limiting to {args.max_length}")
+
+    if args.batched:
+        # The rows share the pages of the context and each own one more page and one recurrent state
+        rows = BATCH_SIZES[-1]
+        cache_size = args.max_length + 256 * rows
+        if args.cache_size < cache_size:
+            print(f" -- Batched test: raising cache size from {args.cache_size} to {cache_size}")
+            args.cache_size = cache_size
+        args.autosplit_max_batch_size = max(args.autosplit_max_batch_size, rows)
 
     model, config, cache, tokenizer = model_init.init(args)
     load_workload_ids(tokenizer, args.max_length + 512)
@@ -236,7 +278,7 @@ def main(args):
         if not args.skip_warmup:
             for _ in range(1):
                 measure_generate(args, model, cache, warmup = True)
-        print(f"{col_yellow}Generation{col_default}")
+        print(f"{col_yellow}Generation{', tokens/s over all rows of the batch' if args.batched else ''}{col_default}")
         generate_results = measure_generate(args, model, cache)
         print()
 
@@ -256,6 +298,8 @@ if __name__ == "__main__":
     parser.add_argument("-sg", "--skip_gen", action = "store_true", help = "Skip measuring generaition speed")
     parser.add_argument("-swu", "--skip_warmup", action = "store_true", help = "Skip warmup passes")
     parser.add_argument("-short", "--short_prefill", action = "store_true", help = "Test short-prefill/batch throughput")
-    parser.add_argument("-sd", "--spec_dec", action = "store_true", help = "Test spec-decode seqlens 1..4")
+    gen_mode = parser.add_mutually_exclusive_group()
+    gen_mode.add_argument("-sd", "--spec_dec", action = "store_true", help = "Test spec-decode seqlens 1..4")
+    gen_mode.add_argument("-batched", "--batched", action = "store_true", help = f"Test generation at batch sizes {', '.join(str(b) for b in BATCH_SIZES)}, with all rows sharing one context")
     _args = parser.parse_args()
     main(_args)

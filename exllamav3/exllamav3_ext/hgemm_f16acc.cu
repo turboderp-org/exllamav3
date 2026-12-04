@@ -646,10 +646,11 @@ void hgemm_ragged(at::Tensor a, at::Tensor b, at::Tensor c, const std::vector<in
         }
         const at::cuda::OptionalCUDAGuard device_guard(a.device());
         cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-        // (a pageable source is staged at once, ahead of whatever the stream still has queued)
+        // Non-blocking: a pageable source is staged at once, ahead of whatever the stream still has queued. A
+        // blocking copy would wait for the stream, holding the host back from issuing the work behind this call
         at::Tensor tiles_host = at::empty({num_tiles, 4}, at::TensorOptions().dtype(at::kInt));
         std::memcpy(tiles_host.data_ptr(), table.data(), table.size() * sizeof(int));
-        at::Tensor tiles = tiles_host.to(a.device());
+        at::Tensor tiles = tiles_host.to(a.device(), at::kInt, true);
         if (c.dtype() == at::kFloat) f16acc::launch<true>(a, b, c, stream, &tiles);
         else f16acc::launch<false>(a, b, c, stream, &tiles);
         return;

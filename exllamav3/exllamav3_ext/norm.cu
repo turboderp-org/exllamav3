@@ -265,7 +265,7 @@ void rms_norm_kernel
 
     if (single)
     {
-        // One float4 per thread: keep the value in a register between the two phases
+        // One float4 per thread (dim <= 4096): keep value in registers between the two phases
         float4 x4 = {};
         float sum = 0.0f;
         if (t < columns)
@@ -278,6 +278,54 @@ void rms_norm_kernel
         float rmf = rsqrtf(sum / (float) dim + epsilon) * constant_scale;
         if (t < columns)
             apply_out(x4, t, rmf);
+    }
+    else if (columns <= 2 * blockDim.x)
+    {
+        // Two float4s per thread (4096 < dim <= 8192): single global read pass
+        float4 x0 = {}, x1 = {};
+        float sum = 0.0f;
+        int c0 = t;
+        int c1 = t + blockDim.x;
+        read_in(x0, x + row_off + 4 * c0);
+        if constexpr (res_mode == RES_IN) add_resid_in(x0, c0);
+        sum = sum_sq4(sum, x0);
+        if (c1 < columns)
+        {
+            read_in(x1, x + row_off + 4 * c1);
+            if constexpr (res_mode == RES_IN) add_resid_in(x1, c1);
+            sum = sum_sq4(sum, x1);
+        }
+        sum = reduce_dyn(sum, warp_id, lane_id);
+        float rmf = rsqrtf(sum / (float) dim + epsilon) * constant_scale;
+        apply_out(x0, c0, rmf);
+        if (c1 < columns)
+            apply_out(x1, c1, rmf);
+    }
+    else if (columns <= 4 * blockDim.x)
+    {
+        // Four float4s per thread (8192 < dim <= 16384): single global read pass
+        float4 xs[4];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+        {
+            int col = t + k * blockDim.x;
+            if (col < columns)
+            {
+                read_in(xs[k], x + row_off + 4 * col);
+                if constexpr (res_mode == RES_IN) add_resid_in(xs[k], col);
+                sum = sum_sq4(sum, xs[k]);
+            }
+        }
+        sum = reduce_dyn(sum, warp_id, lane_id);
+        float rmf = rsqrtf(sum / (float) dim + epsilon) * constant_scale;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+        {
+            int col = t + k * blockDim.x;
+            if (col < columns)
+                apply_out(xs[k], col, rmf);
+        }
     }
     else
     {

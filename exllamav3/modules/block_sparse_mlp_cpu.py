@@ -335,7 +335,7 @@ def _split_promote_decide(ps, rows):
         ev.synchronize()
     if have:
         cur = ps.snap_np.copy()
-        routed = cur > ps.prev
+        routed = cur - ps.prev * _PROMOTE_DECAY > 0.5
         ps.prev = cur
     for d, (a, b, hist) in ps.hists.items():
         with torch.cuda.device(d):

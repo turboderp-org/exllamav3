@@ -36,6 +36,10 @@ struct CoopAutotuneLaunch
 class CoopKernelAutotuner
 {
 public:
+    // Raise the kernel's dynamic shared memory limit on the current device to at least smem. Every launch of a
+    // kernel the autotuner also launches has to set the limit through here, never directly
+    static void raise_smem_limit(void* kernel, size_t smem);
+
     static bool launch_locked
     (
         uint64_t hash,
