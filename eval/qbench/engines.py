@@ -1562,7 +1562,16 @@ def gguf_storage_info(source: str) -> dict:
 
 
 class LlamaCppBackend:
-    """llama-cpp-python with logits_all; storage info from the GGUF tensor table"""
+    """
+    llama-cpp-python with logits_all; storage info from the GGUF tensor table.
+
+    {extra_shards: [file, ...]} loads further GGUF files on top of the model's own splits. llama.cpp takes a
+    file holding only the per-layer embedding table (the n-gram table of the Qwen4 family) this way, in place
+    of the table among the model's splits, so one table can serve several quants. The model's own splits stay
+    as downloaded: a table file placed in a split's slot fails the split numbering check.
+
+    {verbose: true} lets llama.cpp's own log through, which is where a failed load says why.
+    """
 
     def __init__(self, source: str, max_len: int, device: torch.device, options: dict):
         import llama_cpp
@@ -1574,15 +1583,35 @@ class LlamaCppBackend:
             "row": llama_cpp.LLAMA_SPLIT_MODE_ROW,
             "none": llama_cpp.LLAMA_SPLIT_MODE_NONE,  # everything on main_gpu
         }
-        self.model = Llama(
-            model_path = source,
-            logits_all = True,
-            verbose = False,
-            n_ctx = max_len,
-            n_gpu_layers = options.get("n_gpu_layers", 999),
-            split_mode = split_modes[options.get("split_mode", "layer")],
-            main_gpu = options.get("main_gpu", 0),
-        )
+        extra_shards = options.get("extra_shards") or []
+        if isinstance(extra_shards, str):
+            extra_shards = [extra_shards]
+        missing = [f for f in extra_shards if not os.path.exists(f)]
+        assert not missing, f"Extra GGUF shards not found: {missing}"
+
+        # llama-cpp-python loads by a single file name; extra shards need llama.cpp's load-from-splits entry
+        # point, which stands in for the regular one while the model is constructed
+        lib = llama_cpp.llama_cpp
+        load_from_file = lib.llama_model_load_from_file
+        if extra_shards:
+            import ctypes
+            paths = [source] + extra_shards
+            def load_from_splits(path_model, params):
+                c_paths = (ctypes.c_char_p * len(paths))(*[f.encode("utf-8") for f in paths])
+                return lib.llama_model_load_from_splits(c_paths, len(paths), params)
+            lib.llama_model_load_from_file = load_from_splits
+        try:
+            self.model = Llama(
+                model_path = source,
+                logits_all = True,
+                verbose = options.get("verbose", False),
+                n_ctx = max_len,
+                n_gpu_layers = options.get("n_gpu_layers", 999),
+                split_mode = split_modes[options.get("split_mode", "layer")],
+                main_gpu = options.get("main_gpu", 0),
+            )
+        finally:
+            lib.llama_model_load_from_file = load_from_file
         self.settings = {
             "n_ctx": max_len,
             "n_gpu_layers": options.get("n_gpu_layers", 999),
@@ -1590,6 +1619,8 @@ class LlamaCppBackend:
             "main_gpu": options.get("main_gpu", 0),
             "llama_cpp": getattr(llama_cpp, "__version__", "?"),
         }
+        if extra_shards:
+            self.settings["extra_shards"] = [os.path.basename(f) for f in extra_shards]
 
     def run(self, ids: torch.Tensor, callback, noise_eps: float = None, lengths: list[int] | None = None):
         assert not noise_eps, "Noise injection not supported for llamacpp engine"

@@ -21,8 +21,8 @@ from .utils import autotune
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @autotune(
-    configs=lambda dev: [
-        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=3),
+    configs=lambda dev: ([] if dev.warp8_race else [
+        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=3)]) + [
         triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=3),
         triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=3),
     ] + ([

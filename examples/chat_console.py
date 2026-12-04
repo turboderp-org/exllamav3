@@ -381,10 +381,15 @@ class Streamer_rich:
             if not self.think_text:
                 print_text = print_text.lstrip()
             self.think_text += print_text
-            if self.end_think_tag is not None and self.end_think_tag in self.think_text:
-                print(print_text.rstrip(), flush = True)
+            end = self.think_text.find(self.end_think_tag) if self.end_think_tag is not None else -1
+            if end >= 0:
+                # Anything after the closing tag in the same chunk is the start of the answer
+                tail = self.think_text[end + len(self.end_think_tag):]
+                print(print_text[:len(print_text) - len(tail)].rstrip(), flush = True)
                 print()
                 self.begin()
+                if tail:
+                    self.stream(tail)
             else:
                 print(print_text, end = "", flush = True)
 

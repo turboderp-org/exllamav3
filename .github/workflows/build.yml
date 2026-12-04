@@ -20,6 +20,7 @@ on:
           - windows_smoke
           - cu132
           - torch_212_213
+          - temp_win_t212
           - rocm
           - sdist
 
@@ -99,6 +100,10 @@ jobs:
           elif target == "torch_212_213":
               # Temporary: just the new Torch 2.12 / 2.13 wheels
               combos = [c for c in combos if c["cuda"] and c["torch"] in torches_cu13]
+          elif target == "temp_win_t212":
+              # Temporary: the two Windows CUDA 13.2 / Torch 2.12 wheels still missing from the release
+              combos = [c for c in combos if c["os"] == "windows-2022" and c["cuda"] == "13.2.0"
+                        and c["torch"] == "2.12.0" and c["pyver"] in ("3.10", "3.12")]
           elif target == "rocm":
               combos = [c for c in combos if c["rocm"]]
 
@@ -129,10 +134,10 @@ jobs:
     name: ${{ matrix.os }} P${{ matrix.pyver }} ${{ matrix.cuda && format('CUDA {0}', matrix.cuda) || format('ROCm {0}', matrix.rocm) }} T${{ matrix.torch }}
     needs: define_matrix
     runs-on: ${{ matrix.os }}
-    # A healthy wheel build takes well under an hour on the free runners; a job past this is hung
-    # (seen: a toolkit download that never completed). Failing it lets "Re-run failed jobs" pick
-    # it up instead of blocking the run until GitHub's six-hour limit
-    timeout-minutes: 150
+    # Backstop under GitHub's six-hour limit for hosted runners. The steps that can hang or overrun
+    # carry limits of their own (toolkit installs, the build steps), which fail the step and leave
+    # the job time to save the compiler cache
+    timeout-minutes: 330
     defaults:
       run:
         shell: pwsh
@@ -191,7 +196,7 @@ jobs:
       # matrix (save_cache, see the matrix step) and restored by every job of that torch through
       # the key prefix, falling back to any torch of the same backend (the kernel units that include
       # no torch headers, most of the build, compile identically under every torch). Keys end in the
-      # commit so every save is a new entry and the restore takes the latest. The kernel
+      # commit and the run attempt so every save is a new entry and the restore takes the latest. The kernel
       # translation units include no Python headers, so their compiles are
       # identical across Python versions once the torch include path is too: the site-packages
       # (whose path carries the Python version) is reached through a fixed link on PYTHONPATH
@@ -251,8 +256,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-${{ github.sha }}-
             ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-
             ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-
 
@@ -580,6 +586,9 @@ jobs:
 
       - name: Build for CUDA
         if: matrix.cuda != ''
+        # A Windows build against a cold compiler cache runs for hours. Past this limit the step
+        # fails, the cache steps below still run, and a re-run continues from what was compiled
+        timeout-minutes: 300
         run: |
           # Ninja's default is nproc + 2 parallel compiles; six nvcc processes over eight architectures
           # exhaust a 16 GB hosted runner, which starves the runner agent and ends the job with "lost
@@ -626,6 +635,7 @@ jobs:
 
       - name: Build for ROCm
         if: matrix.rocm != ''
+        timeout-minutes: 300
         run: |
           # The HIP compile is clang: no VS shell, no arch list to expand. The device code objects are
           # stored compressed (hip_cflags), one per RDNA family target
@@ -676,12 +686,15 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      # Saved after a failed or timed out build too, so the next attempt starts from the objects
+      # this one compiled (only once the restore has run: the directory then holds at least what
+      # was restored). Cache entries are immutable, hence the attempt in the key
       - name: Save compiler cache
-        if: matrix.save_cache
+        if: always() && matrix.save_cache && steps.compiler_cache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ matrix.cuda && format('cu{0}', matrix.cuda) || format('rocm{0}', matrix.rocm) }}-torch${{ matrix.torch }}-${{ github.sha }}-${{ github.run_attempt }}
 
       - name: Verify extension size
         if: matrix.cuda != '' || matrix.rocm != ''
