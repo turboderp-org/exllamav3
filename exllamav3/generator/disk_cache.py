@@ -1077,12 +1077,20 @@ class DiskPageCache:
 
 
     def _side_keymap(self, side: str):
-        """{stash key -> module key} for a side's recurrent layers (identity when unknown, as in tests)"""
+        """
+        {stash key -> name in the file} for a side's recurrent layers (identity when unknown, as in tests). The
+        name is the module key, which is what the tensor-parallel ranks know their layers by. A layer that runs
+        more than once in the forward pass has one state per instance under the same module, so the later
+        instances carry their number
+        """
         info = self.recurrent_sides.get(side)
         if info is None:
             return None
         _, cache = info
-        return {k: l.module.key for k, l in cache.get_all_recurrent_layers().items()}
+        return {
+            k: l.module.key if k[1] == 0 else f"{l.module.key}#{k[1]}"
+            for k, l in cache.get_all_recurrent_layers().items()
+        }
 
 
     def _side_is_tp(self, side: str) -> bool:
@@ -1168,6 +1176,7 @@ class DiskPageCache:
                     tensors = []
                     struct = pack_stash(v, tensors)
                     key = keymap.get(k, k if isinstance(k, str) else str(k))
+                    assert key not in layers, f"two recurrent layers stash under the name {key}"
                     layers[key] = {
                         "struct": struct,
                         "tensors": [{"shape": list(t.shape), "dtype": str(t.dtype).removeprefix("torch.")} for t in tensors],
@@ -2000,6 +2009,10 @@ class DiskPageCache:
                                     raise ValueError("short read")
                                 tensors.append(tensor)
                             d[inverse.get(key, key)] = unpack_stash(entry["struct"], tensors)
+                        # A file that doesn't hold every layer of this cache can't be restored from
+                        if keymap and not all(k in d for k in keymap):
+                            host_pool.give(d)
+                            raise ValueError("layers missing")
                     sides_out[side] = d
             if markers:
                 deadline = time.time() + 120

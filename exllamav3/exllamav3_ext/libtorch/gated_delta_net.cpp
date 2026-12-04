@@ -206,7 +206,7 @@ void BC_GatedDeltaNetSplit::set_qkvz_bundle
     qkvz_n_stride = meta.select(0, 3).contiguous().to(dev);
     qkvz_had_src = meta.select(0, 4).contiguous().to(dev);
     int width = meta[2][0].item<int>();
-    qkvz_carrier = at::empty({slices, MAX_BSZ * MAX_QLEN, width}, at::TensorOptions().dtype(at::kFloat).device(dev));
+    qkvz_carrier = at::empty({slices, MAX_R, width}, at::TensorOptions().dtype(at::kFloat).device(dev));
     qkvz_ptrs_trellis = std::move(ptrs_trellis);
     qkvz_ptrs_suh = std::move(ptrs_suh);
     qkvz_ptrs_svh = std::move(ptrs_svh);
