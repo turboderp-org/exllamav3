@@ -83,14 +83,14 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
     # Kernel. Scratch sized for 4x the slots (as the module does for MAX_BSZN rows) so the
     # launcher can use split-k partial rows
     slots = bsz * topk
-    smax = 4 * slots
+    smax = min(4 * slots, 256)
     gu_dt = torch.float if gu_f32 else torch.half
     gu_g = torch.empty((smax, 1, I), dtype = gu_dt, device = device)
     gu_u = torch.empty((smax, 1, I), dtype = gu_dt, device = device)
     act_out = torch.empty((smax, 1, I), dtype = torch.half, device = device)
     d_out = torch.empty((smax, 1, Ho), dtype = torch.float, device = device)
-    out = torch.full((8, H_out), float("nan"), dtype = torch.float, device = device)
-    ctr = torch.zeros((smax * (I // 128) + 8 * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
+    out = torch.full((max(8, bsz), H_out), float("nan"), dtype = torch.float, device = device)
+    ctr = torch.zeros((smax * (I // 128) + max(8, bsz) * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
     had_g = torch.empty((slots, Hi), dtype = torch.half, device = device); had_u = torch.empty_like(had_g)
     gtabs = gate.tabs if gated else up.tabs
     gK = gate.K if gated else up.K
@@ -265,3 +265,13 @@ def test_empty_rejections(device):
 def test_empty_input_width(device, bias):
     """x of width 0 (H = 0 < Hi): the zero-padded input makes gate/up empty sums, so only the biases remain"""
     run_case(device, 31, 4, 4, 4, 2, H = 0, bias = bias)
+
+
+def test_wide_batches(device):
+    # 32 rows: a full 256 slots, experts with more than ROWS rows (several runs each), biases, range masking
+    run_case(device, 41, 3, 3, 3, 2, E = 128, topk = 8, bsz = 32)
+    run_case(device, 42, 3, 3, 3, 2, E = 16, topk = 8, bsz = 32)
+    run_case(device, 43, 4, 4, 4, 1, E = 8, topk = 8, bsz = 32, bias = True)
+    run_case(device, 44, 2, 2, 5, 2, E = 12, topk = 4, bsz = 17, min_e = 3, max_e = 9)
+    run_case(device, 45, 3, 3, 3, 2, E = 40, topk = 8, bsz = 24, act = "swiglu_softcap", limit = 4.0, limit2 = 25.0)
+    run_case(device, 46, 3, 3, 3, 2, E = 16, topk = 8, bsz = 32, shared = "gated", H = 200, H_out = 200)

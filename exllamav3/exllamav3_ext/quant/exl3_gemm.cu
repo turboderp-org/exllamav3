@@ -20,7 +20,6 @@ namespace cg = cooperative_groups;
     #include "../rocm/quant/exl3_mgemv_rdna.cuh"
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
-#include <set>
 #include <vector>
 
 int exl3_gemm_tilesize_k_g[] = {EXL3_GEMM_TILESIZE_K};
@@ -41,8 +40,6 @@ limitations:
 - k % 16 == 0
 - n % 128 == 0
 */
-
-std::set<void*> kernel_attr_set[MAX_DEVICES] = {};
 
 uint64_t roundup_pow2(uint64_t x)
 {
@@ -78,8 +75,8 @@ uint64_t gemm_autotune_hash
         h *= 1099511628211ull;
     };
     mix((uint64_t) (half_k ? 1 : 0));
-    // Past 16 rows, buckets follow the multi-row tile heights so each is tuned separately
-    mix((uint64_t) (size_m <= 16 ? roundup_pow2(size_m) : MIN(CEIL_DIVIDE(size_m, 16) * 16, 64)));
+    // Past 16 rows, buckets follow the multi-row tile heights (up to 128) so each is tuned separately
+    mix((uint64_t) (size_m <= 16 ? roundup_pow2(size_m) : MIN(CEIL_DIVIDE(size_m, 16) * 16, 128)));
     mix((uint64_t) size_k);
     mix((uint64_t) size_n);
     mix((uint64_t) K);
@@ -411,12 +408,7 @@ int exl3_gemm_gr
     if (!kernel) return 0;
 
     // Launch
-    if (kernel_attr_set[device].find((void*) kernel) == kernel_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
-        kernel_attr_set[device].insert((void*) kernel);
-        cuda_check(cudaPeekAtLastError());
-    }
+    CoopKernelAutotuner::raise_smem_limit((void*) kernel, smem_max);
     EXL3_COOP_LAUNCH
     (
         (void*) kernel,
@@ -894,11 +886,7 @@ int exl3_mgemm_gr
     dim3 block_grid(num_sms, 1, concurrency);
 
     // Launch
-    if (kernel_attr_set[device].find((void*) kernel) == kernel_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
-        kernel_attr_set[device].insert((void*) kernel);
-    }
+    CoopKernelAutotuner::raise_smem_limit((void*) kernel, smem_max);
 
     EXL3_COOP_LAUNCH
     (

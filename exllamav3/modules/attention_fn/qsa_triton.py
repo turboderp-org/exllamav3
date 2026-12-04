@@ -105,9 +105,13 @@ def _qsa_pool_update_kernel(
 
     HALF: tl.constexpr = ROPE_R // 2
     PASS: tl.constexpr = D - ROPE_R
+    # The pass-through lanes as their own vector where their count is a power of two, else as the whole row
+    # masked down to them
+    PS_W: tl.constexpr = PASS if (PASS & (PASS - 1)) == 0 else D
     offs_h = tl.arange(0, HALF)
     if PASS > 0:
-        offs_p = ROPE_R + tl.arange(0, PASS)
+        offs_p = D - PS_W + tl.arange(0, PS_W)
+        ps_ok = offs_p >= ROPE_R
     bt = block_table + b * num_pages_per_row
     # Pools never straddle pages (page_size % P == 0): one scalar page lookup per pool
     phys0 = tl.load(bt + (pool * P) // page_size)
@@ -123,13 +127,13 @@ def _qsa_pool_update_kernel(
                                 mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
         if PASS > 0:
             acc_ps = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_p[None, :],
-                                    mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+                                    mask = valid_j[:, None] & ps_ok[None, :], other = 0.0).to(tl.float32), axis = 0)
         cnt = tl.sum(valid_j.to(tl.float32), axis = 0)
     else:
         acc_lo = tl.zeros((HALF,), tl.float32)
         acc_hi = tl.zeros((HALF,), tl.float32)
         if PASS > 0:
-            acc_ps = tl.zeros((PASS,), tl.float32)
+            acc_ps = tl.zeros((PS_W,), tl.float32)
         cnt = 0.0
         for j in range(P):
             if pool * P + j < t_end:
@@ -137,7 +141,7 @@ def _qsa_pool_update_kernel(
                 acc_lo += tl.load(row + offs_h).to(tl.float32)
                 acc_hi += tl.load(row + HALF + offs_h).to(tl.float32)
                 if PASS > 0:
-                    acc_ps += tl.load(row + offs_p).to(tl.float32)
+                    acc_ps += tl.load(row + offs_p, mask = ps_ok, other = 0.0).to(tl.float32)
                 cnt += 1.0
 
     # fp32 mean -> fp16 (the norm reads the rounded values, like the eager path)
@@ -163,8 +167,8 @@ def _qsa_pool_update_kernel(
     tl.store(prow + offs_h, r_lo)
     tl.store(prow + HALF + offs_h, r_hi)
     if PASS > 0:
-        y_ps = (m_ps * rstd * (tl.load(k_norm_w + offs_p).to(tl.float32) + 1.0)).to(tl.float16)
-        tl.store(prow + offs_p, y_ps)
+        y_ps = (m_ps * rstd * (tl.load(k_norm_w + offs_p, mask = ps_ok, other = 0.0).to(tl.float32) + 1.0)).to(tl.float16)
+        tl.store(prow + offs_p, y_ps, mask = ps_ok)
 
 
 @triton.jit(do_not_specialize = ["k_len", "num_pages_per_seq", "num_splits", "split_len"])

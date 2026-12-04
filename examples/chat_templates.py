@@ -209,6 +209,47 @@ class PromptFormat_qwen35(PromptFormat):
         return "<think>\n", "</think>"
 
 
+class PromptFormat_qwen4(PromptFormat):
+    description = "Qwen4 format, ChatML with a reasoning effort setting"
+
+    # Follows the reference encoder (encoding_qwen4.py in the model repo): every prompt opens with a system turn
+    # stating the reasoning effort, and a system prompt is a turn of its own after it. Think blocks are tight,
+    # without the newlines of Qwen3.5, and every completed assistant turn carries one, empty here since the
+    # stored context drops the reasoning
+
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def default_system_prompt(self, think):
+        return ""
+
+    def format(self, system_prompt, messages, think):
+        context = f"<|im_start|>system\nReasoning effort is set to {'high' if think else 'off'}.<|im_end|>\n"
+        if system_prompt:
+            context += f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
+        for (u, a) in messages:
+            context += f"<|im_start|>user\n{u}<|im_end|>\n"
+            context += f"<|im_start|>assistant\n"
+            if a is not None:
+                context += f"<think></think>{a}<|im_end|>\n"
+            elif not think:
+                context += f"<think></think>"
+        return context
+
+    def add_bos(self):
+        return False
+
+    def stop_conditions(self, tokenizer):
+        return [
+            tokenizer.eos_token_id,
+            tokenizer.single_id("<|im_end|>"),
+            """<|im_end|>"""
+        ]
+
+    def thinktag(self):
+        return "<think>", "</think>"
+
+
 class PromptFormat_phi(PromptFormat):
     description = "Phi3/Phi4 instruct models (note, some Phi4 models use ChatML)"
 
@@ -1376,6 +1417,7 @@ prompt_formats = {
     "llama3": PromptFormat_llama3,
     "chatml": PromptFormat_chatml,
     "qwen35": PromptFormat_qwen35,
+    "qwen4": PromptFormat_qwen4,
     "phi": PromptFormat_phi,
     "mistral": PromptFormat_mistral,
     "mistral3": PromptFormat_mistral3,

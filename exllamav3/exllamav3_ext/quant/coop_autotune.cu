@@ -13,7 +13,6 @@
 #include <map>
 #include <mutex>
 #include <numeric>
-#include <set>
 #include <vector>
 
 #include "../util.cuh"
@@ -24,7 +23,7 @@
 namespace
 {
 
-constexpr uint64_t COOP_AUTOTUNE_VERSION = 5;
+constexpr uint64_t COOP_AUTOTUNE_VERSION = 6;
 constexpr char DISK_CACHE_MAGIC[8] = { 'E', 'X', '3', 'A', 'T', 'U', 'N', 'E' };
 constexpr uint32_t DISK_CACHE_FORMAT = 1;
 
@@ -59,7 +58,8 @@ struct DiskCacheRecordV1
 
 std::map<uint64_t, CoopAutotuneLaunch> launch_cache;
 
-std::set<std::tuple<int, void*, size_t>> attr_set;
+// Largest MaxDynamicSharedMemorySize set so far, per (device, kernel)
+std::map<std::pair<int, void*>, size_t> smem_limit;
 
 std::mutex disk_mutex;
 bool disk_cache_loaded = false;
@@ -314,18 +314,6 @@ void store_disk_cache(uint64_t hash, const CoopAutotuneLaunch& launch_config)
     #endif
 }
 
-void set_kernel_attr_once(void* kernel, size_t smem)
-{
-    int device;
-    cuda_check(cudaGetDevice(&device));
-
-    auto key = std::make_tuple(device, kernel, smem);
-    if (attr_set.find(key) != attr_set.end()) return;
-
-    cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-    attr_set.insert(key);
-}
-
 // Candidates in one autotune session share the same input tensors, so back-to-back timed launches
 // keep each other's operands mutually warm in L2 regardless of production's actual scattered,
 // per-token-random expert access pattern. The buffer lives only for the duration of one tuning
@@ -478,7 +466,7 @@ void measure_stage
     {
         candidate.samples.clear();
         candidate.samples.reserve(rounds);
-        set_kernel_attr_once(candidate.kernel, smem);
+        CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
 
         // One untimed launch avoids first-use effects from contaminating the first measured round.
         cuda_check(EXL3_COOP_LAUNCH
@@ -612,6 +600,21 @@ CoopAutotuneLaunch tune
 
 }  // namespace
 
+// The attribute is a single value per kernel and the last write wins, while one kernel can launch with
+// different requests (ROCm sizes the request per call, exl3_gemm.cu). The limit is only ever raised, so
+// every size a kernel has launched with stays valid, also for launches replayed from a graph
+void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem)
+{
+    int device;
+    cuda_check(cudaGetDevice(&device));
+
+    size_t& limit = smem_limit[{device, kernel}];
+    if (smem <= limit) return;
+
+    cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+    limit = smem;
+}
+
 bool CoopKernelAutotuner::launch_locked
 (
     uint64_t hash,
@@ -630,7 +633,7 @@ bool CoopKernelAutotuner::launch_locked
         launch_config = lookup->second;
     }
 
-    set_kernel_attr_once(launch_config.kernel, smem);
+    raise_smem_limit(launch_config.kernel, smem);
     cuda_check(EXL3_COOP_LAUNCH
     (
         launch_config.kernel,
@@ -664,7 +667,7 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
     {
         launch_cache[salted_hash] = launch_config;
-        set_kernel_attr_once(launch_config.kernel, smem);
+        raise_smem_limit(launch_config.kernel, smem);
         cuda_check(EXL3_COOP_LAUNCH
         (
             launch_config.kernel,
@@ -684,7 +687,7 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     }
     store_disk_cache(salted_hash, launch_config);
 
-    set_kernel_attr_once(launch_config.kernel, smem);
+    raise_smem_limit(launch_config.kernel, smem);
     cuda_check(EXL3_COOP_LAUNCH
     (
         launch_config.kernel,

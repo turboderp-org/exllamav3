@@ -9,9 +9,9 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE
+from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -45,7 +45,6 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
 
 @dataclass
 class FusedBuffers:
@@ -605,7 +604,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # graph loop's TEMP_ROWS_GRAPH requirement is larger, sharing the one cache entry per name
         # (g_tensor_cache is exact-shape-keyed and never evicts -- growing a differently-shaped
         # second entry under the same name would silently double memory forever)
-        bszn_rows = MAX_BSZN * numex
+        bszn_rows = self._bszn_cap() * numex
 
         # The RDNA decode path (run_bszN_rdna) rotates gate and up input separately: 2 * bszn_rows rows of scratch,
         # without which it declines from 5 rows on (EXL3_MOE_DEC_ROWS=0: the old size; default on ROCm only, CUDA
@@ -1101,6 +1100,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         super().unload()
 
 
+    def _bszn_cap(self) -> int:
+        # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
+        # slots a launch
+        return min(MAX_BSZN, 256 // self.num_experts_per_tok)
+
+    def _bszn_max(self) -> int:
+        # Rows that take the fused decode kernels
+        return min(DECODE_MAX_BSZ, self._bszn_cap())
+
     def _bc_route_arm(self) -> bool:
         """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
         in which case both run as one call (BC_BlockSparseMLP.run_bszN_routed). Decided at first use, when the
@@ -1151,7 +1159,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         eshape = x.shape[:-1] + (self.expert_size,)
 
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
-        if bsz <= MAX_BSZN and self.bc_routable is not False:
+        if bsz <= self._bszn_max() and self.bc_routable is not False:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
             if (
@@ -1174,7 +1182,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
+        bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
 
         # Routing
         if self.router_pre_norm:
@@ -1726,7 +1734,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # inside the routed path. Keep prefill scheduling and the order of post norms / TP
         # collectives unchanged.
         shared_hidden_states = None
-        if cpu_pending is not None and bsz <= MAX_BSZN and self.shared_experts and not bc_sh_exp:
+        if cpu_pending is not None and bsz <= self._bszn_max() and self.shared_experts and not bc_sh_exp:
             shared_hidden_states = self.shared_experts.forward(x, params)
 
         # CPU tail partial folds in before the post norms (nonlinear: they must see the

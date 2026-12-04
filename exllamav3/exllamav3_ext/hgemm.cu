@@ -104,6 +104,7 @@ static void hgemm_gemmex_impl
     cuda_check(cudaPeekAtLastError());
 }
 
+
 void hgemm_gr
 (
     at::Tensor a,
