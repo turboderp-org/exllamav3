@@ -5,6 +5,7 @@ bucketed workspaces from the per-device static cache up to ROUTING_CACHE_ROWS ro
 buffers live in the RoutingCFG (CUDA-graph paths bake their addresses).
 """
 from __future__ import annotations
+import os
 import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
@@ -14,6 +15,24 @@ from ..util.tensor import g_tensor_cache
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
 ROUTING_CACHE_ROWS = 128
+
+# Non-TP prefill fp32-logit std routers use fp16->fp32 Tensor Cores (ext.hgemm) + ext.routing_std_logits
+# instead of the scalar fixed-order routing_gemm_f32_kernel; 0 forces the scalar path everywhere.
+# Decode/MTP-class row counts (<= 64) keep the fixed-order scalar kernel (fast and bit-identical to bsz 1).
+_routing_f32_fast_enable = os.environ.get("EXL3_ROUTING_FAST", "1") != "0"
+_ROUTING_F32_FAST_MIN_R = 64
+
+
+def _use_fast_f32(bsz, cfg, y, params) -> bool:
+    return (
+        _routing_f32_fast_enable
+        and cfg.logits_dtype == torch.float
+        and bsz > _ROUTING_F32_FAST_MIN_R
+        and "backend" not in params
+        and y.dtype == torch.half
+        and cfg.gate_tensor.dtype == torch.half
+        and cfg.gate_tensor.is_contiguous()
+    )
 
 
 def _routing_buffers(cfg, bsz, device):
@@ -123,19 +142,25 @@ def routing_std(bsz, cfg, y, params):
             return selected_experts, routing_weights
         else:
             router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
-            _gate_t(cfg)
-            ext.routing_std(
-                y,
-                cfg.gate_tensor,
-                router_logits,
-                selected_experts,
-                routing_weights,
-                cfg.per_expert_scale,
-                cfg.gate_tensor_t,
-                None,
-                cfg.gate_i8,
-                cfg.gate_sb,
-            )
+            if _use_fast_f32(bsz, cfg, y, params):
+                ext.hgemm(y if y.is_contiguous() else y.contiguous(), cfg.gate_tensor, router_logits)
+                ext.routing_std_logits(
+                    router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, None
+                )
+            else:
+                _gate_t(cfg)
+                ext.routing_std(
+                    y,
+                    cfg.gate_tensor,
+                    router_logits,
+                    selected_experts,
+                    routing_weights,
+                    cfg.per_expert_scale,
+                    cfg.gate_tensor_t,
+                    None,
+                    cfg.gate_i8,
+                    cfg.gate_sb,
+                )
         return selected_experts, routing_weights
 
 
@@ -154,25 +179,31 @@ def routing_std_bias(bsz, cfg, y, params):
             .repeat((bsz, 1))
         )
         return selected_experts, routing_weights
-    # Every batch size on the deterministic ext path (bias before top-k inside the kernel)
-    _gate_t(cfg)
     if bsz == 1:
         router_logits, selected_experts, routing_weights = \
             cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
     else:
         router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
-    ext.routing_std(
-        y,
-        cfg.gate_tensor,
-        router_logits,
-        selected_experts,
-        routing_weights,
-        cfg.per_expert_scale,
-        cfg.gate_tensor_t,
-        cfg.router_bias,
-        cfg.gate_i8,
-        cfg.gate_sb,
-    )
+    if _use_fast_f32(bsz, cfg, y, params):
+        ext.hgemm(y if y.is_contiguous() else y.contiguous(), cfg.gate_tensor, router_logits)
+        ext.routing_std_logits(
+            router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, cfg.router_bias
+        )
+    else:
+        # Every batch size on the deterministic ext path (bias before top-k inside the kernel)
+        _gate_t(cfg)
+        ext.routing_std(
+            y,
+            cfg.gate_tensor,
+            router_logits,
+            selected_experts,
+            routing_weights,
+            cfg.per_expert_scale,
+            cfg.gate_tensor_t,
+            cfg.router_bias,
+            cfg.gate_i8,
+            cfg.gate_sb,
+        )
     return selected_experts, routing_weights
 
 

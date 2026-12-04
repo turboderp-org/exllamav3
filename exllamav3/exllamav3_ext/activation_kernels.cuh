@@ -129,6 +129,16 @@ __device__ __forceinline__ float _oai_swiglu(float g, float u, const float limit
 }
 
 
+// Inkling2 softcapped swiglu: softcap(g, limit_g) * sigmoid(g) * softcap(u, limit_u) with
+// softcap(x, c) = c * tanh(x / c). The sigmoid sees the raw gate
+__device__ __forceinline__ float _softcap_swiglu(float g, float u, const float limit_g, const float limit_u)
+{
+    float gc = limit_g * tanhf(g / limit_g);
+    float uc = limit_u * tanhf(u / limit_u);
+    return gc * _sigmoid_fast_exp(g) * uc;
+}
+
+
 __device__ __forceinline__ half2 _sigmoid(half2 x)
 {
     half2 one = __float2half2_rn(1.0f);
@@ -249,6 +259,52 @@ void act_mul_kernel_f
     half2 r = __float22half2_rn(x2);
     r = clamp_half2_to_finite(r);
     ((half2*) z)[idx] = r;
+}
+
+
+// softcapped swiglu (x gate, y up) -> z; same buffer contract as the act_mul kernels
+
+__global__ __launch_bounds__(NUM_THREADS)
+void softcap_swiglu_kernel_h
+(
+    const half* __restrict__ x,
+    const half* __restrict__ y,
+    half* __restrict__ z,
+    const float limit_g,
+    const float limit_u,
+    const size_t numel
+)
+{
+    size_t idx = (blockIdx.x * NUM_THREADS + threadIdx.x);
+    if (idx >= numel / 2) return;
+
+    float2 xf = __half22float2(((const half2*) x)[idx]);
+    float2 yf = __half22float2(((const half2*) y)[idx]);
+    xf.x = _softcap_swiglu(xf.x, yf.x, limit_g, limit_u);
+    xf.y = _softcap_swiglu(xf.y, yf.y, limit_g, limit_u);
+    ((half2*) z)[idx] = __float22half2_rn(xf);
+}
+
+
+__global__ __launch_bounds__(NUM_THREADS)
+void softcap_swiglu_kernel_f
+(
+    const float* __restrict__ x,
+    const float* __restrict__ y,
+    half* __restrict__ z,
+    const float limit_g,
+    const float limit_u,
+    const size_t numel
+)
+{
+    size_t idx = (blockIdx.x * NUM_THREADS + threadIdx.x);
+    if (idx >= numel / 2) return;
+
+    float2 x2 = ((const float2*) x)[idx];
+    float2 y2 = ((const float2*) y)[idx];
+    x2.x = _softcap_swiglu(x2.x, y2.x, limit_g, limit_u);
+    x2.y = _softcap_swiglu(x2.y, y2.y, limit_g, limit_u);
+    ((half2*) z)[idx] = clamp_half2_to_finite(__float22half2_rn(x2));
 }
 
 

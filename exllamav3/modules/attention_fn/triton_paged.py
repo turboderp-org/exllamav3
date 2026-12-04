@@ -8,8 +8,12 @@ import triton
 import triton.language as tl
 
 from .common import AttnArgs, get_non_causal_span_arglist
-from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder
+from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder, device_capability
 from ...util.backend import ROCM, gfx_arch, attn_decode_config
+from ...util.tensor import g_tensor_cache
+
+_HAS_GATHER = hasattr(tl, "gather")
+_QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 
 
 def _is_power_of_2(x: int) -> bool:
@@ -47,7 +51,7 @@ def _paged_kv_update_kernel(
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     src = (((batch * kv_append_len + t) * n_kv_heads + pid_h) * head_dim + offs_d)
-    dst = (((phys * page_size + page_off) * n_kv_heads + pid_h) * head_dim + offs_d)
+    dst = (((phys.to(tl.int64) * page_size + page_off) * n_kv_heads + pid_h) * head_dim + offs_d)
     mask = offs_d < head_dim
     tl.store(k_cache + dst, tl.load(k + src, mask=mask, other=0.0), mask=mask)
     tl.store(v_cache + dst, tl.load(v + src, mask=mask, other=0.0), mask=mask)
@@ -99,6 +103,8 @@ def _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pag
         row = n_kv_heads * head_dim
         # Tokens per program and warps: gfx1100 prefers smaller token tiles over more warps
         block_t, warps = (4, 8) if gfx_arch(k.device) == "gfx1100" else (_KV_UPDATE_BLOCK_T, _KV_UPDATE_WARPS)
+        if kv_append_len < block_t:
+            block_t = triton.next_power_of_2(kv_append_len)
         t_blocks = triton.cdiv(kv_append_len, block_t)
         _paged_kv_update_rows_kernel[(bsz * t_blocks,)](
             k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, kv_append_len, t_blocks,
@@ -374,6 +380,70 @@ def _prep_sinks(sinks: torch.Tensor | None, n_q_heads: int, dummy: torch.Tensor)
     if sinks.dtype != torch.float32 or not sinks.is_contiguous():
         sinks = sinks.float().contiguous()
     return sinks, True
+
+
+def _prep_per_query(
+    sinks: torch.Tensor | None,
+    rel_bias: torch.Tensor | tuple | None,
+    q: torch.Tensor,
+    allow_factored: bool = False,
+    want_rev: bool = False,
+):
+    """Per-query logit terms (AttnArgs.per_query): sinks as (bsz, q_len, n_q_heads) alongside or instead of
+    the per-head form, and the relative bias either as a materialized table (bsz, q_len, n_q_heads, extent)
+    or factored (r_states, bank_half[, bank_rev]). Returns (sinks, HAS_SINKS, SINK_ROWS, rel, rel_bank,
+    REL_EXTENT, D_REL); q stands in for absent tensors."""
+    bsz, q_len, n_q_heads, _ = q.shape
+    sink_rows = sinks is not None and sinks.dim() == 3
+    if sink_rows:
+        if sinks.shape != (bsz, q_len, n_q_heads):
+            raise ValueError("per-query sinks must have shape (bsz, q_len, n_q_heads)")
+        if sinks.dtype != torch.float32 or not sinks.is_contiguous():
+            sinks = sinks.float().contiguous()
+        has_sinks = True
+    else:
+        sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
+    extent = 0
+    d_rel = 0
+    rel_bank = q
+    if isinstance(rel_bias, tuple):
+        r_states = rel_bias[0]
+        bank_half = rel_bias[1]
+        bank_rev = rel_bias[2] if len(rel_bias) > 2 else None
+        if r_states.shape[:3] != (bsz, q_len, n_q_heads) or bank_half.dim() != 2 or bank_half.shape[0] != r_states.shape[3]:
+            raise ValueError("factored rel_bias must be ((bsz, q_len, n_q_heads, d_rel), (d_rel, extent)[, rev])")
+        d_rel = r_states.shape[3]
+        extent = bank_half.shape[1]
+        if r_states.dtype != torch.float16 or not r_states.is_contiguous():
+            r_states = r_states.half().contiguous()
+        if allow_factored and d_rel <= 128:
+            rel = r_states
+            if want_rev:
+                if bank_rev is None:
+                    bank_rev = bank_half.half().flip(-1).contiguous()
+                elif bank_rev.dtype != torch.float16 or not bank_rev.is_contiguous():
+                    bank_rev = bank_rev.half().contiguous()
+                rel_bank = bank_rev
+            else:
+                if bank_half.dtype != torch.float16 or not bank_half.is_contiguous():
+                    bank_half = bank_half.half().contiguous()
+                rel_bank = bank_half
+        else:
+            if bank_half.dtype != torch.float16 or not bank_half.is_contiguous():
+                bank_half = bank_half.half().contiguous()
+            rel = torch.matmul(r_states.view(-1, d_rel), bank_half).view(bsz, q_len, n_q_heads, extent)
+            d_rel = 0
+    elif rel_bias is not None:
+        if rel_bias.shape[:3] != (bsz, q_len, n_q_heads):
+            raise ValueError("rel_bias must have shape (bsz, q_len, n_q_heads, extent)")
+        extent = rel_bias.shape[3]
+        if rel_bias.dtype != torch.float16 or not rel_bias.is_contiguous():
+            rel = rel_bias.half().contiguous()
+        else:
+            rel = rel_bias
+    else:
+        rel = q
+    return sinks, has_sinks, sink_rows, rel, rel_bank, extent, d_rel
 
 
 def _same_device(*tensors: torch.Tensor | None) -> bool:
@@ -761,6 +831,34 @@ def _get_h32(device):
     return _h32_cache[device]
 
 
+_id_bt_cache = {}
+_zeros_i32_cache = {}
+_dummy_f32_cache = {}
+
+
+def _get_identity_bt(device, n: int) -> torch.Tensor:
+    t = _id_bt_cache.get(device)
+    if t is None or t.numel() < n:
+        cap = max(n, 256)
+        t = _id_bt_cache[device] = torch.arange(cap, dtype = torch.int32, device = device)
+    return t[:n]
+
+
+def _get_zeros_i32(device, n: int) -> torch.Tensor:
+    t = _zeros_i32_cache.get(device)
+    if t is None or t.numel() < n:
+        cap = max(n, 64)
+        t = _zeros_i32_cache[device] = torch.zeros(cap, dtype = torch.int32, device = device)
+    return t[:n]
+
+
+def _get_dummy_f32(device) -> torch.Tensor:
+    t = _dummy_f32_cache.get(device)
+    if t is None:
+        t = _dummy_f32_cache[device] = torch.empty(1, dtype = torch.float32, device = device)
+    return t
+
+
 @triton.jit
 def _rot_h32(x, h32, ROWS: tl.constexpr, head_dim: tl.constexpr):
     h = tl.load(h32 + tl.arange(0, 32)[:, None] * 32 + tl.arange(0, 32)[None, :])
@@ -771,7 +869,8 @@ def _rot_h32(x, h32, ROWS: tl.constexpr, head_dim: tl.constexpr):
 
 @triton.jit
 def _qc_plane_kt(qwords_head, row_words, mask_n, pbase,
-                 W: tl.constexpr, BITS: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+                 W: tl.constexpr, BITS: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                 MASKED: tl.constexpr = True):
     """One power-of-two bit plane, (HD_PAD, BLOCK_N) int32: compact coalesced word tile
     expanded with broadcast shifts. Groups of 32 values own BITS words each; this plane's
     words sit at [pbase, pbase + W) within each group. HD_PAD >= head_dim (a power of two)
@@ -783,17 +882,25 @@ def _qc_plane_kt(qwords_head, row_words, mask_n, pbase,
     garr = tl.arange(0, WPH_PAD)
     cols = (garr // W) * BITS + pbase + (garr % W)
     if WPH_PAD > WPH:
-        w = tl.load(qwords_head + row_words[None, :] + cols[:, None],
-                    mask = mask_n[None, :] & (garr < WPH)[:, None], other = 0)
+        if MASKED:
+            w = tl.load(qwords_head + row_words[None, :] + cols[:, None],
+                        mask = mask_n[None, :] & (garr < WPH)[:, None], other = 0)
+        else:
+            w = tl.load(qwords_head + row_words[None, :] + cols[:, None],
+                        mask = (garr < WPH)[:, None], other = 0)
     else:
-        w = tl.load(qwords_head + row_words[None, :] + cols[:, None], mask = mask_n[None, :], other = 0)
+        if MASKED:
+            w = tl.load(qwords_head + row_words[None, :] + cols[:, None], mask = mask_n[None, :], other = 0)
+        else:
+            w = tl.load(qwords_head + row_words[None, :] + cols[:, None])
     nib = (w[:, None, :] >> (tl.arange(0, VPW) * W)[None, :, None]) & ((1 << W) - 1)
     return tl.reshape(nib, (HD_PAD, w.shape[1]))
 
 
 @triton.jit
 def _qc_plane_v(qwords_head, row_words, mask_n, pbase,
-                W: tl.constexpr, BITS: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+                W: tl.constexpr, BITS: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                MASKED: tl.constexpr = True):
     """Transposed orientation of _qc_plane_kt: (BLOCK_N, HD_PAD)."""
     WPH: tl.constexpr = head_dim * W // 32
     WPH_PAD: tl.constexpr = HD_PAD * W // 32
@@ -801,17 +908,63 @@ def _qc_plane_v(qwords_head, row_words, mask_n, pbase,
     garr = tl.arange(0, WPH_PAD)
     cols = (garr // W) * BITS + pbase + (garr % W)
     if WPH_PAD > WPH:
-        w = tl.load(qwords_head + row_words[:, None] + cols[None, :],
-                    mask = mask_n[:, None] & (garr < WPH)[None, :], other = 0)
+        if MASKED:
+            w = tl.load(qwords_head + row_words[:, None] + cols[None, :],
+                        mask = mask_n[:, None] & (garr < WPH)[None, :], other = 0)
+        else:
+            w = tl.load(qwords_head + row_words[:, None] + cols[None, :],
+                        mask = (garr < WPH)[None, :], other = 0)
     else:
-        w = tl.load(qwords_head + row_words[:, None] + cols[None, :], mask = mask_n[:, None], other = 0)
+        if MASKED:
+            w = tl.load(qwords_head + row_words[:, None] + cols[None, :], mask = mask_n[:, None], other = 0)
+        else:
+            w = tl.load(qwords_head + row_words[:, None] + cols[None, :])
     nib = (w[:, :, None] >> (tl.arange(0, VPW) * W)[None, None, :]) & ((1 << W) - 1)
     return tl.reshape(nib, (w.shape[0], HD_PAD))
 
 
 @triton.jit
+def _qc_extract_kt(all_w, pbase, W: tl.constexpr, BITS: tl.constexpr,
+                   head_dim: tl.constexpr, HD_PAD: tl.constexpr, TOT_PAD: tl.constexpr):
+    """Slice one power-of-two plane from a coalesced (TOT_PAD, BLOCK_N) word tile via tl.gather."""
+    WPH: tl.constexpr = head_dim * W // 32
+    WPH_PAD: tl.constexpr = HD_PAD * W // 32
+    VPW: tl.constexpr = 32 // W
+    garr = tl.arange(0, WPH_PAD)
+    cols = (garr // W) * BITS + pbase + (garr % W)
+    if WPH_PAD > WPH:
+        cols = tl.minimum(cols, TOT_PAD - 1)
+    idx = tl.broadcast_to(cols[:, None], (WPH_PAD, all_w.shape[1]))
+    w = tl.gather(all_w, idx, axis = 0)
+    if WPH_PAD > WPH:
+        w = tl.where((garr < WPH)[:, None], w, 0)
+    nib = (w[:, None, :] >> (tl.arange(0, VPW) * W)[None, :, None]) & ((1 << W) - 1)
+    return tl.reshape(nib, (HD_PAD, all_w.shape[1]))
+
+
+@triton.jit
+def _qc_extract_v(all_w, pbase, W: tl.constexpr, BITS: tl.constexpr,
+                  head_dim: tl.constexpr, HD_PAD: tl.constexpr, TOT_PAD: tl.constexpr):
+    """Slice one power-of-two plane from a coalesced (BLOCK_N, TOT_PAD) word tile via tl.gather."""
+    WPH: tl.constexpr = head_dim * W // 32
+    WPH_PAD: tl.constexpr = HD_PAD * W // 32
+    VPW: tl.constexpr = 32 // W
+    garr = tl.arange(0, WPH_PAD)
+    cols = (garr // W) * BITS + pbase + (garr % W)
+    if WPH_PAD > WPH:
+        cols = tl.minimum(cols, TOT_PAD - 1)
+    idx = tl.broadcast_to(cols[None, :], (all_w.shape[0], WPH_PAD))
+    w = tl.gather(all_w, idx, axis = 1)
+    if WPH_PAD > WPH:
+        w = tl.where((garr < WPH)[None, :], w, 0)
+    nib = (w[:, :, None] >> (tl.arange(0, VPW) * W)[None, None, :]) & ((1 << W) - 1)
+    return tl.reshape(nib, (all_w.shape[0], HD_PAD))
+
+
+@triton.jit
 def _qc_load_kt(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
-                BITS: tl.constexpr, n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+                BITS: tl.constexpr, n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                MASKED: tl.constexpr = True):
     """(HD_PAD, BLOCK_N) fp16 tile from the packed cache, linear midpoint grid, values stay
     in the rotated domain. The cache packs each group into power-of-two bit planes (BITS = sum
     of its set bits), so every width expands with vectorized shifts; no gathers, no straddling.
@@ -825,39 +978,72 @@ def _qc_load_kt(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
     raw = tl.zeros((1, 1), tl.int32)  # replaced by first plane
     pbase = 0
     first = True
-    if BITS & 8:
-        raw = _qc_plane_kt(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD)
-        pbase += 8
-        first = False
-    if BITS & 4:
-        p = _qc_plane_kt(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 4) | p
-        pbase += 4
-        first = False
-    if BITS & 2:
-        p = _qc_plane_kt(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 2) | p
-        pbase += 2
-        first = False
-    if BITS & 1:
-        p = _qc_plane_kt(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 1) | p
+    if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
+        TOT_W: tl.constexpr = G * BITS
+        TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+        c = tl.arange(0, TOT_PAD)
+        if MASKED:
+            all_w = tl.load(qh + row_words[None, :] + c[:, None],
+                            mask = mask_n[None, :] & (c < TOT_W)[:, None], other = 0)
+        else:
+            all_w = tl.load(qh + row_words[None, :] + c[:, None],
+                            mask = (c < TOT_W)[:, None], other = 0)
+        if BITS & 4:
+            p = _qc_extract_kt(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 4) | p
+            pbase += 4
+            first = False
+        if BITS & 2:
+            p = _qc_extract_kt(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 2) | p
+            pbase += 2
+            first = False
+        if BITS & 1:
+            p = _qc_extract_kt(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 1) | p
+    else:
+        if BITS & 8:
+            raw = _qc_plane_kt(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
+            pbase += 8
+            first = False
+        if BITS & 4:
+            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 4) | p
+            pbase += 4
+            first = False
+        if BITS & 2:
+            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 2) | p
+            pbase += 2
+            first = False
+        if BITS & 1:
+            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 1) | p
     sgb = kv_head * G
     garr = tl.arange(0, G_PAD)
     if G_PAD > G:
-        sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
-                     mask = mask_n[None, :] & (garr < G)[:, None], other = 0.0)
+        if MASKED:
+            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
+                         mask = mask_n[None, :] & (garr < G)[:, None], other = 0.0)
+        else:
+            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
+                         mask = (garr < G)[:, None], other = 0.0)
     else:
-        sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None], mask = mask_n[None, :], other = 0.0)
-    scx = tl.reshape(tl.broadcast_to(sc[:, None, :], (G_PAD, 32, sc.shape[1])), (HD_PAD, sc.shape[1]))
+        if MASKED:
+            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None], mask = mask_n[None, :], other = 0.0)
+        else:
+            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None])
     mh = (1 << (BITS - 1)) - 0.5
     inv_m = 1.0 / (1 << (BITS - 1))
-    return ((raw.to(tl.float32) - mh) * (scx.to(tl.float32) * inv_m)).to(tl.float16)
+    sc_f = sc.to(tl.float32) * inv_m
+    scx = tl.reshape(tl.broadcast_to(sc_f[:, None, :], (G_PAD, 32, sc_f.shape[1])), (HD_PAD, sc_f.shape[1]))
+    return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
 
 
 @triton.jit
 def _qc_load_v(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
-               BITS: tl.constexpr, n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+               BITS: tl.constexpr, n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+               MASKED: tl.constexpr = True):
     """(BLOCK_N, HD_PAD) fp16 tile, transposed orientation of _qc_load_kt."""
     GPT: tl.constexpr = n_kv_heads * head_dim // 32
     G: tl.constexpr = head_dim // 32
@@ -868,38 +1054,70 @@ def _qc_load_v(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
     raw = tl.zeros((1, 1), tl.int32)
     pbase = 0
     first = True
-    if BITS & 8:
-        raw = _qc_plane_v(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD)
-        pbase += 8
-        first = False
-    if BITS & 4:
-        p = _qc_plane_v(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 4) | p
-        pbase += 4
-        first = False
-    if BITS & 2:
-        p = _qc_plane_v(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 2) | p
-        pbase += 2
-        first = False
-    if BITS & 1:
-        p = _qc_plane_v(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD)
-        raw = p if first else (raw << 1) | p
+    if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
+        TOT_W: tl.constexpr = G * BITS
+        TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+        c = tl.arange(0, TOT_PAD)
+        if MASKED:
+            all_w = tl.load(qh + row_words[:, None] + c[None, :],
+                            mask = mask_n[:, None] & (c < TOT_W)[None, :], other = 0)
+        else:
+            all_w = tl.load(qh + row_words[:, None] + c[None, :],
+                            mask = (c < TOT_W)[None, :], other = 0)
+        if BITS & 4:
+            p = _qc_extract_v(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 4) | p
+            pbase += 4
+            first = False
+        if BITS & 2:
+            p = _qc_extract_v(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 2) | p
+            pbase += 2
+            first = False
+        if BITS & 1:
+            p = _qc_extract_v(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
+            raw = p if first else (raw << 1) | p
+    else:
+        if BITS & 8:
+            raw = _qc_plane_v(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
+            pbase += 8
+            first = False
+        if BITS & 4:
+            p = _qc_plane_v(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 4) | p
+            pbase += 4
+            first = False
+        if BITS & 2:
+            p = _qc_plane_v(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 2) | p
+            pbase += 2
+            first = False
+        if BITS & 1:
+            p = _qc_plane_v(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
+            raw = p if first else (raw << 1) | p
     sgb = kv_head * G
     garr = tl.arange(0, G_PAD)
     if G_PAD > G:
-        sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
-                     mask = mask_n[:, None] & (garr < G)[None, :], other = 0.0)
+        if MASKED:
+            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
+                         mask = mask_n[:, None] & (garr < G)[None, :], other = 0.0)
+        else:
+            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
+                         mask = (garr < G)[None, :], other = 0.0)
     else:
-        sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :], mask = mask_n[:, None], other = 0.0)
-    scx = tl.reshape(tl.broadcast_to(sc[:, :, None], (sc.shape[0], G_PAD, 32)), (sc.shape[0], HD_PAD))
+        if MASKED:
+            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :], mask = mask_n[:, None], other = 0.0)
+        else:
+            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :])
     mh = (1 << (BITS - 1)) - 0.5
     inv_m = 1.0 / (1 << (BITS - 1))
-    return ((raw.to(tl.float32) - mh) * (scx.to(tl.float32) * inv_m)).to(tl.float16)
+    sc_f = sc.to(tl.float32) * inv_m
+    scx = tl.reshape(tl.broadcast_to(sc_f[:, :, None], (sc_f.shape[0], G_PAD, 32)), (sc_f.shape[0], HD_PAD))
+    return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
 
 
 @triton.jit
-def _paged_attn_decode_split_kernel(
+def _decode_split_body(
     q,
     k_cache,
     v_cache,
@@ -914,7 +1132,9 @@ def _paged_attn_decode_split_kernel(
     split_len,           # runtime: derived from the block-table bound, changes as it grows
     num_pages_per_seq,   # runtime: block-table width can grow without recompiling
     num_splits,          # runtime: the grid may be launched wider (graph path); extra splits idle
-    sinks,               # last runtime arg: the BC launch appends it after the patched ints
+    sinks,
+    rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) table if D_REL == 0, else clipped states (..., D_REL)
+    rel_bank,            # (D_REL, REL_EXTENT) flipped fp16 bank if D_REL > 0, unused otherwise
     QCK: tl.constexpr,
     QCV: tl.constexpr,
     q_len: tl.constexpr,
@@ -933,10 +1153,18 @@ def _paged_attn_decode_split_kernel(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
+    REL_EXTENT: tl.constexpr,  # > 0: add rel[batch, query, q head, d] to the logit of the key d positions back
+    D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
+    D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
+    T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
-    program reads and dequantizes each K/V tile once for up to BLOCK_ROWS of them."""
+    program reads and dequantizes each K/V tile once for up to BLOCK_ROWS of them.
+
+    Body shared by _paged_attn_decode_split_kernel, whose argument list the graph paths launch by position,
+    and its per-query variant (_pq), which adds the relative bias table and per-query sinks."""
     pid = tl.program_id(0)
     split = tl.program_id(1)
 
@@ -948,21 +1176,7 @@ def _paged_attn_decode_split_kernel(
     kv_head = bh - batch * n_kv_heads
 
     rows = tl.arange(0, BLOCK_ROWS)
-    row_idx = h_block * BLOCK_ROWS + rows
-    row_q = row_idx % q_len
-    row_h_local = row_idx // q_len
-    q_head = kv_head * group_size + row_h_local
-    valid_row = row_idx < q_len * group_size
-
-    offs_d = tl.arange(0, HD_PAD)
-    d_mask = offs_d < head_dim
-    q_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
-    q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask=valid_row[:, None] & d_mask[None, :], other=0.0)
-    if QCK > 0:
-        q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
-
     total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
-    q_abs = total_k_len - q_len + row_q
 
     if WINDOW_LEFT >= 0:
         # Sliding-window layers only need keys >= (first query position - window): split that range, not the whole
@@ -978,70 +1192,171 @@ def _paged_attn_decode_split_kernel(
         n_start = split * split_len
         n_end = tl.minimum(n_start + split_len, total_k_len)
 
+    # Empty split: skip Q load, H32 rotation, rel_states load and partial_o write; combine skips
+    # splits whose partial_ml max is -inf.
+    if not FINAL and n_start >= n_end:
+        if split < num_splits:
+            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_ROWS,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_ROWS,), tl.float32))
+        return
+
+    row_idx = h_block * BLOCK_ROWS + rows
+    row_q = row_idx % q_len
+    row_h_local = row_idx // q_len
+    q_head = kv_head * group_size + row_h_local
+    valid_row = row_idx < q_len * group_size
+
+    offs_d = tl.arange(0, HD_PAD)
+    d_mask = offs_d < head_dim
+    q_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
+    q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask=valid_row[:, None] & d_mask[None, :], other=0.0)
+    if QCK > 0:
+        q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
+
+    q_abs_0 = total_k_len - q_len
+    q_abs = q_abs_0 + row_q
+    qk_scale_log2e = scale * 1.4426950408889634
+
+    if D_REL > 0:
+        offs_rel = tl.arange(0, D_REL_PAD)
+        rel_mask = offs_rel < D_REL
+        r_base = ((batch * q_len + row_q) * n_q_heads + q_head) * D_REL
+        r_tile = tl.load(rel + r_base[:, None] + offs_rel[None, :],
+                         mask=valid_row[:, None] & rel_mask[None, :], other=0.0)
+        # Pre-scale by log2(e) once so r_tile @ bank lands directly in log2 softmax units
+        r_tile = (r_tile.to(tl.float32) * 1.4426950408889634).to(tl.float16)
+
     m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
     l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
     acc = tl.zeros((BLOCK_ROWS, HD_PAD), tl.float32)
 
-    for n0 in range(n_start, n_end, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
-        page = offs_n // page_size
-        page_off = offs_n - page * page_size
-        phys = tl.load(
-            block_table + batch * num_pages_per_seq + page,
-            mask=offs_n < n_end,
-            other=0,
-        )
+    offs_n_base = tl.arange(0, BLOCK_N)
+    block_table_b = block_table + batch * num_pages_per_seq
+    gpt = n_kv_heads * head_dim // 32
 
-        if QCK > 0:
-            tok_rows = phys * page_size + page_off
-            k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD)
-        else:
-            k_ptrs = k_cache + (((phys[None, :] * page_size + page_off[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
-            if HD_PAD > head_dim:
-                k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
+    for n0 in range(n_start, n_end, BLOCK_N):
+        offs_n = n0 + offs_n_base
+        if page_size % BLOCK_N == 0:
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            if QCK > 0:
+                k_tile = _qc_load_kt(
+                    k_cache + base_row * (gpt * QCK),
+                    k_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD,
+                )
             else:
-                k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
-        scores = tl.dot(q_tile, k_tile) * scale
+                k_base = k_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                k_ptrs = k_base + offs_n_base[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+                if HD_PAD > head_dim:
+                    k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
+                else:
+                    k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
+        else:
+            page = offs_n // page_size
+            page_off = offs_n - page * page_size
+            phys = tl.load(
+                block_table_b + page,
+                mask=offs_n < n_end,
+                other=0,
+            )
+            tok_rows = phys * page_size + page_off
+            if QCK > 0:
+                k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD)
+            else:
+                k_ptrs = k_cache + ((tok_rows[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+                if HD_PAD > head_dim:
+                    k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
+                else:
+                    k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
+        scores = tl.dot(q_tile, k_tile)
         if SOFTCAP > 0.0:
-            scores_scaled = scores / SOFTCAP
-            scores = (2.0 / (1.0 + tl.exp(-2.0 * scores_scaled)) - 1.0) * SOFTCAP
+            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        else:
+            scores = scores * qk_scale_log2e
+        if REL_EXTENT > 0:
+            if D_REL > 0:
+                if n0 + BLOCK_N > q_abs_0 - REL_EXTENT:
+                    if q_len == 1:
+                        rev_cols = (REL_EXTENT - 1 - q_abs_0) + offs_n
+                        b_tile = tl.load(
+                            rel_bank + offs_rel[:, None] * REL_EXTENT + rev_cols[None, :],
+                            mask=rel_mask[:, None] & (rev_cols[None, :] >= 0) & (rev_cols[None, :] < REL_EXTENT),
+                            other=0.0,
+                        )
+                        scores = tl.dot(r_tile, b_tile, acc=scores)
+                    else:
+                        rev_base = (REL_EXTENT - 1 - q_abs_0) + n0 - (q_len - 1)
+                        rev_cols = rev_base + tl.arange(0, T_W)
+                        b_tile = tl.load(
+                            rel_bank + offs_rel[:, None] * REL_EXTENT + rev_cols[None, :],
+                            mask=rel_mask[:, None] & (rev_cols[None, :] >= 0) & (rev_cols[None, :] < REL_EXTENT),
+                            other=0.0,
+                        )
+                        T = tl.dot(r_tile, b_tile).to(tl.float16)
+                        g_idx = tl.arange(0, BLOCK_N)[None, :] - row_q[:, None] + (q_len - 1)
+                        scores += tl.gather(T, g_idx, axis=1).to(tl.float32)
+            else:
+                dist = q_abs[:, None] - offs_n[None, :]
+                rel_row = ((batch * q_len + row_q) * n_q_heads + q_head) * REL_EXTENT
+                bias = tl.load(rel + rel_row[:, None] + dist,
+                               mask=valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other=0.0)
+                scores += bias.to(tl.float32) * 1.4426950408889634
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
-        if CAUSAL:
+        if CAUSAL and q_len > 1:
             valid = valid & (offs_n[None, :] <= q_abs[:, None])
         if WINDOW_LEFT >= 0:
             valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
-        if WINDOW_RIGHT >= 0:
+        if WINDOW_RIGHT >= 0 and not CAUSAL:
             valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
         scores = tl.where(valid, scores, -float("inf"))
 
         m_new = tl.maximum(m, tl.max(scores, axis=1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         l_new = l * alpha + tl.sum(p, axis=1)
 
-        if QCV > 0:
-            tok_rows_v = phys * page_size + page_off
-            v_tile = _qc_load_v(v_cache, v_scales, tok_rows_v, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD)
-        else:
-            v_ptrs = v_cache + (((phys[:, None] * page_size + page_off[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-            if HD_PAD > head_dim:
-                v_tile = tl.load(v_ptrs, mask=(offs_n[:, None] < n_end) & d_mask[None, :], other=0.0)
+        if page_size % BLOCK_N == 0:
+            if QCV > 0:
+                v_tile = _qc_load_v(
+                    v_cache + base_row * (gpt * QCV),
+                    v_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD,
+                )
             else:
-                v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+                v_base = v_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                v_ptrs = v_base + offs_n_base[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+                if HD_PAD > head_dim:
+                    v_tile = tl.load(v_ptrs, mask=(offs_n[:, None] < n_end) & d_mask[None, :], other=0.0)
+                else:
+                    v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
+        else:
+            if QCV > 0:
+                v_tile = _qc_load_v(v_cache, v_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD)
+            else:
+                v_ptrs = v_cache + ((tok_rows[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                if HD_PAD > head_dim:
+                    v_tile = tl.load(v_ptrs, mask=(offs_n[:, None] < n_end) & d_mask[None, :], other=0.0)
+                else:
+                    v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
         l = l_new
 
     if FINAL:
         if HAS_SINKS:
-            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
+            if SINK_ROWS:
+                sink = tl.load(sinks + (batch * q_len + row_q) * n_q_heads + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
+            else:
+                sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
             m_top = tl.maximum(m, sink)
-            alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_top))
+            alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_top))
             acc = acc * alpha_s[:, None]
-            l = l * alpha_s + tl.exp(sink - m_top)
+            l = l * alpha_s + tl.exp2(sink - m_top)
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
         if QCV > 0:
             out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, HD_PAD)
@@ -1056,14 +1371,105 @@ def _paged_attn_decode_split_kernel(
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
+# The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
+# arguments by position, sinks last), and the per-query variants taking a relative bias table and per-query sinks
 @triton.jit
-def _paged_attn_decode_combine_kernel(
+def _paged_attn_decode_split_kernel(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_pq(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    rel,
+    rel_bank,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    D_REL: tl.constexpr,
+    D_REL_PAD: tl.constexpr,
+    T_W: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W,
+    )
+
+
+@triton.jit
+def _decode_combine_body(
     partial_o,
     partial_ml,
     out,
     h32,
     num_splits,          # runtime
-    sinks,               # last runtime arg: the BC launch appends it after the patched int
+    sinks,
     QCV: tl.constexpr,
     HAS_SINKS: tl.constexpr,
     q_len: tl.constexpr,
@@ -1075,6 +1481,9 @@ def _paged_attn_decode_combine_kernel(
     BLOCK_ROWS: tl.constexpr,
     ROWS_SUB: tl.constexpr,
     D_SUB: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
+    gate,                      # output gate logits, laid out as out
+    HAS_GATE: tl.constexpr,    # out *= sigmoid(gate), in place of an elementwise launch of its own
 ):
     """Flash-decoding phase 2: reduce the per-split partial accumulators. The output row is
     written V_DIM wide per head: with an asymmetric V head dim the padded lanes are dropped
@@ -1095,6 +1504,8 @@ def _paged_attn_decode_combine_kernel(
     kv_head = bh - batch * n_kv_heads
 
     # Same dense (query, head) rows as the split kernel
+    if h_block * BLOCK_ROWS + r_c * ROWS_SUB >= q_len * group_size:
+        return
     rows = r_c * ROWS_SUB + tl.arange(0, ROWS_SUB)
     row_idx = h_block * BLOCK_ROWS + rows
     row_q = row_idx % q_len
@@ -1103,7 +1514,6 @@ def _paged_attn_decode_combine_kernel(
     valid_row = row_idx < q_len * group_size
 
     offs_d = d_c * D_SUB + tl.arange(0, D_SUB)
-    d_mask = offs_d < head_dim
 
     # Splits are walked S_BLK at a time as one masked tile load per pass: a scalar loop with a
     # runtime trip count and no pipelining serializes a full load latency per split (65 splits
@@ -1119,8 +1529,11 @@ def _paged_attn_decode_combine_kernel(
         m_max = tl.maximum(m_max, tl.max(m_s, axis=0))
 
     if HAS_SINKS:
-        # Learned per-head sink joins the softmax denominator at the final reduction
-        sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32)
+        # Partials are in the log2 domain; scale the sink logit by log2(e)
+        if SINK_ROWS:
+            sink = tl.load(sinks + (batch * q_len + row_q) * n_q_heads + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
+        else:
+            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
         m_max = tl.maximum(m_max, sink)
 
     l_sum = tl.zeros((ROWS_SUB,), tl.float32)
@@ -1132,20 +1545,80 @@ def _paged_attn_decode_combine_kernel(
         ml_idx = ((pid * num_splits + sidx)[:, None] * BLOCK_ROWS + rows[None, :]) * 2
         m_s = tl.load(partial_ml + ml_idx, mask=s_mask[:, None], other=-float("inf"))
         l_s = tl.load(partial_ml + ml_idx + 1, mask=s_mask[:, None], other=0.0)
-        w = tl.where(m_s == -float("inf"), 0.0, tl.exp(m_s - m_safe[None, :]))
+        active = s_mask[:, None] & (m_s != -float("inf"))
+        w = tl.where(active, tl.exp2(m_s - m_safe[None, :]), 0.0)
         po_idx = (pid * num_splits + sidx)[:, None, None] * (BLOCK_ROWS * HD_PAD) \
             + rows[None, :, None] * HD_PAD + offs_d[None, None, :]
-        o_s = tl.load(partial_o + po_idx, mask=s_mask[:, None, None], other=0.0)
+        o_s = tl.load(partial_o + po_idx, mask=active[:, :, None], other=0.0)
         acc += tl.sum(o_s * w[:, :, None], axis=0)
         l_sum += tl.sum(l_s * w, axis=0)
 
     if HAS_SINKS:
-        l_sum += tl.exp(sink - m_safe)
+        l_sum += tl.exp2(sink - m_safe)
     out_tile = acc / tl.where(l_sum[:, None] == 0.0, 1.0, l_sum[:, None])
     if QCV > 0:
         out_tile = _rot_h32(out_tile, h32, ROWS_SUB, D_SUB)   # 32-wide groups: D_SUB % 32 == 0
     out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * V_DIM
-    tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None] & (offs_d < V_DIM)[None, :])
+    out_mask = valid_row[:, None] & (offs_d < V_DIM)[None, :]
+    if HAS_GATE:
+        g = tl.load(gate + out_base[:, None] + offs_d[None, :], mask=out_mask, other=0.0).to(tl.float32)
+        out_tile = out_tile / (1.0 + tl.exp2(-g * 1.4426950408889634))
+    tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=out_mask)
+
+
+@triton.jit
+def _paged_attn_decode_combine_kernel(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, False,
+        out, False,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_combine_kernel_pq(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    gate,
+    HAS_GATE: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, SINK_ROWS,
+        gate, HAS_GATE,
+    )
 
 
 def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, int]:
@@ -1198,6 +1671,8 @@ def paged_attn_triton_decode(
     n_kv_heads_override: int | None = None,
     num_warps: int | None = None,
     num_stages: int | None = None,
+    rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                            # then also be per query, (bsz, q_len, q_heads)
 ) -> torch.Tensor:
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
@@ -1248,7 +1723,13 @@ def paged_attn_triton_decode(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
+    allow_factored = (q_len == 1) or _HAS_GATHER
+    sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
+        sinks, rel_bias, q, allow_factored = allow_factored, want_rev = True,
+    )
+    per_query = sink_rows or rel_extent > 0
+    d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
+    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1260,6 +1741,9 @@ def paged_attn_triton_decode(
     # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
     # launch shape per backend / architecture (util/backend.py) unless the caller sets them
     cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
+    if d_rel > 0 and q_len > 1 and not ROCM:
+        # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
+        cfg_warps, cfg_stages = 8, 1
     if num_warps is None:
         num_warps = cfg_warps
     if num_stages is None:
@@ -1295,23 +1779,26 @@ def paged_attn_triton_decode(
         else:
             partial_o = q   # unused
             partial_ml = q  # unused
+        t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
         args = (
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
             split_len, num_pages_per_seq, splits, sinks,
+        ) + ((rel, rel_bank) if per_query else ()) + (
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
             splits == 1, has_sinks, block_rows, block_n,
-        )
+        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0])
+                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                   ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
-            lambda bn: shared_bytes(_paged_attn_decode_split_kernel, prepare(bn)[0],
+            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
                                     num_warps = num_warps, num_stages = num_stages))
         args, num_splits, partial_o, partial_ml = prepare(block_n)
 
@@ -1319,16 +1806,18 @@ def paged_attn_triton_decode(
             _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                              n_kv_heads, page_size, head_dim)
 
-        _paged_attn_decode_split_kernel[(programs, num_splits)](
+        split_kernel[(programs, num_splits)](
             *args, num_warps = num_warps, num_stages = num_stages,
         )
 
         if num_splits > 1:
             rows_sub, d_sub = combine_subtiles(block_rows, hd_pad)
-            _paged_attn_decode_combine_kernel[(programs, (block_rows // rows_sub) * (hd_pad // d_sub))](
+            combine_kernel = _paged_attn_decode_combine_kernel_pq if sink_rows else _paged_attn_decode_combine_kernel
+            r_subs = triton.cdiv(min(block_rows, q_len * group_size), rows_sub) if h_blocks == 1 else (block_rows // rows_sub)
+            combine_kernel[(programs, r_subs * (hd_pad // d_sub))](
                 partial_o, partial_ml, out, h32,
                 num_splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
-                block_rows, rows_sub, d_sub,
+                block_rows, rows_sub, d_sub, *((True, out, False) if sink_rows else ()),
                 num_warps=4, num_stages=1,
             )
     return out
@@ -1346,6 +1835,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         return None
 
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_decode(**a) for a in arglist], dim=1)
 
@@ -1362,6 +1853,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        max_kv_len=args.max_kv_len,
+        rel_bias=args.rel_bias,
     )
 
 
@@ -1373,6 +1866,7 @@ def _paged_attn_prefill_inner(
     kv_head, offs_n_base, n_start, n_end,
     q_abs, valid_row,
     qk_scale_log2e, total_k_len,
+    rel, rel_row,        # relative bias table and each row's element offset into it (REL_EXTENT > 0)
     n_kv_heads: tl.constexpr,
     page_size: tl.constexpr,
     head_dim: tl.constexpr,
@@ -1388,6 +1882,7 @@ def _paged_attn_prefill_inner(
     MASKED: tl.constexpr,
     SRC_NEW: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    REL_EXTENT: tl.constexpr,  # > 0: add rel[row, d] to the logit of the key d positions back, d < REL_EXTENT
 ):
     """One pass over kv tiles [n_start, n_end). With MASKED = False the tiles are known to be
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
@@ -1396,17 +1891,9 @@ def _paged_attn_prefill_inner(
     HD_PAD > head_dim zero-pads the head width (masked loads, fp16 sources only need it)."""
     offs_d = tl.arange(0, HD_PAD)
     d_mask = offs_d < head_dim
+    gpt = n_kv_heads * head_dim // 32
     for n0 in range(n_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
-        page = offs_n // page_size
-        page_off = offs_n - page * page_size
-        if SRC_NEW:
-            phys = tl.zeros((BLOCK_N,), tl.int32)
-        elif MASKED:
-            phys = tl.load(block_table_b + page, mask = offs_n < n_end, other = 0)
-        else:
-            phys = tl.load(block_table_b + page)
-
         if SRC_NEW:
             k_ptrs = k_cache + ((offs_n[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
             if HD_PAD > head_dim:
@@ -1418,31 +1905,59 @@ def _paged_attn_prefill_inner(
                 k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end, other = 0.0)
             else:
                 k_tile = tl.load(k_ptrs)
-        elif QCK > 0:
-            tok_rows = phys * page_size + page_off
-            if MASKED:
-                k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD)
+        elif page_size % BLOCK_N == 0:
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            if QCK > 0:
+                k_tile = _qc_load_kt(
+                    k_cache + base_row * (gpt * QCK), k_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD, MASKED,
+                )
             else:
-                k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n >= 0, QCK, n_kv_heads, head_dim, HD_PAD)
-        else:
-            k_ptrs = k_cache + (((phys[None, :] * page_size + page_off[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
-            if HD_PAD > head_dim:
-                if MASKED:
-                    k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_end) & d_mask[:, None], other = 0.0)
+                k_base = k_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                k_ptrs = k_base + offs_n_base[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+                if HD_PAD > head_dim:
+                    if MASKED:
+                        k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_end) & d_mask[:, None], other = 0.0)
+                    else:
+                        k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
+                elif MASKED:
+                    k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end, other = 0.0)
                 else:
-                    k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
-            elif MASKED:
-                k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end, other = 0.0)
+                    k_tile = tl.load(k_ptrs)
+        else:
+            page = offs_n // page_size
+            page_off = offs_n - page * page_size
+            if MASKED:
+                phys = tl.load(block_table_b + page, mask = offs_n < n_end, other = 0)
             else:
-                k_tile = tl.load(k_ptrs)
+                phys = tl.load(block_table_b + page)
+            tok_rows = phys * page_size + page_off
+            if QCK > 0:
+                k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD, MASKED)
+            else:
+                k_ptrs = k_cache + ((tok_rows[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+                if HD_PAD > head_dim:
+                    if MASKED:
+                        k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_end) & d_mask[:, None], other = 0.0)
+                    else:
+                        k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
+                elif MASKED:
+                    k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end, other = 0.0)
+                else:
+                    k_tile = tl.load(k_ptrs)
 
         scores = tl.dot(q_tile, k_tile)
         if SOFTCAP > 0.0:
-            s_nat = scores * (qk_scale_log2e * 0.6931471805599453)  # back to natural units
-            s_nat = (2.0 / (1.0 + tl.exp(-2.0 * (s_nat / SOFTCAP))) - 1.0) * SOFTCAP
-            scores = s_nat * 1.4426950408889634
+            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
             scores = scores * qk_scale_log2e
+        if REL_EXTENT > 0:
+            # (log2 domain, as the scores)
+            dist = q_abs[:, None] - offs_n[None, :]
+            bias = tl.load(rel + rel_row[:, None] + dist,
+                           mask = valid_row[:, None] & (dist >= 0) & (dist < REL_EXTENT), other = 0.0)
+            scores += bias.to(tl.float32) * 1.4426950408889634
 
         if MASKED:
             valid = valid_row[:, None] & (offs_n[None, :] < n_end)
@@ -1461,7 +1976,6 @@ def _paged_attn_prefill_inner(
             m_exp = m_new
         p = tl.exp2(scores - m_exp[:, None])
         if MASKED:
-            p = tl.where(valid, p, 0.0)
             alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         else:
             alpha = tl.exp2(m - m_exp)
@@ -1478,24 +1992,40 @@ def _paged_attn_prefill_inner(
                 v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
             else:
                 v_tile = tl.load(v_ptrs)
-        elif QCV > 0:
-            tok_rows_v = phys * page_size + page_off
-            if MASKED:
-                v_tile = _qc_load_v(v_cache, v_scales, tok_rows_v, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD)
+        elif page_size % BLOCK_N == 0:
+            if QCV > 0:
+                v_tile = _qc_load_v(
+                    v_cache + base_row * (gpt * QCV), v_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD, MASKED,
+                )
             else:
-                v_tile = _qc_load_v(v_cache, v_scales, tok_rows_v, kv_head, offs_d, offs_n >= 0, QCV, n_kv_heads, head_dim, HD_PAD)
-        else:
-            v_ptrs = v_cache + (((phys[:, None] * page_size + page_off[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
-            if HD_PAD > head_dim:
-                if MASKED:
-                    v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_end) & d_mask[None, :], other = 0.0)
+                v_base = v_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                v_ptrs = v_base + offs_n_base[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+                if HD_PAD > head_dim:
+                    if MASKED:
+                        v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_end) & d_mask[None, :], other = 0.0)
+                    else:
+                        v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
+                elif MASKED:
+                    v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
                 else:
-                    v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
-            elif MASKED:
-                v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
+                    v_tile = tl.load(v_ptrs)
+        else:
+            if QCV > 0:
+                v_tile = _qc_load_v(v_cache, v_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD, MASKED)
             else:
-                v_tile = tl.load(v_ptrs)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+                v_ptrs = v_cache + ((tok_rows[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                if HD_PAD > head_dim:
+                    if MASKED:
+                        v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_end) & d_mask[None, :], other = 0.0)
+                    else:
+                        v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
+                elif MASKED:
+                    v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
+                else:
+                    v_tile = tl.load(v_ptrs)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
     return acc, m, l
 
@@ -1516,8 +2046,9 @@ def _paged_attn_prefill_kernel(
     k_new,
     v_new,
     sinks,
+    rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) fp16 relative bias table, unused without
     num_splits,          # runtime: only enters the split-span arithmetic; IS_SPLIT gates the code
-    resume,              # runtime: reload the running state of the earlier kv slices (staging)
+    resume: tl.constexpr,              # constexpr: reload the running state of the earlier kv slices (staging)
     IS_SPLIT: tl.constexpr,   # num_splits > 1: store partials for the combine pass
     NEW_KV: tl.constexpr,     # 0: all kv in cache; 1: kv >= cache_seqlens[b] read from k_new/v_new;
                               # 2: like 1 but the cache is known empty (keeps the maskless split)
@@ -1543,17 +2074,64 @@ def _paged_attn_prefill_kernel(
     WIDE_INDEX: tl.constexpr,  # int64 q/out/partial index math (element offsets past 2^31)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
+    REL_EXTENT: tl.constexpr,  # > 0: relative bias on the logits of the REL_EXTENT nearest keys (rel)
 ):
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
     sequence tail run with masking."""
-    pid_m = tl.program_id(0)
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if CAUSAL else tl.program_id(0)
     bh = tl.program_id(1)
     split = tl.program_id(2)
     batch = bh // n_q_heads
     q_head = bh - batch * n_q_heads
     group_size = n_q_heads // n_kv_heads
     kv_head = q_head // group_size
+
+    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len - kv_offset
+
+    # Bounds: rows of this block attend to kv [n_lo, n_hi); tiles strictly below the smallest
+    # causal boundary in the block (and inside the window for every row) need no masking. With
+    # num_splits > 1 the range is further divided across programs and reduced in a second pass
+    # (grid-quantization fix: SM counts rarely divide the program count, and at 1 block/SM a
+    # partial trailing wave of full-length programs costs up to a third of the runtime)
+    q_abs_min = total_k_len - q_len + pid_m * BLOCK_M
+    if CAUSAL:
+        n_hi = tl.minimum(q_abs_min + BLOCK_M, total_k_len)
+    elif HAS_WINDOW_RIGHT:
+        n_hi = tl.minimum(q_abs_min + BLOCK_M + WINDOW_RIGHT, total_k_len)
+    else:
+        n_hi = total_k_len
+    if NEW_KV == 0:
+        # Sliced staging: a call covers one block-table slice, and the caller's table width
+        # already covers ceil((cache_seqlens[b] + kv_append_len) / page_size) so a single
+        # unsliced call is unaffected
+        n_hi = tl.minimum(n_hi, num_pages_per_seq * page_size)
+    n_lo = 0
+    if HAS_WINDOW_LEFT:
+        n_lo = tl.maximum(0, q_abs_min - WINDOW_LEFT)
+        n_lo = (n_lo // BLOCK_N) * BLOCK_N
+    if IS_SPLIT:
+        span = tl.cdiv(tl.cdiv(tl.maximum(n_hi - n_lo, 0), num_splits), BLOCK_N) * BLOCK_N
+        s_lo = n_lo + split * span
+        s_hi = tl.minimum(s_lo + span, n_hi)
+        if s_lo >= s_hi:
+            # Empty split (or staging slice with no keys for this block): if resuming, existing
+            # partial_o/partial_ml stay intact; otherwise write -inf/0 to partial_ml and exit
+            # without loading q_tile or writing partial_o.
+            if not resume:
+                if WIDE_INDEX:
+                    pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+                else:
+                    pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+                rows = tl.arange(0, BLOCK_M)
+                ml_base = pid_lin * BLOCK_M * 2
+                tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32))
+                tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_M,), tl.float32))
+            return
+    else:
+        s_lo = n_lo
+        s_hi = n_hi
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HD_PAD)
@@ -1572,9 +2150,12 @@ def _paged_attn_prefill_kernel(
     if QCK > 0:
         q_tile = _rot_h32(q_tile, h32, BLOCK_M, HD_PAD)
 
-    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len - kv_offset
     q_abs = total_k_len - q_len + offs_m
     qk_scale_log2e = scale * 1.4426950408889634
+    if WIDE_INDEX:
+        rel_row = ((batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head) * REL_EXTENT
+    else:
+        rel_row = ((batch * q_len + offs_m) * n_q_heads + q_head) * REL_EXTENT
 
     if resume:
         # Sliced staging: continue the running softmax state of the earlier slices, in the same
@@ -1595,102 +2176,198 @@ def _paged_attn_prefill_kernel(
     offs_n_base = tl.arange(0, BLOCK_N)
     block_table_b = block_table + batch * num_pages_per_seq
 
-    # Bounds: rows of this block attend to kv [n_lo, n_hi); tiles strictly below the smallest
-    # causal boundary in the block (and inside the window for every row) need no masking. With
-    # num_splits > 1 the range is further divided across programs and reduced in a second pass
-    # (grid-quantization fix: SM counts rarely divide the program count, and at 1 block/SM a
-    # partial trailing wave of full-length programs costs up to a third of the runtime)
-    q_abs_min = total_k_len - q_len + pid_m * BLOCK_M
-    if CAUSAL:
-        n_hi = tl.minimum(q_abs_min + BLOCK_M, total_k_len)
-    else:
-        n_hi = total_k_len
-    if NEW_KV == 0:
-        # Sliced staging: a call covers one block-table slice, and the caller's table width
-        # already covers ceil((cache_seqlens[b] + kv_append_len) / page_size) so a single
-        # unsliced call is unaffected
-        n_hi = tl.minimum(n_hi, num_pages_per_seq * page_size)
-    n_lo = 0
-    if HAS_WINDOW_LEFT:
-        n_lo = tl.maximum(0, q_abs_min - WINDOW_LEFT)
-        n_lo = (n_lo // BLOCK_N) * BLOCK_N
-    if IS_SPLIT:
-        span = tl.cdiv(tl.cdiv(n_hi - n_lo, num_splits), BLOCK_N) * BLOCK_N
-        s_lo = n_lo + split * span
-        s_hi = tl.minimum(s_lo + span, n_hi)
-    else:
-        s_lo = n_lo
-        s_hi = n_hi
-
     if NEW_KV > 0:
         # Base pointers for the direct-kv source: absolute kv index n >= past addresses row
         # (n - past) of the (bsz, kv_append_len, kvh, hd) tensors
         past = total_k_len - kv_append_len
-        k_new_b = k_new + ((batch * kv_append_len - past) * n_kv_heads) * head_dim
-        v_new_b = v_new + ((batch * kv_append_len - past) * n_kv_heads) * head_dim
+        k_new_b = k_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
+        v_new_b = v_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
     else:
         past = total_k_len
         k_new_b = k_new
         v_new_b = v_new
 
     if NEW_KV == 1:
-        # Dual source, everything masked: the boundary at `past` breaks tile alignment, and the
-        # only current user (sliding-window attention) runs fully masked regardless
+        # Dual source: the cached keys run masked (the boundary at `past` breaks their tile alignment)
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
         )
-        acc, m, l = _paged_attn_prefill_inner(
-            q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, tl.maximum(s_lo, past), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
-            n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, True, BLOCK_N,
-        )
-    elif NEW_KV == 2:
-        # Cache known empty: same structure as the cache path, reading the contiguous source
-        if CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
-            n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
+        n_new = tl.maximum(s_lo, past)
+        if CAUSAL and HAS_WINDOW_LEFT:
+            # New keys under a causal window (sliding-window attention), in tiles from n_new on: the tiles
+            # between the window's left edge for the last row of the block and the causal edge for the first
+            # are whole for every row and need no masking (a right window never cuts a causal key)
+            n_in = tl.minimum(
+                n_new + tl.cdiv(tl.maximum(q_abs_min + BLOCK_M - 1 - WINDOW_LEFT - n_new, 0), BLOCK_N) * BLOCK_N, s_hi)
+            n_out = n_new + (tl.maximum(tl.minimum(q_abs_min + 1, s_hi) - n_new, 0) // BLOCK_N) * BLOCK_N
+            n_out = tl.minimum(tl.maximum(n_out, n_in), s_hi)
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, n_new, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N,
+                True, True, BLOCK_N, REL_EXTENT,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N,
+                False, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
-                offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+                offs_n_base, n_new, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+    elif NEW_KV == 2:
+        # Cache known empty: same structure as the cache path, reading the contiguous source
+        if CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
+            n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
+            n_near = s_lo
+            if REL_EXTENT > 0:
+                # Tiles that every row of the block sees from REL_EXTENT positions back or more: no bias
+                n_near = tl.minimum(tl.maximum(((q_abs_min - REL_EXTENT + 1) // BLOCK_N) * BLOCK_N, s_lo),
+                                    tl.minimum(n_full, s_hi))
+                acc, m, l = _paged_attn_prefill_inner(
+                    q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                    offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                    n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                    False, True, BLOCK_N, 0,
+                )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+        elif CAUSAL and HAS_WINDOW_LEFT:
+            n_in = tl.minimum(
+                s_lo + tl.cdiv(tl.maximum(q_abs_min + BLOCK_M - 1 - WINDOW_LEFT - s_lo, 0), BLOCK_N) * BLOCK_N, s_hi)
+            n_out = s_lo + (tl.maximum(tl.minimum(q_abs_min + 1, s_hi) - s_lo, 0) // BLOCK_N) * BLOCK_N
+            n_out = tl.minimum(tl.maximum(n_out, n_in), s_hi)
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+        elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
+            n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, True, BLOCK_N, REL_EXTENT,
+            )
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
+            )
+        else:
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                True, True, BLOCK_N, REL_EXTENT,
             )
     elif CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
+        n_near = s_lo
+        if REL_EXTENT > 0:
+            # (as above: no bias on the tiles beyond its extent for every row)
+            n_near = tl.minimum(tl.maximum(((q_abs_min - REL_EXTENT + 1) // BLOCK_N) * BLOCK_N, s_lo),
+                                tl.minimum(n_full, s_hi))
+            acc, m, l = _paged_attn_prefill_inner(
+                q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+                offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+                n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+                False, False, BLOCK_N, 0,
+            )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N,
+            False, False, BLOCK_N, REL_EXTENT,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
+        )
+    elif CAUSAL and HAS_WINDOW_LEFT:
+        n_in = tl.minimum(
+            s_lo + tl.cdiv(tl.maximum(q_abs_min + BLOCK_M - 1 - WINDOW_LEFT - s_lo, 0), BLOCK_N) * BLOCK_N, s_hi)
+        n_out = s_lo + (tl.maximum(tl.minimum(q_abs_min + 1, s_hi) - s_lo, 0) // BLOCK_N) * BLOCK_N
+        n_out = tl.minimum(tl.maximum(n_out, n_in), s_hi)
+        acc, m, l = _paged_attn_prefill_inner(
+            q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+            offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+            True, False, BLOCK_N, REL_EXTENT,
+        )
+        acc, m, l = _paged_attn_prefill_inner(
+            q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+            offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+            False, False, BLOCK_N, REL_EXTENT,
+        )
+        acc, m, l = _paged_attn_prefill_inner(
+            q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+            offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+            True, False, BLOCK_N, REL_EXTENT,
+        )
+    elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
+        n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
+        acc, m, l = _paged_attn_prefill_inner(
+            q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+            offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+            False, False, BLOCK_N, REL_EXTENT,
+        )
+        acc, m, l = _paged_attn_prefill_inner(
+            q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
+            offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
+            n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
+            True, False, BLOCK_N, REL_EXTENT,
         )
     else:
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
-            offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len,
+            offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N,
+            True, False, BLOCK_N, REL_EXTENT,
         )
 
     if IS_SPLIT:
@@ -1707,7 +2384,11 @@ def _paged_attn_prefill_kernel(
     else:
         if HAS_SINKS:
             # m/l live in the log2 domain here, so the sink logit is scaled by log2(e)
-            sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
+            if SINK_ROWS:
+                sink = tl.load(sinks + (batch * q_len + offs_m) * n_q_heads + q_head,
+                               mask = valid_row, other = 0.0).to(tl.float32) * 1.4426950408889634
+            else:
+                sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
             m_top = tl.maximum(m, sink)
             alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_top))
             acc = acc * alpha_s[:, None]
@@ -1735,6 +2416,7 @@ def _paged_attn_prefill_combine_kernel(
     HD_PAD: tl.constexpr,
     WIDE_INDEX: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
 ):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
@@ -1757,7 +2439,11 @@ def _paged_attn_prefill_combine_kernel(
         m_max = tl.maximum(m_max, m_s)
     if HAS_SINKS:
         # partials are in the log2 domain; scale the sink logit by log2(e)
-        sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
+        if SINK_ROWS:
+            sink = tl.load(sinks + (batch * q_len + offs_m) * n_q_heads + q_head,
+                           mask = offs_m < q_len, other = 0.0).to(tl.float32) * 1.4426950408889634
+        else:
+            sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
         m_max = tl.maximum(m_max, sink)
     m_safe = tl.where(m_max == -float("inf"), 0.0, m_max)
 
@@ -1766,11 +2452,14 @@ def _paged_attn_prefill_combine_kernel(
     for sp in range(num_splits):
         ml_base = (pid_lin + sp) * BLOCK_M * 2
         m_s = tl.load(partial_ml + ml_base + rows * 2)
-        l_s = tl.load(partial_ml + ml_base + rows * 2 + 1)
-        w = tl.where(m_s == -float("inf"), 0.0, tl.exp2(m_s - m_safe))
-        o_s = tl.load(partial_o + (pid_lin + sp) * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :])
-        acc += o_s * w[:, None]
-        l_sum += l_s * w
+        if tl.max(m_s, axis = 0) > -float("inf"):
+            l_s = tl.load(partial_ml + ml_base + rows * 2 + 1)
+            active = m_s != -float("inf")
+            w = tl.where(active, tl.exp2(m_s - m_safe), 0.0)
+            o_s = tl.load(partial_o + (pid_lin + sp) * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :],
+                          mask = active[:, None], other = 0.0)
+            acc += o_s * w[:, None]
+            l_sum += l_s * w
 
     if HAS_SINKS:
         l_sum += tl.exp2(sink - m_safe)
@@ -1783,6 +2472,418 @@ def _paged_attn_prefill_combine_kernel(
         row64 = batch * q_len + offs_m[:, None]
     out_ptrs = out + ((row64 * n_q_heads + q_head) * head_dim + offs_d[None, :])
     tl.store(out_ptrs, out_tile, mask = (offs_m[:, None] < q_len) & d_mask[None, :])
+
+
+# ---- Factored relative-bias prefill kernels (Inkling2) ----------------------------------------------------
+# Avoids materializing the (bsz, q_len, n_q_heads, extent) bias table in global memory by computing
+# r_tile @ bank_slice on Tensor Cores in square (BLOCK_M == BLOCK_N) rolling slabs via tl.gather.
+# Full-attention layers split keys beyond REL_EXTENT into a separate far pass so far tiles keep wide
+# BLOCK_M=128 tiles with zero bias overhead; windowed and short-context calls run a single fused pass.
+
+@triton.jit
+def _paged_attn_prefill_rel_far_kernel(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    k_new,
+    v_new,
+    out_acc,
+    out_m,
+    out_l,
+    q_len,
+    kv_append_len,
+    num_pages_per_seq,
+    NEW_KV: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    WIDE_INDEX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEAR_ALIGN: tl.constexpr,
+):
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    bh = tl.program_id(1)
+    batch = bh // n_q_heads
+    q_head = bh - batch * n_q_heads
+    kv_head = q_head // (n_q_heads // n_kv_heads)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HD_PAD)
+    d_mask = offs_d < head_dim
+    valid_row = offs_m < q_len
+
+    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
+    q_abs_0 = total_k_len - q_len + pid_m * BLOCK_M
+    n_near = tl.maximum(((q_abs_0 - REL_EXTENT + 1) // NEAR_ALIGN) * NEAR_ALIGN, 0)
+
+    if WIDE_INDEX:
+        row_lin = (batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head
+    else:
+        row_lin = (batch * q_len + offs_m) * n_q_heads + q_head
+
+    if n_near <= 0:
+        tl.store(out_m + row_lin, tl.full((BLOCK_M,), -float("inf"), tl.float32), mask = valid_row)
+        tl.store(out_l + row_lin, tl.zeros((BLOCK_M,), tl.float32), mask = valid_row)
+        return
+
+    q_ptrs = q + (row_lin[:, None] * head_dim + offs_d[None, :])
+    q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
+    block_table_b = block_table + batch * num_pages_per_seq
+    qk_scale_log2e = scale * 1.4426950408889634
+    offs_n_base = tl.arange(0, BLOCK_N)
+
+    acc = tl.zeros((BLOCK_M, HD_PAD), dtype = tl.float32)
+    m = tl.full((BLOCK_M,), -float("inf"), dtype = tl.float32)
+    l = tl.zeros((BLOCK_M,), dtype = tl.float32)
+
+    if NEW_KV > 0:
+        past = total_k_len - kv_append_len
+        k_new_b = k_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
+        v_new_b = v_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
+    else:
+        past = total_k_len
+        k_new_b = k_new
+        v_new_b = v_new
+
+    if NEW_KV != 2:
+        c_hi = tl.minimum(n_near, past)
+        for n0 in range(0, c_hi, BLOCK_N):
+            offs_n = n0 + offs_n_base
+            if page_size % BLOCK_N == 0:
+                phys = tl.load(block_table_b + n0 // page_size)
+                base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+                k_ptrs = k_cache + (base_row * n_kv_heads + kv_head) * head_dim + offs_n_base[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+                v_ptrs = v_cache + (base_row * n_kv_heads + kv_head) * head_dim + offs_n_base[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+            else:
+                page = offs_n // page_size
+                page_off = offs_n - page * page_size
+                phys = tl.load(block_table_b + page, mask = offs_n < c_hi, other = 0)
+                k_ptrs = k_cache + (((phys[None, :] * page_size + page_off[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+                v_ptrs = v_cache + (((phys[:, None] * page_size + page_off[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            if NEW_KV == 1:
+                if HD_PAD > head_dim:
+                    k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < c_hi) & d_mask[:, None], other = 0.0)
+                else:
+                    k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < c_hi, other = 0.0)
+            elif HD_PAD > head_dim:
+                k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
+            else:
+                k_tile = tl.load(k_ptrs)
+            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+            if NEW_KV == 1:
+                scores = tl.where(offs_n[None, :] < c_hi, scores, -float("inf"))
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+            if NEW_KV == 1:
+                if HD_PAD > head_dim:
+                    v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < c_hi) & d_mask[None, :], other = 0.0)
+                else:
+                    v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < c_hi, other = 0.0)
+            elif HD_PAD > head_dim:
+                v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
+            else:
+                v_tile = tl.load(v_ptrs)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+
+    if NEW_KV > 0:
+        for n0 in range(past, n_near, BLOCK_N):
+            offs_n = n0 + offs_n_base
+            k_ptrs = k_new_b + ((offs_n[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+            v_ptrs = v_new_b + ((offs_n[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            if HD_PAD > head_dim:
+                k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_near) & d_mask[:, None], other = 0.0)
+            else:
+                k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_near, other = 0.0)
+            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+            if NEW_KV == 1:
+                scores = tl.where(offs_n[None, :] < n_near, scores, -float("inf"))
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+            if HD_PAD > head_dim:
+                v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_near) & d_mask[None, :], other = 0.0)
+            else:
+                v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_near, other = 0.0)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+
+    tl.store(out_m + row_lin, m, mask = valid_row)
+    tl.store(out_l + row_lin, l, mask = valid_row)
+    tl.store(out_acc + row_lin[:, None] * HD_PAD + offs_d[None, :], acc, mask = valid_row[:, None])
+
+
+@triton.jit
+def _prefill_rel_rolling_loop(
+    q_tile, r_tile, acc, m, l,
+    k_src, v_src, block_table_b, rel_bank,
+    kv_head, offs_n_base, n_start, n_end_loop,
+    q_abs, q_abs_0, valid_row, qk_scale_log2e, n_end_mask,
+    n_in, n_out,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    D_REL: tl.constexpr,
+    D_REL_PAD: tl.constexpr,
+    WINDOW_LEFT,
+    HAS_WINDOW_LEFT: tl.constexpr,
+    SRC_NEW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+):
+    offs_d = tl.arange(0, HD_PAD)
+    d_mask = offs_d < head_dim
+    offs_r = tl.arange(0, D_REL_PAD)
+    rel_mask = offs_r < D_REL
+
+    d_hi = (q_abs_0 - n_start) + offs_n_base
+    b_hi = tl.load(
+        rel_bank + offs_r[:, None] * REL_EXTENT + d_hi[None, :],
+        mask = rel_mask[:, None] & (d_hi[None, :] >= 0) & (d_hi[None, :] < REL_EXTENT),
+        other = 0.0,
+    )
+    T_hi = tl.dot(r_tile, b_hi).to(tl.float16)
+
+    for n0 in range(n_start, n_end_loop, BLOCK_N):
+        offs_n = n0 + offs_n_base
+        if SRC_NEW:
+            k_ptrs = k_src + ((offs_n[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+            v_ptrs = v_src + ((offs_n[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+        elif page_size % BLOCK_N == 0:
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            k_ptrs = k_src + (base_row * n_kv_heads + kv_head) * head_dim + offs_n_base[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+            v_ptrs = v_src + (base_row * n_kv_heads + kv_head) * head_dim + offs_n_base[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+        else:
+            page = offs_n // page_size
+            page_off = offs_n - page * page_size
+            phys = tl.load(block_table_b + page, mask = offs_n < n_end_mask, other = 0)
+            k_ptrs = k_src + (((phys[None, :] * page_size + page_off[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+            v_ptrs = v_src + (((phys[:, None] * page_size + page_off[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+
+        if HD_PAD > head_dim:
+            k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_end_mask) & d_mask[:, None], other = 0.0)
+        else:
+            k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end_mask, other = 0.0)
+        scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+
+        d_lo = (q_abs_0 - n0 - BLOCK_N) + offs_n_base
+        b_lo = tl.load(
+            rel_bank + offs_r[:, None] * REL_EXTENT + d_lo[None, :],
+            mask = rel_mask[:, None] & (d_lo[None, :] >= 0) & (d_lo[None, :] < REL_EXTENT),
+            other = 0.0,
+        )
+        T_lo = tl.dot(r_tile, b_lo).to(tl.float16)
+        om = tl.arange(0, BLOCK_M)
+        on = tl.arange(0, BLOCK_N)
+        g_idx = (om[:, None] - on[None, :]) & (BLOCK_N - 1)
+        scores += tl.where(
+            om[:, None] >= on[None, :],
+            tl.gather(T_hi, g_idx, axis = 1),
+            tl.gather(T_lo, g_idx, axis = 1),
+        ).to(tl.float32)
+        T_hi = T_lo
+
+        if (n0 < n_in) | (n0 >= n_out):
+            valid = valid_row[:, None] & (offs_n[None, :] < n_end_mask) & (offs_n[None, :] <= q_abs[:, None])
+            if HAS_WINDOW_LEFT:
+                valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+            scores = tl.where(valid, scores, -float("inf"))
+
+        m_new = tl.maximum(m, tl.max(scores, axis = 1))
+        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+        l = l * alpha + tl.sum(p, axis = 1)
+
+        if HD_PAD > head_dim:
+            v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_end_mask) & d_mask[None, :], other = 0.0)
+        else:
+            v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end_mask, other = 0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        m = m_new
+
+    return acc, m, l
+
+
+@triton.jit
+def _paged_attn_prefill_rel_fused_kernel(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    k_new,
+    v_new,
+    sinks,
+    r_states,
+    rel_bank,
+    in_acc,
+    in_m,
+    in_l,
+    q_len,
+    kv_append_len,
+    num_pages_per_seq,
+    WINDOW_LEFT,
+    NEW_KV: tl.constexpr,
+    RESUME_FAR: tl.constexpr,
+    FAR_BLOCK_M: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    D_REL: tl.constexpr,
+    D_REL_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    HAS_WINDOW_LEFT: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    WIDE_INDEX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+):
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    bh = tl.program_id(1)
+    batch = bh // n_q_heads
+    q_head = bh - batch * n_q_heads
+    kv_head = q_head // (n_q_heads // n_kv_heads)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HD_PAD)
+    d_mask = offs_d < head_dim
+    valid_row = offs_m < q_len
+
+    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
+    q_abs_0 = total_k_len - q_len + pid_m * BLOCK_M
+    q_abs = total_k_len - q_len + offs_m
+
+    if WIDE_INDEX:
+        row_lin = (batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head
+    else:
+        row_lin = (batch * q_len + offs_m) * n_q_heads + q_head
+
+    q_ptrs = q + (row_lin[:, None] * head_dim + offs_d[None, :])
+    q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
+
+    offs_r = tl.arange(0, D_REL_PAD)
+    rel_mask = offs_r < D_REL
+    r_ptrs = r_states + (row_lin[:, None] * D_REL + offs_r[None, :])
+    r_tile = tl.load(r_ptrs, mask = valid_row[:, None] & rel_mask[None, :], other = 0.0)
+    # Pre-scale r_tile by log2(e) once so rolling T_hi/T_lo dots land directly in log2 domain
+    r_tile = (r_tile.to(tl.float32) * 1.4426950408889634).to(tl.float16)
+
+    block_table_b = block_table + batch * num_pages_per_seq
+    qk_scale_log2e = scale * 1.4426950408889634
+    offs_n_base = tl.arange(0, BLOCK_N)
+
+    n_hi = tl.minimum(q_abs_0 + BLOCK_M, total_k_len)
+    if RESUME_FAR:
+        far_q_abs_0 = total_k_len - q_len + ((pid_m * BLOCK_M) // FAR_BLOCK_M) * FAR_BLOCK_M
+        n_lo = tl.maximum(((far_q_abs_0 - REL_EXTENT + 1) // BLOCK_N) * BLOCK_N, 0)
+        if n_lo > 0:
+            m = tl.load(in_m + row_lin, mask = valid_row, other = -float("inf"))
+            l = tl.load(in_l + row_lin, mask = valid_row, other = 0.0)
+            acc = tl.load(in_acc + row_lin[:, None] * HD_PAD + offs_d[None, :], mask = valid_row[:, None], other = 0.0)
+        else:
+            m = tl.full((BLOCK_M,), -float("inf"), dtype = tl.float32)
+            l = tl.zeros((BLOCK_M,), dtype = tl.float32)
+            acc = tl.zeros((BLOCK_M, HD_PAD), dtype = tl.float32)
+    else:
+        n_lo = 0
+        if HAS_WINDOW_LEFT:
+            n_lo = tl.maximum(((q_abs_0 - WINDOW_LEFT) // BLOCK_N) * BLOCK_N, 0)
+        m = tl.full((BLOCK_M,), -float("inf"), dtype = tl.float32)
+        l = tl.zeros((BLOCK_M,), dtype = tl.float32)
+        acc = tl.zeros((BLOCK_M, HD_PAD), dtype = tl.float32)
+
+    if NEW_KV > 0:
+        past = total_k_len - kv_append_len
+        k_new_b = k_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
+        v_new_b = v_new + ((batch * kv_append_len - past).to(tl.int64) * n_kv_heads) * head_dim
+    else:
+        past = total_k_len
+        k_new_b = k_new
+        v_new_b = v_new
+
+    if NEW_KV == 1:
+        c_hi = tl.minimum(n_hi, past)
+        if n_lo < c_hi:
+            # Past cached tiles run masked (past may not align to BLOCK_N)
+            acc, m, l = _prefill_rel_rolling_loop(
+                q_tile, r_tile, acc, m, l, k_cache, v_cache, block_table_b, rel_bank,
+                kv_head, offs_n_base, n_lo, c_hi, q_abs, q_abs_0, valid_row, qk_scale_log2e, c_hi,
+                c_hi, c_hi, n_kv_heads, page_size, head_dim, HD_PAD, D_REL, D_REL_PAD,
+                WINDOW_LEFT, HAS_WINDOW_LEFT, False, BLOCK_M, BLOCK_N, REL_EXTENT,
+            )
+        n_new = tl.maximum(n_lo, past)
+        if n_new < n_hi:
+            if HAS_WINDOW_LEFT:
+                n_in = tl.minimum(
+                    n_new + tl.cdiv(tl.maximum(q_abs_0 + BLOCK_M - 1 - WINDOW_LEFT - n_new, 0), BLOCK_N) * BLOCK_N, n_hi)
+            else:
+                n_in = n_new
+            n_out = n_new + (tl.maximum(tl.minimum(q_abs_0 + 1, n_hi) - n_new, 0) // BLOCK_N) * BLOCK_N
+            n_out = tl.minimum(tl.maximum(n_out, n_in), n_hi)
+            acc, m, l = _prefill_rel_rolling_loop(
+                q_tile, r_tile, acc, m, l, k_new_b, v_new_b, block_table_b, rel_bank,
+                kv_head, offs_n_base, n_new, n_hi, q_abs, q_abs_0, valid_row, qk_scale_log2e, total_k_len,
+                n_in, n_out, n_kv_heads, page_size, head_dim, HD_PAD, D_REL, D_REL_PAD,
+                WINDOW_LEFT, HAS_WINDOW_LEFT, True, BLOCK_M, BLOCK_N, REL_EXTENT,
+            )
+    else:
+        if n_lo < n_hi:
+            if HAS_WINDOW_LEFT:
+                n_in = tl.minimum(
+                    n_lo + tl.cdiv(tl.maximum(q_abs_0 + BLOCK_M - 1 - WINDOW_LEFT - n_lo, 0), BLOCK_N) * BLOCK_N, n_hi)
+            else:
+                n_in = n_lo
+            n_out = n_lo + (tl.maximum(tl.minimum(q_abs_0 + 1, n_hi) - n_lo, 0) // BLOCK_N) * BLOCK_N
+            n_out = tl.minimum(tl.maximum(n_out, n_in), n_hi)
+            acc, m, l = _prefill_rel_rolling_loop(
+                q_tile, r_tile, acc, m, l,
+                k_new_b if NEW_KV == 2 else k_cache,
+                v_new_b if NEW_KV == 2 else v_cache,
+                block_table_b, rel_bank,
+                kv_head, offs_n_base, n_lo, n_hi, q_abs, q_abs_0, valid_row, qk_scale_log2e, total_k_len,
+                n_in, n_out, n_kv_heads, page_size, head_dim, HD_PAD, D_REL, D_REL_PAD,
+                WINDOW_LEFT, HAS_WINDOW_LEFT, NEW_KV == 2, BLOCK_M, BLOCK_N, REL_EXTENT,
+            )
+
+    if HAS_SINKS:
+        if SINK_ROWS:
+            sink = tl.load(sinks + row_lin, mask = valid_row, other = -float("inf")).to(tl.float32) * 1.4426950408889634
+        else:
+            sink = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
+        m_all = tl.maximum(m, sink)
+        m_exp = tl.where(m_all == -float("inf"), 0.0, m_all)
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+        l = l * alpha + tl.exp2(sink - m_exp)
+        acc = acc * alpha[:, None]
+
+    inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+    out_tile = (acc * inv_l[:, None]).to(tl.float16)
+    tl.store(out + (row_lin[:, None] * head_dim + offs_d[None, :]), out_tile,
+             mask = valid_row[:, None] & d_mask[None, :])
 
 
 # Pipeline-stage pick for the quantized-cache prefill kernel: the in-loop dequant leaves the
@@ -1851,6 +2952,8 @@ def paged_attn_triton_prefill(
     n_kv_heads_override: int | None = None,
     k_new: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
+    rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                            # then also be per query, (bsz, q_len, q_heads)
 ) -> torch.Tensor:
     """Prefill (large q_len) attention over the paged cache.
 
@@ -1877,8 +2980,9 @@ def paged_attn_triton_prefill(
             raise ValueError("k_cache required unless attending directly over k_new/v_new")
         n_kv_heads = k_new.shape[2]
         page_size = 256
-        block_table = torch.zeros((bsz, 1), dtype = torch.int32, device = q.device)
-        cache_seqlens = torch.zeros((bsz,), dtype = torch.int32, device = q.device)
+        zeros = _get_zeros_i32(q.device, bsz)
+        block_table = zeros.view(bsz, 1)
+        cache_seqlens = zeros
         k_cache = q  # never dereferenced: the page ranges are empty
         v_cache = q
     elif qc is None:
@@ -1924,7 +3028,6 @@ def paged_attn_triton_prefill(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
-    sinks, has_sinks = _prep_sinks(sinks, n_q_heads, q)
 
     staging_slices = None
     if qc is not None:
@@ -1953,7 +3056,8 @@ def paged_attn_triton_prefill(
             npps_w = block_table.shape[1]
             if max_kv_len is not None:
                 npps_w = min(npps_w, -(-(max_kv_len + kv_append_len) // page_size))
-                block_table = block_table[:, :npps_w].contiguous()
+                if npps_w < block_table.shape[1] or not block_table.is_contiguous():
+                    block_table = block_table[:, :npps_w].contiguous()
             n_kvh = n_kv_heads_override
             w = min(npps_w, max(1, max(_qc_staging_pages, staging_pages or 0)))
             kd = torch.empty((bsz * w, page_size, n_kvh, head_dim), dtype = torch.half, device = q.device)
@@ -1963,7 +3067,7 @@ def paged_attn_triton_prefill(
                     k_cache, k_scales, kd, v_cache, v_scales, vd,
                     cache_seqlens, block_table, page_size, kv_append_len, 0.0,
                 )
-                block_table = torch.arange(bsz * npps_w, dtype = torch.int32, device = q.device).view(bsz, npps_w)
+                block_table = _get_identity_bt(q.device, bsz * npps_w).view(bsz, npps_w)
             else:
                 # The dequant compacts the block-table slice it is given into scratch page 0.. and
                 # stops at its own cache_seqlens[b] + bonus_len: a slice wider than the row still
@@ -1977,6 +3081,95 @@ def paged_attn_triton_prefill(
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
+
+    factored_ok = (
+        isinstance(rel_bias, tuple) and _HAS_GATHER and causal and
+        (softcap or 0.0) == 0.0 and hd_pad <= 128 and
+        qc is None and staging_slices is None and
+        block_m is None and block_n is None and num_warps is None and num_stages is None and num_splits is None
+    )
+    sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
+        sinks, rel_bias, q, allow_factored = factored_ok, want_rev = False,
+    )
+
+    # Fused factored relative-bias prefill (Inkling2): computes r_tile @ bank on Tensor Cores in square
+    # 64x64 rolling slabs via tl.gather, eliminating the (bsz, q_len, n_q_heads, extent) global bias table.
+    # Full-attention layers run far keys (> rel_extent) in a wider 128-row pass first so far tiles keep
+    # full throughput with zero bias overhead; windowed and short-context calls run one fused pass.
+    if d_rel > 0:
+        d_rel_pad = max(16, triton.next_power_of_2(d_rel))
+        num_pages_per_seq = block_table.shape[1]
+        wide_index = bsz * q_len * n_q_heads * max(hd_pad, d_rel) >= 1 << 31
+        bound_kv = q_len if new_kv_mode == 2 else (
+            min(num_pages_per_seq * page_size + kv_append_len, max_kv_len + kv_append_len)
+            if max_kv_len is not None else num_pages_per_seq * page_size + kv_append_len
+        )
+        need_far = (window_left < 0) and (bound_kv > rel_extent)
+        kn_arg = k_new if new_kv_mode else q
+        vn_arg = v_new if new_kv_mode else q
+
+        with torch.cuda.device(q.device):
+            if k is not None and kv_append_len:
+                _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz,
+                                 kv_append_len, n_kv_heads, page_size, head_dim)
+
+            far_bm = 128
+            if need_far:
+                far_acc = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads * hd_pad, torch.float32, "pfr_acc")
+                far_m = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_m")
+                far_l = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_l")
+                blackwell_far = not ROCM and device_capability(q.device)[0] >= 10
+                far_cands = (
+                    [(128, 32, 4, 3), (128, 64, 8, 2), (128, 32, 8, 2), (128, 32, 4, 2), (128, 32, 8, 1), (64, 32, 4, 1)]
+                    if blackwell_far else
+                    [(128, 64, 8, 2), (128, 32, 8, 2), (128, 32, 4, 2), (128, 32, 8, 1), (64, 32, 4, 1)]
+                )
+                far_key = (head_dim, hd_pad, new_kv_mode, page_size, rel_extent, wide_index)
+                def _far_args(cfg):
+                    bm_, bn_, nw_, ns_ = cfg
+                    return (
+                        q, k_cache, v_cache, block_table, cache_seqlens, kn_arg, vn_arg,
+                        far_acc, far_m, far_l,
+                        q_len, kv_append_len, num_pages_per_seq, new_kv_mode,
+                        n_q_heads, n_kv_heads, page_size, head_dim, hd_pad, float(softmax_scale),
+                        rel_extent, wide_index, bm_, bn_, 64,
+                    ), nw_, ns_
+                far_cfg = pick_config(
+                    q.device, "paged_attn_prefill_rel_far", far_key, far_cands,
+                    lambda c: shared_bytes(_paged_attn_prefill_rel_far_kernel, _far_args(c)[0],
+                                           num_warps = c[2], num_stages = c[3]),
+                )
+                far_bm = far_cfg[0]
+                f_args, f_nw, f_ns = _far_args(far_cfg)
+                _paged_attn_prefill_rel_far_kernel[(triton.cdiv(q_len, far_bm), bsz * n_q_heads)](
+                    *f_args, num_warps = f_nw, num_stages = f_ns,
+                )
+            else:
+                far_acc = far_m = far_l = q
+
+            near_cands = [(64, 64, 8, 2), (64, 64, 8, 1), (64, 64, 4, 1)]
+            near_key = (head_dim, hd_pad, d_rel, d_rel_pad, new_kv_mode, need_far, far_bm,
+                        window_left >= 0, has_sinks, sink_rows, wide_index, page_size, rel_extent)
+            def _near_args(cfg):
+                bm_, bn_, nw_, ns_ = cfg
+                return (
+                    q, k_cache, v_cache, block_table, cache_seqlens, out, kn_arg, vn_arg,
+                    sinks, rel, rel_bank, far_acc, far_m, far_l,
+                    q_len, kv_append_len, num_pages_per_seq, int(window_left),
+                    new_kv_mode, need_far, far_bm, n_q_heads, n_kv_heads, page_size,
+                    head_dim, hd_pad, d_rel, d_rel_pad, float(softmax_scale),
+                    window_left >= 0, has_sinks, sink_rows, wide_index, bm_, bn_, rel_extent,
+                ), nw_, ns_
+            near_cfg = pick_config(
+                q.device, "paged_attn_prefill_rel_fused", near_key, near_cands,
+                lambda c: shared_bytes(_paged_attn_prefill_rel_fused_kernel, _near_args(c)[0],
+                                       num_warps = c[2], num_stages = c[3]),
+            )
+            n_args, n_nw, n_ns = _near_args(near_cfg)
+            _paged_attn_prefill_rel_fused_kernel[(triton.cdiv(q_len, near_cfg[0]), bsz * n_q_heads)](
+                *n_args, num_warps = n_nw, num_stages = n_ns,
+            )
+        return out
 
     # sm_75: a prefill chunk over a dense fp16 cache (the staged window above, or the fp16 cache itself)
     # attends through SDPA / fa75 instead of the Triton kernel (util/backend.py). The direct quantized
@@ -1999,13 +3192,19 @@ def paged_attn_triton_prefill(
     # each warp on whole 16-row MMA tiles; eight warps split the rows below that granularity
     # and stall the dots (issue #384). Blackwell prefers narrower kv tiles and a third stage
     # (HIP reports the gfx generation as the major version, so the threshold only applies to CUDA)
-    blackwell = not ROCM and torch.cuda.get_device_capability(q.device)[0] >= 10
+    blackwell = not ROCM and device_capability(q.device)[0] >= 10
     if hd_pad <= 128:
         cfg = (128, 32, 4, 3) if blackwell else (128, 32, 4, 2)
     elif hd_pad <= 256:
         cfg = (64, 32, 4, 2)
     else:
         cfg = (32, 16, 4, 2)
+    # Relative bias: every thread also carries its share of a (q tile, kv tile) bias tile, which puts the stock
+    # tiles past the register cliff on Ampere, Ada and Blackwell alike. Eight warps over a wide kv tile stay
+    # below it. A windowed call takes the bias on every tile and wants half the q rows; without a window most
+    # tiles lie beyond the bias (they skip it) and the full q tile serves those better
+    if rel_extent and hd_pad <= 128:
+        cfg = (64, 128, 8, 1) if window_left >= 0 else (128, 128, 8, 1)
     # RDNA (wave32): eight warps over a 128-row q tile, so each wave still owns whole 16-row WMMA tiles;
     # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS.
     if ROCM:
@@ -2024,7 +3223,7 @@ def paged_attn_triton_prefill(
     # narrower q tile doubles the program count and the 8 warps keep the dots fed, the kv tile
     # stays intact. The other hd_pad ranges halve the q tile only (unmeasured: no pre-Ampere
     # model at those dims).
-    if torch.cuda.get_device_capability(q.device)[0] < 8:
+    if not ROCM and device_capability(q.device)[0] < 8:
         cfg = (16, 32, 8, 2) if hd_pad == 256 else (max(16, cfg[0] // 2), cfg[1], cfg[2], cfg[3])
     forced = (block_m, block_n, num_warps, num_stages)
     if qc is not None and block_n is None:
@@ -2045,6 +3244,8 @@ def paged_attn_triton_prefill(
         # 8-warp, 3-stage tile does not fit (head_dim 128 at k8/v8 on Blackwell)
         warps = 8 if bn >= 64 and not ROCM else cfg[2]
         cfg = (cfg[0], bn, warps, cfg[3])
+    if block_m is None and q_len <= 32 and cfg[0] > 32 and not rel_extent:
+        cfg = (32, cfg[1], cfg[2], cfg[3])
     stock = tuple(f if f is not None else c for f, c in zip(forced, cfg))
     # Caller-forced values pin the config; otherwise the ladder is walked against the device's
     # shared memory budget (smem.py), which only steps below the stock tiles on small devices
@@ -2084,7 +3285,7 @@ def paged_attn_triton_prefill(
                 splits = min(splits, max_splits)
         return splits
 
-    def prepare(cfg, slice = None):
+    def prepare(cfg, slice = None, alloc_partials = True):
         """Launch geometry for one tile config: grid, kv split count, partial buffers and the
         kernel argument list (the probe compiles with exactly the launch's arguments). A staging
         slice overrides the cache tensors, block table, kv offset, resume flag and split count,
@@ -2100,8 +3301,11 @@ def paged_attn_triton_prefill(
         is_split = splits > 1 or part_o is not None
         if is_split:
             if part_o is None:
-                part_o = torch.empty(programs * splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
-                part_ml = torch.empty(programs * splits * block_m * 2, dtype = torch.float32, device = q.device)
+                if alloc_partials:
+                    part_o = torch.empty(programs * splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
+                    part_ml = torch.empty(programs * splits * block_m * 2, dtype = torch.float32, device = q.device)
+                else:
+                    part_o = part_ml = _get_dummy_f32(q.device)
             partial_o = part_o
             partial_ml = part_ml
         else:
@@ -2118,13 +3322,13 @@ def paged_attn_triton_prefill(
         args = (
             q, kc_, vc_, bt_, cache_seqlens, out,
             partial_o, partial_ml, k_scales, v_scales, h32,
-            k_new if new_kv_mode else q, v_new if new_kv_mode else q, sinks,
+            k_new if new_kv_mode else q, v_new if new_kv_mode else q, sinks, rel,
             splits, resume, is_split, new_kv_mode, qck, qcv,
             q_len, kv_append_len, kv_offset, n_q_heads, n_kv_heads,
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
             window_left >= 0, window_right >= 0, float(softcap or 0.0),
-            has_sinks, wide_index, block_m, block_n,
+            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent,
         )
         return grid, args, num_warps, num_stages, q_blocks, splits, partial_o, partial_ml, block_m, wide_index
 
@@ -2134,10 +3338,28 @@ def paged_attn_triton_prefill(
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles)
+                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
+                   ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
-            _, args, nw, ns, *_ = prepare(cfg)
-            return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
+            if staging_slices is None:
+                launches = (None,)
+            else:
+                # Sliced staging launches the split form whatever the split count, and from the second slice
+                # on its resume form, which reloads the running accumulator: its own footprint (the reload of
+                # a BLOCK_M x HD_PAD fp32 tile goes through shared memory on some backends)
+                kd_, vd_, w_ = staging_slices[4], staging_slices[5], staging_slices[7]
+                id_bt = _get_identity_bt(q.device, bsz * w_).view(bsz, w_)
+                dummy = _get_dummy_f32(q.device)
+                splits = kv_splits(cfg[0], w_)
+                launches = tuple(
+                    _StagingSlice(kd_, vd_, id_bt, resume * w_ * page_size, resume, splits, dummy, dummy)
+                    for resume in (0, 1)
+                )
+            need = 0
+            for s in launches:
+                _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
+                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
+            return need
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
         if staging_slices is not None:
@@ -2183,7 +3405,7 @@ def paged_attn_triton_prefill(
                                            softmax_scale, offs, bool(p0 > 0))
                 _paged_attn_prefill_combine_kernel[(q_blocks, n_bh)](
                     part_o, part_ml, out, h32, sinks,
-                    1, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, BM,
+                    1, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, BM, sink_rows,
                     num_warps = 8, num_stages = 1,
                 )
                 return out
@@ -2194,9 +3416,7 @@ def paged_attn_triton_prefill(
             # The kv split count of a full-width slice, kept for every slice: split s of slice i
             # resumes from split s of slice i-1 (the partial slot carries the split index), and the
             # combine merges the splits once at the end, so slicing costs no grid parallelism
-            id_bt0 = torch.arange(bsz * w, dtype = torch.int32, device = q.device).view(bsz, w)
-            _, _, _, _, _, slice_splits, _, _, _, _ = prepare(
-                cfg, slice = _StagingSlice(kd_, vd_, id_bt0, 0, 0, None, None, None))
+            slice_splits = kv_splits(block_m, w)
             part_o = torch.empty(programs * slice_splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
             part_ml = torch.empty(programs * slice_splits * block_m * 2, dtype = torch.float32, device = q.device)
             wide_index = False
@@ -2206,14 +3426,14 @@ def paged_attn_triton_prefill(
                     sk_cache, sk_scales, kd_, sv_cache, sv_scales, vd_,
                     cache_seqlens, sbt[:, p0:p0 + pw].contiguous(), page_size, kv_append_len, 0.0,
                 )
-                id_bt = torch.arange(bsz * pw, dtype = torch.int32, device = q.device).view(bsz, pw)
+                id_bt = _get_identity_bt(q.device, bsz * pw).view(bsz, pw)
                 grid, args, num_warps, num_stages, _, _, _, _, _, wide_index = prepare(
                     cfg, slice = _StagingSlice(kd_, vd_, id_bt, p0 * page_size, int(p0 > 0), slice_splits, part_o, part_ml),
                 )
                 _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = num_stages)
             _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
                 part_o, part_ml, out, h32, sinks,
-                slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m,
+                slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
                 num_warps = 8, num_stages = 1,
             )
             return out
@@ -2246,7 +3466,7 @@ def paged_attn_triton_prefill(
         if num_splits > 1:
             _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
                 partial_o, partial_ml, out, h32, sinks,
-                num_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m,
+                num_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
                 num_warps=8, num_stages=1,
             )
     return out
@@ -2273,6 +3493,7 @@ def fn_triton_attn_nocache(args: AttnArgs) -> torch.Tensor | None:
         window_size = args.get_window_size(),
         softcap = args.softcap,
         sinks = args.sinks,
+        rel_bias = args.rel_bias,
         k_new = args.k,
         v_new = args.v,
     )
@@ -2290,6 +3511,8 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
         return None
 
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_prefill(**a) for a in arglist], dim=1)
 
@@ -2306,6 +3529,7 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         max_kv_len=args.max_kv_len,
     )
 
@@ -2340,7 +3564,7 @@ def _varlen_attn_kernel(
     denominator without a value; SINK_KEY0 adds the per-head sink to the logit of each
     segment's first key instead (MiMo-ViT), so the mass lands on that key's value and the
     window still decides whether the key is visible at all."""
-    pid_m = tl.program_id(0)
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if CAUSAL else tl.program_id(0)
     seg = tl.program_id(1)
     q_head = tl.program_id(2)
     group_size = n_q_heads // n_kv_heads
@@ -2357,8 +3581,15 @@ def _varlen_attn_kernel(
     valid_row = offs_m < seg_len
     d_mask = offs_d < head_dim
 
-    q_ptrs = q + ((q0 + offs_m[:, None]) * n_q_heads + q_head) * head_dim + offs_d[None, :]
-    q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
+    q0_64 = q0.to(tl.int64)
+    q_base = q + (q0_64 * n_q_heads + q_head) * head_dim
+    k_base = k + (q0_64 * n_kv_heads + kv_head) * head_dim
+    v_base = v + (q0_64 * n_kv_heads + kv_head) * head_dim
+    q_ptrs = q_base + offs_m[:, None] * (n_q_heads * head_dim) + offs_d[None, :]
+    if HEAD_DIM_P2 > head_dim:
+        q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
+    else:
+        q_tile = tl.load(q_ptrs, mask = valid_row[:, None], other = 0.0)
     qk_scale_log2e = scale * 1.4426950408889634
     if SINK_KEY0:
         sink_l2 = tl.load(sinks + q_head).to(tl.float32) * 1.4426950408889634
@@ -2369,6 +3600,8 @@ def _varlen_attn_kernel(
 
     if CAUSAL:
         n_hi = tl.minimum(pid_m * BLOCK_M + BLOCK_M, seg_len)
+    elif WINDOW_RIGHT >= 0:
+        n_hi = tl.minimum(pid_m * BLOCK_M + BLOCK_M + WINDOW_RIGHT, seg_len)
     else:
         n_hi = seg_len
     n_lo = 0
@@ -2376,52 +3609,104 @@ def _varlen_attn_kernel(
         n_lo = tl.maximum(0, pid_m * BLOCK_M - WINDOW_LEFT)
         n_lo = (n_lo // BLOCK_N) * BLOCK_N
 
-    # Interior tiles need no masking (invalid q rows produce harmless finite garbage that the
-    # store mask drops); only the causal boundary / segment tail tiles run the masked path
-    if WINDOW_LEFT >= 0 or WINDOW_RIGHT >= 0:
-        n_full = n_lo
+    # Interior tiles [n_in, n_out) need no masking (invalid q rows produce harmless finite
+    # garbage that the store mask drops); left-window boundary [n_lo, n_in) and causal /
+    # right-window / segment-tail tiles [n_out, n_hi) run the masked path.
+    if CAUSAL and WINDOW_LEFT >= 0:
+        n_in = tl.minimum(
+            n_lo + tl.cdiv(tl.maximum(pid_m * BLOCK_M + BLOCK_M - 1 - WINDOW_LEFT - n_lo, 0), BLOCK_N) * BLOCK_N, n_hi)
+        n_out = n_lo + (tl.maximum(tl.minimum(pid_m * BLOCK_M + 1, n_hi) - n_lo, 0) // BLOCK_N) * BLOCK_N
+        n_out = tl.minimum(tl.maximum(n_out, n_in), n_hi)
+    elif WINDOW_LEFT >= 0 or WINDOW_RIGHT >= 0:
+        n_in = n_lo
+        n_out = n_lo
     elif CAUSAL:
-        n_full = (tl.minimum(pid_m * BLOCK_M, n_hi) // BLOCK_N) * BLOCK_N
+        n_in = n_lo
+        n_out = (tl.minimum(pid_m * BLOCK_M, n_hi) // BLOCK_N) * BLOCK_N
     else:
-        n_full = (n_hi // BLOCK_N) * BLOCK_N
+        n_in = n_lo
+        n_out = (n_hi // BLOCK_N) * BLOCK_N
 
-    for n0 in range(n_lo, n_full, BLOCK_N):
+    for n0 in range(n_in, n_out, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
-        k_ptrs = k + ((q0 + offs_n[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None]
-        k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
+        k_ptrs = k_base + offs_n[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+        if HEAD_DIM_P2 > head_dim:
+            k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
+        else:
+            k_tile = tl.load(k_ptrs)
         scores = tl.dot(q_tile, k_tile)
         if SOFTCAP > 0.0:
-            s_nat = scores * scale
-            s_nat = (2.0 / (1.0 + tl.exp(-2.0 * (s_nat / SOFTCAP))) - 1.0) * SOFTCAP
-            scores = s_nat * 1.4426950408889634
+            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
             scores = scores * qk_scale_log2e
         if SINK_KEY0:
-            scores = tl.where(offs_n[None, :] == 0, scores + sink_l2, scores)
+            if n0 == 0:
+                scores = tl.where(offs_n[None, :] == 0, scores + sink_l2, scores)
 
         m_new = tl.maximum(m, tl.max(scores, axis = 1))
         p = tl.exp2(scores - m_new[:, None])
         alpha = tl.exp2(m - m_new)
         l = l * alpha + tl.sum(p, axis = 1)
 
-        v_ptrs = v + ((q0 + offs_n[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :]
-        v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+        v_ptrs = v_base + offs_n[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+        if HEAD_DIM_P2 > head_dim:
+            v_tile = tl.load(v_ptrs, mask = d_mask[None, :], other = 0.0)
+        else:
+            v_tile = tl.load(v_ptrs)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
 
-    for n0 in range(tl.maximum(n_full, n_lo), n_hi, BLOCK_N):
+    if CAUSAL and WINDOW_LEFT >= 0:
+        for n0 in range(n_lo, n_in, BLOCK_N):
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            k_ptrs = k_base + offs_n[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+            if HEAD_DIM_P2 > head_dim:
+                k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_hi) & d_mask[:, None], other = 0.0)
+            else:
+                k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_hi, other = 0.0)
+            scores = tl.dot(q_tile, k_tile)
+            if SOFTCAP > 0.0:
+                scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+            else:
+                scores = scores * qk_scale_log2e
+            if SINK_KEY0:
+                if n0 == 0:
+                    scores = tl.where(offs_n[None, :] == 0, scores + sink_l2, scores)
+
+            valid = valid_row[:, None] & (offs_n[None, :] < n_hi) & (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= offs_m[:, None] - WINDOW_LEFT)
+            scores = tl.where(valid, scores, -float("inf"))
+
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+
+            v_ptrs = v_base + offs_n[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+            if HEAD_DIM_P2 > head_dim:
+                v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_hi) & d_mask[None, :], other = 0.0)
+            else:
+                v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_hi, other = 0.0)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+
+    for n0 in range(tl.maximum(n_out, n_lo), n_hi, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
-        k_ptrs = k + ((q0 + offs_n[None, :]) * n_kv_heads + kv_head) * head_dim + offs_d[:, None]
-        k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_hi) & d_mask[:, None], other = 0.0)
+        k_ptrs = k_base + offs_n[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+        if HEAD_DIM_P2 > head_dim:
+            k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_hi) & d_mask[:, None], other = 0.0)
+        else:
+            k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_hi, other = 0.0)
         scores = tl.dot(q_tile, k_tile)
         if SOFTCAP > 0.0:
-            s_nat = scores * scale
-            s_nat = (2.0 / (1.0 + tl.exp(-2.0 * (s_nat / SOFTCAP))) - 1.0) * SOFTCAP
-            scores = s_nat * 1.4426950408889634
+            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
             scores = scores * qk_scale_log2e
         if SINK_KEY0:
-            scores = tl.where(offs_n[None, :] == 0, scores + sink_l2, scores)
+            if n0 == 0:
+                scores = tl.where(offs_n[None, :] == 0, scores + sink_l2, scores)
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_hi)
         if CAUSAL:
@@ -2435,13 +3720,16 @@ def _varlen_attn_kernel(
         m_new = tl.maximum(m, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
         p = tl.exp2(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
         alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
 
-        v_ptrs = v + ((q0 + offs_n[:, None]) * n_kv_heads + kv_head) * head_dim + offs_d[None, :]
-        v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_hi) & d_mask[None, :], other = 0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+        v_ptrs = v_base + offs_n[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+        if HEAD_DIM_P2 > head_dim:
+            v_tile = tl.load(v_ptrs, mask = (offs_n[:, None] < n_hi) & d_mask[None, :], other = 0.0)
+        else:
+            v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_hi, other = 0.0)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
 
     if HAS_SINKS:
@@ -2452,8 +3740,12 @@ def _varlen_attn_kernel(
         acc = acc * alpha_s[:, None]
         l = l * alpha_s + tl.exp2(sink - m_top)
     out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
-    out_ptrs = out + ((q0 + offs_m[:, None]) * n_q_heads + q_head) * head_dim + offs_d[None, :]
-    tl.store(out_ptrs, out_tile, mask = valid_row[:, None] & d_mask[None, :])
+    out_base = out + (q0_64 * n_q_heads + q_head) * head_dim
+    out_ptrs = out_base + offs_m[:, None] * (n_q_heads * head_dim) + offs_d[None, :]
+    if HEAD_DIM_P2 > head_dim:
+        tl.store(out_ptrs, out_tile, mask = valid_row[:, None] & d_mask[None, :])
+    else:
+        tl.store(out_ptrs, out_tile, mask = valid_row[:, None])
 
 
 def varlen_attn_triton(
@@ -2570,6 +3862,7 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         qc=(sk, sv, k_bits, v_bits),
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
@@ -2590,6 +3883,8 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
     # Span chunks of any length expand into per-span reads over the packed cache (the decode
     # qc fn declines spans, so short span chunks land here too)
     if args.non_causal_spans:
+        if args.per_query():
+            return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_prefill(**a) for a in arglist], dim=1)
 
@@ -2604,6 +3899,7 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
         window_size=args.get_window_size(),
         softcap=args.softcap,
         sinks=args.sinks,
+        rel_bias=args.rel_bias,
         qc=(sk, sv, k_bits, v_bits),
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,

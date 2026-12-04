@@ -12,6 +12,20 @@
 #endif
 #include "exl3_devctx.cuh"
 
+// Slots for the partial sums of blocks sharing a column (exl3_gemm_inner.cuh): calls of up to EXL3_SLOT_ROWS
+// rows through a 16-row tile, when every block of the grid gets a slot. For the architectures whose
+// multiprocessor counts put many blocks on a column; the others keep the hand-over from block to block, which
+// is as fast or faster for them, and the RDNA inner has no such mode
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ > 890)
+    #define EXL3_SLOT_ARGS(base) \
+        , (TILESIZE_M == 16 && size_m <= EXL3_SLOT_ROWS \
+           && (size_t) gridDim.x * gridDim.z * (EXL3_SLOT_ROWS * TILESIZE_N) <= EXL3_SLOT_FLOATS) \
+              ? (float*) (locks + EXL3_SLOT_OFFSET) : nullptr \
+        , (base)
+#else
+    #define EXL3_SLOT_ARGS(base)
+#endif
+
 // Whole-grid barrier. On ROCm the kernels are plain launches (EXL3_COOP_LAUNCH, coop_autotune.cuh) and sync
 // through a device counter; every block is resident (the grid is at most one block per multiprocessor)
 #if defined(USE_ROCM)
@@ -53,14 +67,14 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
     {
         exl3_gemm_kernel_inner
         <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, true>
-        (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, size_n, locks, svh);
+        (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, size_n, locks, svh, 0 EXL3_SLOT_ARGS(0));
 
         A_ += TILESIZE_M * size_k;
         if constexpr (c_fp32) C_ = (void*) (((float*) C_) + TILESIZE_M * size_n);
         else                  C_ = (void*) (((half*) C_) + TILESIZE_M * size_n);
         size_m_ -= TILESIZE_M;
 
-        if (size_m_ > 0 || svh)
+        if (size_m_ > 0)
             EXL3_GRID_SYNC();
     }
 
@@ -161,7 +175,8 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
 
     // Sliced mode: the entries are equal-width column slices of fewer source matrices, so the
     // input transform runs once per source (suh_list is per source, A_had holds one slab per
-    // source) with every block cooperating, and each slice then reads its source's slab
+    // source) with every block cooperating, and each slice then reads its source's slab. With
+    // several inputs (bszm_in > 1) the list goes on past the slices with each source's input slab
     if (had_src_list)
     {
         int total_warps = size_m * size_k / 128;
@@ -171,9 +186,10 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
         {
             int src = this_warp / total_warps;
             int w = this_warp - src * total_warps;
+            const half* A_src = bszm_in > 1 ? A + had_src_list[bszm_out + src] * size_m * size_k : A;
             had_hf_r_128_inner<true, false>
             (
-                A + w * 128,
+                A_src + w * 128,
                 A_had + src * size_m * size_k + w * 128,
                 suh_list[src] + (w * 128) % size_k,
                 0.088388347648f  // 1/sqrt(128)
@@ -249,7 +265,8 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
 
                 exl3_gemm_kernel_inner
                 <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, false>
-                (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, n_j, locks + lock_offs, nullptr, n_stride_j);
+                (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, n_j, locks + lock_offs, nullptr, n_stride_j
+                 EXL3_SLOT_ARGS(blockIdx.z * gridDim.x));
             }
 
             A_ += TILESIZE_M * size_k;

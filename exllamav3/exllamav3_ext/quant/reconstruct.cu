@@ -22,8 +22,8 @@ void reconstruct_tile
     constexpr int packed_size = 16 * K + (HALF ? 8 : 0);  // in uint16s
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int k = blockIdx.y;
     int n = blockIdx.x * 8;
     int tiles_n = gridDim.x;
@@ -38,7 +38,7 @@ void reconstruct_tile
 
     // Dequant
     register FragB frag[2];
-    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id * 8, frag[0], frag[1]);
+    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id << 3, frag[0], frag[1]);
 
     // Shuffle from tensor core layout to row major tile
 //    __shared__ half tile[16 * 8 * 16];
@@ -59,11 +59,11 @@ void reconstruct_tile
         half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
         half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
         half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-        int r0 = (lane_id % 4) * 2;
+        int r0 = (lane_id & 3) << 1;
         int r1 = r0 + 1;
         int r2 = r0 + 8;
         int r3 = r0 + 9;
-        int c0 = lane_id / 8;
+        int c0 = lane_id >> 3;
         int c1 = c0 + 4;
         tile[r0][warp_id][c0] = m0;
         tile[r1][warp_id][c0] = m1;
@@ -77,8 +77,8 @@ void reconstruct_tile
     __syncthreads();
 
     // Store unpacked tile
-    int r = t / 16;
-    int c = t % 16;
+    int r = t >> 4;
+    int c = t & 15;
     int4* tile_int4 = (reinterpret_cast<int4*> (tile));
     int4* out_int4 = ((int4*) g_unpacked) + (k * 16 + r) * 2 * out_blocks_n + n * 2 + c;
     *out_int4 = tile_int4[t];
@@ -224,8 +224,8 @@ void reconstruct_had_tile
     constexpr float r_scale = 0.08838834764831845f;
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int kb = blockIdx.y;
     int nb = blockIdx.x;
     int n = nb * 8;
@@ -239,23 +239,29 @@ void reconstruct_had_tile
         return R * 64 + (q ^ ((R >> 2) & 31)) * 2 + p;
     };
 
-    constexpr int j_int4 = packed_size / 8;
-    for (int u = t; u < 8 * 8 * j_int4; u += RH_THREADS)
+    constexpr unsigned j_int4 = packed_size / 8;
+    for (unsigned u = (unsigned) t; u < 64u * j_int4; u += RH_THREADS)
     {
-        int j = u / (8 * j_int4);
-        int r = u % (8 * j_int4);
+        unsigned j = u / (8u * j_int4);
+        unsigned r = u % (8u * j_int4);
         const uint16_t* gp = g_packed +
-            ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+            ((size_t) ((kb * 8 + (int) j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
         ((int4*) s_packed[j])[r] = ((const int4*) gp)[r];
     }
     __syncthreads();
 
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int r0_base = (lane_id & 3) << 1;
+    const int c0 = lane_id >> 3;
+    const int wn = warp_id & 7;
+    const int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
+    const int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
+
     for (int jj = 0; jj < 8 * 8 / (RH_THREADS / 32); ++jj)
     {
-        int j = (warp_id / 8) * (8 / (RH_THREADS / 256)) + jj;
-        int wn = warp_id % 8;
+        int j = (warp_id >> 3) * (8 / (RH_THREADS / 256)) + jj;
         register FragB frag[2];
-        dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
+        dq_dispatch_pre<K, cb, HALF>(s_packed[j][wn], dq_meta, frag[0], frag[1]);
 
         half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0][0], 4, 32);
         half2 n1 = __shfl_down_sync(0xFFFFFFFF, frag[0][1], 4, 32);
@@ -272,13 +278,10 @@ void reconstruct_had_tile
             half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
             half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
             half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-            int r0 = j * 16 + (lane_id % 4) * 2;
+            int r0 = (j << 4) + r0_base;
             int r1 = r0 + 1;
             int r2 = r0 + 8;
             int r3 = r0 + 9;
-            int c0 = lane_id / 8;
-            int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
-            int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
             stile[tix(r0, q0, p0)] = m0;
             stile[tix(r1, q0, p0)] = m1;
             stile[tix(r2, q0, p0)] = m2;

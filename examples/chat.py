@@ -526,6 +526,7 @@ def main(args):
             token_healing = enable_healing,
             return_logits = save_probs > 0,
             stop_on_loop = True,
+            decode_special_tokens = prompt_format.decode_special_tokens(),
             identifier = n,
         ) for n in range(num_completions)]
         generator.enqueue(jobs)

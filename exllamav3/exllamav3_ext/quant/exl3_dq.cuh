@@ -49,19 +49,26 @@ __device__ __forceinline__ half2 dq2(const uint32_t* ptr, int t_offset)
     return decode_3inst_2<cb>(w0, w1);
 }
 
+template <int words>
+__device__ __forceinline__ int dq_wrap_idx(int i)
+{
+    return i >= words ? i - words : i;
+}
+
 template <int bits, int cb>
 __device__ __forceinline__ void dq4(const uint32_t* ptr, int t_offset, FragB& frag)
 {
+    constexpr int words = bits * 256 / 32;
     int b0 = (t_offset + 257) * bits - 16;      // start of first word
     int b1 = b0 + 3 * bits;                     // start of last word
     int b2 = b1 + 16;                           // end of last word
-    int i0 = b0 / 32;                           // uint32 containing first bit of first word
-    int i2 = (b2 - 1) / 32;                     // uint32 containing last bit of last word, may be == i0
-    int s2 = (i2 + 1) * 32 - b2;                // shift value to align last word to 32-bit boundary
+    int i0 = b0 >> 5;                           // uint32 containing first bit of first word
+    int i2 = (b2 - 1) >> 5;                     // uint32 containing last bit of last word, may be == i0
+    int s2 = (-b2) & 31;                        // shift value to align last word to 32-bit boundary
 
-    uint32_t a = ptr[i0 % (bits * 256 / 32)];
-    uint32_t b = ptr[i2 % (bits * 256 / 32)];
-    uint32_t w3 = fshift(b, a, s2)            & 0xffff;
+    uint32_t a = ptr[dq_wrap_idx<words>(i0)];
+    uint32_t b = ptr[dq_wrap_idx<words>(i2)];
+    uint32_t w3 = __funnelshift_r(b, a, s2)   & 0xffff;
     uint32_t w2 = fshift(b, a, s2 + bits)     & 0xffff;
     uint32_t w1 = fshift(b, a, s2 + bits * 2) & 0xffff;
     uint32_t w0 = fshift(b, a, s2 + bits * 3) & 0xffff;
@@ -74,20 +81,21 @@ __device__ __forceinline__ void dq4(const uint32_t* ptr, int t_offset, FragB& fr
 template <int bits, int cb>
 __device__ __forceinline__ void dq2x2(const uint32_t* ptr, int t_offset, FragB& frag)
 {
+    constexpr int words = bits * 256 / 32;
     #pragma unroll
     for (int i = 0; i < 2; ++i)
     {
         int b0 = (t_offset + 2 * i + 257) * bits - 16;  // start of first word
         int b1 = b0 + 1 * bits;                         // start of last word
         int b2 = b1 + 16;                               // end of last word
-        int i0 = b0 / 32;                               // uint32 containing first bit of first word
-        int i2 = (b2 - 1) / 32;                         // uint32 containing last bit of last word, may be == i0
-        int s2 = (i2 + 1) * 32 - b2;                    // shift value to align last word to 32-bit boundary
+        int i0 = b0 >> 5;                               // uint32 containing first bit of first word
+        int i2 = (b2 - 1) >> 5;                         // uint32 containing last bit of last word, may be == i0
+        int s2 = (-b2) & 31;                            // shift value to align last word to 32-bit boundary
 
-        uint32_t a = ptr[i0 % (bits * 256 / 32)];
-        uint32_t b = ptr[i2 % (bits * 256 / 32)];
-        uint32_t w1 = fshift(b, a, s2)        & 0xffff;
-        uint32_t w0 = fshift(b, a, s2 + bits) & 0xffff;
+        uint32_t a = ptr[dq_wrap_idx<words>(i0)];
+        uint32_t b = ptr[dq_wrap_idx<words>(i2)];
+        uint32_t w1 = __funnelshift_r(b, a, s2) & 0xffff;
+        uint32_t w0 = fshift(b, a, s2 + bits)   & 0xffff;
         half2 d0d1 = decode_3inst_2<cb>(w0, w1);
         frag[i] = d0d1;
     }
@@ -96,19 +104,20 @@ __device__ __forceinline__ void dq2x2(const uint32_t* ptr, int t_offset, FragB& 
 template <int bits, int cb, int align>
 __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
 {
+    constexpr int words = bits * 256 / 32;
     int b1 = (t_offset + 257) * bits;               // end of first word
     int b0 = b1 - 16;                               // start of first word
     int b2 = b1 + bits * 7;
-    int i0 = b0 / 32;                               // uint32 containing first bit of word0
-    int i2 = (b2 - 1) / 32;                         // uint32 containing last bit of word0, may be == i0
-    int s2 = (i2 + 1) * 32 - b2;                    // shift value to align last word to 32-bit boundary
+    int i0 = b0 >> 5;                               // uint32 containing first bit of word0
+    int i2 = (b2 - 1) >> 5;                         // uint32 containing last bit of word0, may be == i0
+    int s2 = (-b2) & 31;                            // shift value to align last word to 32-bit boundary
 
-    uint32_t a = ptr[i0 % (bits * 256 / 32)];
-    uint32_t b = ptr[i2 % (bits * 256 / 32)];
+    uint32_t a = ptr[dq_wrap_idx<words>(i0)];
+    uint32_t b = ptr[dq_wrap_idx<words>(i2)];
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     if constexpr (align == 1)
     {
-        w7 = fshift(b, a, s2);
+        w7 = __funnelshift_r(b, a, s2);
         w6 = fshift(b, a, s2 + bits);
         w5 = fshift(b, a, s2 + bits * 2);
         w4 = fshift(b, a, s2 + bits * 3);
@@ -119,7 +128,7 @@ __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& fr
     }
     if constexpr (align == 2)
     {
-        w7 = fshift(b, a, s2);
+        w7 = __funnelshift_r(b, a, s2);
         w6 = w7 >> bits;
         w5 = fshift(b, a, s2 + bits * 2);
         w4 = w5 >> bits;
@@ -130,7 +139,7 @@ __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& fr
     }
     if constexpr (align == 4)
     {
-        w7 = fshift(b, a, s2);
+        w7 = __funnelshift_r(b, a, s2);
         w6 = w7 >> bits;
         w5 = w6 >> bits;
         w4 = w5 >> bits;
@@ -141,7 +150,7 @@ __device__ __forceinline__ void dq8(const uint32_t* ptr, int t_offset, FragB& fr
     }
     if constexpr (align == 8)
     {
-        w7 = fshift(b, a, s2);
+        w7 = __funnelshift_r(b, a, s2);
         w6 = w7 >> bits;
         w5 = w6 >> bits;
         w4 = w5 >> bits;
@@ -191,7 +200,7 @@ __device__ __forceinline__ void dq8_aligned_2bits(const uint32_t* ptr, int t_off
     i0 = (i1 + 15) & 15;
     a = ptr[i0];
     b = ptr[i1];
-    b = fshift(b, a, ((~t_offset) & 8) << 1);
+    b = __funnelshift_r(b, a, ((~t_offset) & 8) << 1);
     w7 = b & 0xffff;
     BFE16_IMM(w6, b, 2);
     BFE16_IMM(w5, b, 4);
@@ -214,7 +223,7 @@ __device__ __forceinline__ void dq8_aligned_1bit(const uint32_t* ptr, int t_offs
     i0 = (i1 + 7) & 7;
     a = ptr[i0];
     b = ptr[i1];
-    b = fshift(b, a, ((~t_offset) & 24));
+    b = __funnelshift_r(b, a, (~t_offset) & 24);
     w7 = b & 0xffff;
     BFE16_IMM(w6, b, 1);
     BFE16_IMM(w5, b, 2);
@@ -255,6 +264,24 @@ __device__ __forceinline__ void dq8_aligned_4bits_bfe64(const uint32_t* ptr, int
 // extra bit), so 8 consecutive positions starting at an even index take 8 * KA + 4 bits and a lane's window
 // ends are fixed. Two groups of four windows, each spanning 18 + 3 * KA <= 27 bits = at most two 32-bit words:
 // one funnel shift per group, the other three windows derived by shifting the 32-bit result
+template <int POS>
+__device__ __forceinline__ uint32_t bfe16_const(uint32_t src)
+{
+#if defined(USE_ROCM)
+    return (src >> POS) & 0xffffu;
+#else
+    if constexpr (POS == 0) return src & 0xffffu;
+    else if constexpr (POS == 16) return src >> 16;
+    else if constexpr (POS == 8) return __byte_perm(src, 0u, 0x7721u);
+    else
+    {
+        uint32_t dst;
+        asm("bfe.u32 %0, %1, %2, 16;" : "=r"(dst) : "r"(src), "n"(POS));
+        return dst;
+    }
+#endif
+}
+
 template <int KA, int cb>
 __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
 {
@@ -265,23 +292,86 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
     const int e3 = e7 - 2 * bits2;                                // end bit of window 3
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     {
-        int hi = (e7 - 1) / 32, lo = (e7 - gspan) / 32, s = (hi + 1) * 32 - e7;
-        uint32_t a = ptr[lo % words], b = ptr[hi % words];
-        w7 = fshift(b, a, s); w6 = w7 >> (KA + 1); w5 = w6 >> KA; w4 = w5 >> (KA + 1);
+        int hi = (e7 - 1) >> 5, lo = (e7 - gspan) >> 5, s = (-e7) & 31;
+        uint32_t a = ptr[dq_wrap_idx<words>(lo)], b = ptr[dq_wrap_idx<words>(hi)];
+        uint32_t t = __funnelshift_r(b, a, s);
+        w7 = t & 0xffffu;
+        w6 = bfe16_const<KA + 1>(t);
+        w5 = bfe16_const<2 * KA + 1>(t);
+        w4 = bfe16_const<3 * KA + 2>(t);
     }
     {
-        int hi = (e3 - 1) / 32, lo = (e3 - gspan) / 32, s = (hi + 1) * 32 - e3;
-        uint32_t a = ptr[lo % words], b = ptr[hi % words];
-        w3 = fshift(b, a, s); w2 = w3 >> (KA + 1); w1 = w2 >> KA; w0 = w1 >> (KA + 1);
+        int hi = (e3 - 1) >> 5, lo = (e3 - gspan) >> 5, s = (-e3) & 31;
+        uint32_t a = ptr[dq_wrap_idx<words>(lo)], b = ptr[dq_wrap_idx<words>(hi)];
+        uint32_t t = __funnelshift_r(b, a, s);
+        w3 = t & 0xffffu;
+        w2 = bfe16_const<KA + 1>(t);
+        w1 = bfe16_const<2 * KA + 1>(t);
+        w0 = bfe16_const<3 * KA + 2>(t);
     }
-    half2 d0d1 = decode_3inst_2<cb>(w0 & 0xffff, w1 & 0xffff);
-    half2 d2d3 = decode_3inst_2<cb>(w2 & 0xffff, w3 & 0xffff);
-    half2 d4d5 = decode_3inst_2<cb>(w4 & 0xffff, w5 & 0xffff);
-    half2 d6d7 = decode_3inst_2<cb>(w6 & 0xffff, w7 & 0xffff);
-    frag0[0] = d0d1;
-    frag0[1] = d2d3;
-    frag1[0] = d4d5;
-    frag1[1] = d6d7;
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+// 7 bpw (56 uint32/tile): 8 consecutive 16-bit windows span 65 bits, always contained in 3 consecutive
+// words with right-alignment shift in {0, 8, 16, 24}. Replaces 4x dq2x2 (8 modulos + 8 smem loads).
+template <int cb>
+__device__ __forceinline__ void dq8_7bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int i0 = (56 * lane + 1783) >> 5;
+    const int idx0 = i0 >= 56 ? i0 - 56 : i0;
+    const int idx1 = idx0 == 55 ? 0 : idx0 + 1;
+    const int idx2 = idx1 == 55 ? 0 : idx1 + 1;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = ((lane + 1) & 3) << 3;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    const uint32_t hi  = u0 >> sh;
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 21);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 7);
+    BFE16_IMM(w5, lo, 14);
+    w4 = m0 & 0xffffu;
+    BFE16_IMM(w3, m0, 7);
+    BFE16_IMM(w2, m0, 14);
+    BFE16_IMM(w1, mid, 10);
+    FSHF_IMM(w0, mid, hi, 17);
+    w0 &= 0xffffu;
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+// 8 bpw (64 uint32/tile): 8 consecutive 16-bit windows span 72 bits across 3 consecutive words, byte-aligned.
+template <int cb>
+__device__ __forceinline__ void dq8_8bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const uint32_t u0 = ptr[(2 * lane + 63) & 63];
+    const uint32_t u1 = ptr[(2 * lane) & 63];
+    const uint32_t u2 = ptr[(2 * lane + 1) & 63];
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    w7 = u2 & 0xffffu;
+    BFE16_IMM(w6, u2, 8);
+    BFE16_IMM(w5, u2, 16);
+    FSHF_IMM(w4, u2, u1, 24);
+    w4 &= 0xffffu;
+    w3 = u1 & 0xffffu;
+    BFE16_IMM(w2, u1, 8);
+    BFE16_IMM(w1, u1, 16);
+    FSHF_IMM(w0, u1, u0, 24);
+    w0 &= 0xffffu;
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
 }
 
 template <int bits, int cb, bool half_k = false>
@@ -319,12 +409,170 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 7)
     {
-        dq2x2<bits, cb>(ptr, idx, frag0);
-        dq2x2<bits, cb>(ptr, idx + 4, frag1);
+        dq8_7bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 8)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_8bits<cb>(ptr, idx, frag0, frag1);
     }
+}
+
+// Compact packed lane-constant extraction metadata (1-2 regs) for hot loops calling
+// dq_dispatch repeatedly with idx = lane_id << 3 (exl3_gemm_inner, reconstruct_had_tile,
+// exl3_moe_coop_kernel). Hoists expensive non-pow2 wrap/index/shift math (K = 3, 5, 6, 7
+// and half-integer rates) while keeping K = 1, 2, 4, 8 zero-overhead (trivial bitwise ops).
+template <int bits, bool half_k = false>
+struct DqLaneMeta
+{
+    uint32_t p0;
+    uint32_t p1;
+
+    __device__ __forceinline__ DqLaneMeta(int lane_id)
+    {
+        const int t_offset = lane_id << 3;
+        p0 = (uint32_t) lane_id;
+        p1 = 0u;
+        if constexpr (half_k)
+        {
+            constexpr int bits2 = 2 * bits + 1;
+            constexpr int words = 4 * bits2;
+            constexpr int gspan = 18 + 3 * bits;
+            const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
+            const int e3 = e7 - 2 * bits2;
+            uint32_t lo7 = (uint32_t) dq_wrap_idx<words>((e7 - gspan) >> 5);
+            uint32_t hi7 = (uint32_t) dq_wrap_idx<words>((e7 - 1) >> 5);
+            uint32_t s7  = (uint32_t) ((-e7) & 31);
+            uint32_t lo3 = (uint32_t) dq_wrap_idx<words>((e3 - gspan) >> 5);
+            uint32_t hi3 = (uint32_t) dq_wrap_idx<words>((e3 - 1) >> 5);
+            uint32_t s3  = (uint32_t) ((-e3) & 31);
+            p0 = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
+        }
+        else if constexpr (bits == 3)
+        {
+            const int b1 = (t_offset + 257) * 3;
+            const int b0 = b1 - 16;
+            const int b2 = b1 + 21;
+            uint32_t i0 = (uint32_t) dq_wrap_idx<24>(b0 >> 5);
+            uint32_t i1 = (uint32_t) dq_wrap_idx<24>((b2 - 1) >> 5);
+            uint32_t s0 = (uint32_t) ((-b2) & 31);
+            p0 = i0 | (i1 << 5) | (s0 << 10);
+        }
+        else if constexpr (bits == 5 || bits == 6)
+        {
+            constexpr int words = bits * 256 / 32;
+            const int b0a = (t_offset + 257) * bits - 16;
+            const int b2a = b0a + 3 * bits + 16;
+            uint32_t a0 = (uint32_t) dq_wrap_idx<words>(b0a >> 5);
+            uint32_t b0 = (uint32_t) dq_wrap_idx<words>((b2a - 1) >> 5);
+            uint32_t s0 = (uint32_t) ((-b2a) & 31);
+            const int b0b = (t_offset + 261) * bits - 16;
+            const int b2b = b0b + 3 * bits + 16;
+            uint32_t a1 = (uint32_t) dq_wrap_idx<words>(b0b >> 5);
+            uint32_t b1 = (uint32_t) dq_wrap_idx<words>((b2b - 1) >> 5);
+            uint32_t s1 = (uint32_t) ((-b2b) & 31);
+            p0 = a0 | (b0 << 6) | (s0 << 12);
+            p1 = a1 | (b1 << 6) | (s1 << 12);
+        }
+        else if constexpr (bits == 7)
+        {
+            const int i0 = (56 * lane_id + 1783) >> 5;
+            uint32_t idx0 = (uint32_t) (i0 >= 56 ? i0 - 56 : i0);
+            uint32_t idx1 = idx0 == 55u ? 0u : idx0 + 1u;
+            uint32_t idx2 = idx1 == 55u ? 0u : idx1 + 1u;
+            uint32_t sh   = (uint32_t) (((lane_id + 1) & 3) << 3);
+            p0 = idx0 | (idx1 << 6) | (idx2 << 12) | (sh << 18);
+        }
+    }
+};
+
+template <int bits, int cb, bool half_k = false>
+__device__ __forceinline__ void dq_dispatch_pre
+(
+    const uint32_t* ptr,
+    const DqLaneMeta<bits, half_k>& m,
+    FragB& frag0,
+    FragB& frag1
+)
+{
+    if constexpr (!half_k && (bits == 1 || bits == 2 || bits == 4 || bits == 8))
+    {
+        dq_dispatch<bits, cb, false>(ptr, (int) m.p0 << 3, frag0, frag1);
+        return;
+    }
+
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    if constexpr (half_k)
+    {
+        const uint32_t lo7 = m.p0 & 31u;
+        const uint32_t hi7 = (m.p0 >> 5) & 31u;
+        const uint32_t s7  = (m.p0 >> 10) & 31u;
+        const uint32_t lo3 = (m.p0 >> 15) & 31u;
+        const uint32_t hi3 = (m.p0 >> 20) & 31u;
+        const uint32_t s3  = (m.p0 >> 25) & 31u;
+        uint32_t t7 = __funnelshift_r(ptr[hi7], ptr[lo7], s7);
+        w7 = t7 & 0xffffu;
+        w6 = bfe16_const<bits + 1>(t7);
+        w5 = bfe16_const<2 * bits + 1>(t7);
+        w4 = bfe16_const<3 * bits + 2>(t7);
+        uint32_t t3 = __funnelshift_r(ptr[hi3], ptr[lo3], s3);
+        w3 = t3 & 0xffffu;
+        w2 = bfe16_const<bits + 1>(t3);
+        w1 = bfe16_const<2 * bits + 1>(t3);
+        w0 = bfe16_const<3 * bits + 2>(t3);
+    }
+    else if constexpr (bits == 3)
+    {
+        const uint32_t a = ptr[m.p0 & 31u];
+        const uint32_t b = ptr[(m.p0 >> 5) & 31u];
+        const int s0 = (int) ((m.p0 >> 10) & 31u);
+        uint32_t t7 = __funnelshift_r(b, a, s0);
+        w7 = t7 & 0xffffu;
+        w6 = (t7 >> 3) & 0xffffu;
+        w5 = (t7 >> 6) & 0xffffu;
+        w4 = (t7 >> 9) & 0xffffu;
+        uint32_t t3 = fshift(b, a, s0 + 12);
+        w3 = t3 & 0xffffu;
+        w2 = (t3 >> 3) & 0xffffu;
+        w1 = (t3 >> 6) & 0xffffu;
+        w0 = (t3 >> 9) & 0xffffu;
+    }
+    else if constexpr (bits == 5 || bits == 6)
+    {
+        const uint32_t a0 = ptr[m.p0 & 63u], b0 = ptr[(m.p0 >> 6) & 63u];
+        const int s0 = (int) ((m.p0 >> 12) & 31u);
+        w3 = __funnelshift_r(b0, a0, s0)     & 0xffffu;
+        w2 = fshift(b0, a0, s0 + bits)       & 0xffffu;
+        w1 = fshift(b0, a0, s0 + bits * 2)   & 0xffffu;
+        w0 = fshift(b0, a0, s0 + bits * 3)   & 0xffffu;
+        const uint32_t a1 = ptr[m.p1 & 63u], b1 = ptr[(m.p1 >> 6) & 63u];
+        const int s1 = (int) ((m.p1 >> 12) & 31u);
+        w7 = __funnelshift_r(b1, a1, s1)     & 0xffffu;
+        w6 = fshift(b1, a1, s1 + bits)       & 0xffffu;
+        w5 = fshift(b1, a1, s1 + bits * 2)   & 0xffffu;
+        w4 = fshift(b1, a1, s1 + bits * 3)   & 0xffffu;
+    }
+    else  // bits == 7
+    {
+        const uint32_t u0 = ptr[m.p0 & 63u];
+        const uint32_t u1 = ptr[(m.p0 >> 6) & 63u];
+        const uint32_t u2 = ptr[(m.p0 >> 12) & 63u];
+        const int sh = (int) ((m.p0 >> 18) & 31u);
+        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, sh);
+        const uint32_t hi  = u0 >> sh;
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 21);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 7); BFE16_IMM(w5, lo, 14);
+        w4 = m0 & 0xffffu;
+        BFE16_IMM(w3, m0, 7); BFE16_IMM(w2, m0, 14);
+        BFE16_IMM(w1, mid, 10);
+        FSHF_IMM(w0, mid, hi, 17);
+        w0 &= 0xffffu;
+    }
+
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
 }

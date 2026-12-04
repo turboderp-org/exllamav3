@@ -15,7 +15,7 @@ from testlib.moe_cpu import cpu_runtime, swizzle, swizzle_layouts   # noqa: F401
 pytestmark = pytest.mark.nogpu
 
 
-@pytest.mark.parametrize("activation", [0, 1, 2, 3])
+@pytest.mark.parametrize("activation", [0, 1, 2, 3, 5])
 @pytest.mark.parametrize("bias", [False, True])
 def test_decode_finish_matches_batch(activation, bias, cpu_runtime):
     gen = torch.Generator().manual_seed(174)
@@ -43,7 +43,7 @@ def test_decode_finish_matches_batch(activation, bias, cpu_runtime):
     u = matrices(hidden, intermediate)
     d = matrices(intermediate, hidden)
     handle = ext.exl3_moe_cpu_make_layer(
-        *g[:3], *u[:3], *d[:3], g[3], u[3], d[3], activation, 1.0, int(swizzled))
+        *g[:3], *u[:3], *d[:3], g[3], u[3], d[3], activation, 1.0, 2.0, int(swizzled))
     try:
         x = torch.randn(1, hidden, generator = gen).half()
         for selected in ([0, 1, 2], [-1, 1, -1], [-1, -1, -1], [1, 1, 1]):

@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
-from ...util.backend import attn_decode_config
+from ...util.backend import ROCM, attn_decode_config
 from ...constants import PAGE_SIZE
 from .bc_attn import (
     bc_attn_enable, MAX_BSZ, MAX_QLEN, MAX_R, BCKernelTooLarge, _compile_kernel, _get_sm_count, _trace_build,
@@ -70,6 +70,12 @@ class BCSharedKVAttn:
         )
 
 
+    def _pointer_range_32(self) -> bool:
+        if not ROCM:
+            return False
+        caches = [self.cache_k, self.cache_v] + ([self.qc[0], self.qc[1]] if self.qc is not None else [])
+        return all(t.untyped_storage().nbytes() < 2 ** 31 for t in caches if isinstance(t, torch.Tensor))
+
     def _configure(self, bsz: int, q_len: int):
         import triton
         from .triton_paged import (
@@ -105,7 +111,8 @@ class BCSharedKVAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        k_split = _compile_kernel(dev, _paged_attn_decode_split_kernel, sig, consts, split_warps, split_stages)
+        k_split = _compile_kernel(dev, _paged_attn_decode_split_kernel, sig, consts, split_warps, split_stages,
+                                  pointer_range_32 = self._pointer_range_32())
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
             "num_splits": "i32", "sinks": "*fp32",
@@ -118,7 +125,8 @@ class BCSharedKVAttn:
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = hd,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
-        k_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel, sig_c, consts_c, 4, 1)
+        k_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel, sig_c, consts_c, 4, 1,
+                                    pointer_range_32 = ROCM)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
         R = bsz * q_len
         q = g_tensor_cache.get(dev, (bsz, q_len, qh, hd), torch.half, "bcs_q")

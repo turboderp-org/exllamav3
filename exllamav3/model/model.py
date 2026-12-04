@@ -95,12 +95,21 @@ class Model(Model_TPMixin, Model_LSMixin):
                 prefetch(ids)
 
 
+    def layer_map(self) -> list[int] | None:
+        """
+        The config's layer map belongs to the text component: the other components built from the same
+        config (vision tower, draft head) run their own layers as they are
+        """
+        return self.config.layer_map if getattr(self, "component", "text") == "text" else None
+
+
     def get_layer_instances(self, layer_idx):
-        if not self.config.layer_map:
+        layer_map = self.layer_map()
+        if not layer_map:
             return [(layer_idx, 0)]
         return [
             (layer_idx, instance)
-            for instance in range(self.config.layer_map.count(layer_idx))
+            for instance in range(layer_map.count(layer_idx))
         ]
 
 
@@ -120,7 +129,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
 
         # Parse layer map string
-        if self.config.layer_map is None and self.config.layer_map_str:
+        text = getattr(self, "component", "text") == "text"
+        if text and self.config.layer_map is None and self.config.layer_map_str:
             self.config.layer_map = parse_int_list(
                 self.config.layer_map_str,
                 min_value = 0,
@@ -128,7 +138,8 @@ class Model(Model_TPMixin, Model_LSMixin):
             )
 
         # No layer map
-        if not self.config.layer_map:
+        layer_map = self.layer_map()
+        if not layer_map:
             self.fwd_modules = [(m, 0, idx) for idx, m in enumerate(self.modules)]
             self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
             return
@@ -155,7 +166,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         for idx, m in enumerate(prolog):
             relayered.append((m, 0, idx + offset))
         offset = len(prolog)
-        for idx in self.config.layer_map:
+        for idx in layer_map:
             relayered.append((inner[idx], inner_count[idx], idx + offset))
             inner_count[idx] += 1
         offset = len(prolog) + len(inner)
@@ -164,9 +175,11 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         self.fwd_modules = relayered
         if self.last_kv_module_idx is not None:
+            # (a prefill may end on a module after the mapped layers, which has the one instance)
+            i = self.last_kv_module_idx - len(prolog)
             self.last_kv_module_idx_instance = (
                 self.last_kv_module_idx,
-                inner_count[self.last_kv_module_idx - len(prolog)] - 1
+                inner_count[i] - 1 if i < len(inner) else 0
             )
 
 
@@ -270,6 +283,8 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         vocab = self.config.vocab_size
         recurrent = len(self.get_recurrent_layers()) > 0
+        # Models that hash each token with the ids before it (caps "prev_ids") take those from the caller
+        n_prev = self.caps.get("prev_ids", 0)
         rng = random.Random(0)
         def ids(b, n):
             return torch.tensor([[rng.randrange(vocab) for _ in range(n)] for _ in range(b)], dtype = torch.long)
@@ -315,6 +330,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             for label, bsz, seq_cap, steps in families:
                 states = None
                 pos = 0
+                prev = torch.full((bsz, n_prev), -1, dtype = torch.long)
                 # Take the family's recurrent-state slots up front (all or nothing) so a shortage
                 # never strands a slot: prepare_for_recurrence creates them one by one and would
                 # leak the ones it took before running out
@@ -347,10 +363,15 @@ class Model(Model_TPMixin, Model_LSMixin):
                     if q > 16:
                         params["last_tokens_only"] = 1
                     step_label = f"{label}, {q} token(s) at {pos}" if cache is not None else label
+                    step_ids = ids(bsz, q)
+                    if n_prev:
+                        params["prev_ids"] = prev
                     try:
-                        self.forward(ids(bsz, q), params)
+                        self.forward(step_ids, params)
                         states = params.get("recurrent_states")
                         pos += q
+                        if n_prev:
+                            prev = torch.cat((prev, step_ids), dim = 1)[:, -n_prev:]
                     except Exception as e:
                         failures.append(step_label)
                         print(f" !! Warmup pass failed ({step_label}): {e!r}")
@@ -402,7 +423,9 @@ class Model(Model_TPMixin, Model_LSMixin):
         mode. With params["export_draft_conf"], also exports the winning logit per position as
         params["draft_conf"], which the generator's confidence-calibrated draft sizing consumes.
         The vocabulary is cropped to the unpadded size in both modes, so a zero-initialized
-        padding column can never win.
+        padding column can never win. A checkpoint whose own head is wider than its vocabulary
+        (config.unpadded_vocab_size) is cropped to the vocabulary: its surplus rows are never
+        trained, and a drafter's states can land on them.
         """
         export = bool(params.get("export_draft_conf"))
         if self.loaded_tp:
@@ -424,7 +447,7 @@ class Model(Model_TPMixin, Model_LSMixin):
                 params["draft_embedding"] = emb
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
-        logits = logits[..., :self.config.vocab_size]
+        logits = logits[..., :getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)]
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
             full_ids = torch.argmax(logits, dim = -1)
@@ -596,9 +619,11 @@ class Model(Model_TPMixin, Model_LSMixin):
             (optional) Draft model that will verify against this model. Loaded first, except when its caps say
             load_with_target: such a drafter (the Gemma4 assistant) reads this model's cache layers in place and
             cannot load on its own; its modules are loaded here, each on the device of the layer it reads (see
-            its modules_with_target), within the same budget. When the drafter taps hidden states of this model
-            (DFlash), the copies of the tapped layers' states stay resident on their devices for the whole
-            forward, and the split budgets for them.
+            its modules_with_target), within the same budget. In a tensor-parallel load it goes on the output
+            device, and the layers it reads (its target_source_keys) run whole there instead of being split,
+            since the other devices' shares would be out of its reach. When the drafter taps hidden states of
+            this model (DFlash), the copies of the tapped layers' states stay resident on their devices for the
+            whole forward, and the split budgets for them.
 
         :param attn_device:
             (optional, split load) Device for the modules the architecture pins together (caps["attn_device"]:
@@ -614,14 +639,11 @@ class Model(Model_TPMixin, Model_LSMixin):
                 f"load() instead of loading it on its own"
             )
         attached = None
-        if draft_model is not None and draft_model.caps.get("load_with_target"):
-            if tensor_p:
-                raise NotImplementedError(
-                    f"{draft_model.config.architecture} drafting is not currently implemented for tensor-parallel "
-                    f"targets: the drafter reads the target's K/V cache layers, which a TP load shards across devices"
-                )
+        with_draft = draft_model is not None and draft_model.caps.get("load_with_target")
+        if with_draft:
             draft_model.attach_to(self)
-            attached = draft_model.modules_with_target(self)
+            if not tensor_p:
+                attached = draft_model.modules_with_target(self)
 
         # The pass is there to hand back VRAM held by garbage from an earlier model. With nothing
         # allocated on any device yet (the usual first load) there is none, and a full collection
@@ -645,8 +667,9 @@ class Model(Model_TPMixin, Model_LSMixin):
             # interpreter, torch, the checkpoint index) overlaps the first modules' loading
             # instead of holding up the first offloaded layer. It idles if no layer ends up
             # offloaded; unload shuts it down either way
-            ip = self.config.infer_params
-            if int(getattr(ip, "moe_cpu_split", 0) or 0) or int(getattr(ip, "moe_cpu_offload", 0) or 0):
+            from ..modules.block_sparse_mlp_cpu import cpu_budget
+            cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
+            if cpu_layers or cpu_split:
                 from .moe_cpu_host import MoeCpuHost
                 MoeCpuHost.for_config(self.config)._spawn()
 
@@ -728,18 +751,15 @@ class Model(Model_TPMixin, Model_LSMixin):
                 else:
                     if not self.caps.get("supports_tp"):
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                    if self.config.layer_map:
+                    if self.layer_map():
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
                     # CPU expert offload hooks into a module's load onto a CUDA device. The TP loader
                     # stages modules on the CPU and the workers rebuild them from the export, so a
                     # requested offload would be dropped without notice and every expert would land
                     # in VRAM
-                    ip = self.config.infer_params
                     cpu_modes = [name for name, value in (
-                        ("moe_cpu_split", getattr(ip, "moe_cpu_split", 0)),
-                        ("moe_cpu_offload", getattr(ip, "moe_cpu_offload", 0)
-                            if getattr(self, "component", "text") == "text"
-                            else getattr(ip, "draft_moe_cpu_offload", 0)),
+                        ("moe_cpu_split", cpu_split),
+                        ("moe_cpu_offload", cpu_layers),
                     ) if value]
                     if cpu_modes:
                         raise NotImplementedError(
@@ -773,8 +793,13 @@ class Model(Model_TPMixin, Model_LSMixin):
                         tp_backend,
                         verbose,
                         tp_options,
+                        draft_model.modules if with_draft else None,
+                        draft_model.target_source_keys() if with_draft else None,
                     )
                     self.output_device = tp_output_device
+                    # The drafter binds to the output device's shards, which exist now
+                    if with_draft:
+                        draft_model.attach_to(self)
 
             free_mem()
 
@@ -784,7 +809,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             # Mark every attached cache usable.
             self._mark_caches_initialized()
             # A drafter loaded alongside: finished the way its own load would have
-            if attached is not None:
+            if with_draft:
                 draft_model.output_device = draft_model.modules[-1].device
                 draft_model._mark_caches_initialized()
         finally:
@@ -913,6 +938,19 @@ class Model(Model_TPMixin, Model_LSMixin):
     @staticmethod
     def get_additional_compiled_tensors(config: Config):
         return {}
+
+
+    def conversion_schedule(self) -> list[tuple[int, int, str]]:
+        """
+        Steps of a calibrated conversion, as (module index, layer instance, mode). Every module once, in order,
+        in "full" mode: capture the Hessians, quantize, advance the calibration state on the quantized weights.
+
+        A model that runs a range of layers more than once lists those modules once per pass, with the pass as
+        the layer instance. The passes share the weights, so the layer is quantized against the Hessians of
+        all of them: every visit but the last is a "capture" step, which accumulates the Hessians and advances
+        the state on the unquantized weights, and the last visit quantizes.
+        """
+        return [(idx, 0, "full") for idx in range(len(self.modules))]
 
 
     def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:

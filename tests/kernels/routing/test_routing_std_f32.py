@@ -55,7 +55,8 @@ def test_selection_and_weights(device, with_bias):
         fn = routing_std_bias if with_bias else routing_std
         for R in ROWS:
             y = torch.randn((R, hdim), generator = torch.Generator().manual_seed(R)).half().to(device)
-            sel, w = fn(R, cfg, y, {})
+            # TP ("backend" in params) uses the fixed-order scalar projection across every row count
+            sel, w = fn(R, cfg, y, {"backend": True})
             sel, w = sel.clone(), w.clone()
             ref = y.double() @ cfg.gate_tensor.double()
             if bias is not None:
@@ -71,8 +72,52 @@ def test_selection_and_weights(device, with_bias):
             assert torch.allclose(w.double(), ref_w, rtol = 2 ** -10 + 1e-5, atol = 1e-6), f"{label}: weights"
             # Row-count independence of the whole decision: every row routed alone agrees bit for bit
             for r in range(0, R, max(1, R // 4)):
-                s1, w1 = fn(1, cfg, y[r : r + 1].contiguous(), {})
+                s1, w1 = fn(1, cfg, y[r : r + 1].contiguous(), {"backend": True})
                 assert torch.equal(s1[0], sel[r]) and torch.equal(w1[0], w[r]), f"{label}: row {r} routed alone differs"
+
+
+@pytest.mark.parametrize("with_bias", [False, True], ids = ["nobias", "bias"])
+@pytest.mark.parametrize("scaled", [False, True], ids = ["unscaled", "scaled"])
+@torch.inference_mode()
+def test_fast_f32_prefill_tensor_core(device, with_bias, scaled):
+    """Non-TP prefill (R > 64) takes the fp16->fp32 Tensor-Core hgemm + routing_std_logits<float>
+    path: must match float64 reference selection/weights and preserve sub-fp16 margin resolution."""
+    for i, (hdim, E, K) in enumerate(SHAPES):
+        gen = torch.Generator().manual_seed(100 + i)
+        bias = ((torch.rand(E, generator = gen) - 0.5) * 0.5).half().to(device) if with_bias else None
+        cfg = _f32_cfg(hdim, E, K, device, seed = 20 * i + with_bias, bias = bias)
+        if scaled:
+            cfg.per_expert_scale = (torch.rand(E, generator = gen) + 0.5).bfloat16().to(device)
+        fn = routing_std_bias if with_bias else routing_std
+        for R in (65, 300, 1024):
+            y = torch.randn((R, hdim), generator = torch.Generator().manual_seed(R + i)).half().to(device)
+            sel, w = fn(R, cfg, y, {})
+            ref = y.double() @ cfg.gate_tensor.double()
+            if bias is not None:
+                ref = ref + bias.double()
+            label = f"fast hdim={hdim} E={E} K={K} R={R}"
+            if K < E:
+                clear = clear_rows(ref, K, 1e-5)
+                assert same_sel(sel, torch.topk(ref, K, dim = -1).indices)[clear].all(), f"{label}: selection"
+            else:
+                assert same_sel(sel, torch.arange(E, device = device).expand(R, E)).all(), label
+            ref_w = torch.softmax(ref.gather(1, sel), dim = -1)
+            if cfg.per_expert_scale is not None:
+                ref_w = ref_w * cfg.per_expert_scale.double()[sel]
+            assert torch.allclose(w.double(), ref_w, rtol = 2 ** -10 + 1e-5, atol = 1e-6), f"{label}: weights"
+
+    # Sub-fp16 margin resolution on the Tensor-Core path (R = 128 > 64)
+    hdim, E, K = 512, 16, 1
+    cfg = _f32_cfg(hdim, E, K, device, seed = 3)
+    cfg.gate_tensor.zero_()
+    cfg.gate_tensor[:, 0] = 0.25
+    cfg.gate_tensor[:, 1] = 0.25
+    cfg.gate_tensor[-1, 1] = torch.tensor(0.25, dtype = torch.half).item() + 2 ** -12
+    y = torch.ones((128, hdim), dtype = torch.half, device = device)
+    y[:, -1] = torch.tensor([1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 1.0, -0.25] * 16, dtype = torch.half, device = device)
+    sel, _ = routing_std(128, cfg, y, {})
+    ref = (y.double() @ cfg.gate_tensor.double()).argmax(dim = -1)
+    assert torch.equal(sel[:, 0], ref)
 
 
 @torch.inference_mode()

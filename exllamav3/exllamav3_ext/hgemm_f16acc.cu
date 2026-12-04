@@ -9,11 +9,16 @@
 //
 // C[b] = A[b] @ B[b], row-major, A [M, K], B [K, N], C [M, N] (fp16 or fp32 output), optional
 // strided batch. Requires K % 64 == 0, N % 128 == 0, packed rows; M arbitrary.
+//
+// Ragged batch (hgemm_ragged): the batch entries have different row counts and their rows sit back to
+// back in one A and one C. The kernel then walks a table of M tiles, each with its own row range and its
+// own B, as the M stripes of a single tall product, so a launch fills the device however the rows fall.
 
 #include <cuda_fp16.h>
 #include "hgemm.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/Functions.h>
 #include "util.h"
 #include "util.cuh"
 #include "quant/exl3_devctx.cuh"
@@ -137,7 +142,8 @@ gemm_kernel
 (
     const half* __restrict__ A, const half* __restrict__ B, void* __restrict__ C,
     int M, int N, int K, int ldc,
-    long long strideA, long long strideB, long long strideC
+    long long strideA, long long strideB, long long strideC,
+    const int* __restrict__ tiles           // ragged: (grid_m, 4) first row, rows, index of B, unused; else null
 )
 {
     using CF = Config<TILE_N, TUNED>;
@@ -161,12 +167,15 @@ gemm_kernel
     const int first_m = group * GROUP_M;
     const int gm_eff = min(GROUP_M, grid_m - first_m);
     const int in_group = bid - group * group_size;
-    const int bm = (first_m + in_group % gm_eff) * BM;
+    const int mt = first_m + in_group % gm_eff;
     const int bn = (in_group / gm_eff) * BN;
 
+    // Rows [bm, m_end) of A and C belong to this block's M tile; ragged tiles name their own range and B
     const int bz = blockIdx.z;
+    const int bm = tiles ? tiles[4 * mt] : mt * BM;
+    const int m_end = tiles ? bm + tiles[4 * mt + 1] : M;
     A += (long long) bz * strideA;
-    B += (long long) bz * strideB;
+    B += (long long) (tiles ? tiles[4 * mt + 2] : bz) * strideB;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wm = warp / WARPS_N, wn = warp % WARPS_N;
 
@@ -183,7 +192,7 @@ gemm_kernel
             int c = tid + i * THREADS;
             int row = c / A_CPR, chunk = c % A_CPR;
             int grow = bm + row;
-            bool pred = grow < M;
+            bool pred = grow < m_end;
             const half* src = A + (long long) (pred ? grow : 0) * K + k0 + chunk * 8;
             if constexpr (TUNED) cp_async16(as + row * AS_STRIDE + (chunk ^ (row % A_CPR)) * 8, src, pred);
             else cp_async16(as + row * AS_STRIDE + chunk * 8, src, pred);
@@ -324,7 +333,7 @@ gemm_kernel
             for (int h = 0; h < 2; ++h)
             {
                 int row = bm + wm * WM + i * 16 + g + h * 8;
-                if (row >= M) continue;
+                if (row >= m_end) continue;
                 float v0 = acc[i][j][h * 2], v1 = acc[i][j][h * 2 + 1];
                 if constexpr (OUT_F32)
                 {
@@ -473,10 +482,11 @@ static bool tuned_device(int device)
     return at::cuda::getDeviceProperties(device)->major == 12;
 }
 
-static bool narrow_tile(const at::Tensor& a, const at::Tensor& b)
+static bool narrow_tile(const at::Tensor& a, const at::Tensor& b, bool ragged = false)
 {
+    // (a ragged batch: A holds every entry's rows, so M is their total and the batch is B's)
     const int64_t M = a.size(-2), K = a.size(-1), N = b.size(-1);
-    const int64_t batch = a.dim() == 3 ? a.size(0) : 1;
+    const int64_t batch = ragged ? b.size(0) : a.dim() == 3 ? a.size(0) : 1;
     // Narrow grids, short rows and long reductions favor 128x64. Wide expansions and
     // batched 128+-row experts favor 128x128. Avoid a benchmark/synchronization during capture.
     if (N <= 1024 || M < 128) return true;
@@ -504,7 +514,8 @@ static bool worthwhile(const at::Tensor& a, const at::Tensor& b)
 }
 
 template <bool OUT_F32, int TILE_N, bool TUNED>
-static void launch_config(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream)
+static void launch_config(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream,
+                          const at::Tensor* tiles = nullptr)
 {
     using CF = Config<TILE_N, TUNED>;
     auto kern = gemm_kernel<OUT_F32, TILE_N, TUNED>;
@@ -518,24 +529,54 @@ static void launch_config(const at::Tensor& a, const at::Tensor& b, const at::Te
     bool batched = a.dim() == 3;
     int batch = batched ? a.size(0) : 1;
     int M = a.size(-2), K = a.size(-1), N = b.size(-1);
+    if (tiles)
+    {
+        // Ragged: A and C are single matrices, B a batch; one M stripe per table row
+        dim3 grid(N / CF::BN, (unsigned) tiles->size(0), 1);
+        kern<<<grid, CF::THREADS, CF::SMEM_BYTES, stream>>>(
+            (const half*) a.data_ptr(), (const half*) b.data_ptr(), c.data_ptr(),
+            M, N, K, (int) c.stride(-2), 0, b.stride(0), 0, (const int*) tiles->data_ptr());
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
     dim3 grid(N / CF::BN, (M + CF::BM - 1) / CF::BM, batch);
     kern<<<grid, CF::THREADS, CF::SMEM_BYTES, stream>>>(
         (const half*) a.data_ptr(), (const half*) b.data_ptr(), c.data_ptr(),
         M, N, K, (int) c.stride(-2),
-        batched ? a.stride(0) : 0, batched ? b.stride(0) : 0, batched ? c.stride(0) : 0);
+        batched ? a.stride(0) : 0, batched ? b.stride(0) : 0, batched ? c.stride(0) : 0, nullptr);
     cuda_check(cudaPeekAtLastError());
 }
 
 template <bool OUT_F32>
-static void launch(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream)
+static void launch(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream,
+                   const at::Tensor* tiles = nullptr)
 {
     // Ada (sm_89) runs the narrow tuned layout for every shape: its smaller L2 favours the
     // 128x64 tile with the wider raster group, while Ampere loses with it (issue #384)
     const auto* props = at::cuda::getDeviceProperties(a.device().index());
-    if (props->major == 8 && props->minor == 9) launch_config<OUT_F32, 64, true>(a, b, c, stream);
-    else if (!tuned_device(a.device().index())) launch_config<OUT_F32, 128, false>(a, b, c, stream);
-    else if (narrow_tile(a, b)) launch_config<OUT_F32, 64, true>(a, b, c, stream);
-    else launch_config<OUT_F32, 128, true>(a, b, c, stream);
+    if (props->major == 8 && props->minor == 9) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
+    else if (!tuned_device(a.device().index())) launch_config<OUT_F32, 128, false>(a, b, c, stream, tiles);
+    else if (narrow_tile(a, b, tiles != nullptr)) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
+    else launch_config<OUT_F32, 128, true>(a, b, c, stream, tiles);
+}
+
+// Ragged batch: a (R, K), b (B, K, N), c (R, N)
+static bool covered_ragged(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c)
+{
+    if (!a.is_cuda() || a.device() != b.device() || a.device() != c.device()) return false;
+    if (a.dtype() != at::kHalf || b.dtype() != at::kHalf) return false;
+    if (c.dtype() != at::kHalf && c.dtype() != at::kFloat) return false;
+    if (a.dim() != 2 || b.dim() != 3 || c.dim() != 2) return false;
+    int64_t R = a.size(0), K = a.size(1), N = b.size(2);
+    if (b.size(1) != K || c.size(0) != R || c.size(1) != N || K < 1 || N < 1) return false;
+    if (K % BK || N % BN) return false;
+    if (R > std::numeric_limits<int>::max() || N > std::numeric_limits<int>::max() ||
+        K > std::numeric_limits<int>::max()) return false;
+    if (!a.is_contiguous() || !b.is_contiguous() || !c.is_contiguous()) return false;
+    const uintptr_t output_alignment = c.dtype() == at::kFloat ? 8 : 4;
+    if (((uintptr_t) a.data_ptr() & 15) || ((uintptr_t) b.data_ptr() & 15) ||
+        ((uintptr_t) c.data_ptr() & (output_alignment - 1))) return false;
+    return at::cuda::getDeviceProperties(a.device().index())->major >= 8;
 }
 
 } // namespace f16acc
@@ -567,6 +608,60 @@ void hgemm_f16acc(at::Tensor a, at::Tensor b, at::Tensor c)
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     if (c.dtype() == at::kFloat) f16acc::launch<true>(a, b, c, stream);
     else f16acc::launch<false>(a, b, c, stream);
+}
+
+// Ragged batch of products: entry e multiplies its counts[e] rows of a (the entries' rows back to back, in
+// order) by b[e] into the same rows of c. One launch of the fp16-accumulator kernel over a table of M tiles
+// where the device runs it; otherwise one cuBLAS product per entry
+void hgemm_ragged(at::Tensor a, at::Tensor b, at::Tensor c, const std::vector<int64_t>& counts)
+{
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 3 && c.dim() == 2 && (int64_t) counts.size() == b.size(0),
+                "hgemm_ragged: a (rows, k), b (entries, k, n), c (rows, n), one row count per entry");
+    int64_t total = 0;
+    for (int64_t n : counts)
+    {
+        TORCH_CHECK(n >= 0, "hgemm_ragged: negative row count");
+        total += n;
+    }
+    TORCH_CHECK(total == a.size(0) && total == c.size(0), "hgemm_ragged: the row counts must add up to the rows of a and c");
+    if (!total || !c.size(1)) return;
+
+    int64_t num_tiles = 0;
+    for (int64_t n : counts) num_tiles += (n + f16acc::BM - 1) / f16acc::BM;
+    if (f16acc::covered_ragged(a, b, c) && num_tiles <= 65535 && f16acc::enabled(a.device().index()))
+    {
+        std::vector<int> table;
+        table.reserve(num_tiles * 4);
+        int64_t row = 0;
+        for (size_t e = 0; e < counts.size(); ++e)
+        {
+            for (int64_t r = 0; r < counts[e]; r += f16acc::BM)
+            {
+                table.push_back((int) (row + r));
+                table.push_back((int) std::min<int64_t>(f16acc::BM, counts[e] - r));
+                table.push_back((int) e);
+                table.push_back(0);
+            }
+            row += counts[e];
+        }
+        const at::cuda::OptionalCUDAGuard device_guard(a.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        // (a pageable source is staged at once, ahead of whatever the stream still has queued)
+        at::Tensor tiles_host = at::empty({num_tiles, 4}, at::TensorOptions().dtype(at::kInt));
+        std::memcpy(tiles_host.data_ptr(), table.data(), table.size() * sizeof(int));
+        at::Tensor tiles = tiles_host.to(a.device());
+        if (c.dtype() == at::kFloat) f16acc::launch<true>(a, b, c, stream, &tiles);
+        else f16acc::launch<false>(a, b, c, stream, &tiles);
+        return;
+    }
+
+    int64_t row = 0;
+    for (size_t e = 0; e < counts.size(); ++e)
+    {
+        if (counts[e])
+            hgemm(a.narrow(0, row, counts[e]), b.select(0, e), c.narrow(0, row, counts[e]));
+        row += counts[e];
+    }
 }
 
 // 1 = fp16-accumulate kernel active on this device, 0 = cuBLAS (probe result or env override)

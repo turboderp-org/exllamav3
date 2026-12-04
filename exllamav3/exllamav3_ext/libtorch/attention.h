@@ -31,11 +31,20 @@
 // the query's tail block, and run the gathered GQA attention instead of the dense flash-decoding
 // kernels. Causality lives in the selection; the index list is a slot static, so sparse replay
 // patches nothing beyond what the dense path patches plus the scoring bounds.
+//
+// Inkling2 family: three optional stage groups, armed like QSA and included in run_gr only when armed.
+// set_head_clip(): per-head L2 clips (with a learned scale and the log position scale on the queries) in
+// place of the head norms. set_kv_conv(): short causal convolutions on the key and value projections, over
+// the layer's conv tails; the slot regime then selects the conv mode (settled step, speculative pass,
+// incremental speculative step), since the mode picks the kernel. set_query_terms(): a relative position
+// bias and a sink logit per query, projected from the query's input, for the per-query forms of the
+// attention kernels. Such a module may also be fed separate query, key and value inputs (xk, xv).
 
 struct BC_Attention
 {
-    static constexpr int MAX_BSZ = 8;
+    static constexpr int MAX_BSZ = 32;
     static constexpr int MAX_QLEN = 16;
+    static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
 
     // Model config. hidden_size_padded > hidden_size when the model dim is not a multiple of
     // the EXL3 tile alignment (gpt-oss): the projections' K/N pad to 128 and the graph stages
@@ -96,8 +105,11 @@ struct BC_Attention
     bool qkv_mcg;
     bool qkv_mul1;
     at::Tensor qkv_size_n, qkv_n_stride, qkv_had_src;   // device int32, per slice
+    at::Tensor qkv_had_src_in;   // separate inputs: qkv_had_src, then the input (0 q, 1 k, 2 v) of each source
     at::Tensor qkv_carrier;   // (slices, MAX_R, width) zero-stride dtype/width carrier for the mgemm C argument
     int qkv_num_src = 0;
+    int qkv_n_div = 0;           // slices of unequal width: a width dividing all of them
+    bool qkv_has_rel = false;    // the relative-state projection rides in the bundle (target 4)
 
     // Head norms, fused into the RoPE kernel
     c10::optional<at::Tensor> q_norm;
@@ -148,10 +160,43 @@ struct BC_Attention
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
 
+    // Head clips (set_head_clip)
+    bool clip = false;
+    c10::optional<at::Tensor> clip_q_scale;     // (q heads, head_dim) fp32
+    c10::optional<at::Tensor> clip_k_scale;     // (kv heads, head_dim) fp32
+    float clip_q_threshold = 0.0f;
+    float clip_k_threshold = 0.0f;
+    float clip_q_log_alpha = 0.0f;              // != 0: queries scale with the log of their position
+    float clip_q_log_floor = 0.0f;
+    float clip_k_log_alpha = 0.0f;
+    float clip_k_log_floor = 0.0f;
+
+    // Key / value convolutions (set_kv_conv); the conv state and slots arrive per call
+    bool kv_conv = false;
+    at::Tensor conv_k_weight;                   // (kv heads * head_dim, K) fp32
+    at::Tensor conv_v_weight;
+    c10::optional<at::Tensor> conv_k_dyn;       // (groups * K, hidden) fp32: per-token tap offsets from the input
+    c10::optional<at::Tensor> conv_v_dyn;
+    int conv_k_offset = 0;                      // first channel of each convolution in the conv state
+    int conv_v_offset = 0;
+    int conv_groups = 1;
+
+    // Per-query logit terms (set_query_terms)
+    bool per_query = false;
+    std::shared_ptr<BC_LinearEXL3> rel_proj;
+    c10::optional<at::Tensor> rel_scale;        // (q heads, d_rel) fp32
+    at::Tensor rel_bank;                        // (d_rel, extent) fp16, reversed along extent for forward loads
+    float rel_threshold = 0.0f;
+    float rel_log_alpha = 0.0f;
+    float rel_log_floor = 0.0f;
+    at::Tensor sink_weight;                     // (q heads, hidden) fp32
+    c10::optional<at::Tensor> sink_bias;        // (q heads) fp32
+
     struct Slot
     {
         bool configured = false;
         int runs = 0;
+        int in_form = -1;     // inputs of the runs so far: 0 one, 1 separate, 2 separate and stacked
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
                               // runtime argument patched per call, extra splits idle
@@ -187,6 +232,13 @@ struct BC_Attention
         int qsa_splits = 0;
         int qsa_split_len = 0;
         int qsa_programs = 0;
+
+        // Inkling2-family statics (configure_slot_extras)
+        at::Tensor kvc;          // (2, R, kvh * hd) K/V after their convolutions (k4 / v4 then view these)
+        at::Tensor dyn;          // (2, R, groups * K) fp32 per-token tap offsets
+        at::Tensor rel_st;       // (R, qh * d_rel) projected relative states
+        at::Tensor rel;          // (R, qh, extent) relative bias table
+        at::Tensor qsinks;       // (R, qh) fp32 sink logits
 
         std::unique_ptr<Graph> graph;
     };
@@ -268,6 +320,41 @@ struct BC_Attention
         at::Tensor pool_plane
     );
 
+    void set_head_clip
+    (
+        c10::optional<at::Tensor> q_scale,
+        float q_threshold,
+        float q_log_alpha,
+        float q_log_floor,
+        c10::optional<at::Tensor> k_scale,
+        float k_threshold,
+        float k_log_alpha,
+        float k_log_floor
+    );
+
+    void set_kv_conv
+    (
+        at::Tensor k_weight,
+        at::Tensor v_weight,
+        c10::optional<at::Tensor> k_dyn,
+        c10::optional<at::Tensor> v_dyn,
+        int k_offset,
+        int v_offset,
+        int groups
+    );
+
+    void set_query_terms
+    (
+        std::shared_ptr<BC_LinearEXL3> rel_proj,
+        c10::optional<at::Tensor> rel_scale,
+        at::Tensor rel_bank,
+        float rel_threshold,
+        float rel_log_alpha,
+        float rel_log_floor,
+        at::Tensor sink_weight,
+        c10::optional<at::Tensor> sink_bias
+    );
+
     bool needs_configure(int bsz, int q_len, int regime);
 
     void configure_slot
@@ -320,6 +407,22 @@ struct BC_Attention
         int qsa_programs
     );
 
+    // Attaches the Inkling2-family statics to an already-configured slot, each for its armed stage group
+    void configure_slot_extras
+    (
+        int bsz,
+        int q_len,
+        int regime,
+        c10::optional<at::Tensor> kvc,
+        c10::optional<at::Tensor> dyn,
+        c10::optional<at::Tensor> rel_st,
+        c10::optional<at::Tensor> rel,
+        c10::optional<at::Tensor> qsinks
+    );
+
+    // xk, xv: separate key and value inputs (x is then the query input). conv_state, conv_slots: the layer's
+    // conv tails and the batch's slots in them (kv_conv). clip_positions: (bsz * q_len) int64 absolute query
+    // positions, for the log position scales
     void run
     (
         int bsz,
@@ -333,7 +436,12 @@ struct BC_Attention
         const c10::optional<at::Tensor>& position_ids,
         const c10::optional<at::Tensor>& inv_freq_override,
         int regime,
-        int64_t t_total
+        int64_t t_total,
+        const c10::optional<at::Tensor>& xk,
+        const c10::optional<at::Tensor>& xv,
+        const c10::optional<at::Tensor>& conv_state,
+        const c10::optional<at::Tensor>& conv_slots,
+        const c10::optional<at::Tensor>& clip_positions
     );
 
     void run_gr
@@ -351,6 +459,11 @@ struct BC_Attention
         const c10::optional<at::Tensor>& inv_freq_override,
         int regime,
         int64_t t_total,
+        const c10::optional<at::Tensor>& xk,
+        const c10::optional<at::Tensor>& xv,
+        const c10::optional<at::Tensor>& conv_state,
+        const c10::optional<at::Tensor>& conv_slots,
+        const c10::optional<at::Tensor>& clip_positions,
         Graph* graph
     );
 

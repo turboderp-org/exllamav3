@@ -17,6 +17,7 @@ import os
 import torch
 
 _limit = {}
+_cap = {}
 # Test override: pretend the device grants at most this many bytes, to exercise the ladders on
 # any GPU (the picks then reflect this device's footprints, not the smaller device's)
 _env_limit = int(os.environ.get("EXL3_TRITON_SMEM_LIMIT", "0") or "0")
@@ -34,6 +35,15 @@ class NoFittingConfig(RuntimeError):
 def _dev_index(device) -> int:
     idx = device.index if hasattr(device, "index") else device
     return torch.cuda.current_device() if idx is None else idx
+
+
+def device_capability(device) -> tuple[int, int]:
+    """Cached compute capability (major, minor) for a CUDA/ROCm device."""
+    idx = _dev_index(device)
+    cap = _cap.get(idx)
+    if cap is None:
+        cap = _cap[idx] = torch.cuda.get_device_capability(idx)
+    return cap
 
 
 def smem_limit(device) -> int:
@@ -64,7 +74,7 @@ def pick_config(device, name: str, key, candidates, probe):
     """
     idx = _dev_index(device)
     limit = smem_limit(idx)
-    full_key = (torch.cuda.get_device_capability(idx), limit, name, key)
+    full_key = (device_capability(idx), limit, name, key)
     cfg = _picks.get(full_key, ...)
     if cfg is None:
         raise NoFittingConfig(f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory")

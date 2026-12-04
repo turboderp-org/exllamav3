@@ -1546,21 +1546,41 @@ void cuda_recurrent_mamba2
 // over those t tokens would have written. The shift runs over the committed window too; that is
 // fine because every speculative pass ends in a rewind, which rewrites [0:K] from the tail
 // before anything reads it again.
+//
+// The element types are template parameters: the GDN / Mamba2 mixers run it in bf16 throughout, on a
+// channel-major input. The short convolutions of the Inkling2 family (modules/short_conv.py, CausalConv) run
+// fp16 or fp32 activations against fp32 weights and an fp16 state, on the token-major projection output
+// (TOKEN_MAJOR), with several convolutions of a layer sharing one state buffer (state_dim channels per slot,
+// this one's starting at state_off). DYN adds per-token tap offsets shared within a channel group to the
+// static taps: dyn[b, s, d / dyn_group, j] goes to the input j steps back.
 
-template <bool ACT, bool HISTORY, bool INCREMENTAL = false>
+__device__ __forceinline__ float conv1d_get(const bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float conv1d_get(const half v) { return __half2float(v); }
+__device__ __forceinline__ float conv1d_get(const float v) { return v; }
+__device__ __forceinline__ void conv1d_put(bfloat16& d, const float v) { d = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void conv1d_put(half& d, const float v) { d = __float2half_rn(v); }
+__device__ __forceinline__ void conv1d_put(float& d, const float v) { d = v; }
+
+template <bool ACT, bool HISTORY, bool INCREMENTAL = false,
+          typename TX = bfloat16, typename TS = bfloat16, typename TW = bfloat16, typename TO = bfloat16,
+          bool TOKEN_MAJOR = false, bool DYN = false>
 __global__ __launch_bounds__(CONV1D_NUM_THREADS)
 void conv1d_update_kernel
 (
-    const bfloat16* __restrict__ x,           // (bsz, dim, seqlen)
-    bfloat16* __restrict__ conv_state,        // (num_slots, dim, state_size)
+    const TX* __restrict__ x,                 // (bsz, dim, seqlen), or (bsz, seqlen, dim) with TOKEN_MAJOR
+    TS* __restrict__ conv_state,              // (num_slots, state_dim, state_size)
     const int* __restrict__ slots,            // (bsz) or null (identity)
-    const bfloat16* __restrict__ weight,      // (dim, K)
-    const bfloat16* __restrict__ bias,        // (dim) or null
-    bfloat16* __restrict__ out,               // (bsz, seqlen, dim)
+    const TW* __restrict__ weight,            // (dim, K)
+    const TW* __restrict__ bias,              // (dim) or null
+    TO* __restrict__ out,                     // (bsz, seqlen, dim)
     const int dim,
     const int seqlen,
     const int state_size,
-    const int K
+    const int K,
+    const int state_dim,
+    const int state_off,
+    const float* __restrict__ dyn,            // DYN: (bsz, seqlen, dim / dyn_group, K)
+    const int dyn_group
 )
 {
     int d = blockIdx.x * CONV1D_NUM_THREADS + threadIdx.x;
@@ -1568,15 +1588,22 @@ void conv1d_update_kernel
     int b = blockIdx.y;
     int slot = slots ? slots[b] : b;
 
-    const bfloat16* x_d = x + ((size_t) b * dim + d) * seqlen;
-    bfloat16* state_d = conv_state + ((size_t) slot * dim + d) * state_size;
+    TS* state_d = conv_state + ((size_t) slot * state_dim + state_off + d) * state_size;
+
+    auto x_in = [&] (int s) -> float
+    {
+        if constexpr (TOKEN_MAJOR)
+            return conv1d_get(x[((size_t) b * seqlen + s) * dim + d]);
+        else
+            return conv1d_get(x[((size_t) b * dim + d) * seqlen + s]);
+    };
 
     float w[CONV1D_MAX_K];
     #pragma unroll
     for (int k = 0; k < CONV1D_MAX_K; ++k)
-        if (k < K) w[k] = __bfloat162float(weight[(size_t) d * K + k]);
+        if (k < K) w[k] = conv1d_get(weight[(size_t) d * K + k]);
 
-    float bias_d = bias ? __bfloat162float(bias[d]) : 0.0f;
+    float bias_d = bias ? conv1d_get(bias[d]) : 0.0f;
 
     // Previous window; win[K-1] slot is filled with the current input each step
     float old_state[CONV1D_MAX_K];
@@ -1584,7 +1611,7 @@ void conv1d_update_kernel
     const int win_off = INCREMENTAL ? state_size - K : 0;
     #pragma unroll
     for (int k = 0; k < CONV1D_MAX_K; ++k)
-        if (k < K) old_state[k] = __bfloat162float(state_d[win_off + k]);
+        if (k < K) old_state[k] = conv1d_get(state_d[win_off + k]);
     #pragma unroll
     for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
         if (k < K - 1) win[k] = old_state[k + 1];
@@ -1592,17 +1619,28 @@ void conv1d_update_kernel
     const int last = K > 0 ? K - 1 : 0;     // K = 0: the slot is written but never read
     for (int s = 0; s < seqlen; ++s)
     {
-        win[last] = __bfloat162float(x_d[s]);
+        win[last] = x_in(s);
 
         float acc = bias_d;
-        #pragma unroll
-        for (int k = 0; k < CONV1D_MAX_K; ++k)
-            if (k < K) acc = fmaf(w[k], win[k], acc);
+        if constexpr (DYN)
+        {
+            // win[k] is the input K - 1 - k steps back
+            const float* dyn_s = dyn + (((size_t) b * seqlen + s) * (dim / dyn_group) + d / dyn_group) * K;
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k] + dyn_s[K - 1 - k], win[k], acc);
+        }
+        else
+        {
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k], win[k], acc);
+        }
 
         if constexpr (ACT)
             acc *= _sigmoid_fast_exp(acc);
 
-        out[((size_t) b * seqlen + s) * dim + d] = __float2bfloat16_rn(acc);
+        conv1d_put(out[((size_t) b * seqlen + s) * dim + d], acc);
 
         #pragma unroll
         for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
@@ -1617,8 +1655,8 @@ void conv1d_update_kernel
             if (k < K)
             {
                 int src_t = seqlen + k;
-                float v = (src_t < K) ? old_state[src_t] : __bfloat162float(x_d[src_t - K]);
-                state_d[k] = __float2bfloat16_rn(v);
+                float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+                conv1d_put(state_d[k], v);
             }
         }
     }
@@ -1629,7 +1667,7 @@ void conv1d_update_kernel
         for (int j = 0; j < state_size - n; ++j)
             state_d[j] = state_d[j + n];
         for (int j = 0; j < n; ++j)
-            state_d[state_size - n + j] = x_d[seqlen - n + j];
+            conv1d_put(state_d[state_size - n + j], x_in(seqlen - n + j));
     }
     else
     {
@@ -1640,8 +1678,132 @@ void conv1d_update_kernel
         for (int j = 0; j < write_size; ++j)
         {
             int src_t = src_start + j;
-            float v = (src_t < K) ? old_state[src_t] : __bfloat162float(x_d[src_t - K]);
-            state_d[dst_start + j] = __float2bfloat16_rn(v);
+            float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+            conv1d_put(state_d[dst_start + j], v);
+        }
+    }
+}
+
+// Settled step over a long sequence, token-major fp family. The filter has no feedback, so the sequence splits
+// into runs of CONV1D_RUN tokens, one block per (channel block, sequence, run). A thread still owns one channel
+// and walks its run in order, so the block's reads and writes stay coalesced. Run 0 reads the old state and
+// writes the new one (the last K inputs); every other run takes its window from the inputs before it. x and
+// out must not overlap: a run reads inputs that belong to the run before it.
+// STACK: the result goes into a residual stack (bsz, seqlen, stack_slots, dim) instead, added to slot 0, or
+// with push_slot >= 0 slot 0 moves there first and starts over from the result (attn_res_apply's two forms)
+#define CONV1D_RUN 32
+#define CONV1D_RUNS_MIN_SEQLEN 64
+static_assert(CONV1D_RUN >= CONV1D_MAX_K, "a run's window must fit in the run before it");
+
+template <typename TX, typename TS, typename TW, typename TO, bool DYN, bool STACK = false>
+__global__ __launch_bounds__(CONV1D_NUM_THREADS)
+void conv1d_settle_runs_kernel
+(
+    const TX* __restrict__ x,                 // (bsz, seqlen, dim)
+    TS* __restrict__ conv_state,              // (num_slots, state_dim, state_size)
+    const int* __restrict__ slots,            // (bsz) or null (identity)
+    const TW* __restrict__ weight,            // (dim, K)
+    TO* __restrict__ out,                     // (bsz, seqlen, dim); STACK: (bsz, seqlen, stack_slots, dim)
+    const int dim,
+    const int seqlen,
+    const int state_size,
+    const int K,
+    const int state_dim,
+    const int state_off,
+    const float* __restrict__ dyn,            // DYN: (bsz, seqlen, dim / dyn_group, K)
+    const int dyn_group,
+    const int stack_slots,
+    const int push_slot
+)
+{
+    int d = blockIdx.x * CONV1D_NUM_THREADS + threadIdx.x;
+    if (d >= dim) return;
+    int b = blockIdx.y;
+    const int s0 = blockIdx.z * CONV1D_RUN;
+    const int s1 = s0 + CONV1D_RUN < seqlen ? s0 + CONV1D_RUN : seqlen;
+
+    auto x_in = [&] (int s) -> float
+    {
+        return conv1d_get(x[((size_t) b * seqlen + s) * dim + d]);
+    };
+
+    float w[CONV1D_MAX_K];
+    #pragma unroll
+    for (int k = 0; k < CONV1D_MAX_K; ++k)
+        if (k < K) w[k] = conv1d_get(weight[(size_t) d * K + k]);
+
+    // Window of the K - 1 inputs before the run; win[K-1] is filled with the current input each step
+    float old_state[CONV1D_MAX_K];
+    float win[CONV1D_MAX_K];
+    TS* state_d = nullptr;
+    if (s0 == 0)
+    {
+        int slot = slots ? slots[b] : b;
+        state_d = conv_state + ((size_t) slot * state_dim + state_off + d) * state_size;
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K; ++k)
+            if (k < K) old_state[k] = conv1d_get(state_d[k]);
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = old_state[k + 1];
+    }
+    else
+    {
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = x_in(s0 - (K - 1) + k);
+    }
+
+    const int last = K > 0 ? K - 1 : 0;
+    for (int s = s0; s < s1; ++s)
+    {
+        win[last] = x_in(s);
+
+        float acc = 0.0f;
+        if constexpr (DYN)
+        {
+            const float* dyn_s = dyn + (((size_t) b * seqlen + s) * (dim / dyn_group) + d / dyn_group) * K;
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k] + dyn_s[K - 1 - k], win[k], acc);
+        }
+        else
+        {
+            #pragma unroll
+            for (int k = 0; k < CONV1D_MAX_K; ++k)
+                if (k < K) acc = fmaf(w[k], win[k], acc);
+        }
+
+        if constexpr (STACK)
+        {
+            TO* o = out + ((size_t) b * seqlen + s) * stack_slots * dim + d;
+            if (push_slot >= 0)
+            {
+                o[(size_t) push_slot * dim] = o[0];
+                o[0] = acc;
+            }
+            else
+                o[0] += acc;
+        }
+        else
+            conv1d_put(out[((size_t) b * seqlen + s) * dim + d], acc);
+
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
+            if (k < K - 1) win[k] = win[k + 1];
+    }
+
+    if (s0 == 0)
+    {
+        #pragma unroll
+        for (int k = 0; k < CONV1D_MAX_K; ++k)
+        {
+            if (k < K)
+            {
+                int src_t = seqlen + k;
+                float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+                conv1d_put(state_d[k], v);
+            }
         }
     }
 }
@@ -1657,7 +1819,10 @@ void cuda_causal_conv1d_update_gr
     bool activation,
     bool history,
     Graph* graph,
-    bool incremental
+    bool incremental,
+    const c10::optional<at::Tensor>& dyn,
+    bool token_major,
+    int state_offset
 )
 {
     TORCH_CHECK(!incremental || history, "cuda_causal_conv1d_update: incremental steps are history steps");
@@ -1665,9 +1830,14 @@ void cuda_causal_conv1d_update_gr
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(!graph || slots.has_value(), "cuda_causal_conv1d_update: graph capture requires slots");
 
+    // Two element type families: bf16 throughout (the GDN / Mamba2 mixers), or an fp16 state with fp32
+    // weights and fp16 / fp32 activations (CausalConv)
+    const bool fp = conv_state.scalar_type() == at::kHalf;
+
+    TORCH_CHECK(x.dim() == 3, "x must be (bsz, dim, seqlen), or (bsz, seqlen, dim) with token_major");
     int bsz = x.size(0);
-    int dim = x.size(1);
-    int seqlen = x.size(2);
+    int dim = token_major ? x.size(2) : x.size(1);
+    int seqlen = token_major ? x.size(1) : x.size(2);
     int state_size = conv_state.size(2);
     int K = weight.size(1);
 
@@ -1675,7 +1845,9 @@ void cuda_causal_conv1d_update_gr
     TORCH_CHECK(state_size >= K, "conv_state must have at least K entries");
     TORCH_CHECK(x.is_contiguous() && conv_state.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
                 "x, conv_state, weight and out must be contiguous");
-    TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == dim,
+    TORCH_CHECK(conv_state.dim() == 3, "conv_state must be (num_slots, dim, state_size)");
+    int state_dim = conv_state.size(1);
+    TORCH_CHECK(state_offset >= 0 && state_offset + dim <= state_dim && (fp || state_dim == dim),
                 "conv_state must be (num_slots, dim, state_size)");
     TORCH_CHECK(weight.dim() == 2 && weight.size(0) == dim,
                 "weight must be (dim, K)");
@@ -1683,11 +1855,25 @@ void cuda_causal_conv1d_update_gr
                 "out must be (bsz, seqlen, dim)");
     TORCH_CHECK(!bias.has_value() || (bias.value().dim() == 1 && bias.value().size(0) == dim && bias.value().is_contiguous()),
                 "bias must be a contiguous (dim) tensor");
-    TORCH_CHECK_DTYPE(x, kBFloat16);
-    TORCH_CHECK_DTYPE(conv_state, kBFloat16);
-    TORCH_CHECK_DTYPE(weight, kBFloat16);
-    TORCH_CHECK_DTYPE_OPT(bias, kBFloat16);
-    TORCH_CHECK_DTYPE(out, kBFloat16);
+    if (fp)
+    {
+        TORCH_CHECK(token_major && !activation && !bias.has_value(),
+                    "cuda_causal_conv1d_update: the fp16-state form is token-major, without activation or bias");
+        TORCH_CHECK_DTYPE(weight, kFloat);
+        TORCH_CHECK((x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat) &&
+                    (out.scalar_type() == x.scalar_type() || (out.scalar_type() == at::kFloat && !dyn.has_value())),
+                    "cuda_causal_conv1d_update: x fp16 or fp32, out of the same type or fp32");
+    }
+    else
+    {
+        TORCH_CHECK(!token_major && !dyn.has_value(),
+                    "cuda_causal_conv1d_update: the bf16 form is channel-major, without dynamic taps");
+        TORCH_CHECK_DTYPE(x, kBFloat16);
+        TORCH_CHECK_DTYPE(conv_state, kBFloat16);
+        TORCH_CHECK_DTYPE(weight, kBFloat16);
+        TORCH_CHECK_DTYPE_OPT(bias, kBFloat16);
+        TORCH_CHECK_DTYPE(out, kBFloat16);
+    }
     TORCH_CHECK_DTYPE_OPT(slots, kInt);
 
     const int* slots_ptr = (const int*) OPTPTR(slots);
@@ -1699,26 +1885,41 @@ void cuda_causal_conv1d_update_gr
     {
         TORCH_CHECK(conv_state.size(0) >= bsz, "conv_state too small for batch without slots");
     }
-    const bfloat16* bias_ptr = (const bfloat16*) OPTPTR(bias);
+
+    // Per-token tap offsets, shared within each of dim / dyn_group channel groups
+    const float* dyn_ptr = nullptr;
+    int dyn_group = 1;
+    if (dyn.has_value())
+    {
+        const at::Tensor& dy = dyn.value();
+        TORCH_CHECK_DTYPE(dy, kFloat);
+        TORCH_CHECK(dy.is_contiguous() && dy.dim() == 4 && dy.size(0) == bsz && dy.size(1) == seqlen && dy.size(3) == K &&
+                    dy.size(2) > 0 && dim % dy.size(2) == 0, "dyn must be a contiguous (bsz, seqlen, groups, K) tensor");
+        TORCH_CHECK(x.scalar_type() == at::kHalf, "cuda_causal_conv1d_update: dynamic taps take fp16 activations");
+        dyn_ptr = (const float*) dy.data_ptr();
+        dyn_group = dim / dy.size(2);
+    }
 
     // Empty batch, channels or sequence: no step to take, state untouched
     if (bsz == 0 || dim == 0 || seqlen == 0) return;
 
     dim3 blocks(CEIL_DIVIDE(dim, CONV1D_NUM_THREADS), bsz);
 
-    #define KERNEL_ARGS                             \
-        (const bfloat16*) x.data_ptr(),             \
-        (bfloat16*) conv_state.data_ptr(),          \
+    #define KERNEL_ARGS(TX, TS, TW, TO)             \
+        (const TX*) x.data_ptr(),                   \
+        (TS*) conv_state.data_ptr(),                \
         slots_ptr,                                  \
-        (const bfloat16*) weight.data_ptr(),        \
-        bias_ptr,                                   \
-        (bfloat16*) out.data_ptr(),                 \
-        dim, seqlen, state_size, K
+        (const TW*) weight.data_ptr(),              \
+        (const TW*) OPTPTR(bias),                   \
+        (TO*) out.data_ptr(),                       \
+        dim, seqlen, state_size, K,                 \
+        state_dim, state_offset, dyn_ptr, dyn_group
 
     // conv_state is kernel param 1 and slots is param 2, patched when running in a graph
     #define LAUNCH_CONV(...)                                                              \
     {                                                                                     \
-        __VA_ARGS__<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS);              \
+        __VA_ARGS__<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>                            \
+            (KERNEL_ARGS(bfloat16, bfloat16, bfloat16, bfloat16));                        \
         if (graph)                                                                        \
         {                                                                                 \
             graph->record_param((void*) &__VA_ARGS__, GP_conv1d_state, 1);                \
@@ -1727,7 +1928,54 @@ void cuda_causal_conv1d_update_gr
         }                                                                                 \
     }
 
-    if (activation)
+    // fp16-state family: HIST / INCR as template arguments, activation types TA in and TB out
+    #define LAUNCH_CONV_FP(HIST, INCR, TA, TB, DYN)                                       \
+    {                                                                                     \
+        auto kernel = &conv1d_update_kernel<false, HIST, INCR, TA, half, float, TB, true, DYN>;     \
+        kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS(TA, half, float, TB));        \
+        if (graph)                                                                        \
+        {                                                                                 \
+            graph->record_param((void*) kernel, GP_conv1d_state, 1);                      \
+            graph->record_param((void*) kernel, GP_conv1d_slots, 2);                      \
+            graph->record_param((void*) kernel, GP_end, 0);                               \
+        }                                                                                 \
+    }
+    #define LAUNCH_CONV_FP_MODE(TA, TB, DYN)                                              \
+    {                                                                                     \
+        if (incremental)  { LAUNCH_CONV_FP(true, true, TA, TB, DYN) }                     \
+        else if (history) { LAUNCH_CONV_FP(true, false, TA, TB, DYN) }                    \
+        else              { LAUNCH_CONV_FP(false, false, TA, TB, DYN) }                   \
+    }
+
+    // Settled step of a long sequence into a separate output: one block per run of tokens
+    const char* x_lo = (const char*) x.data_ptr();
+    const char* o_lo = (const char*) out.data_ptr();
+    const bool disjoint = x_lo + x.nbytes() <= o_lo || o_lo + out.nbytes() <= x_lo;
+    if (fp && !history && !graph && seqlen >= CONV1D_RUNS_MIN_SEQLEN && disjoint)
+    {
+        dim3 runs(CEIL_DIVIDE(dim, CONV1D_NUM_THREADS), bsz, CEIL_DIVIDE(seqlen, CONV1D_RUN));
+        #define LAUNCH_CONV_RUNS(TA, TB, DYN)                                             \
+            conv1d_settle_runs_kernel<TA, half, float, TB, DYN><<<runs, CONV1D_NUM_THREADS, 0, stream>>>    \
+            (                                                                             \
+                (const TA*) x.data_ptr(), (half*) conv_state.data_ptr(), slots_ptr,       \
+                (const float*) weight.data_ptr(), (TB*) out.data_ptr(),                   \
+                dim, seqlen, state_size, K, state_dim, state_offset, dyn_ptr, dyn_group,  \
+                0, -1                                                                     \
+            );
+        if (dyn_ptr)                                LAUNCH_CONV_RUNS(half, half, true)
+        else if (x.scalar_type() == at::kFloat)     LAUNCH_CONV_RUNS(float, float, false)
+        else if (out.scalar_type() == at::kFloat)   LAUNCH_CONV_RUNS(half, float, false)
+        else                                        LAUNCH_CONV_RUNS(half, half, false)
+        #undef LAUNCH_CONV_RUNS
+    }
+    else if (fp)
+    {
+        if (dyn_ptr)                                LAUNCH_CONV_FP_MODE(half, half, true)
+        else if (x.scalar_type() == at::kFloat)     LAUNCH_CONV_FP_MODE(float, float, false)
+        else if (out.scalar_type() == at::kFloat)   LAUNCH_CONV_FP_MODE(half, float, false)
+        else                                        LAUNCH_CONV_FP_MODE(half, half, false)
+    }
+    else if (activation)
     {
         if (incremental)  LAUNCH_CONV(conv1d_update_kernel<true, true, true>)
         else if (history) LAUNCH_CONV(conv1d_update_kernel<true, true>)
@@ -1739,9 +1987,65 @@ void cuda_causal_conv1d_update_gr
         else if (history) LAUNCH_CONV(conv1d_update_kernel<false, true>)
         else              LAUNCH_CONV(conv1d_update_kernel<false, false>)
     }
+    #undef LAUNCH_CONV_FP_MODE
+    #undef LAUNCH_CONV_FP
     #undef LAUNCH_CONV
     #undef KERNEL_ARGS
 
+    cuda_check(cudaPeekAtLastError());
+}
+
+void causal_conv1d_into_stack
+(
+    const at::Tensor& x,
+    at::Tensor& conv_state,
+    const c10::optional<at::Tensor>& slots,
+    const at::Tensor& weight,
+    at::Tensor& stack,
+    int push_slot,
+    int state_offset
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(x.dim() == 3 && x.is_contiguous() && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat),
+                "causal_conv1d_into_stack: x must be a contiguous (bsz, seqlen, dim) fp16 or fp32 tensor");
+    const int bsz = x.size(0), seqlen = x.size(1), dim = x.size(2);
+    TORCH_CHECK_DTYPE(conv_state, kHalf);
+    TORCH_CHECK_DTYPE(weight, kFloat);
+    TORCH_CHECK_DTYPE(stack, kFloat);
+    TORCH_CHECK_DTYPE_OPT(slots, kInt);
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.is_contiguous(), "conv_state must be (num_slots, dim, state_size)");
+    const int state_dim = conv_state.size(1), state_size = conv_state.size(2);
+    TORCH_CHECK(weight.dim() == 2 && weight.size(0) == dim && weight.is_contiguous(), "weight must be (dim, K)");
+    const int K = weight.size(1);
+    TORCH_CHECK(K <= CONV1D_MAX_K && state_size >= K, "conv kernel size exceeds CONV1D_MAX_K or the state");
+    TORCH_CHECK(state_offset >= 0 && state_offset + dim <= state_dim, "state_offset out of range");
+    TORCH_CHECK(stack.dim() == 4 && stack.is_contiguous() && stack.size(0) == bsz && stack.size(1) == seqlen &&
+                stack.size(3) == dim, "stack must be a contiguous (bsz, seqlen, slots, dim) tensor");
+    const int stack_slots = stack.size(2);
+    TORCH_CHECK(push_slot < stack_slots && push_slot != 0, "push_slot must be another slot of the stack, or negative");
+    const int* slots_ptr = (const int*) OPTPTR(slots);
+    TORCH_CHECK(slots_ptr ? slots.value().dim() == 1 && slots.value().size(0) == bsz : conv_state.size(0) >= bsz,
+                "slots must be (bsz), or conv_state hold the batch");
+    const char* x_lo = (const char*) x.data_ptr();
+    const char* o_lo = (const char*) stack.data_ptr();
+    TORCH_CHECK(x_lo + x.nbytes() <= o_lo || o_lo + stack.nbytes() <= x_lo, "x and stack must not overlap");
+    if (bsz == 0 || dim == 0 || seqlen == 0) return;
+
+    dim3 runs(CEIL_DIVIDE(dim, CONV1D_NUM_THREADS), bsz, CEIL_DIVIDE(seqlen, CONV1D_RUN));
+    #define LAUNCH_CONV_STACK(TA)                                                         \
+        conv1d_settle_runs_kernel<TA, half, float, float, false, true><<<runs, CONV1D_NUM_THREADS, 0, stream>>>     \
+        (                                                                                 \
+            (const TA*) x.data_ptr(), (half*) conv_state.data_ptr(), slots_ptr,           \
+            (const float*) weight.data_ptr(), (float*) stack.data_ptr(),                  \
+            dim, seqlen, state_size, K, state_dim, state_offset, nullptr, 1,              \
+            stack_slots, push_slot                                                        \
+        );
+    if (x.scalar_type() == at::kFloat) LAUNCH_CONV_STACK(float)
+    else                               LAUNCH_CONV_STACK(half)
+    #undef LAUNCH_CONV_STACK
     cuda_check(cudaPeekAtLastError());
 }
 
@@ -1755,10 +2059,14 @@ void cuda_causal_conv1d_update
     at::Tensor& out,
     bool activation,
     bool history,
-    bool incremental
+    bool incremental,
+    const c10::optional<at::Tensor>& dyn,
+    bool token_major,
+    int state_offset
 )
 {
-    cuda_causal_conv1d_update_gr(x, conv_state, slots, weight, bias, out, activation, history, nullptr, incremental);
+    cuda_causal_conv1d_update_gr(x, conv_state, slots, weight, bias, out, activation, history, nullptr, incremental,
+                                 dyn, token_major, state_offset);
 }
 
 // Split-projection (Qwen3.5) decode helper. Replaces the qkv transpose/cast done in Torch plus

@@ -2,7 +2,7 @@ import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
-from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache
+from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
 from .xformers import fn_xformers_cutlass_fallback_cache, fn_xformers_cutlass_fallback_nocache
 from .triton_paged import (
     _qc_staging,
@@ -30,6 +30,19 @@ _fns_triton_fast: list[AttnFn] = [
 # would silently attend over just the new K/V rows and ignore the cached context, so quant-direct calls only
 # ever dispatch over the qc-aware functions
 _fns_qc: list[AttnFn] = [
+    fn_triton_paged_attn_decode_qc,
+    fn_triton_paged_attn_prefill_qc,
+]
+
+# Calls with per-query logit terms (a relative position bias, per-query sinks: AttnArgs.per_query) only
+# dispatch over the functions that take them; any other would silently drop the terms
+_fns_per_query: list[AttnFn] = [
+    fn_triton_paged_attn_decode,
+    fn_triton_paged_attn_prefill,
+    fn_triton_attn_nocache,
+    fn_torch_reference,
+]
+_fns_per_query_qc: list[AttnFn] = [
     fn_triton_paged_attn_decode_qc,
     fn_triton_paged_attn_prefill_qc,
 ]
@@ -100,6 +113,7 @@ def attn_dispatch(
     dispatch_cache: dict | None = None,
     max_kv_len: int | None = None,
     staging_pages: int | None = None,
+    rel_bias: torch.Tensor | None = None,
 ):
     """
     Select and run the first compatible attention implementation for the supplied tensors.
@@ -158,12 +172,15 @@ def attn_dispatch(
         window_right = window_right,
         sink_key0 = sink_key0,
         staging_pages = staging_pages,
+        rel_bias = rel_bias,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
     # and would accept them as cache-less)
     candidates = _fns_qc if q_cache is not None else attn_fns
     hint_key = "fn_qc" if q_cache is not None else "fn"
+    if args.per_query():
+        candidates, hint_key = (_fns_per_query_qc, "fn_pq_qc") if q_cache is not None else (_fns_per_query, "fn_pq")
 
     # Retry the backend that matched last time for this caller before scanning the full list.
     # Candidate functions return None on incompatible arguments, so a stale hint self-corrects

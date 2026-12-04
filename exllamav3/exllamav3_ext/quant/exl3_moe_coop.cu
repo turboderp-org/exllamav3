@@ -12,6 +12,10 @@
 #include "../util.cuh"
 #include "exl3_devctx.cuh"
 #include "exl3_moe_coop.cuh"
+#if !defined(USE_ROCM)
+    #include "exl3_gemv_fp32.cuh"
+    #include "exl3_moe_coop_dp4a.cuh"
+#endif
 #include "comp_units/exl3_moe_coop_instances.cuh"
 #include "bits_k.cuh"
 #define EXL3_MOE_COOP_DEFINE_ROT
@@ -86,7 +90,7 @@ static MoeCoopKernel moe_coop_kernel_b(float K_, int cb, bool wide)
 // (one expert's tiles on a 100+ SM device): split k until there is a block per SM, keeping at
 // least 64 k-slices (1024 columns) per split so the partials and their reduction stay cheap.
 // EXL3_MOE_COOP_KSPLIT forces one factor for every stage (testing)
-static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
+static int moe_coop_ksplit_env()
 {
     static int forced = -2;
     if (forced == -2)
@@ -94,6 +98,12 @@ static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device
         const char* env = std::getenv("EXL3_MOE_COOP_KSPLIT");
         forced = env ? atoi(env) : 0;
     }
+    return forced;
+}
+
+static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
+{
+    const int forced = moe_coop_ksplit_env();
     if (forced > 0) return std::min(forced, max_split);
     const int want = CEIL_DIVIDE(DevCtx::instance().get_num_sms(device), std::max(base, 1));
     const int kcap = std::max(kslices / 64, 1);
@@ -146,18 +156,53 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         }
         return;
     }
+#if !defined(USE_ROCM)
+    if (slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
+        exl3_moe_coop_fp32_try_launch(p, K_gu, K_d, cb, device, stream))
+    {
+        return;
+    }
+#endif
     const int nproj = p.gated ? 2 : 1;
     p.a_global = p.bsz > 1;
 
-    const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, device);
-    const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, device);
-    MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a);
-    MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b);
-    moe_coop_smem_optin(ka.kernel, ka.smem);
-    moe_coop_smem_optin(kb.kernel, kb.smem);
+    void* fn_a = nullptr;
+    void* fn_b = nullptr;
+    int smem_a = 0, smem_b = 0;
+    int tcols_a = 0, tcols_b = 0;
+    int threads_a = MOE_COOP_THREADS, threads_b = MOE_COOP_THREADS;
 
-    const int base_a = slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS));
-    const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
+#if !defined(USE_ROCM)
+    // Use the scalar/dp4a register-streaming path for single-token decode (guaranteed nrows == 1)
+    // and small-batch sparse MoE where expected rows-per-expert <= 1 (avoids regressing shared
+    // experts or small-E dense batches where FP16 Tensor Core MMA processes up to 8 rows at once).
+    if (p.bsz == 1 || (p.bsz <= 4 && slots <= p.n_local))
+    {
+        const int wide_ov = moe_coop_wide_mode();
+        MoeCoopDp4aKernel da = exl3_moe_coop_dp4a_select_a(K_gu, cb, p.Hi, p.I, slots, !p.a_global, device, wide_ov);
+        if (da.kernel) { fn_a = da.kernel; smem_a = da.smem; tcols_a = da.tcols; threads_a = da.threads; }
+        MoeCoopDp4aKernel db = exl3_moe_coop_dp4a_select_b(K_d, cb, p.I, p.Ho, slots, !p.a_global, device, wide_ov);
+        if (db.kernel) { fn_b = db.kernel; smem_b = db.smem; tcols_b = db.tcols; threads_b = db.threads; }
+    }
+#endif
+
+    if (!fn_a)
+    {
+        const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, device);
+        MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a);
+        fn_a = ka.kernel; smem_a = ka.smem; tcols_a = wide_a ? 128 : MOE_COOP_COLS;
+    }
+    if (!fn_b)
+    {
+        const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, device);
+        MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b);
+        fn_b = kb.kernel; smem_b = kb.smem; tcols_b = wide_b ? 128 : MOE_COOP_COLS;
+    }
+    moe_coop_smem_optin(fn_a, smem_a);
+    moe_coop_smem_optin(fn_b, smem_b);
+
+    const int base_a = slots * nproj * (p.I / tcols_a);
+    const int base_b = slots * (p.Ho / tcols_b);
     const int max_split = std::max(1, p.slots_max / slots);
     p.ksplit_a = moe_coop_pick_ksplit(base_a, p.Hi / 16, max_split, device);
     p.ksplit_b = moe_coop_pick_ksplit(base_b, p.I / 16, max_split, device);
@@ -171,8 +216,8 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         const int rot_grid = CEIL_DIVIDE(rot_items, MOE_COOP_THREADS / 32);
         exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
     }
-    cuda_check(cudaLaunchKernel(ka.kernel, dim3(grid_a), dim3(MOE_COOP_THREADS), args, ka.smem, stream));
-    cuda_check(cudaLaunchKernel(kb.kernel, dim3(grid_b), dim3(MOE_COOP_THREADS), args, kb.smem, stream));
+    cuda_check(cudaLaunchKernel(fn_a, dim3(grid_a), dim3(threads_a), args, smem_a, stream));
+    cuda_check(cudaLaunchKernel(fn_b, dim3(grid_b), dim3(threads_b), args, smem_b, stream));
     cuda_check(cudaPeekAtLastError());
 }
 
@@ -189,6 +234,7 @@ MoeCoopParams exl3_moe_coop_prepare
     bool mcg, bool mul1,
     int act,
     float act_limit,
+    float act_limit2,
     bool gated,
     at::Tensor& had_g,
     at::Tensor& had_u,
@@ -209,7 +255,7 @@ MoeCoopParams exl3_moe_coop_prepare
     TORCH_CHECK(!(mcg && mul1), "exl3_moe_coop: specified both mcg and mul1");
     TORCH_CHECK(Kg >= 1 && Kg <= 8 && Ku >= 1 && Ku <= 8 && Kd >= 1 && Kd <= 8, "exl3_moe_coop: K out of range");
     TORCH_CHECK(!gated || Kg == Ku, "exl3_moe_coop: gate and up must share a bit width");
-    TORCH_CHECK(act >= 0 && act <= 3, "exl3_moe_coop: unknown activation");
+    TORCH_CHECK(act >= 0 && act <= 4, "exl3_moe_coop: unknown activation");
 
     MoeCoopParams p = {};
     p.Hi = Hi;
@@ -270,6 +316,7 @@ MoeCoopParams exl3_moe_coop_prepare
     p.n_local = (int) u_trellis.size(0);
     p.act = act;
     p.act_limit = act_limit;
+    p.act_limit2 = act_limit2;
     p.gated = gated;
 
     p.had_g = (half*) had_g.data_ptr();
@@ -348,6 +395,7 @@ void exl3_moe_coop
     bool mcg, bool mul1,
     int act,
     float act_limit,
+    float act_limit2,
     bool gated,
     at::Tensor& had_g,
     at::Tensor& had_u,
@@ -374,7 +422,7 @@ void exl3_moe_coop
     }
     float K_gu, K_d; int cb;
     MoeCoopParams p = exl3_moe_coop_prepare(Hi, g_trellis, g_suh, g_svh, u_trellis, u_suh, u_svh, d_trellis, d_suh, d_svh,
-                                            g_bias, u_bias, d_bias, Kg, Ku, Kd, mcg, mul1, act, act_limit, gated,
+                                            g_bias, u_bias, d_bias, Kg, Ku, Kd, mcg, mul1, act, act_limit, act_limit2, gated,
                                             had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out, sh_gate_w, K_gu, K_d, cb);
     p.min_expert = min_expert;
     p.max_expert = max_expert;

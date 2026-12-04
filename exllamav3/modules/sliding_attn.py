@@ -8,7 +8,7 @@ from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
@@ -21,6 +21,7 @@ from ..cache.recurrent import (
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 from ..cache.recurrent import host_copy
+from .short_conv import assign_conv_tails, make_tail_bank
 
 # Sliced Q/K/V(/G) projection bundle at decode (see attn.py); EXL3_QKV_SLICE=0 disables it
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
@@ -173,6 +174,40 @@ class SWAState:
         self.window_beg = 0
         self.wshift = 0
 
+class SWATailState(SWAState):
+    """
+    Job-level state of a model whose layers also carry conv tails (ConvTailBank), on sliding-window layers
+    next to the ring and on paged layers alone (TailLayerState). The rings still roll back in place; the tails
+    only hold what a speculative pass recorded, so the state as a whole settles and rewinds like ShortConvState
+    and anything further back goes through a checkpoint.
+    """
+
+    guaranteed_rollback = 0
+    stash_by_rollback = False
+
+    def __init__(self, cache: Cache, slot: int, position: int, clear: bool = True, stashed: dict = None,
+                 test_state: bool = False):
+        if clear and stashed is None:
+            for l in cache.get_all_recurrent_layers().values():
+                l.clear(slot)
+        super().__init__(cache, slot, position, clear = clear, stashed = stashed, test_state = test_state)
+
+    def rewind(self, num_tokens: int):
+        # One launch per device for the tails of every layer (as GDNState does for its conv states)
+        jobs = {}
+        for l in self.cache.get_all_recurrent_layers().values():
+            job = l.tails.rewind_job(self.slot, self.last_history, num_tokens) if l.tails else None
+            if job is not None:
+                jobs.setdefault(torch.device(l.device).index, []).append(job)
+        for device_index, device_jobs in jobs.items():
+            ext.batched_conv_rewind(device_jobs, device_index)
+        super().rewind(num_tokens)
+
+    def rollback_capacity(self):
+        # Only a rewind right after a pass that recorded history is possible (ShortConvState)
+        return 0
+
+
 class SWALayerState:
 
     def __init__(
@@ -198,17 +233,21 @@ class SWALayerState:
         self.max_history = max_history
         self.max_batch_size = max_batch_size
         self.cache_id = cache_id
+        # Tails of the layer's causal convolutions, when it has any (see ConvTailBank)
+        self.tails = make_tail_bank(module, max_batch_size, max_history)
 
 
     def get_checkpoint_size(self):
         return (
             self.module.sliding_window * self.module.num_kv_heads * self.module.head_dim * 2 +
-            self.module.sliding_window * self.module.num_kv_heads * self.module.head_dim * 2
+            self.module.sliding_window * self.module.num_kv_heads * self.module.head_dim * 2 +
+            (self.tails.checkpoint_size() if self.tails else 0)
         )
 
 
     def storage_size(self):
-        return sum(t.numel() * t.element_size() for t in (self.k_state, self.v_state))
+        return sum(t.numel() * t.element_size() for t in (self.k_state, self.v_state)) + \
+            (self.tails.storage_size() if self.tails else 0)
 
 
     def tp_export(self, plan):
@@ -225,17 +264,22 @@ class SWALayerState:
     def alloc(self, device):
         self.k_state = torch.zeros_like(self.k_state, device = device)
         self.v_state = torch.zeros_like(self.v_state, device = device)
+        if self.tails:
+            self.tails.alloc(device)
         self.device = device
 
 
     def free(self):
         self.k_state = torch.empty_like(self.k_state, device = "meta")
         self.v_state = torch.empty_like(self.v_state, device = "meta")
+        if self.tails:
+            self.tails.free()
         self.device = None
 
 
     def clear(self, idx: int):
-        pass
+        if self.tails:
+            self.tails.clear(idx)
 
 
     def get_state_tensors(self):
@@ -246,7 +290,8 @@ class SWALayerState:
 
 
     def rewind(self, slot: int, last_history: int, num_tokens: int):
-        pass
+        if self.tails:
+            self.tails.rewind(slot, last_history, num_tokens)
 
 
     def stash(self, slot, cache_pos):
@@ -254,10 +299,11 @@ class SWALayerState:
         # shift
         b = cache_pos
         a = max(0, b - self.module.sliding_window)
-        return (
+        stashed = (
             host_copy(self.k_state[slot, a:b]),
             host_copy(self.v_state[slot, a:b])
         )
+        return stashed + (self.tails.stash(slot),) if self.tails else stashed
 
 
     def tp_stash_pieces(self):
@@ -273,7 +319,9 @@ class SWALayerState:
     def unstash(self, slot, stashed, cache_pos):
         b = cache_pos
         a = max(0, b - self.module.sliding_window)
-        k, v = stashed
+        k, v = stashed[:2]
+        if self.tails:
+            self.tails.unstash(slot, stashed[2])
         self.k_state[slot].zero_()
         self.v_state[slot].zero_()
         self.k_state[slot, a:b].copy_(k)
@@ -320,6 +368,11 @@ class SlidingAttention(Module):
         transpose_qkv: bool = True,
         select_hq_bits: int = 0,
         qbits_key: str = "bits",
+        k_conv: Module | None = None,
+        v_conv: Module | None = None,
+        rel_bias: Module | None = None,
+        sink_proj: Linear | None = None,
+        conv_tails: list | None = None,
     ):
         super().__init__(config, key, None)
         assert sliding_window > 0
@@ -369,6 +422,7 @@ class SlidingAttention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -381,6 +435,18 @@ class SlidingAttention(Module):
         self.g_proj = None
         self.key_sinks = key_sinks
         self.sinks = None
+        # Inkling2 family, as in Attention: key / value convolutions, relative bias and projected sinks, and
+        # (bsz, seq, 3, hidden) inputs. conv_tails: every CausalConv of this layer; their tails ride in this
+        # module's layer state next to the ring (SWALayerState.tails)
+        self.k_conv = k_conv
+        self.v_conv = v_conv
+        self.rel_bias = rel_bias
+        self.sink_proj = sink_proj
+        assert (k_conv is None) == (v_conv is None)
+        assert sink_proj is None or key_sinks is None, "SlidingAttention: learned and projected sinks are exclusive"
+        for m in (k_conv, v_conv, rel_bias, sink_proj):
+            self.register_submodule(m)
+        self.conv_tails = assign_conv_tails(conv_tails)
 
         if self.num_kv_heads == 0:
             return
@@ -487,7 +553,7 @@ class SlidingAttention(Module):
                 self.norm_constant_bias = q_norm.constant_bias
                 assert self.norm_eps == k_norm.rms_norm_eps
             else:
-                self.norm_eps = q_norm.layernorm_eps
+                self.norm_eps = getattr(q_norm, "layernorm_eps", 1e-6)
                 self.norm_constant_bias = 0.0
         else:
             self.q_norm = None
@@ -540,6 +606,8 @@ class SlidingAttention(Module):
         k = self.k_proj.optimizer_targets()
         v = self.v_proj.optimizer_targets()
         o = self.o_proj.optimizer_targets()
+        if self.rel_bias is not None:
+            q = q + self.rel_bias.optimizer_targets()
         return [[q, k + v, o]]
 
 
@@ -609,6 +677,7 @@ class SlidingAttention(Module):
         # slices (SlicedMultiLinear, see attn.py). Takes precedence over the pairwise bundles at
         # decode. A gate projection must ride along (full, quantized, same K) or there is no bundle
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         gate_ok = self.g_proj is None or (
             self.full_gate and self.g_proj.quant_type == "exl3" and self.g_proj.inner.bias is None
         )
@@ -633,6 +702,14 @@ class SlidingAttention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
+            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            self.multi_qkv_bc = self.multi_qkv
+            rel = getattr(self.rel_bias, "proj", None)
+            if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
+                try:
+                    self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
         if self.multi_qkv is not None:
             mq = self.multi_qkv
             n_q, n_kv = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
@@ -690,6 +767,7 @@ class SlidingAttention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -719,7 +797,10 @@ class SlidingAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
         else:
-            bsz, seqlen, _ = x.shape
+            if not isinstance(x, tuple) and x.dim() == 4:
+                # Separate query, key and value inputs, (bsz, seq, 3, hidden): one contiguous tensor each
+                x = tuple(t.contiguous() for t in x.unbind(2))
+            bsz, seqlen = (x[0] if isinstance(x, tuple) else x).shape[:2]
             attn_mode = params.get("attn_mode", "flash_attn_nc")
             match attn_mode:
                 case "flash_attn":
@@ -735,11 +816,22 @@ class SlidingAttention(Module):
 
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
+        if isinstance(x, tuple):
+            # Separate query, key and value inputs: plain projections, the bundles share one input
+            xq, xk, xv = x
+            bsz, q_len, _ = xq.shape
+            q = self.q_proj.forward(xq, params)
+            g = self.g_proj.forward(xq, params) if self.g_proj else None
+            k = self.k_proj.forward(xk, params)
+            v = self.v_proj.forward(xv, params)
+            return self.finish_qkv(q, k, v, g, bsz, q_len, params, (xk, xv))
+
         bsz, q_len, dim = x.shape
+        x_in = (x, x)
 
         if self.multi_qkv is not None and bsz * q_len <= 32:
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
-            return self.finish_qkv(q, k, v, g, bsz, q_len, params)
+            return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)
@@ -813,10 +905,29 @@ class SlidingAttention(Module):
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
 
-        return self.finish_qkv(q, k, v, g, bsz, q_len, params)
+        return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
 
-    def finish_qkv(self, q, k, v, g, bsz: int, q_len: int, params: dict) -> tuple:
+    def query_extras(self, x: torch.Tensor, params: dict) -> tuple:
+        """(rel_bias, sinks) for the attention call, see Attention.query_extras"""
+        if self.rel_bias is None and self.sink_proj is None:
+            return None, self.sinks
+        xq = x[0] if isinstance(x, tuple) else x
+        if self.rel_bias is not None:
+            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
+        else:
+            rel = None
+        sinks = self.sinks
+        if self.sink_proj is not None:
+            sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
+        return rel, sinks
+
+
+    def finish_qkv(self, q, k, v, g, bsz: int, q_len: int, params: dict, kv_inputs: tuple | None = None) -> tuple:
+        if self.k_conv is not None:
+            n = self.num_kv_heads * self.head_dim
+            k = self.k_conv.forward(k.view(bsz, q_len, n), params, out_dtype = torch.half, dyn_input = kv_inputs[0])
+            v = self.v_conv.forward(v.view(bsz, q_len, n), params, out_dtype = torch.half, dyn_input = kv_inputs[1])
         q = q.view(bsz, q_len, self.num_q_heads, self.head_dim)
         k = k.view(bsz, q_len, self.num_kv_heads, self.head_dim)
         v = v.view(bsz, q_len, self.num_kv_heads, self.head_dim)
@@ -949,9 +1060,10 @@ class SlidingAttention(Module):
             rs.wshift = 0
 
 
-    def _decode_state_prep(self, rsg, k_states, v_states, seqlen):
+    def _decode_state_prep(self, rsg, k_states, v_states, seqlen, params):
         """Per-row page shift when the window run reaches the end of the state buffer, cached
-        per-slot block table, and the in-state sequence lengths for a decode step."""
+        per-slot block table, and the in-state sequence lengths for a decode step. The lengths are
+        the same for every layer with this state size, so a step uploads them once per device."""
         S = self.kv_state_size
         pps = S // PAGE_SIZE
         positions_l = []
@@ -975,7 +1087,14 @@ class SlidingAttention(Module):
                 dtype = torch.int32, device = self.device
             )
             self.bt_cache[slots] = bt
-        cache_seqlens = host_to_device(torch.tensor(positions_l, dtype = torch.int32), self.device)
+        dev_cache = params.get("dev_cache")
+        if dev_cache is None:
+            dev_cache = params["dev_cache"] = {}
+        key = ("swa_seqlens", self.device, tuple(positions_l))
+        cache_seqlens = dev_cache.get(key)
+        if cache_seqlens is None:
+            cache_seqlens = host_to_device(torch.tensor(positions_l, dtype = torch.int32), self.device)
+            dev_cache[key] = cache_seqlens
         return bt, cache_seqlens
 
 
@@ -983,17 +1102,24 @@ class SlidingAttention(Module):
         """Graph-captured decode step over the sliding-window state (projections through
         o_proj as one replayed CUDA graph). Returns the block output, or None when the
         configuration is unsupported."""
-        if x.dtype != torch.float16 or not x.is_contiguous():
+        # Separate query, key and value inputs: the first is the query input
+        xs = x if isinstance(x, tuple) else (x,)
+        if any(t.dtype != torch.float16 or not t.is_contiguous() for t in xs):
+            return None
+        x, xk, xv = xs if len(xs) == 3 else (xs[0], None, None)
+        extras = _bc_step_extras(self, params, x.shape[0], seqlen)
+        if extras is None:
             return None
         layer_instance = (self.layer_idx, params.get("layer_instance", 0))
         if rsg[0].exported:
             rsl = self.tp_recurrent_lookup[rsg[0].cache]
         else:
             rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
-        key = id(rsl)
+        # One graph instance per state layer and input form
+        key = id(rsl) if xk is None else (id(rsl), split_form(x, xk, xv))
         bca = self.bc_attn.get(key)
         if bca is None:
-            bca = self.bc_attn[key] = (build_bc_swa(self, rsl) or False)
+            bca = self.bc_attn[key] = (build_bc_swa(self, rsl, split_inputs = xk is not None) or False)
         if bca is False:
             return None
 
@@ -1003,8 +1129,9 @@ class SlidingAttention(Module):
         position = params.get("position", 0)
 
         k_states, v_states = rsl.get_state_tensors()
-        bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen)
-        return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal)
+        bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
+        return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
+                        xk = xk, xv = xv, **extras)
 
 
     def decode_flash_attn_nc(
@@ -1021,6 +1148,7 @@ class SlidingAttention(Module):
         inv_freq = get_for_device(params, "inv_freq", self.device, None)
 
         q, k, v, g = self.project_qkv(x, params)
+        rel_bias, sinks = self.query_extras(x, params)
 
         if self.q_norm:
             if not self.rope or self.q_norm_tensor is None:
@@ -1047,16 +1175,19 @@ class SlidingAttention(Module):
             softmax_scale = self.sm_scale,
             window_size = (self.sliding_window, self.sliding_window),
             softcap = self.logit_softcapping,
-            sinks = self.sinks,
+            sinks = sinks,
+            rel_bias = rel_bias,
             k_new = k,
             v_new = v,
         )
 
+        # (the gate kernels of the cached path: the gate in half precision ops rounds twice, and the two paths
+        # then differ by more than a rounding, which the output projection amplifies)
         if self.headwise_gate:
-            if self.gate_softplus: o *= torch.nn.functional.softplus(g.float()).to(o.dtype).unsqueeze(-1)
-            else: o *= g.sigmoid().unsqueeze(-1)
+            if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
+            else: ext.mul_sigmoid_broadcast_(o, g)
         o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate: o *= g.sigmoid()
+        if self.full_gate: ext.mul_sigmoid_(o, g)
         o = self.project_o(o, bsz, seqlen, params)
         return o
 
@@ -1080,7 +1211,7 @@ class SlidingAttention(Module):
         # its right window covers the whole block (the only keys past a row are the block's own)
         if (
             _bc_attn_enable and non_causal_spans is None and (causal or self.window_right >= seqlen - 1) and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
+            _bc_slot_ok(bsz, seqlen)
         ):
             rsg = params.get("recurrent_states")
             if rsg is not None:
@@ -1089,6 +1220,7 @@ class SlidingAttention(Module):
                     return o
 
         q, k, v, g = self.project_qkv(x, params)
+        rel_bias, sinks = self.query_extras(x, params)
 
         if self.q_norm:
             if not self.rope or self.q_norm_tensor is None:
@@ -1133,7 +1265,7 @@ class SlidingAttention(Module):
         if seqlen <= 16 and not non_causal_spans:
             # Decode: append into the state (shifting it left first on the rare step where the
             # window run reaches the end of the buffer) and attend over the pages
-            bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen)
+            bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
 
             o = paged_attn_triton_decode(
                 q, k, v, k_pages, v_pages, bt, cache_seqlens,
@@ -1141,7 +1273,8 @@ class SlidingAttention(Module):
                 softmax_scale = self.sm_scale,
                 window_size = (sw, self.window_right),
                 softcap = self.logit_softcapping,
-                sinks = self.sinks,
+                sinks = sinks,
+                rel_bias = rel_bias,
                 max_kv_len = S,
             )
 
@@ -1169,11 +1302,14 @@ class SlidingAttention(Module):
                     softmax_scale = self.sm_scale,
                     window_size = (sw, self.window_right),
                     softcap = self.logit_softcapping,
-                    sinks = self.sinks,
+                    sinks = sinks,
+                    rel_bias = rel_bias,
                     k_new = k,
                     v_new = v,
                 )
             else:
+                assert rel_bias is None and (sinks is None or sinks.dim() == 1), \
+                    "SlidingAttention: per-query logit terms are not implemented for non-causal spans"
                 # Spans tile the chunk; each attends over the state plus the new tokens up to its
                 # own end, bidirectionally within itself when flagged non-causal
                 o = []

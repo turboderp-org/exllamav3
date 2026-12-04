@@ -129,6 +129,10 @@ def dflash_update_kv_from_target(
     with plain GQA attention layers: model.input_layer, model.attn_modules and
     model.config.target_layer_ids are what it reads.
 
+    Variants: a drafter whose layers each encode the taps their own way has model.layer_context(idx, taps),
+    from the stacked taps (bsz, seq, num_taps, hidden) to that layer's context; an attention layer may keep
+    projections and a key norm of its own for the context (k_proj_ctx, v_proj_ctx, k_norm_ctx).
+
     params:
         "block_table": torch.Tensor
         "cache_seqlens": torch.Tensor
@@ -136,8 +140,8 @@ def dflash_update_kv_from_target(
 
     # Target states arrive in layer execution order. Reorder them only when the checkpoint's
     # projection expects a different target_layer_ids order.
-    target_layer_ids = model.config.target_layer_ids
-    if target_layer_ids != sorted(target_layer_ids):
+    target_layer_ids = getattr(model.config, "target_layer_ids", None)
+    if target_layer_ids and target_layer_ids != sorted(target_layer_ids):
         source_idx = {layer_id: idx for idx, layer_id in enumerate(sorted(target_layer_ids))}
         target_hidden = [target_hidden[source_idx[layer_id]] for layer_id in target_layer_ids]
 
@@ -151,12 +155,16 @@ def dflash_update_kv_from_target(
     for i in range(len(target_hidden)):
         target_hidden[i] = to_device(target_hidden[i], device)
 
-    # Projection concatenated states to hidden size, once
-    target_hidden = torch.cat(target_hidden, dim = -1)
-    target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
-    target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
+    # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
+    layer_context = getattr(model, "layer_context", None)
+    if layer_context is None:
+        target_hidden = torch.cat(target_hidden, dim = -1)
+        target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
+        target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
+    else:
+        target_hidden = torch.stack(target_hidden, dim = 2)
 
-    bsz, target_seqlen, dim = target_hidden.shape
+    bsz, target_seqlen = target_hidden.shape[:2]
     params["target_hidden_cc"] = target_hidden
 
     # Sliding-window layers kept as recurrent states (SlidingAttention, swa_full off) take their
@@ -169,14 +177,17 @@ def dflash_update_kv_from_target(
             ring_plan = swa_layer.plan_state_rows(rsg, params["cache_seqlens"].tolist(), lengths, target_seqlen)
 
     # Update KV layers
-    for layer in model.attn_modules:
+    for idx, layer in enumerate(model.attn_modules):
         block_table = get_for_device(params, "block_table", layer.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", layer.device)
         target_hidden = get_for_device(params, "target_hidden_cc", layer.device)
+        if layer_context is not None:
+            target_hidden = to_device(layer_context(idx, target_hidden), layer.device)
 
         # k/v project
-        k = layer.k_proj.forward(target_hidden, params)
-        v = layer.v_proj.forward(target_hidden, params)
+        k_norm_ctx = getattr(layer, "k_norm_ctx", None)
+        k = (getattr(layer, "k_proj_ctx", None) or layer.k_proj).forward(target_hidden, params)
+        v = (getattr(layer, "v_proj_ctx", None) or layer.v_proj).forward(target_hidden, params)
         k = k.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
         v = v.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
 
@@ -187,7 +198,7 @@ def dflash_update_kv_from_target(
             cache_seqlens,
             None,
             True,
-            layer.k_norm_tensor,
+            layer.k_norm_tensor if k_norm_ctx is None else k_norm_ctx.weight.data,
             None,
             layer.norm_eps,
             layer.norm_constant_bias,

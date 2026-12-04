@@ -20,6 +20,10 @@ class PromptFormat:
         return None
     def inject_thinktag(self):
         return True
+    def decode_special_tokens(self):
+        # True for formats whose output structure is made of tokens the tokenizer marks special, which the
+        # streamer and format() then need to see in the text
+        return False
 
 
 class PromptFormat_raw(PromptFormat):
@@ -903,6 +907,43 @@ class PromptFormat_hy3(PromptFormat):
         return "<think:opensource>", "</think:opensource>"
 
 
+class PromptFormat_hy4(PromptFormat):
+    description = "Hy4 flash"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def default_system_prompt(self, think):
+        return (
+            f"You are a helpful assistant."
+        )
+
+    def format(self, system_prompt, messages, think):
+        s, m, e = "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<｜hy_end:opensource｜>"
+        # The system turn is always present: it carries the reasoning mode after the prompt
+        context = f"{s}system{m}{system_prompt or ''}"
+        context += "<｜reasoning_mode:opensource｜>reasoning_effort:"
+        context += "high" if think else "no_think"
+        context += e
+        for (u, a) in messages:
+            context += f"{s}user{m}{u}{e}"
+            context += f"{s}assistant{m}<think:opensource>"
+            if a is not None:
+                context += f"</think:opensource>{a}{e}"
+            elif not think:
+                context += "</think:opensource>"
+        return context
+
+    def add_bos(self):
+        return False
+
+    def stop_conditions(self, tokenizer):
+        return tokenizer.config.eos_token_id_list
+
+    def thinktag(self):
+        return "<think:opensource>", "</think:opensource>"
+
+
 class PromptFormat_gptoss(PromptFormat):
     description = "GPT-OSS"
 
@@ -1220,6 +1261,76 @@ class PromptFormat_muse(PromptFormat):
         }
 
 
+class PromptFormat_inkling(PromptFormat):
+    description = "Inkling 2"
+
+    # A turn of the model is a chain of messages, each <|message_model|><|content_{type}|>...<|end_message|>:
+    # reasoning as type "thinking", the answer as type "text", closed by <|content_model_end_sampling|> (the
+    # EOS token). There is no generation prompt, the model opens its own first message
+
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def default_system_prompt(self, think):
+        return ""
+
+    def format(self, system_prompt, messages, think):
+        def message(role, text):
+            return f"<|message_{role}|><|content_text|>{text}<|end_message|>"
+        context = ""
+        if system_prompt:
+            context += message("system", system_prompt.strip())
+        # Reasoning effort between 0 and 0.99, as a system message ahead of the first turn; the reference
+        # template defaults to 0.9
+        context += message("system", f"Thinking effort level: {'0.9' if think else '0'}")
+        text_tag = "<|message_model|><|content_text|>"
+        end_tag = "<|end_message|>"
+        for (u, a) in messages:
+            context += message("user", u)
+            if a is not None:
+                if a.startswith("<|message_model|>"):
+                    # Raw message chain of a completed turn: keep only the answer and drop the reasoning from
+                    # the stored context, like the reference template without reasoning_content. The closing
+                    # EOS token was consumed as a stop condition, so restore it
+                    p = a.rfind(text_tag)
+                    if p >= 0:
+                        a = a[p + len(text_tag):]
+                        q = a.find(end_tag)
+                        context += text_tag + (a[:q] if q >= 0 else a) + end_tag
+                    else:
+                        # No answer (reasoning truncated?); keep the raw chain
+                        context += a + ("" if a.endswith(end_tag) else end_tag)
+                else:
+                    context += text_tag + a + end_tag
+                context += "<|content_model_end_sampling|>"
+        return context
+
+    def add_bos(self):
+        return False
+
+    def thinktag(self):
+        # Reasoning is a message type, not a think tag
+        return None, None
+
+    def stop_conditions(self, tokenizer):
+        return tokenizer.config.eos_token_id_list
+
+    def decode_special_tokens(self):
+        return True
+
+    def is_harmony_like(self):
+        return True
+
+    def harmony_tags(self):
+        # The message type is the tail of a token name, <|content_thinking|> or <|content_text|>, so the
+        # header opens inside one tag and the closing "|>" of that tag ends it
+        return {
+            "channel_tag": "<|message_model|><|content_",
+            "message_tag": "|>",
+            "end_tag": "<|end_message|>",
+        }
+
+
 class PromptFormat_ling(PromptFormat):
     description = "Ling 3.x (Bailing V3) format: <role>...</role> turns, 'detailed thinking' switch in the system turn"
 
@@ -1283,6 +1394,8 @@ prompt_formats = {
     "minimax": PromptFormat_minimax,
     "gptoss": PromptFormat_gptoss,
     "hy3": PromptFormat_hy3,
+    "hy4": PromptFormat_hy4,
+    "inkling": PromptFormat_inkling,
     "laguna": PromptFormat_laguna,
     "kimi": PromptFormat_kimi,
     "deepseek": PromptFormat_deepseek,

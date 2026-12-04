@@ -126,5 +126,6 @@ void routing_std_logits
     at::Tensor topk_indices,
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
-    const bool use_topk
+    const bool use_topk,
+    const c10::optional<at::Tensor>& bias = c10::nullopt
 );

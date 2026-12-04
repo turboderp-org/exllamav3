@@ -77,6 +77,48 @@ def test_sliced_bundle(device, bits, m, widths, codebook):
         _close(o, r)
 
 
+@pytest.mark.parametrize("bits", [3, 5, 7])
+@pytest.mark.parametrize("m", [1, 4, 32])
+@pytest.mark.parametrize("narrow", [None, 384])
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+@torch.inference_mode()
+def test_sliced_bundle_inputs(device, bits, m, narrow, codebook):
+    """Sources on different inputs (query and gate on the first, key and value on their own: had_src_list goes on
+    with the input of each source), and optionally a narrower last slice, which needs n_div for the column tile"""
+    torch.manual_seed(bits * 10 + m)
+    k = 2304
+    mcg = codebook == "mcg" and bits >= 5
+    mul1 = codebook == "mul1"
+    widths = (3072, 1024, 1024, 3072) + ((narrow,) if narrow else ())
+    inputs = (0, 1, 2, 0) + ((0,) if narrow else ())
+    mats = [_weights(k, n, bits, device) for n in widths]
+    W = 1024
+    x = (torch.randn(3, m, k, device = device) * 0.5).half()
+    ref = [_uniform_slices(x[i], B, svh, suh, min(W, n), bits, mcg, mul1) for (B, suh, svh), n, i in zip(mats, widths, inputs)]
+
+    outs = [torch.empty((m, n), dtype = torch.half, device = device) for n in widths]
+    tr, sv, cp, src, stride, wid = [], [], [], [], [], []
+    for i, ((B, suh, svh), n) in enumerate(zip(mats, widths)):
+        for n0 in range(0, n, W):
+            tr.append(B.data_ptr() + (n0 // 16) * 16 * bits * 2)
+            sv.append(svh.data_ptr() + n0 * 2)
+            cp.append(outs[i].data_ptr() + n0 * 2)
+            src.append(i)
+            stride.append(n)
+            wid.append(min(W, n - n0))
+    S = len(tr)
+    i32 = lambda v: torch.tensor(v, dtype = torch.int32, device = device)
+    a_had = torch.empty((len(mats), m, k), dtype = torch.half, device = device)
+    carrier = torch.empty((S, 1, W), dtype = torch.half, device = device).expand(S, m, W)
+    ext.exl3_mgemm(
+        x, _ptrs(tr, device), carrier, _ptrs([suh for _, suh, _ in mats], device), a_had, _ptrs(sv, device),
+        None, None, bits, -1, mcg, mul1, -1, -1, 0,
+        1, i32(wid), _ptrs(cp, device), i32(stride), i32(src + list(inputs)), len(mats), 128 if narrow else 0,
+    )
+    for o, r in zip(outs, ref):
+        _close(o, r)
+
+
 def _uniform_slices(x, B, svh, suh, W, bits, mcg, mul1):
     """One matrix as a plain uniform-width mgemm over contiguous copies of its W-wide column
     slices, reassembled to (m, n)"""

@@ -82,7 +82,10 @@ class Exl3Backend:
 
     def run(self, ids: torch.Tensor, callback, noise_eps: float = None, lengths: list[int] | None = None):
         from exllamav3.modules import Linear
-        modules = self.model.modules
+        # The walk follows the model's forward order: a model with a layer map (repeated layers, or an
+        # architecture that loops over a range of layers) visits a module once per layer instance,
+        # and the module is loaded again for each visit
+        steps = self.model.fwd_modules
         # Per-row params, prepared by the architecture as Model.forward does before the module
         # chain (attention layout, recurrence, DeepSeek-V4's hash-routing ids / image chunks);
         # they carry state across modules, so each row keeps its own dict
@@ -92,8 +95,9 @@ class Exl3Backend:
         gens = {}
 
         sum_bits = sum_numel = head_bits = head_numel = 0
-        with ProgressBar("Streaming", len(modules)) as pb:
-            for idx, module in enumerate(modules):
+        counted = set()
+        with ProgressBar("Streaming", len(steps)) as pb:
+            for idx, (module, instance, module_idx) in enumerate(steps):
                 self.config.stc.begin_deferred_load()
                 module.load(self.device if not module.caps.get("prefer_cpu") else "cpu")
                 self.config.stc.end_deferred_load()
@@ -101,7 +105,8 @@ class Exl3Backend:
                 # Storage info while the module is resident. Biases are excluded from the
                 # convention; the MoE routing gate is not a Linear in exllamav3 and is thus
                 # excluded structurally
-                if self.info is None:
+                if self.info is None and module_idx not in counted:
+                    counted.add(module_idx)
                     stack = [module]
                     while stack:
                         m = stack.pop()
@@ -111,7 +116,7 @@ class Exl3Backend:
                                 for k, t in m.get_tensors().items()
                                 if not k.endswith(".bias")
                             )
-                            if m.key.endswith("lm_head"):
+                            if m.key.endswith("lm_head") or module.caps.get("logits_output"):
                                 head_bits += bits
                                 head_numel += m.weights_numel()
                             else:
@@ -119,17 +124,18 @@ class Exl3Backend:
                                 sum_numel += m.weights_numel()
                         stack.extend(getattr(m, "modules", []))
 
-                logits_layer = idx == len(modules) - 1
+                logits_layer = idx == len(steps) - 1
                 for r in range(len(states)):
                     params = params_rows[r]
                     params.setdefault("input_ids", rows[r])
+                    params["layer_instance"] = instance
                     x = module.prepare_for_device(states[r], params)
                     x = module.forward(x, params)
                     # Modules may hand back a view of a shared g_tensor_cache workspace (mHC /
                     # GatedResidual streams); the next row's pass would overwrite it, so own it
                     if torch.is_tensor(x):
                         x = x.clone()
-                    if noise_eps and idx < len(modules) - 2 and x.is_floating_point():
+                    if noise_eps and idx < len(steps) - 2 and x.is_floating_point():
                         x = apply_mult_noise(x, noise_eps, gens)
                     if logits_layer:
                         callback(r, x)
@@ -309,6 +315,9 @@ class TransformersBackend:
                 or getattr(config, "output_multiplier", None)
                 or 1.0
             )
+            # Inkling2's wrappers hold the softcap as a module and apply it to the head's output
+            # cast to fp32, where gemma-style forwards cap in the head's own dtype
+            self.logit_softcap_fp32 = isinstance(getattr(self.model, "logit_softcap", None), torch.nn.Module)
 
             # Shard index: module-side tensor name -> (file, checkpoint tensor name). Checkpoint
             # layouts may differ from the module tree: transformers v5 declares per-model
@@ -421,6 +430,9 @@ class TransformersBackend:
                         mod_name.replace(".language_model.model.", ".language_model.", 1),
                         self.tensor_index[mod_name])
 
+            self.raw_files = raw_map
+            self._index_native(raw_map)
+
             # MLX packs follow the mlx-lm module tree, where a multimodal wrapper holds the whole
             # CausalLM as language_model ("language_model.model.layers.*", "language_model.lm_head.*")
             if self.mlx is not None:
@@ -446,6 +458,7 @@ class TransformersBackend:
             # Persistent buffers stored in the checkpoint (e.g. gemma4's per-layer scalars) are
             # not covered by parameter streaming; they are small, so load them up front. Missing
             # them is silent and catastrophic - the module keeps its init value
+            loaded_buffers = {}
             for bn, _ in self.model.named_buffers():
                 if bn in self.tensor_index:
                     t = self._read_shard(bn)
@@ -456,6 +469,8 @@ class TransformersBackend:
                     owner_name, _, leaf = bn.rpartition(".")
                     owner = self.model.get_submodule(owner_name) if owner_name else self.model
                     owner._buffers[leaf] = t
+                    loaded_buffers.setdefault(owner_name, {})[leaf] = t
+            self._replay_init(loaded_buffers)
 
             self.prefix = {id(m): n for n, m in self.model.named_modules()}
             # Tied-head fallback: the output embedding's weight is not in the shards when tied
@@ -608,6 +623,39 @@ class TransformersBackend:
             raise ValueError("time_step_limit: no module with a time_step_limit attribute")
         return f"[{lim[0]:g}, {lim[1]:g}] ({n} mixers)"
 
+    def _replay_init(self, loaded_buffers: dict):
+        """from_pretrained runs _init_weights once more after loading, with the loaded tensors
+        protected, and a model may derive other buffers from loaded ones there: Hy4 flash draws
+        its Engram hash multipliers from the range of the loaded token map, and with the
+        skeleton's init-time draw every n-gram reads an unrelated table row. Replay that step
+        for the modules owning a checkpoint buffer. loaded_buffers: owner name -> {leaf: tensor}"""
+        try:
+            from transformers import PreTrainedModel, initialization
+        except ImportError:
+            return
+        hosts = {n: m for n, m in self.model.named_modules() if isinstance(m, PreTrainedModel)}
+        with torch.no_grad(), initialization.guard_torch_init_functions():
+            for owner_name, bufs in loaded_buffers.items():
+                owner = self.model.get_submodule(owner_name) if owner_name else self.model
+                # A composite model dispatches to the innermost sub-model's _init_weights
+                host = hosts[max(
+                    (n for n in hosts if not n or owner_name == n or owner_name.startswith(n + ".")),
+                    key = len
+                )]
+                # The owner's parameters come from the checkpoint later; mark them and the loaded
+                # buffers the way from_pretrained does, so guarded inits leave them alone
+                keep = {leaf: t.clone() for leaf, t in bufs.items()}
+                for t in list(owner.parameters(recurse = False)) + list(bufs.values()):
+                    t._is_hf_initialized = True
+                try:
+                    host._init_weights(owner)
+                except Exception as e:
+                    print(f" !! Could not replay weight init for {owner_name or 'the model'} "
+                          f"({type(e).__name__}: {e}); buffers derived from loaded ones keep their init values")
+                # Remote code may write in place past the guards
+                for leaf, t in keep.items():
+                    owner._buffers[leaf] = t
+
     def _text_parts(self):
         """(base, head): the module whose forward returns last_hidden_state, and the output
         embedding. Multimodal wrappers that nest a bare text model expose both through the usual
@@ -676,6 +724,83 @@ class TransformersBackend:
 
     def _nbytes(self, name):
         return self.tensor_nbytes[self.tensor_index[name][1]]
+
+    def _index_native(self, raw_map):
+        """transformers' own checkpoint conversion, resolved through the loader's functions (>= 5), for
+        what the generic handling of the declared mapping does not model: renames that are scoped to
+        a sub-model or shift an index, and converters with ops other than the expert merges.
+        Inkling2Loop needs all of it (an index-shifting rename of the attention-residual queries,
+        the expert stacks dequantized by an op of their own, merged message queries, the head cut to
+        the unpadded vocabulary).
+        Renames: a name that is a parameter of the model resolves the way from_pretrained resolves
+        it. Converters: self.native maps the module-side name to (converter, [(checkpoint name,
+        source pattern)]) and _native_convert runs the converter's ops on demand"""
+        self.native = {}
+        self.native_plan = None
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            from transformers.core_model_loading import (
+                rename_source_key, WeightRenaming, WeightConverter, dot_natural_key, build_glob_alternation)
+        except ImportError:
+            return
+        try:
+            transforms = get_model_conversion_mapping(self.model)
+        except Exception as e:
+            print(f" !! Could not read the model's conversion mapping ({type(e).__name__}: {e})")
+            return
+        renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
+        converters = [t for t in transforms if isinstance(t, WeightConverter)]
+        by_pattern = {sp: c for c in converters for sp in c.source_patterns}
+        generic = ("MergeModulelist", "Concatenate")
+        self.native_meta = self.model.state_dict()
+        meta = self.native_meta
+        prefix = self.model.base_model_prefix
+        # The loader visits the checkpoint in this order, which is the order a converter collects
+        # its sources in
+        for ck in sorted(raw_map, key = dot_natural_key):
+            renamed, sp = rename_source_key(ck, renamings, converters, prefix, meta)
+            if renamed not in meta and ck in meta:
+                renamed, sp = rename_source_key(ck, [], [], prefix, meta)
+            if renamed not in meta:
+                continue
+            if sp is None:
+                self.tensor_index[renamed] = (raw_map[ck], ck)
+            elif not all(type(o).__name__ in generic for o in by_pattern[sp].operations):
+                self.native.setdefault(renamed, (by_pattern[sp], []))[1].append((ck, sp))
+        # The loader's dtype plan: the parameters the model keeps in fp32 whatever the checkpoint
+        # stores them as (Inkling2Loop's router weights are bf16 in the file and fp32 in the model)
+        try:
+            plan = self.model._get_dtype_plan(self.dtype)
+            if plan:
+                alt, by_group, _ = build_glob_alternation(list(plan.keys()))
+                self.native_plan = (plan, alt, by_group)
+        except Exception as e:
+            print(f" !! Could not read the model's dtype plan ({type(e).__name__}: {e})")
+
+    def _plan_dtype(self, name):
+        """The dtype the loader's plan gives a parameter, or None where the plan says nothing"""
+        m = self.native_plan[1].search(name) if self.native_plan else None
+        return None if m is None else self.native_plan[0][self.native_plan[2][m.lastgroup]]
+
+    def _native_convert(self, name):
+        import copy
+        conv, sources = self.native[name]
+        conv = copy.deepcopy(conv)
+        # The dtype each source is cast to before the ops, as the loader decides it
+        dtype = self._plan_dtype(name)
+        if dtype is None:
+            dtype = self.dtype if self.native_meta[name].dtype == self.dtype else self.native_meta[name].dtype
+        def read(ck):
+            fn = os.path.join(self.source, self.raw_files[ck])
+            if fn not in self.shard_handles:
+                from safetensors import safe_open
+                self.shard_handles[fn] = safe_open(fn, framework = "pt", device = "cpu")
+            return self.shard_handles[fn].get_tensor(ck).to(device = self.device, dtype = dtype)
+        for ck, sp in sources:
+            conv.add_tensor(name, ck, sp, lambda ck = ck: read(ck))
+        out = conv.convert(name, model = self.model, config = self.model.config)
+        t = out[name] if name in out else next(iter(out.values()))
+        return t[0] if isinstance(t, list) else t
 
     def _dequant_ct(self, stem):
         """Dequantize a compressed-tensors pack-quantized weight: sequentially nibble-packed
@@ -839,6 +964,8 @@ class TransformersBackend:
         """Actual stored size in the checkpoint for a module-side tensor name, including any
         quantization metadata; None if the name cannot be resolved"""
         import re
+        if name in self.native:
+            return 8 * sum(self.tensor_nbytes[ck] for ck, _ in self.native[name][1])
         if name in self.tensor_index:
             total = 8 * self._nbytes(name)
             if name.endswith(".weight"):
@@ -888,6 +1015,8 @@ class TransformersBackend:
 
     def _get_tensor(self, name):
         import re
+        if name in self.native:
+            return self._native_convert(name)
         if name in self.tensor_index:
             if self.mlx is not None and name.endswith(".weight") \
                     and f"{name[:-len('.weight')]}.scales" in self.tensor_index:
@@ -1021,7 +1150,12 @@ class TransformersBackend:
                     # norm adds the 1 back in fp32, which restores the stored gain exactly
                     t = t.float() - 1.0
                     mlx_fp32 = True
-            if t.is_floating_point() and not (t.dtype == torch.float32 and (mlx_fp32 or self._plain_fp32(full))):
+            if full in self.native:
+                # The dtype is the one the converter's ops produced, as with from_pretrained
+                t = t.to(self.device)
+            elif t.is_floating_point() and self._plan_dtype(full) is not None:
+                t = t.to(self.device, self._plan_dtype(full))
+            elif t.is_floating_point() and not (t.dtype == torch.float32 and (mlx_fp32 or self._plain_fp32(full))):
                 t = t.to(self.device, self.dtype)
             else:
                 t = t.to(self.device)
@@ -1188,8 +1322,10 @@ class TransformersBackend:
         row_len = row_len.clamp(min = 1).tolist() if lengths is None else list(lengths)
         num_rows = ids.shape[0]
 
-        pb_state = {"n": 0}
-        pb = ProgressBar("Streaming", len(hook_modules) + 1)
+        # A model that loops over a range of its layers passes a module once per visit: each visit
+        # materializes it again, and the bar's total grows with the visits past the module count
+        pb_state = {"n": 0, "total": len(hook_modules) + 1}
+        pb = ProgressBar("Streaming", pb_state["total"])
 
         cv = threading.Condition()
         st = {"active": None, "turn": 0, "error": None}
@@ -1241,6 +1377,9 @@ class TransformersBackend:
                     st["active"] = None
                     st["turn"] = 0
                     pb_state["n"] += 1
+                    if pb_state["n"] >= pb_state["total"]:
+                        pb_state["total"] = pb_state["n"] + 1
+                        pb.progress.update(pb.task_id, total = pb_state["total"])
                     pb.update(pb_state["n"])
                 cv.notify_all()
 
@@ -1285,6 +1424,8 @@ class TransformersBackend:
                           ("" if n_exp or n_lin else "  !! nothing matched the checkpoint's input scales"))
                 for r in range(num_rows):
                     logits = head(hidden_cpu[r].to(self.device))
+                    if self.logit_softcap_fp32:
+                        logits = logits.float()
                     if self.logit_multiplier != 1.0:
                         logits = logits * self.logit_multiplier
                     if self.logit_softcap:
@@ -1292,7 +1433,7 @@ class TransformersBackend:
                     callback(r, logits)
                     hidden_cpu[r] = None
                 self._dematerialize(head)
-                pb.update(len(hook_modules) + 1)
+                pb.update(pb_state["total"])
         finally:
             for h in hooks:
                 h.remove()
