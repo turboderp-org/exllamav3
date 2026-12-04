@@ -252,6 +252,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
     m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
     m.def("had_r_128_quant_int8", &had_r_128_quant_int8, "had_r_128_quant_int8");
+    m.def("act_mul_had_r_128_quant_int8", &act_mul_had_r_128_quant_int8, "act_mul_had_r_128_quant_int8");
     m.def("had_r_128_dequant_int32", &had_r_128_dequant_int32, "had_r_128_dequant_int32");
     m.def("fa75_fwd", &fa75_fwd, "fa75_fwd");
     m.def("fa75_fwd_slice", &fa75_fwd_slice, "fa75_fwd_slice");

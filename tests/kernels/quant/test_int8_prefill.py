@@ -83,6 +83,43 @@ def test_had_r_128_quant_int8(rows, cols, use_pre):
     assert max_step_err < 0.55, f"max_step_err={max_step_err:.4f}"
 
 
+@pytest.mark.parametrize("act_type,dtype,cols,act_limit,scale", [
+    (0, torch.half, 4096, 0.0, 1.0),
+    (1, torch.half, 4096, 0.0, 1.0),
+    (2, torch.half, 4096, 0.0, 1.0),
+    (0, torch.half, 17408, 7.0, 0.5),
+    (0, torch.float32, 4096, 0.0, 1.0),
+    (0, torch.half, 28672, 0.0, 1.0),  # extended opt-in SMEM (> 48 KB)
+    (0, torch.half, 50176, 0.0, 1.0),  # global fallback (> 96 KB)
+])
+def test_act_mul_had_r_128_quant_int8(act_type, dtype, cols, act_limit, scale):
+    torch.manual_seed(321)
+    rows = 19
+    g = torch.randn((rows, cols), dtype=dtype, device="cuda") * 1.5
+    u = torch.randn((rows, cols), dtype=dtype, device="cuda") * 1.5
+    g[0].zero_()
+    suh = (torch.randint(0, 2, (cols,), device="cuda", dtype=torch.int8) * 2 - 1).half()
+
+    # Reference via existing act_mul + had_r_128_quant_int8
+    act_fns = {0: ext.silu_mul, 1: ext.gelu_mul, 2: ext.relu2_mul}
+    a_ref = torch.empty((rows, cols), dtype=torch.half, device="cuda")
+    act_fns[act_type](g, u * scale if scale != 1.0 else u, a_ref, act_limit)
+    xq_ref = torch.empty((rows, cols), dtype=torch.int8, device="cuda")
+    rs_ref = torch.empty((rows,), dtype=torch.float32, device="cuda")
+    ext.had_r_128_quant_int8(a_ref, xq_ref, rs_ref, suh, 1.0)
+
+    xq = torch.empty((rows, cols), dtype=torch.int8, device="cuda")
+    rs = torch.empty((rows,), dtype=torch.float32, device="cuda")
+    ext.act_mul_had_r_128_quant_int8(g, u, xq, rs, suh, act_type, act_limit, scale)
+
+    assert (xq[0] == 0).all()
+    assert rs[0].item() == 0.0
+    approx = xq[1:].float() * rs[1:, None]
+    ref = xq_ref[1:].float() * rs_ref[1:, None]
+    rel_rms = (approx - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()
+    assert rel_rms.item() < 0.005, f"act={act_type}, cols={cols}: rel_rms={rel_rms.item():.5f}"
+
+
 @pytest.mark.parametrize("m,k,n", [(1, 256, 256), (17, 512, 384), (133, 1024, 512), (256, 512, 1024)])
 def test_igemm_recon_exact(m, k, n):
     torch.manual_seed(99)
