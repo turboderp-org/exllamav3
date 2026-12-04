@@ -139,6 +139,18 @@ def clear_temp_buffers():
     get_temp_buffers_frac.cache_clear()
 
 
+def clear_temp_buffers_if_low(device, k: int, numel: int, num_h: int = 1):
+    """Conversion clears the scratch once per module, but within a module a wide tensor can still run short (a
+    21,504-wide down_proj on a 16 GB card). Clear before the tensor too, only when free VRAM is under a rough upper
+    bound of its fp32 peak: four k x k matrices per Hessian (H, L, the scaled-LDL or refit copies) plus three copies
+    of the weight (on device, original, quantized). Cards with room skip it; a clear costs ~70 ms. The caches are
+    process-wide, so this also drops other devices' scratch, which is rebuilt on their next tensor"""
+    free, _ = torch.cuda.mem_get_info(device)
+    if free < 4 * (4 * k * k * num_h + 3 * numel):
+        clear_temp_buffers()
+        free_mem()
+
+
 def quantize_tiles_frac(tiles, quant_args: dict):
     """Half-integer bitrate (KA + 0.5): alternating pattern of KA / KA+1-bit steps. mul1 codebook only"""
     tiles = tiles.contiguous()
@@ -1803,6 +1815,7 @@ def quantize_exl3(
         if weight.device != device:
             weight = weight.to(device)
         k, n = weight.shape
+        clear_temp_buffers_if_low(device, k, weight.numel())
 
         # Get H, LDL decomp. and input/output sign flips
         q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose)
@@ -2098,6 +2111,7 @@ def quantize_exl3_batch(
     size_k = weights[0].shape[0]
     tiles_k = size_k // 16
     results: list = [None] * n_t
+    clear_temp_buffers_if_low(device, size_k, sum(w.numel() for w in weights), 1 if shared_H else n_t)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:

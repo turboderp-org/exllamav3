@@ -49,3 +49,21 @@ def test_conversion_clears_through_the_helper():
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "clear_temp_buffers"
     ]
     assert len(calls) >= 3
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("free, cleared", [(1 << 30, True), (1 << 40, False)])
+def test_per_tensor_clear_only_when_free_memory_is_low(monkeypatch, free, cleared):
+    # A 21,504-wide down_proj needs ~8.8 GB by the estimate: 1 GiB free clears, 1 TiB free does not
+    calls = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 1 << 40))
+    monkeypatch.setattr(quantize, "clear_temp_buffers", lambda: calls.append("scratch"))
+    monkeypatch.setattr(quantize, "free_mem", lambda: calls.append("cache"))
+    quantize.clear_temp_buffers_if_low(0, 21504, 21504 * 5376)
+    assert calls == (["scratch", "cache"] if cleared else [])
+
+
+@pytest.mark.nogpu
+def test_both_quantize_entry_points_check_before_each_tensor():
+    for fn in (quantize.quantize_exl3, quantize.quantize_exl3_batch):
+        assert "clear_temp_buffers_if_low(" in inspect.getsource(fn)
