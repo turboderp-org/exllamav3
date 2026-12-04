@@ -43,6 +43,9 @@ QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 0) != "0"
 # ROCm, where the RDNA fdot2 GEMVs are faster at these shapes
 INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 
+# INT8 tensor-core prefill for mul1 tensors (igemm_had.cu, CUDA sm_80+ only): off on ROCm
+INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))
+
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
 # tile instances apply to it
