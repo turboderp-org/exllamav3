@@ -24,7 +24,7 @@ from ..modules.qsa_indexer import QSAIndexer
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.rope import RoPE
-from .qwen3_5 import Qwen3_5VLMoeBaseConfig
+from .qwen3_5 import Qwen3_5VLBaseConfig, Qwen3_5VLMoeBaseConfig
 from .qwen4_exp_mtp import Qwen4ExpMTPModel
 
 # Qwen3.8-Flash-Next (qwen4_exp): Qwen3.5-MoE lineage with QSA sparse full-attention layers
@@ -33,62 +33,155 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 # output norm, and a PLE layer injecting hashed n-gram embeddings (51.2B-row table, streamed
 # from disk by default) into the stream stack ahead of one early layer. No final model norm:
 # the combine-less hyper_connection_mixer collapses the streams before the head.
+#
+# Qwen4 as transformers registers it:
+#   qwen4_moe   the same model under its release name (the transformers classes are copies of Qwen4Exp); only
+#               config defaults differ
+#   qwen4       the dense member: a plain SwiGLU MLP in place of the MoE and no PLE layer, everything else as
+#               above
+# Their checkpoints were not public when this was written. Whatever transformers does not cover (the MTP head,
+# the on-disk tensor layout) is assumed to follow Qwen3.8-Flash-Next
+
+
+def read_qwen4_config(config: Config, text_cfg: str | None, indexer_defaults: dict):
+    """The qwen4 family's additions to a Qwen3.5 base config. indexer_defaults: the transformers config class's
+    defaults for the indexer keys, which a config written by transformers leaves out"""
+    pfx = lambda key: key if not text_cfg else f"{text_cfg}->{key}"
+
+    # Gated-residual hyper-connections
+    config.hc_mult = config.read_cfg(int, pfx("hc_count"), 4)
+
+    # QSA indexer
+    config.indexer_n_heads = config.read_cfg(int, pfx("indexer_n_heads"), indexer_defaults.get("n_heads", no_default))
+    config.indexer_kv_heads = config.read_cfg(int, pfx("indexer_kv_heads"), 1)
+    config.indexer_head_dim = config.read_cfg(int, pfx("indexer_head_dim"), indexer_defaults.get("head_dim", no_default))
+    config.indexer_budget = config.read_cfg(int, pfx("indexer_budget"), indexer_defaults.get("budget", no_default))
+    config.indexer_compress_ratio = config.read_cfg(int, pfx("indexer_compress_ratio"), 4)
+
+    # GDN output gate
+    config.output_gate_type = config.read_cfg(str, pfx("output_gate_type"), "silu")
+
+    # PLE / n-gram embedding: MoE members only (transformers builds none for the dense one)
+    config.ple_layer_ids = config.read_cfg(list, pfx("ple_layer_ids"), []) if config.use_moe else []   # 1-based
+    if config.ple_layer_ids:
+        config.ple_embed_dim = config.read_cfg(int, pfx("ple_embed_dim"), config.hidden_size)
+        config.ple_conv_kernel_size = config.read_cfg(int, pfx("ple_conv_kernel_size"), 4)
+        config.ngram_size = config.read_cfg(int, pfx("ngram_size"), 3)
+        config.heads_per_ngram = config.read_cfg(int, pfx("heads_per_ngram"), 8)
+        eos = config.read_cfg([int, list], pfx("eos_token_id"), no_default)
+        config.ple_eos_token_id = eos[0] if isinstance(eos, list) else eos
+
+    # Multimodal token ids: the family's own, where the base configs fall back on Qwen3-VL's
+    if text_cfg:
+        if config.image_token_id is None:
+            config.image_token_id = 248056
+        if config.vision:
+            config.vision_start_token_id = config.read_cfg(int, "vision_start_token_id", 248053)
+            config.vision_end_token_id = config.read_cfg(int, "vision_end_token_id", 248054)
+
+
+def _qwen4_vision_model(directory: str, text_cfg: str | None):
+    # Identical tower to Qwen3.5 (HF: the Qwen4 vision models subclass Qwen3_5MoeVisionModel with no changes;
+    # no deepstack). Text-only checkpoints (converted dirs without a transplanted tower) are detected by the
+    # missing preprocessor config
+    from .qwen3_vl import Qwen3VLVisionModel
+    has_vision = text_cfg is not None and os.path.exists(os.path.join(directory, "preprocessor_config.json"))
+    return Qwen3VLVisionModel if has_vision else None
 
 
 class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     arch_string = "Qwen4ExpForConditionalGeneration"
+    text_cfg = "text_config"
+    use_moe = True
+    # transformers leaves the indexer keys without defaults here
+    indexer_defaults = {}
 
     def __init__(
         self,
         directory: str,
         **kwargs,
     ):
-        from .qwen3_vl import Qwen3VLVisionModel
-        # Identical tower to Qwen3.5 (HF: Qwen4ExpVisionModel subclasses Qwen3_5MoeVisionModel
-        # with no changes; no deepstack). Text-only checkpoints (converted dirs without a
-        # transplanted tower) are detected by the missing preprocessor config
-        has_vision = os.path.exists(os.path.join(directory, "preprocessor_config.json"))
         super().__init__(
             directory,
-            "text_config",
-            Qwen4ExpModel,
-            Qwen3VLVisionModel if has_vision else None,
+            self.text_cfg,
+            self.text_model(),
+            _qwen4_vision_model(directory, self.text_cfg),
             Qwen4ExpMTPModel,
             **kwargs
         )
-        pfx = lambda key: f"text_config->{key}"
+        read_qwen4_config(self, self.text_cfg, self.indexer_defaults)
 
-        # Gated-residual hyper-connections
-        self.hc_mult = self.read_cfg(int, pfx("hc_count"), 4)
+    @classmethod
+    def text_model(cls):
+        return Qwen4ExpModel
 
-        # QSA indexer
-        self.indexer_n_heads = self.read_cfg(int, pfx("indexer_n_heads"), no_default)
-        self.indexer_kv_heads = self.read_cfg(int, pfx("indexer_kv_heads"), 1)
-        self.indexer_head_dim = self.read_cfg(int, pfx("indexer_head_dim"), no_default)
-        self.indexer_budget = self.read_cfg(int, pfx("indexer_budget"), no_default)
-        self.indexer_compress_ratio = self.read_cfg(int, pfx("indexer_compress_ratio"), 4)
 
-        # GDN output gate
-        self.output_gate_type = self.read_cfg(str, pfx("output_gate_type"), "silu")
+class Qwen4MoeVLConfig(Qwen4ExpConfig):
+    arch_string = "Qwen4MoeForConditionalGeneration"
+    indexer_defaults = {"n_heads": 4, "head_dim": 256, "budget": 2048}
 
-        # PLE / n-gram embedding
-        self.ple_layer_ids = self.read_cfg(list, pfx("ple_layer_ids"), [])   # 1-based
-        self.ple_embed_dim = self.read_cfg(int, pfx("ple_embed_dim"), no_default)
-        self.ple_conv_kernel_size = self.read_cfg(int, pfx("ple_conv_kernel_size"), 4)
-        self.ngram_size = self.read_cfg(int, pfx("ngram_size"), no_default)
-        self.heads_per_ngram = self.read_cfg(int, pfx("heads_per_ngram"), no_default)
-        self.ple_eos_token_id = self.read_cfg(int, pfx("eos_token_id"), no_default)
+    @classmethod
+    def text_model(cls):
+        return Qwen4MoeVLModel
+
+
+class Qwen4MoeConfig(Qwen4MoeVLConfig):
+    arch_string = "Qwen4MoeForCausalLM"
+    text_cfg = None
+
+    @classmethod
+    def text_model(cls):
+        return Qwen4MoeModel
+
+
+class Qwen4VLConfig(Qwen3_5VLBaseConfig):
+    arch_string = "Qwen4ForConditionalGeneration"
+    text_cfg = "text_config"
+    use_moe = False
+    indexer_defaults = {"n_heads": 16, "head_dim": 256, "budget": 2048}
+
+    def __init__(
+        self,
+        directory: str,
+        **kwargs,
+    ):
+        super().__init__(
+            directory,
+            self.text_cfg,
+            self.text_model(),
+            _qwen4_vision_model(directory, self.text_cfg),
+            Qwen4ExpMTPModel,
+            **kwargs
+        )
+        assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
+        read_qwen4_config(self, self.text_cfg, self.indexer_defaults)
+
+    @classmethod
+    def text_model(cls):
+        return Qwen4VLModel
+
+
+class Qwen4Config(Qwen4VLConfig):
+    arch_string = "Qwen4ForCausalLM"
+    text_cfg = None
+
+    @classmethod
+    def text_model(cls):
+        return Qwen4Model
 
 
 def build_qwen4_block(
-    config: Qwen4ExpConfig,
+    config: Qwen4ExpConfig | Qwen4VLConfig,
     key: str,
     layer_idx: int,
     layer_type: str,
     qbits_key: str = "bits",
 ) -> TransformerBlock:
-    """One qwen4_exp decoder block (shared by the trunk and the MTP head): gated-residual
-    hyper-connection sites, GDN (sigmoid-gated norm) or QSA full attention, MoE + shared expert."""
+    """One qwen4 decoder block (shared by the trunk and the MTP head): gated-residual hyper-connection sites,
+    GDN (sigmoid-gated norm) or QSA full attention, MoE + shared expert or a dense MLP."""
+    # Extra bits for the mixers of a MoE member, where the experts hold nearly all of the weights
+    hq_bits = 2 if config.use_moe else 0
+
     def _hc(site: str):
         return GatedResidual(
             config = config,
@@ -133,7 +226,7 @@ def build_qwen4_block(
                 ),
                 qmap = "block.attn",
                 out_dtype = torch.float,
-                select_hq_bits = 2,
+                select_hq_bits = hq_bits,
             )
             if layer_type == "linear_attention" else
             Attention(
@@ -166,7 +259,7 @@ def build_qwen4_block(
                 ),
                 out_dtype = torch.float,
                 interleaved_gate = True,
-                select_hq_bits = 2,
+                select_hq_bits = hq_bits,
                 qsa_indexer = QSAIndexer(
                     config = config,
                     key = f"{key}.self_attn.indexer",
@@ -218,6 +311,19 @@ def build_qwen4_block(
                 out_dtype = torch.float,
                 select_hq_bits = 2,
             )
+        ) if config.use_moe else
+        GatedMLP(
+            config = config,
+            key = f"{key}.mlp",
+            hidden_size = config.hidden_size,
+            intermediate_size = config.intermediate_size,
+            key_up = "up_proj",
+            key_gate = "gate_proj",
+            key_down = "down_proj",
+            qmap = "block.mlp",
+            qbits_key = qbits_key,
+            interm_dtype = torch.half,
+            out_dtype = torch.float,
         ),
     )
 
@@ -227,7 +333,7 @@ class Qwen4ExpModel(Model):
 
     def __init__(
         self,
-        config: Qwen4ExpConfig,
+        config: Qwen4ExpConfig | Qwen4VLConfig,
         **kwargs
     ):
         super().__init__(config, **kwargs)
@@ -306,7 +412,8 @@ class Qwen4ExpModel(Model):
         self.logit_layer_idx = len(self.modules) - 1
         GatedResidual.link_sites(self.modules)
 
-        self.calibration_all_experts = True
+        if config.use_moe:
+            self.calibration_all_experts = True
         self.caps.update({
             # QSA attention layers run whole on one device; PLE layers are replicated per rank
             "supports_tp": True,
@@ -335,3 +442,19 @@ class Qwen4ExpModel(Model):
         p += f"<|im_start|>user\n{prompt}<|im_end|>\n"
         p += f"<|im_start|>assistant\n"
         return p
+
+
+class Qwen4MoeVLModel(Qwen4ExpModel):
+    config_class = Qwen4MoeVLConfig
+
+
+class Qwen4MoeModel(Qwen4ExpModel):
+    config_class = Qwen4MoeConfig
+
+
+class Qwen4VLModel(Qwen4ExpModel):
+    config_class = Qwen4VLConfig
+
+
+class Qwen4Model(Qwen4ExpModel):
+    config_class = Qwen4Config

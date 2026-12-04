@@ -38,7 +38,7 @@ from ..cache.recurrent import (
     new_checkpoint_handle,
 )
 from ..util import profile_opt
-from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN
+from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN, decode_slot_ok as _bc_slot_ok
 from ..cache.recurrent import host_copy
 
 
@@ -1314,7 +1314,7 @@ class GatedDeltaNet(Module):
         if (
             self.bc_split and save_state and
             recurrent_slots is not None and
-            1 <= bsz <= _BC_MAX_BSZ and 1 <= seqlen <= _BC_MAX_QLEN and
+            bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
             not spec_step
         ):
             stage_key = id(rsl) if save_history else 0

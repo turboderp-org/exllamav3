@@ -92,7 +92,7 @@ def main(args):
         # identical at matching batch shapes; the streamed pass batches all rows, so vs the
         # per-row non-streamed pass the difference is batch-size kernel numerics - the same
         # class of variation as a driver update, well below any model's self-noise floor
-        options = {k: v for k, v in mspec.get("options", {}).items() if k != "streaming"}
+        options = {k: v for k, v in mspec.get("options", {}).items() if k not in ("streaming", "verbose")}
         return sha_key({
             "v": 1,
             "engine": mspec["engine"],

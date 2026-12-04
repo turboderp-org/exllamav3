@@ -82,21 +82,23 @@ class Qwen3VLConfig(Config):
 
 
 def read_qwen3_vl_vision_config(config_dict: dict):
+    # Only the Qwen3-VL towers have deepstack mergers; the later ones' transformers configs have no such key
+    model_type = read_dict(config_dict, str, "model_type", no_default)
     v = SimpleNamespace(**{
-        k: read_dict(config_dict, t, k, no_default)
-        for k, t in [
-            ("deepstack_visual_indexes", list),
-            ("depth", int),
-            ("hidden_act", str),
-            ("hidden_size", int),
-            ("intermediate_size", int),
-            ("num_heads", int),
-            ("num_position_embeddings", int),
-            ("out_hidden_size", int),
-            ("patch_size", int),
-            ("spatial_merge_size", int),
-            ("temporal_patch_size", int),
-            ("model_type", str),
+        k: read_dict(config_dict, t, k, d)
+        for k, t, d in [
+            ("deepstack_visual_indexes", list, no_default if model_type.startswith("qwen3_vl") else []),
+            ("depth", int, no_default),
+            ("hidden_act", str, no_default),
+            ("hidden_size", int, no_default),
+            ("intermediate_size", int, no_default),
+            ("num_heads", int, no_default),
+            ("num_position_embeddings", int, no_default),
+            ("out_hidden_size", int, no_default),
+            ("patch_size", int, no_default),
+            ("spatial_merge_size", int, no_default),
+            ("temporal_patch_size", int, no_default),
+            ("model_type", str, no_default),
         ]
     })
     v.num_channels = 3
@@ -112,6 +114,10 @@ def read_qwen3_vl_vision_config(config_dict: dict):
         "qwen3_5_moe_vision",
         "qwen4_exp",
         "qwen4_exp_vision",
+        "qwen4",
+        "qwen4_vision",
+        "qwen4_moe",
+        "qwen4_moe_vision",
     ]
     assert v.model_type in model_types, \
         f"Expected vision_config->model_type to be one of {model_types}"
