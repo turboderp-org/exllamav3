@@ -4,7 +4,7 @@ import math
 import os
 from ....ext import exllamav3_ext as ext
 from ....util.progress import ProgressBar
-from ....util.memory import free_mem, list_gpu_tensors
+from ....util.memory import free_mem, list_gpu_tensors, device_mem_info
 from ....util.hadamard import get_hadamard_dt
 from .hessian_packed import unpack
 from ....util import cuda_sync_active
@@ -144,8 +144,11 @@ def clear_temp_buffers_if_low(device, k: int, numel: int, num_h: int = 1):
     21,504-wide down_proj on a 16 GB card). Clear before the tensor too, only when free VRAM is under a rough upper
     bound of its fp32 peak: four k x k matrices per Hessian (H, L, the scaled-LDL or refit copies) plus three copies
     of the weight (on device, original, quantized). Cards with room skip it; a clear costs ~70 ms. The caches are
-    process-wide, so this also drops other devices' scratch, which is rebuilt on their next tensor"""
-    free, _ = torch.cuda.mem_get_info(device)
+    process-wide, so this also drops other devices' scratch, which is rebuilt on their next tensor.
+    Free memory comes from device_mem_info, which corrects CUDA's figure on integrated GPUs. PyTorch's cached-but-
+    unused blocks are deliberately not counted as free: in the 16 GB case above ~7 GiB of them sat in the reserve and
+    the wide tensor still spilled, since a fragmented cache cannot serve its multi-GB k x k blocks"""
+    free, _ = device_mem_info(device)
     if free < 4 * (4 * k * k * num_h + 3 * numel):
         clear_temp_buffers()
         free_mem()

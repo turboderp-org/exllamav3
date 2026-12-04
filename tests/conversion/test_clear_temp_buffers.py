@@ -56,7 +56,7 @@ def test_conversion_clears_through_the_helper():
 def test_per_tensor_clear_only_when_free_memory_is_low(monkeypatch, free, cleared):
     # A 21,504-wide down_proj needs ~8.8 GB by the estimate: 1 GiB free clears, 1 TiB free does not
     calls = []
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 1 << 40))
+    monkeypatch.setattr(quantize, "device_mem_info", lambda device: (free, 1 << 40))
     monkeypatch.setattr(quantize, "clear_temp_buffers", lambda: calls.append("scratch"))
     monkeypatch.setattr(quantize, "free_mem", lambda: calls.append("cache"))
     quantize.clear_temp_buffers_if_low(0, 21504, 21504 * 5376)
