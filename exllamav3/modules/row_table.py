@@ -75,6 +75,9 @@ class RowTable:
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+        self._rc_keys = None
+        self._rc_vals = None
+        self._rc_mask = 0
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -99,6 +102,21 @@ class RowTable:
         self.num_rows = sum(s[0] for s in shapes)
         self.row_words = shapes[0][1]
         self.row_dtype = stores[0].dtype
+        self._rc_keys = None
+        self._rc_vals = None
+        self._rc_mask = 0
+        rc_mb = int(os.environ.get("EXL3_NGRAM_CACHE_MB", "0"))
+        if self.on_disk and rc_mb > 0 and self.num_rows > 0:
+            row_bytes = self.row_words * torch.empty((), dtype = self.row_dtype).element_size()
+            # Reserve 8 bytes per slot for int64 key + row_bytes for value
+            max_slots = (rc_mb * 1024 * 1024) // (row_bytes + 8)
+            cap = 1 << (max(1, max_slots).bit_length() - 1)
+            if cap >= 1024:
+                self._rc_keys = torch.full((cap,), -1, dtype = torch.int64)
+                self._rc_vals = torch.empty((cap, self.row_words), dtype = self.row_dtype)
+                self._rc_mask = cap - 1
+                actual_mb = cap * (row_bytes + 8) / (1024 * 1024)
+                print(f" -- NGram RAM cache ({self.key}): {cap:,} rows ({actual_mb:.0f} MiB, row={row_bytes}B)")
 
     def open(self, stc, stream_from_disk: bool, allow_bf16: bool = False, what: str | None = None,
              lock: bool = False):
@@ -165,6 +183,9 @@ class RowTable:
             self._locked = []
         self.stores = None
         self._pins = []
+        self._rc_keys = None
+        self._rc_vals = None
+        self._rc_mask = 0
 
     def export(self, stc) -> dict:
         """
@@ -306,6 +327,30 @@ class RowTable:
     def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         """Start gathering rows into the pinned staging buffer. Returns a list of non-zero C++
         async gather handles (empty when all reads completed inline or came from RAM)."""
+        if self._rc_keys is not None and uids.numel() > 0:
+            slots = uids & self._rc_mask
+            hit = self._rc_keys[slots] == uids
+            if bool(hit.all()):
+                out.copy_(self._rc_vals[slots])
+                return []
+            if bool(hit.any()):
+                out[hit] = self._rc_vals[slots[hit]]
+            miss_mask = ~hit
+            miss_uids = uids[miss_mask]
+            miss_out = torch.empty((miss_uids.numel(), self.row_words), dtype = self.row_dtype)
+            # Gather only missed rows synchronously from disk, then populate RAM cache
+            handles = self._gather_rows_uncached(miss_uids, miss_out)
+            for h in handles:
+                if h:
+                    ext.ngram_gather_wait_cpu(h)
+            out[miss_mask] = miss_out
+            miss_slots = slots[miss_mask]
+            self._rc_keys[miss_slots] = miss_uids
+            self._rc_vals[miss_slots] = miss_out
+            return []
+        return self._gather_rows_uncached(uids, out)
+
+    def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
         if len(stores) > 1:
             # One searchsorted for every shard boundary
