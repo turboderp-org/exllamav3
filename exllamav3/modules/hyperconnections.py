@@ -22,6 +22,11 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
+# EXL3_TP_GR_MIX_FAST=1: the EXL3_GR_MIX_FAST fast paths on tensor-parallel ranks as well — fp16
+# Tensor-Core Triton kernels in prefill and folding hc_apply into the next site's gr_mix in decode
+# (R <= DECODE_FOLD_MAX_R). The ranks replicate the gated residual, and on identical GPUs the same
+# kernels give the same bits on every rank
+_gr_mix_fast_tp = os.environ.get("EXL3_TP_GR_MIX_FAST", "0") == "1"
 
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
@@ -738,7 +743,7 @@ class GatedResidual(Module):
     def _use_fast_mix(self, params: dict | None) -> bool:
         """Non-TP prefill fast path (fp16 Tensor-Core Triton kernels); TP keeps the deterministic
         int8 gr_mix_tiled path so replicated routing stays bit-identical across GPUs."""
-        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params)
+        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params or _gr_mix_fast_tp)
 
     def _mix(self, streams: torch.Tensor, cached: bool = True, params: dict | None = None):
         """streams (b, s, H, D) fp32 -> (post (R, H) fp32 or None, mixed (R, D) half).
@@ -941,10 +946,11 @@ class GatedResidual(Module):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
         nxt = self.next_site
-        # Prefill (Triton fast path or deterministic tiled path, including TP) and non-TP decode
-        # (R <= DECODE_FOLD_MAX_R): defer the residual update into the next linked GatedResidual
-        # site's mix so hc_apply is fused (no separate launch or xw copy). Any non-GatedResidual
-        # reader, device boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
+        # Prefill (Triton fast path or deterministic tiled path, including TP) and decode
+        # (R <= DECODE_FOLD_MAX_R, non-TP or EXL3_TP_GR_MIX_FAST=1): defer the residual update into
+        # the next linked GatedResidual site's mix so hc_apply is fused (no separate launch or xw
+        # copy). Any non-GatedResidual reader, device boundary, or MTP state tap flushes
+        # params["hc_pending"] via hc_flush().
         can_defer_prefill = (
             R > self.FUSED_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
@@ -955,7 +961,7 @@ class GatedResidual(Module):
             and R <= self.DECODE_FOLD_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0
-            and "backend" not in params
+            and ("backend" not in params or _gr_mix_fast_tp)
         )
         if (
             (can_defer_prefill or can_defer_decode)
