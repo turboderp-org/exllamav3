@@ -258,6 +258,14 @@ def _gr_gate_4stream_kernel(
              mask = vm[:, None], eviction_policy = "evict_first")
 
 
+# EXL3_ROCM_GR_GATE_BD: column tile of _gr_gate_4stream_kernel on ROCm (32 or 64). Each program reloads
+# its H x RANK x BD slice of up_t, so the 32-wide tile reads up_t about twice as often from L2. The tile
+# width only decides which columns a program covers, each output element sums the same K tiles in the same
+# order, so the output is bit-identical
+_rocm_gate_bd = int(os.environ.get("EXL3_ROCM_GR_GATE_BD", "64"))
+assert _rocm_gate_bd in (32, 64), "EXL3_ROCM_GR_GATE_BD must be 32 or 64"
+
+
 def _ws(dev, shape, dtype):
     numel = math.prod(shape)
     buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
@@ -372,7 +380,8 @@ def gr_mix_triton(
         g_bucket = 0 if sub <= 64 else (1 if sub <= 256 else 2)
         if ROCM:
             bm_g = 16 if g_bucket == 0 else 32
-            gate_cands = [(bm_g, 32, 32, 4, 1)]
+            bd_g = _rocm_gate_bd if D % _rocm_gate_bd == 0 else 32
+            gate_cands = [(bm_g, bd_g, 32, 4, 1)]
         elif g_bucket == 0:
             gate_cands = [(16, 32, 32, 4, 3), (16, 32, 32, 4, 2), (16, 32, 32, 4, 1)]
         elif g_bucket == 1:
