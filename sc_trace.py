@@ -1,8 +1,10 @@
 import sys, os
 
 import argparse
+import gc
 import json
 import random
+import re
 import zlib
 
 import torch
@@ -12,6 +14,201 @@ from exllamav3 import Generator, Job, model_init, Config, Tokenizer
 from exllamav3.util.progress import ProgressBar
 from eval.qbench_prompts import clean_response_for_context, DEFAULT_TEMPLATE_VARS
 from eval.api_source import add_api_args, api_from_args, assistant_message, response_token_ids
+
+# --- 3-tier offloading (VRAM / pinned-RAM / disk) --------------------------------
+# Gated behind --offload; the default path (full model in VRAM via model_init.init) is
+# untouched. The placement/streaming primitives live in sc_offload.py and compose native
+# exllamav3 loaders (deferred/disk load, pin_linears, g_tensor_cache staging).
+
+def _parse_bytes(s):
+    """'512M'/'512MiB' -> 512 MiB; '2G' -> 2 GiB; '1000000' -> raw bytes; None -> None."""
+    if s is None:
+        return None
+    if isinstance(s, int):
+        return s
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(i?B)?", str(s).strip(), re.IGNORECASE)
+    if not m:
+        raise ValueError(f"Bad size {s!r} (use e.g. 512M, 2G, or raw bytes)")
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2).upper()]
+    return int(float(m.group(1)) * mult)
+
+
+def _free_vram_bytes():
+    try:
+        free, _ = torch.cuda.mem_get_info()
+        return free
+    except Exception:
+        return 0
+
+
+def _mem_available_bytes():
+    """MemAvailable from /proc/meminfo in bytes (0 if unreadable)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _free_ram_bytes():
+    """Pinned-RAM tier budget: MemAvailable minus a 1.5 GiB margin for the OS, this process's
+    baseline and the checkpoint page cache, floored at 2 GiB. Pinned memory is not reclaimable,
+    so the margin must be real headroom, not reclaimable cache: too large and a small box wastes
+    RAM it could have pinned, too small and the pinned arena plus the checkpoint page cache
+    exceeds physical RAM and the run is OOM-killed."""
+    return max(2 * (1024 ** 3), _mem_available_bytes() - int(1.5 * (1024 ** 3)))
+
+
+def _log_load_vram(tag: str):
+    """Print end-of-load VRAM / RSS so the RAM-tier accounting (placeholder freed or leaked
+    behind the composite GDN BC?) is visible in the run log. No-op off-GPU."""
+    try:
+        import sc_offload as so
+        alloc, _ = torch.cuda.mem_get_info()
+    except Exception:
+        return
+    a = torch.cuda.memory_allocated()
+    r = torch.cuda.memory_reserved()
+    rss = so.ram_bytes()
+    GB = 1024 ** 3
+    print(f" -- {tag}: VRAM allocated {a / GB:.3f} GiB, reserved {r / GB:.3f} GiB, "
+          f"free {alloc / GB:.3f} GiB; RSS {rss / GB:.3f} GiB")
+
+
+def _install_debug_sync(model):
+    """EXL3_OFFLOAD_DEBUG_SYNC=1 only: synchronize and print a line after every module's
+    forward, so a sticky CUDA error localizes to the module whose line never appears (the
+    last printed key is the last clean module; combine with CUDA_LAUNCH_BLOCKING=1 for the
+    faulting op's location). One sync per module per step — debug-only, off by default."""
+    def wrap(m):
+        orig = m.forward
+        key = m.key
+        def fwd(x, params, *a, _orig = orig, _key = key, **k):
+            y = _orig(x, params, *a, **k)
+            torch.cuda.synchronize()
+            print(f" -- dbg sync ok: {_key}", flush = True)
+            return y
+        m.forward = fwd
+    for m in model.modules:
+        wrap(m)
+    print(" -- dbg sync: enabled (synchronize after every module forward)", flush = True)
+
+
+def add_offload_args(parser):
+    g = parser.add_argument_group("3-tier offloading (VRAM / pinned-RAM / disk)")
+    g.add_argument("--offload", action = "store_true",
+                   help = "Enable 3-tier weight offloading (default: full model in VRAM)")
+    g.add_argument("--vram_budget", type = str, default = None,
+                   help = "VRAM bytes for weights + KV cache, e.g. 20G (default: free VRAM)")
+    g.add_argument("--ram_budget", type = str, default = None,
+                   help = "System-RAM bytes for the pinned tier, e.g. 64G (default: MemAvailable minus 1.5 GiB)")
+    g.add_argument("--kv_headroom", type = str, default = None,
+                   help = "Extra VRAM headroom beyond the KV cache, e.g. 256M (default 256M)")
+    g.add_argument("--hot_indices", type = str, default = None,
+                   help = "Comma-separated module indices in hotness order (default: largest weights first)")
+
+
+def _assert_offload_constraints(args):
+    assert not getattr(args, "draft_model_dir", None) and not getattr(args, "mtp", False), \
+        "--offload supports the target model only (no draft / MTP)"
+    assert not getattr(args, "tensor_parallel", False), \
+        "--offload supports layer-split (single compute device) only"
+    gpu_split = getattr(args, "gpu_split", None)
+    explicit_multi = bool(gpu_split) and gpu_split != "auto" and "," in str(gpu_split)
+    assert not explicit_multi, \
+        "--offload runs on a single compute device (cuda:0); use a single-device --gpu_split (or none)"
+    # None / "auto" let the loader span every visible GPU; on a multi-GPU box that defeats the
+    # single-device placement
+    if not explicit_multi and (gpu_split is None or gpu_split == "auto"):
+        assert torch.cuda.device_count() <= 1, \
+            "--offload with --gpu_split auto/None requires a single visible GPU (or an explicit " \
+            "single-device --gpu_split)"
+    # MoE CPU offload places experts in host RAM through its own worker path; the tiered load
+    # and the pin rebuild assume native device placement
+    assert not getattr(args, "moe_cpu_offload", 0) and not getattr(args, "moe_cpu_split", 0), \
+        "--offload is not compatible with --moe_cpu_offload / --moe_cpu_split (their experts live " \
+        "in a CPU worker arena the tiered load does not manage)"
+
+
+def _offload_load(model, config, cache, args):
+    """Tiered load injected via model_init.init(load_override=...): place weights across
+    VRAM / pinned-RAM / disk, and mark the cache initialized (the generator asserts it). The
+    KV cache and the GDN recurrent state pool are already sized by the cache (built in
+    model_init before this runs) and both allocate on the compute device when their modules
+    load, so both are reserved out of the VRAM budget before placing weights. The disk tier
+    streams per forward (sc_offload)."""
+    import sc_offload as so
+
+    device = torch.device("cuda", 0)
+    vram_budget = _parse_bytes(args.vram_budget) or _free_vram_bytes()
+    ram_budget = _parse_bytes(args.ram_budget) or _free_ram_bytes()
+    headroom = _parse_bytes(args.kv_headroom) or (256 * so.MB)
+
+    # Reserve the whole persistent cache: the KV pages (quantized with -cq, sized from the real
+    # cache layers, not an fp16 estimate) plus the recurrent state pool (sized by ambs)
+    kv = so.kv_bytes(model)
+    rec = so.recurrent_bytes(model)
+    reserve = kv + rec
+
+    modules = model.modules
+    # Cache and state-pool modules must persist: unloading frees the persistent state
+    no_disk = {m.key for m in modules
+               if so.has_kv_cache(m) or so.has_recurrent_cache(m)}
+    # Size the tiers by what they actually hold: the stored checkpoint bytes, not the fp16
+    # working form (an EXL3 model at 6bpw stores ~2.4x less than module_weight_bytes measures)
+    sizes = so.stc_module_stored_bytes(config.stc, modules)
+    bytes_fn = lambda m: sizes.get(m.key, 0)
+    # Host-resident modules (x_cpu RowTable embeddings: the trellis in host RAM, the signs on the
+    # device; prefer_cpu: an mmap n-gram table or an unquantized embedding, loaded on the CPU
+    # by the loader) pre-place in the RAM tier, charging the RAM budget only, and are kept out
+    # of the placement walk (never streamed)
+    fixed_host = {m.key: split for m in modules
+                  if (split := so.host_resident_split(config.stc, m, bytes_fn(m))) != (0, 0)}
+    hotness = ([int(i) for i in args.hot_indices.split(",")] if args.hot_indices
+               else so.hotness_by_size(modules, bytes_fn))
+
+    plan = so.plan_tiers(modules, vram_budget, ram_budget, kv_reserve = reserve, headroom = headroom,
+                         hotness = hotness, no_disk = no_disk, bytes_fn = bytes_fn,
+                         fixed_host = fixed_host)
+    print(f" -- 3-tier offload: VRAM budget {vram_budget / so.GB:.2f} GiB, RAM budget "
+          f"{ram_budget / so.GB:.2f} GiB, cache reserve {reserve / so.GB:.2f} GiB "
+          f"(KV {kv / so.GB:.2f} + recurrent {rec / so.GB:.2f}), headroom {headroom / so.MB:.0f} MiB")
+    for key, (vb, hb) in fixed_host.items():
+        print(f" -- host-resident {key}: {vb / so.MB:.0f} MiB on device, {hb / so.GB:.3f} GiB in RAM")
+    # Display the ram tier at its real host bytes (fixed-host modules at their trellis size)
+    display = lambda m: fixed_host[m.key][1] if m.key in fixed_host else bytes_fn(m)
+    so.print_plan(plan, modules, display)
+
+    # Feasibility before loading anything: the cache + state pool + headroom land on the compute
+    # device no matter where the weights go, and the RAM tier (plus host-resident tables) can't
+    # be demoted to disk
+    ram_used = sum(display(m) for m in modules if plan.get(m.key, "disk") == "ram")
+    so.assert_tier_feasible(vram_budget, reserve, headroom, ram_used, ram_budget, "3-tier offload")
+    so.warn_ram_headroom(ram_used, so.mem_available_bytes(), what = "3-tier offload")
+
+    base_rss = so.ram_bytes()
+    # Page-cache-warm prefetch for the disk tier (a no-op when the plan has zero disk modules):
+    # a background thread reads the *next* streamed module's checkpoint bytes while the current
+    # one streams, so the wrapper's synchronous load hits the page cache instead of the disk
+    disk_keys = {m.key for m in modules if plan.get(m.key, "disk") == "disk"}
+    prefetch = so.DiskPrefetcher(config.stc, modules, disk_keys) if disk_keys else None
+    if prefetch is not None:
+        prefetch.start()
+        print(f" -- disk prefetch: {len(disk_keys)} streamed module(s); page-cache warming enabled")
+    wrapped, uninstall = so.apply_plan(model, plan, device, config.stc, prefetch=prefetch)
+    model._offload_uninstall = uninstall
+    if prefetch is not None:
+        model._disk_prefetch = prefetch
+    if cache is not None:
+        cache.initialized = True
+    so.flush()
+    _log_load_vram("end of load")
+    so.assert_ram_growth(base_rss, ram_used, "tiered load")
+    if os.environ.get("EXL3_OFFLOAD_DEBUG_SYNC") == "1":
+        _install_debug_sync(model)
 
 """
 Generate a large self-sampled, in-domain trace, sized for use as quantization calibration data:
@@ -637,7 +834,142 @@ def run_api_wave(api, args, tokenizer, convs, pending, template_vars, t_idx, pro
     return wave_tokens
 
 
+# --- Wave checkpointing / resume ----------------------------------------------------------
+# sc_trace collects the trace over a handful of long waves (every conversation's turn t as one
+# concurrent batch). A kill mid-run (host-RAM OOM was observed at ~90% of a 4-hour run) used to
+# lose everything: cal_trace.json is written only once, at the very end. Now a checkpoint
+# <output>.ckpt.json is atomically rewritten after every completed wave (sc_measure's tmp +
+# os.replace pattern), and a rerun resumes from it: completed waves are skipped, their rows and
+# token counters are restored, and the conversations' message histories are rebuilt deterministically
+# from the stored rows. The checkpoint is deleted once the final outputs are written.
+
+CKPT_VERSION = 1
+
+
+def _ckpt_path_for(output: str) -> str:
+    return output + ".ckpt.json"
+
+
+def _save_ckpt(path, args, template_vars, target_tokens, rows, total_in, total_out, done_waves):
+    """Atomically write the wave checkpoint (tmp + os.replace): a crash or OOM-kill mid-write
+    leaves either the previous complete checkpoint or none, never a torn file."""
+    data = {
+        "version": CKPT_VERSION,
+        "model": args.model_dir,
+        "seed": args.seed,
+        "max_new_tokens": args.max_new_tokens,
+        "cal_rows": args.cal_rows,
+        "cal_cols": args.cal_cols,
+        "template_vars": template_vars,
+        "api_model": args.api_model,
+        "target_tokens": target_tokens,
+        "max_epochs": args.max_epochs,
+        "total_in": total_in,
+        "total_out": total_out,
+        "rows": rows,
+        "done_waves": sorted([list(w) for w in done_waves]),
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def _load_ckpt(path, args, template_vars):
+    """Load and validate a wave checkpoint. Strict on anything that changes the sampled rows
+    (model, seed, per-turn cap, row shape, template vars, API-vs-local source); lenient on
+    target_tokens / max_epochs (they only decide when the loop stops, not what a wave produces).
+    Returns (rows, total_in, total_out, done_waves as a set of (epoch, turn) tuples)."""
+    with open(path) as f:
+        data = json.load(f)
+    if data.get("version") != CKPT_VERSION:
+        raise ValueError(f"unsupported checkpoint version {data.get('version')!r}")
+    if data.get("model") != args.model_dir:
+        raise ValueError(f"checkpoint model = {data.get('model')!r} differs from current "
+                         f"{args.model_dir!r} (start fresh with --overwrite)")
+    for field in ("seed", "max_new_tokens", "cal_rows", "cal_cols"):
+        if data.get(field) != getattr(args, field):
+            raise ValueError(f"checkpoint {field} = {data.get(field)!r} differs from current "
+                             f"{getattr(args, field)!r} (start fresh with --overwrite)")
+    if data.get("template_vars") != template_vars:
+        raise ValueError("checkpoint template vars differ (start fresh with --overwrite)")
+    ckpt_api = data.get("api_model")
+    if (ckpt_api is None) != (args.api_model is None) or \
+            (ckpt_api is not None and ckpt_api != args.api_model):
+        raise ValueError("checkpoint was produced by a different API/local source "
+                         "(start fresh with --overwrite)")
+    # done waves must be a contiguous per-epoch prefix (the loop's invariant)
+    done = set()
+    per_epoch = {}
+    for e, t in data["done_waves"]:
+        done.add((e, t))
+        per_epoch.setdefault(e, set()).add(t)
+    for e, ts in per_epoch.items():
+        if ts != set(range(len(ts))):
+            raise ValueError(f"checkpoint waves for epoch {e} are not a contiguous prefix "
+                             "(corrupted? start fresh with --overwrite)")
+    rows = data["rows"]
+    # cross-check the counters against the stored rows (guards against a stale checkpoint)
+    tin = sum(len(r["input_ids"]) for r in rows)
+    tout = sum(len(r["response_ids"]) for r in rows)
+    if (tin, tout) != (data.get("total_in"), data.get("total_out")):
+        raise ValueError("checkpoint token counters don't match its rows "
+                         "(corrupted? start fresh with --overwrite)")
+    return rows, data["total_in"], data["total_out"], done
+
+
+def _rebuild_convs(convs, epoch, rows, done_waves, tokenizer):
+    """Replay the checkpointed rows of ``epoch`` into the fresh ``convs``, restoring each
+    conversation's message history and alive flag exactly as the completed waves left it.
+
+    User prompts come from CONVERSATIONS (fixed); assistant content comes from the stored
+    assistant_content (API rows) or is re-rendered from the stored response ids (local rows),
+    the same way the original wave did. A conversation dies at the first turn whose response
+    was empty (which records no row), so its rows are a contiguous turn prefix; it is alive
+    now iff it has a row for every completed wave it takes part in."""
+    k_done = sum(1 for (e, t) in done_waves if e == epoch)
+    by_conv = {}
+    for r in rows:
+        if r.get("epoch") == epoch:
+            by_conv.setdefault(r["conversation"], {})[r["turn"]] = r
+    for c_idx, conv in enumerate(convs):
+        rows_c = by_conv.get(c_idx, {})
+        k_rows = 0
+        while k_rows in rows_c:
+            k_rows += 1
+        conv["alive"] = (k_rows == min(k_done, len(conv["turns"])))
+        for t in range(k_rows):
+            r = rows_c[t]
+            conv["messages"].append({"role": "user", "content": conv["turns"][t]})
+            if "assistant_content" in r:
+                # API row: the context content was the raw API content, stored verbatim
+                content = r["assistant_content"]
+            else:
+                # local row: re-render the same way the original wave did
+                content = clean_response_for_context(tokenizer, torch.tensor(r["response_ids"],
+                                                                             dtype = torch.long))
+            conv["messages"].append({"role": "assistant", "content": content})
+
+
+def _assert_output_paths(args):
+    """Fail fast on a missing/unwritable output path, before any loading or sampling: a bad
+    -o/-co path must cost seconds, not a multi-hour run that dies on the final write. The
+    checkpoint lives in the same directory as -o, so this also guards the checkpoint path."""
+    for label, path in (("output", args.output), ("cal_out", args.cal_out)):
+        if path is None:
+            continue
+        d = os.path.dirname(path) or "."
+        if not os.path.isdir(d):
+            print(f" !! {label} directory does not exist: {d!r} — fix the {label} path "
+                  f"(or create the directory) before running")
+            sys.exit(1)
+        if not os.access(d, os.W_OK):
+            print(f" !! {label} directory is not writable: {d!r}")
+            sys.exit(1)
+
+
 def main(args):
+    _assert_output_paths(args)
     api = None
     if args.api_model:
         # Responses from the API; the local model is only its tokenizer and chat template
@@ -646,7 +978,12 @@ def main(args):
         generator = None
         api = api_from_args(args)
     else:
-        model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
+        if args.offload:
+            _assert_offload_constraints(args)
+            model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(
+                args, load_override = _offload_load)
+        else:
+            model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
         generator = Generator(
             model = model,
             cache = cache,
@@ -690,16 +1027,44 @@ def main(args):
     target_tokens = args.target_tokens or args.cal_rows * args.cal_cols
     rows = []
     total_in = total_out = 0
+    done_waves = set()
+    resumed = False
+
+    # Resume decision: auto-continue from <output>.ckpt.json when it exists, unless --no_resume
+    # or --overwrite (fresh start, stale checkpoint removed); --resume requires it.
+    ckpt_path = _ckpt_path_for(args.output)
+    have_ckpt = os.path.exists(ckpt_path)
+    if args.resume and not have_ckpt:
+        print(f" !! --resume given but no checkpoint at {ckpt_path}")
+        sys.exit(1)
+    if have_ckpt and not (args.no_resume or args.overwrite):
+        try:
+            rows, total_in, total_out, done_waves = _load_ckpt(ckpt_path, args, TEMPLATE_VARS)
+        except ValueError as e:
+            print(f" !! {e}")
+            sys.exit(1)
+        resumed = True
+        print(f" -- resuming from {ckpt_path}: {len(rows)} rows, {total_in + total_out:,} tokens, "
+              f"{len(done_waves)} completed wave(s)")
+    elif have_ckpt:
+        # fresh start: remove the stale checkpoint so a crash before the first completed wave
+        # can't resume the old run
+        os.remove(ckpt_path)
+        print(f" -- starting fresh; removed {ckpt_path}")
 
     def total_packed():
         return total_in + total_out
 
     with ProgressBar("Sampling", target_tokens) as pb:
+        if resumed:
+            pb.update(min(total_packed(), target_tokens))
         for epoch in range(args.max_epochs):
             if total_packed() >= target_tokens:
                 break
             convs = [{"messages": [], "turns": [seed] + fu, "alive": True}
                      for seed, fu in CONVERSATIONS]
+            if resumed:
+                _rebuild_convs(convs, epoch, rows, done_waves, tokenizer)
             max_turns = max(len(c["turns"]) for c in convs)
 
             # Turn-major waves: every conversation's turn t runs as one concurrent batch, so a
@@ -708,6 +1073,8 @@ def main(args):
             for t_idx in range(max_turns):
                 if total_packed() >= target_tokens:
                     break
+                if (epoch, t_idx) in done_waves:
+                    continue
                 pending = {}    # c_idx -> {"input_ids", "chunks", "eos_reason"}
                 for c_idx, conv in enumerate(convs):
                     if not conv["alive"] or t_idx >= len(conv["turns"]):
@@ -760,10 +1127,13 @@ def main(args):
                         conv["alive"] = False
                         continue
                     if "assistant" in p:
-                        # API turn: the finished message goes into the context as it came, content only
+                        # API turn: the finished message goes into the context as it came, content only.
+                        # The content is stored in the row (checkpoint resume re-renders the context from
+                        # it; the response ids alone would lose the template's reasoning rendering)
                         rows.append({
                             "conversation": c_idx, "turn": t_idx, "epoch": epoch, "eos_reason": p["eos_reason"],
                             "input_ids": p["input_ids"][0].tolist(), "response_ids": response_ids.tolist(),
+                            "assistant_content": p["assistant"]["content"],
                         })
                         total_in += p["input_ids"].shape[-1]
                         total_out += response_ids.numel()
@@ -784,6 +1154,19 @@ def main(args):
                         "content": clean_response_for_context(tokenizer, response_ids),
                     })
                 pb.update(min(total_packed(), target_tokens))
+
+                # Wave complete: compact its intermediates (the per-turn chunk tensors) and
+                # checkpoint, so a kill mid-run loses at most this one wave
+                for p in pending.values():
+                    p["chunks"] = []
+                done_waves.add((epoch, t_idx))
+                if not args.no_ckpt:
+                    _save_ckpt(ckpt_path, args, TEMPLATE_VARS, target_tokens, rows,
+                               total_in, total_out, done_waves)
+                gc.collect()
+                if args.offload:
+                    import sc_offload as so
+                    so.flush()
 
     if total_packed() < target_tokens:
         print(f" !! Collected only {total_packed():,} of {target_tokens:,} target tokens after "
@@ -828,11 +1211,58 @@ def main(args):
     print(f" -- {n_rows} calibration rows x up to {args.cal_cols} tokens (mean {lengths.float().mean():.0f}, "
           f"{int((lengths == args.cal_cols).sum())} truncated) -> {cal_out}")
 
+    # Run finished: the checkpoint is obsolete. Delete it only after the safetensors write
+    # succeeded, so if that write fails the next start still resumes from the last wave.
+    if os.path.exists(ckpt_path):
+        os.remove(ckpt_path)
+        print(f" -- removed checkpoint {ckpt_path}")
+
+
+OFFLOAD_GUIDE = """
+3-tier offloading (VRAM / pinned-RAM / disk)
+--------------------------------------------
+With --offload, each top-level module is placed in one of three tiers, sized by its
+checkpoint bytes (the stored, quantized size - not the fp16 working form):
+
+  vram : resident on the GPU; the GEMMs run in place (the hot set).
+  ram  : pinned host memory; each linear is swapped for a zero-copy CUDA alias over the
+         pinned bytes, so the GEMMs still run on the GPU, reading the weights over PCIe.
+         RAM-tier GEMMs are PCIe-bandwidth bound - a larger -ambs batch amortizes the traffic.
+  disk : left unloaded; each forward streams the module's weights from the checkpoint just
+         before it runs, then releases them (one module window at a time; a background
+         thread warms the page cache for the next streamed module).
+
+Sizing rules
+  - The KV cache and the recurrent state pools live on the GPU no matter where the weights
+    do, so they are reserved out of the VRAM budget before placement; --kv_headroom adds
+    headroom beyond them (default 256M).
+  - A module that owns a KV cache or recurrent state can never be in the disk tier (its
+    state must persist): it is vram or ram, even if that overruns the RAM budget.
+  - Host-resident modules (mmap n-gram tables, unquantized embeddings) load on the CPU and
+    charge the RAM tier only.
+
+Budgets: --vram_budget (default: free VRAM), --ram_budget (default: free RAM minus 1.5 GiB,
+min 2 GiB). The tier plan is printed at load; a plan that cannot fit fails before anything
+loads. Target model only (no draft/MTP, single compute device).
+
+A killed run leaves <output>.ckpt.json; rerun the same command to resume from the last
+completed wave.
+"""
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(allow_abbrev = False)
+    parser = argparse.ArgumentParser(allow_abbrev = False, epilog = OFFLOAD_GUIDE,
+                                     formatter_class = argparse.RawDescriptionHelpFormatter)
     model_init.add_args(parser, default_cache_size = 131072, add_draft_model_args = True, default_autosplit_max_batch_size = 32)
+    add_offload_args(parser)
     parser.add_argument("-o", "--output", type = str, required = True, help = "Output trace (JSON, qbench-compatible)")
+    parser.add_argument("--resume", action = "store_true",
+                        help = "Resume from <output>.ckpt.json (an error if it is missing; auto by default when it exists)")
+    parser.add_argument("--no_resume", action = "store_true",
+                        help = "Start fresh, removing any existing checkpoint")
+    parser.add_argument("--overwrite", action = "store_true",
+                        help = "Start fresh and overwrite the outputs (same as --no_resume)")
+    parser.add_argument("--no_ckpt", action = "store_true",
+                        help = "Don't write wave checkpoints (default: write <output>.ckpt.json, removed on success)")
     parser.add_argument("-co", "--cal_out", type = str, default = None, help = "Output packed calibration rows (safetensors), default: derived from --output")
     parser.add_argument("-cr", "--cal_rows", type = int, default = 250, help = "Calibration rows to pack, default: 250")
     parser.add_argument("-cc", "--cal_cols", type = int, default = 2048, help = "Tokens per calibration row, default: 2048")

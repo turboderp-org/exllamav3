@@ -840,14 +840,16 @@ class GatedDeltaNet(Module):
         return [targets]
 
 
-    def load_local(self, device, **kwargs):
+    def load_local(self, device, alloc_recurrent = True, **kwargs):
 
         if self.num_k_heads == 0:
             return
 
-        # Recurrent states
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
+        # Recurrent states (skipped when rebuilding the BC after pinning: the pool is already
+        # allocated and owned by the cache, and re-allocating it would transiently double it)
+        if alloc_recurrent:
+            for rl in self.recurrent_layers:
+                rl.alloc(device)
 
         is_quantized = (
             self.qkvz_proj is not None and self.qkvz_proj.quant_format_id() == "exl3" and
@@ -1022,6 +1024,22 @@ class GatedDeltaNet(Module):
                 self.beta_scale
             )
             self.bc_split = True
+
+
+    @override
+    def pin_linears(self):
+        # Pinning swaps the child linears' native handles; the composite GDN BC (and the sliced
+        # qkvz bundle) built by load_local captured the old ones and, through them, the original
+        # VRAM trellis. Rebuild them against the pinned linears so the GEMM reads the zero-copy
+        # alias and the moved VRAM is actually released (same contract as MLP.pin_linears). The
+        # recurrent pool is already allocated, so skip its re-allocation.
+        super().pin_linears()
+        if self.device is None:
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        self.load_local(device, alloc_recurrent = False)
 
 
     @override

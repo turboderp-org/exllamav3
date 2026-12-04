@@ -173,6 +173,7 @@ def init(
     progress: bool = True,
     override_dynamic_seq_len: int | None = None,
     min_draft_len: int = None,
+    load_override: callable = None,
     **kwargs
 ):
     """
@@ -197,6 +198,11 @@ def init(
 
     :param min_draft_len:
         Minimum draft length, even if no draft model is given (for ngram etc.)
+
+    :param load_override:
+        (optional) callable(model, config, cache, args) that loads the model instead of
+        Model.load(). Used by sc_trace's 3-tier offloading to place weights across
+        VRAM / pinned-RAM / disk. The default (None) runs Model.load() exactly as before.
 
     :param kwargs:
         Additional parameters to forwart to Model.load()
@@ -400,21 +406,24 @@ def init(
 
     # Load model
     printp(not quiet, f" -- Loading {args.model_dir}")
-    model.load(
-        use_per_device = split,
-        attn_device = args.attn_device,
-        tensor_p = args.tensor_parallel,
-        progressbar = progress,
-        tp_dev_limits = tp_dev_limits,
-        tp_backend = args.tp_backend,
-        verbose = args.load_verbose,
-        tp_options = tp_options,
-        max_batch_size = args.autosplit_max_batch_size,
-        autosplit_no_forward = args.autosplit_no_forward,
-        max_chunk_size = args.chunk_size,
-        draft_model = draft_model,
-        **kwargs
-    )
+    if load_override is not None:
+        load_override(model, config, cache, args)
+    else:
+        model.load(
+            use_per_device = split,
+            attn_device = args.attn_device,
+            tensor_p = args.tensor_parallel,
+            progressbar = progress,
+            tp_dev_limits = tp_dev_limits,
+            tp_backend = args.tp_backend,
+            verbose = args.load_verbose,
+            tp_options = tp_options,
+            max_batch_size = args.autosplit_max_batch_size,
+            autosplit_no_forward = args.autosplit_no_forward,
+            max_chunk_size = args.chunk_size,
+            draft_model = draft_model,
+            **kwargs
+        )
 
     # Warmup (before any generator is attached to the cache)
     if not getattr(args, "no_warmup", False):
