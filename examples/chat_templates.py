@@ -236,6 +236,62 @@ class PromptFormat_qwen4(PromptFormat):
                 context += f"<think></think>"
         return context
 
+    def format_ids(self, tokenizer, system_prompt, messages, think, prefix = "", inject_thinktag = False):
+        """Encode protocol markers as IDs while keeping message text literal."""
+        ids = []
+        pending_text = ""
+
+        def flush_text():
+            nonlocal pending_text
+            if pending_text:
+                ids.extend(tokenizer.encode(pending_text, encode_special_tokens = False)[0].tolist())
+                pending_text = ""
+
+        def control(piece):
+            flush_text()
+            ids.append(tokenizer.single_id(piece))
+
+        def text(piece):
+            nonlocal pending_text
+            pending_text += piece
+
+        def start(role, content):
+            control("<|im_start|>")
+            text(f"{role}\n")
+            flush_text()
+            text(content)
+
+        def end():
+            control("<|im_end|>")
+            text("\n")
+
+        start("system", f"Reasoning effort is set to {'high' if think else 'off'}.")
+        end()
+        if system_prompt:
+            start("system", system_prompt)
+            end()
+
+        for user, assistant in messages:
+            start("user", user)
+            end()
+            start("assistant", "")
+            if assistant is not None:
+                control("<think>")
+                control("</think>")
+                text(assistant)
+                end()
+            elif not think:
+                control("<think>")
+                control("</think>")
+
+        if prefix:
+            text(prefix)
+        elif inject_thinktag:
+            control("<think>")
+
+        flush_text()
+        return ids
+
     def add_bos(self):
         return False
 
