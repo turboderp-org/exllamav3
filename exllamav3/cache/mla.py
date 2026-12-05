@@ -3,10 +3,12 @@ from typing_extensions import override
 import torch
 from ..constants import PAGE_SIZE
 from .cache import CacheLayer
+from .recurrent import host_copy
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..modules import MLAttention
     from ..model import Config
+    from .cache import Cache
 import numpy as np
 
 
@@ -406,3 +408,259 @@ class CacheLayer_MLA_quant(CacheLayer):
                 "v_bits": self.v_bits,
             }
         }
+
+
+# Window rings: a sliding-window MLA layer never reads past its window, so it keeps the last rows of each
+# sequence in a ring per job slot (recurrent state) instead of a paged cache as long as the context. The ring
+# is a short run of ordinary MLA cache pages read through its own block table, so the paged kernels run on it
+# unchanged. Row 0 of the ring is absolute position window_beg (MLARingState)
+
+# Rows kept behind the window for in-place rollback
+RING_MARGIN = PAGE_SIZE
+
+
+def ring_rows(window: int, history: int = 0) -> int:
+    """Ring size in rows (whole pages): window, rollback margin, and room for a page or the widest draft pass"""
+    return -(-(window - 1 + RING_MARGIN + max(PAGE_SIZE, history + 1)) // PAGE_SIZE) * PAGE_SIZE
+
+
+def ring_pieces(n: int, rows: int, window: int) -> list[int]:
+    """Split a chunk of n rows into the fewest equal pieces that fit the ring next to the window"""
+    room = rows - (window - 1)
+    k = -(-n // room)
+    return [n // k + (1 if i < n % k else 0) for i in range(k)]
+
+
+def ring_drop(fill: int, m: int, rows: int, window: int) -> int:
+    """Rows to drop from the start of a ring holding `fill` rows before it takes m more"""
+    if fill + m <= rows:
+        return 0
+    return fill - min(window - 1 + RING_MARGIN, rows - m)
+
+
+def ring_shift(fill: int, n: int, rows: int, window: int) -> int:
+    """Total rows dropped while taking a chunk of n rows"""
+    shift = 0
+    for m in ring_pieces(n, rows, window):
+        drop = ring_drop(fill, m, rows, window)
+        shift += drop
+        fill += m - drop
+    return shift
+
+
+class MLARingLayerState:
+    """Rings of one MLA layer: a regular MLA cache layer of slots * ring_rows tokens, pages_per_slot pages per slot"""
+
+    def __init__(
+        self,
+        module: MLAttention,
+        max_batch_size: int,
+        max_history: int,
+        cache_id: int,
+        layer_type: type | None = None,
+        layer_kwargs: dict | None = None,
+    ):
+        assert module.window > 0, "MLARingLayerState: the layer has no window"
+        self.module = module
+        self.cache_id = cache_id
+        self.max_batch_size = max_batch_size
+        self.max_history = max_history
+        self.window = module.window
+        self.ring_rows = ring_rows(self.window, max_history)
+        self.pages_per_slot = self.ring_rows // PAGE_SIZE
+        self.layer = (layer_type or CacheLayer_MLA_fp16)(
+            None, module, cache_id, max_batch_size * self.ring_rows, **(layer_kwargs or {})
+        )
+        self.row_bytes = int(self.layer.storage_size()) // (max_batch_size * self.ring_rows)
+        self.device = None
+        self._block_tables = {}
+
+
+    def get_checkpoint_size(self):
+        return (self.window - 1) * self.row_bytes
+
+
+    def storage_size(self):
+        return int(self.layer.storage_size())
+
+
+    def alloc(self, device):
+        self.layer.alloc(device)
+        self.device = device
+        self._block_tables = {}
+
+
+    def free(self):
+        self.layer.free()
+        self.device = None
+        self._block_tables = {}
+
+
+    def clear(self, idx: int):
+        pass
+
+
+    def rewind(self, slot: int, last_history: int, num_tokens: int):
+        pass  # Rows past the position are overwritten on the next advance
+
+
+    def get_state_tensors(self):
+        return self.layer.get_tensors()
+
+
+    def slot_rows(self) -> list[torch.Tensor]:
+        """Layer tensors as (slots, ring_rows, ...)"""
+        return [t.view(self.max_batch_size, self.ring_rows, *t.shape[2:]) for t in self.layer.get_tensors()]
+
+
+    def block_table(self, slots: tuple) -> torch.Tensor:
+        bt = self._block_tables.get(slots)
+        if bt is None:
+            pps = self.pages_per_slot
+            bt = torch.tensor(
+                [[slot * pps + j for j in range(pps)] for slot in slots], dtype = torch.int32, device = self.device
+            )
+            self._block_tables[slots] = bt
+        return bt
+
+
+    def move(self, slot: int, drop: int, keep: int):
+        """Move `keep` rows down by `drop` rows, to the start of the slot's ring"""
+        if drop <= 0 or keep <= 0:
+            return
+        for rows in self.slot_rows():
+            src = rows[slot, drop : drop + keep]
+            rows[slot, :keep].copy_(src.clone() if drop < keep else src)
+
+
+    def stash(self, slot: int, fill: int):
+        """Host copy of the window before ring row `fill`"""
+        a = max(0, fill - (self.window - 1))
+        return tuple(host_copy(rows[slot, a : fill]) for rows in self.slot_rows())
+
+
+    def unstash(self, slot: int, stashed, fill: int):
+        a = max(0, fill - (self.window - 1))
+        for rows, s in zip(self.slot_rows(), stashed):
+            assert s.shape[0] == fill - a, "MLARingLayerState: checkpoint does not hold the window of its position"
+            rows[slot, a : fill].copy_(s)
+
+
+    def tp_export(self, plan):
+        raise NotImplementedError(
+            "Tensor-parallel loading is not supported for MLA window rings (load the model with swa_full)"
+        )
+
+
+class MLARingState:
+    """Job-level state for MLA window rings (see SWAState): position and window_beg, shared by every ring layer"""
+
+    exported = False
+
+    # A restored ring holds exactly one window, so no fixed amount of in-place rollback is guaranteed
+    guaranteed_rollback = 0
+
+    stash_by_rollback = True
+
+    def __init__(
+        self,
+        cache: Cache,
+        slot: int,
+        position: int,
+        clear: bool = True,
+        stashed: dict | None = None,
+        test_state: bool = False,
+    ):
+        assert test_state or position == 0 or stashed is not None, \
+            "State must be new, restored from checkpoint or marked as a test state."
+        self.cache = cache
+        self.slot = slot
+        self.position = position
+        self.last_history = 0
+        layers = list(cache.get_all_recurrent_layers().values())
+        assert layers and all(isinstance(l, MLARingLayerState) for l in layers), \
+            "MLARingState: every recurrent layer of the model must be an MLA window ring"
+        geometry = {(l.window, l.ring_rows) for l in layers}
+        assert len(geometry) == 1, "MLARingState: the ring layers must share one window and ring size"
+        self.window, self.ring_rows = geometry.pop()
+        self.window_beg = position
+        # Position the rings were last moved for (see post_advance)
+        self.settled = position
+        self.checkpoint_size = sum(l.get_checkpoint_size() for l in layers)
+        if stashed is not None:
+            self.unstash(stashed)
+
+
+    def free(self):
+        self.cache.release_state(self)
+
+
+    def floor(self) -> int:
+        """Lowest position whose window is still in the ring"""
+        return self.window_beg + self.window - 1 if self.window_beg else 0
+
+
+    def rollback_capacity(self) -> int:
+        """Number of tokens the state can rewind in place"""
+        return max(0, self.position - self.floor())
+
+
+    def rewind(self, num_tokens: int):
+        assert 0 <= num_tokens <= self.rollback_capacity(), \
+            f"MLARingState: rewind {num_tokens} exceeds capacity {self.rollback_capacity()}"
+        self.position -= num_tokens
+        self.settled = self.position
+        self.last_history = 0
+
+
+    def can_stash_at(self, position: int) -> bool:
+        return 0 <= self.position - position <= self.rollback_capacity()
+
+
+    def post_advance(self):
+        # Layers move their rings during the forward pass; apply the same shift here
+        n = self.position - self.settled
+        if n > 0:
+            self.window_beg += ring_shift(self.settled - self.window_beg, n, self.ring_rows, self.window)
+        self.settled = self.position
+
+
+    def stash_header(self):
+        return {
+            "position": self.position,
+            "checkpoint_size": self.checkpoint_size,
+        }
+
+
+    def stash_layers(self, layers: dict):
+        fill = self.position - self.window_beg
+        return {k: l.stash(self.slot, fill) for k, l in layers.items()}
+
+
+    def stash(self):
+        assert not self.cache.model.loaded_tp, "Tensor-parallel loading is not supported for MLA window rings"
+        assert self.position >= self.floor(), "MLARingState: the window of the position is gone"
+        stashed = self.stash_header()
+        stashed.update(self.stash_layers(self.cache.get_all_recurrent_layers()))
+        return stashed
+
+
+    def unstash(self, stashed: dict):
+        assert self.position == stashed["position"]
+        # A checkpoint is one window, restored to the start of the ring
+        self.window_beg = max(0, self.position - (self.window - 1))
+        self.settled = self.position
+        fill = self.position - self.window_beg
+        for k, l in self.cache.get_all_recurrent_layers().items():
+            l.unstash(self.slot, stashed[k], fill)
+
+
+    def tp_export(self):
+        raise NotImplementedError("Tensor-parallel loading is not supported for MLA window rings")
+
+
+    def reset(self):
+        self.position = 0
+        self.window_beg = 0
+        self.settled = 0
+        self.last_history = 0

@@ -16,6 +16,7 @@ cache layout, kernels) from rope conventions.
 import torch
 
 from exllamav3.cache import CacheLayer_MLA_fp16, CacheLayer_MLA_quant
+from exllamav3.constants import PAGE_SIZE
 from exllamav3.util.rope import RopeSettings, RopeStyle
 
 from testlib.checkpoint import module_config
@@ -164,6 +165,48 @@ def make_qcache(module, max_tokens, bits):
     layer = CacheLayer_MLA_quant(None, module, 0, max_tokens, k_bits = bits)
     layer.alloc(module.device)
     return layer
+
+
+def ring_cache(module, slots: int = 1, layer_type = None, **layer_kwargs):
+    """Cache over a single window-ring module, rings allocated on the module's device"""
+    from types import SimpleNamespace
+    from exllamav3.cache import Cache, MLARingState
+    model = SimpleNamespace(
+        config = None,
+        cache_weakrefs = {},
+        recurrent_state_cls = MLARingState,
+        loaded_tp = False,
+        get_cache_layers = lambda: [],
+        get_recurrent_layers = lambda: [module],
+        get_layer_instances = lambda idx: [(idx, 0)],
+    )
+    cache = Cache(model, PAGE_SIZE, layer_type = layer_type, max_batch_size = slots, **layer_kwargs)
+    for rl in module.recurrent_layers:
+        rl.alloc(module.device)
+    return cache
+
+
+def run_ring_module(module, x, states: list, chunks: list[int]):
+    """Feed x through a window-ring module in chunks, advancing the states as Model.forward does"""
+    bsz = x.shape[0]
+    outs, a = [], 0
+    for n in chunks:
+        pos = torch.tensor([s.position for s in states], dtype = torch.int32, device = x.device)
+        params = {
+            "attn_mode": "flash_attn",
+            "block_table": torch.zeros((bsz, 1), dtype = torch.int32, device = x.device),
+            "cache_seqlens": pos,
+            "positions": pos.clone(),
+            "recurrent_states": states,
+        }
+        outs.append(module.forward(x[:, a : a + n].contiguous(), params))
+        for s in states:
+            s.position += n
+            s.last_history = 0
+            s.post_advance()
+        a += n
+    assert a == x.shape[1]
+    return torch.cat(outs, dim = 1)
 
 
 def cached_params(layer, bt, seqlens) -> dict:

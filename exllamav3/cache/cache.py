@@ -178,7 +178,11 @@ class Cache:
         self.recurrent_layers = {}
         for layer in rl:
             for instance in self.model.get_layer_instances(layer.layer_idx):
-                ls = layer.layer_state_cls(layer, max_batch_size, max_history, id(self))
+                # MLA window rings are stored like the paged MLA cache (fp16 or packed)
+                if hasattr(layer, "make_layer_state"):
+                    ls = layer.make_layer_state(self.layer_type, kwargs, max_batch_size, max_history, id(self))
+                else:
+                    ls = layer.layer_state_cls(layer, max_batch_size, max_history, id(self))
                 if recurrent_dtype != torch.float and hasattr(ls, "set_state_dtype") and not getattr(layer, "mamba2", False):
                     ls.set_state_dtype(recurrent_dtype)
                 self.recurrent_layers[instance] = ls
