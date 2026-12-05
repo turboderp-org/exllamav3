@@ -1122,8 +1122,8 @@ class Attention(Module):
             for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
                 bca._configure(b, q, True, 0)
             if bca.qsa:
-                for q in (1, _bc_max_qlen):
-                    bca._configure(1, q, True, 1)
+                for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
+                    bca._configure(b, q, True, 1)
 
 
     def autosplit_extra_measure(self, params):

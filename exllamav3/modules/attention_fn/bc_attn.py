@@ -629,10 +629,14 @@ class BCAttn:
                  eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
             pointer_range_32 = pr32)
 
-        wts = scores = pool_idx = indices = None
+        wts = scores = pool_idx = indices = dsa_arr = None
         k_fewq = k_expand = k_sp_split = k_sp_combine = None
         fewq_gy = splits = split_len = programs = 0
         if regime == 1:
+            mr = 1 if bsz > 1 else 0
+            bnd_t = "*i32:16" if mr else "i32"
+            if mr:
+                dsa_arr = g_tensor_cache.get(dev, (2, DECODE_MAX_BSZ), torch.int32, "bca_qsa_arr")
             k_pad, kp_pool, block_h, h_blocks, programs, block_n, splits, split_len = \
                 self._qsa_sparse_geometry(R)
             wts = sbuf("bca_qsa_wts", R, Hi)
@@ -650,23 +654,23 @@ class BCAttn:
             k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
                 {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
                  "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                 "T": "i32", "R": "i32", "q_pos0": "i32",
-                 "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
+                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
+                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
                 | {n: "constexpr" for n in (
                     "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
                     "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
                 dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
+                     BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                      DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
             fewq_gy = s_max // 128
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
+                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
                 | {n: "constexpr" for n in (
                     "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
                 dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
-                     TAIL = 1, SEQ = q_len, MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
+                     TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
@@ -678,11 +682,11 @@ class BCAttn:
                  "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "SEQ")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False),
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False, SEQ = q_len),
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
@@ -710,6 +714,7 @@ class BCAttn:
             wts, scores, pool_idx, indices,
             k_fewq, k_expand, k_sp_split, k_sp_combine,
             fewq_gy, splits, split_len, programs,
+            dsa_arr,
         )
 
     def step(
@@ -740,14 +745,13 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                # sparse slots are single-job; every query row of the chunk gets its own
-                # selection (MTP-verify shapes included)
-                if bsz > 1 or not causal:
+                if not causal:
                     return None
                 regime = 1
-                # The generator usually passes positions as a tensor and leaves the scalar at
-                # 0; the scoring/expansion bounds consume the scalar
-                position = int(host_seqlens[0].item())
+                if bsz == 1:
+                    # The generator usually passes positions as a tensor and leaves the scalar at
+                    # 0; the single-job scoring/expansion bounds consume the scalar
+                    position = int(host_seqlens[0].item())
         if self.kv_conv:
             # The conv mode picks the convolution kernel, so each mode has its own slots
             regime = conv_mode

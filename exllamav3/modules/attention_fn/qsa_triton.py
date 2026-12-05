@@ -199,6 +199,7 @@ def _qsa_sparse_split_kernel(
     QCK: tl.constexpr = 0,   # packed quantized K pages (bits), 0 = fp16
     QCV: tl.constexpr = 0,   # packed quantized V pages (bits), 0 = fp16
     FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
+    SEQ: tl.constexpr = 1,   # query rows per job (block_table has one row per job)
 ):
     """Gathered GQA flash-decoding phase 1 over an index list, q_len == 1: one program per
     (batch, kv_head, h_block, split), iterating the row's indices instead of the sequential
@@ -259,7 +260,7 @@ def _qsa_sparse_split_kernel(
             valid_n = idx >= 0
             idx_c = tl.where(valid_n, idx, 0)
             if PAGED:
-                phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
+                phys = tl.load(block_table + (batch // SEQ) * num_pages_per_seq + idx_c // page_size,
                                mask = valid_n, other = 0)
                 tok = phys.to(tl.int64) * page_size + idx_c % page_size
             else:
