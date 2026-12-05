@@ -70,7 +70,7 @@ def workload_ids(pos, length):
 
 
 # -batched: rows of a batch read the token stream this far apart, so no two rows decode the same text
-BATCH_SIZES = [1, 2, 4, 8, 16, 32]
+BATCH_SIZES = [1, 2, 3, 4, 8, 16, 32]
 ROW_STRIDE = 1024
 
 def row_ids(pos, length, bsz = 1):
