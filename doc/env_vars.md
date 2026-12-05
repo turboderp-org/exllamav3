@@ -1137,6 +1137,14 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+### `EXL3_ADAPTIVE_DRAFT` (default: `0`)
+
+Opt-in cumulative-reach truncation for block drafters (DFlash). When set (e.g. `1` to keep
+`draft_confidence`, or a float in `(0, 1)` to override it), `dynamic_draft` is enabled and a
+drafted block is truncated at the first position where the running product of estimated conditional
+acceptance probabilities falls below the target (keeping at least `min(3, window)` positions).
+Off (`0`) leaves the per-position threshold behavior unchanged.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)
