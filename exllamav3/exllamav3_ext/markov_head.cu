@@ -221,7 +221,8 @@ void markov_head_walk
     at::Tensor& sh_scratch,
     float pre_scale,
     float softcap,
-    float post_scale
+    float post_scale,
+    const c10::optional<at::Tensor>& sh_w_scale
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(state.device());
@@ -260,7 +261,7 @@ void markov_head_walk
         sparse_head_argmax
         (
             y.select(0, i), sh_w, sh_bias, sh_n_active, sh_cols, ids.select(0, i + 1), conf.select(0, i), sh_scratch,
-            c10::nullopt, c10::nullopt, pre_scale, softcap, post_scale
+            c10::nullopt, c10::nullopt, pre_scale, softcap, post_scale, sh_w_scale
         );
     }
     cuda_check(cudaPeekAtLastError());

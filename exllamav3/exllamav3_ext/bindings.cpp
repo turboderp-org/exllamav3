@@ -123,7 +123,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("softcap", &softcap, "softcap");
     m.def("sparse_head_argmax", &sparse_head_argmax, "sparse_head_argmax",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
-          py::arg("pre_scale") = 1.0f, py::arg("softcap") = 0.0f, py::arg("post_scale") = 1.0f);
+          py::arg("pre_scale") = 1.0f, py::arg("softcap") = 0.0f, py::arg("post_scale") = 1.0f,
+          py::arg("w_scale") = py::none());
 
     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
     m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group");
@@ -272,7 +273,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("rms_a") = c10::nullopt, py::arg("rms_m") = c10::nullopt);
     m.def("attn_res_apply", &attn_res_apply, "attn_res_apply");
     m.def("markov_head_step", &markov_head_step, "markov_head_step");
-    m.def("markov_head_walk", &markov_head_walk, "markov_head_walk");
+    m.def("markov_head_walk", &markov_head_walk, "markov_head_walk",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("sh_w_scale") = py::none());
     m.def("row_proj", &row_proj, "row_proj");
     m.def("head_clip", &head_clip, "head_clip",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("log_alpha") = 0.0f,

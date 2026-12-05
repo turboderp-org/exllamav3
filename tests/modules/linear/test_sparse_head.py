@@ -212,7 +212,8 @@ class _FakeEmbedding:
 
 
 @pytest.mark.parametrize("bias", [False, True])
-def test_fused_argmax_matches_torch_path(tmp_path, device, bias):
+@pytest.mark.parametrize("int8", [False, True])
+def test_fused_argmax_matches_torch_path(tmp_path, device, bias, int8):
     """The fused kernel (GEMV, bias, mask, argmax, id map, embedding gather) agrees with the torch path for 1..8
     rows, with the buffer only partly filled, and hands back the winners' embedding rows"""
     from exllamav3.ext import exllamav3_ext as ext
@@ -221,26 +222,47 @@ def test_fused_argmax_matches_torch_path(tmp_path, device, bias):
     k, n, K = 512, 4096, 4
     module, _ = build(tmp_path, device, k, n, K, "mul1", bias, 12)
     emb = _FakeEmbedding(n, k, device)
-    sh = module.make_sparse_head(1500, n, rebuild_interval = 1, min_evidence = 1.0, embedding = emb)
+    sh = module.make_sparse_head(1500, n, rebuild_interval = 1, min_evidence = 1.0, embedding = emb, int8 = int8)
     assert sh.fused and sh.emb_rows is not None
     g = torch.Generator().manual_seed(13)
     ids = torch.randperm(n, generator = g)[:1100]
     sh.observe(ids, 1.0); sh.maintain()
     assert sh.n_active == 1100 and sh.n_alloc == 1536 and sh.n_alloc % 128 == 0
     assert torch.equal(sh.emb_rows[:1100], emb.table[sh.cols[:1100]])
+    tol = 2e-2 if int8 else 1e-3
+    gap = 2e-2 if int8 else 1e-3
     for m in (1, 2):
         x = torch.randn((m, k), generator = g).half().to(device) * 0.1
         ids_f, conf_f, emb_f = sh.argmax(x, embedding = True)
         sh.fused = False
         ids_t, conf_t, emb_t = sh.argmax(x, embedding = True)
         sh.fused = True
-        # Differences can only come from near-ties under a different fp32 summation order
+        # Differences come from summation order (fp16) or group-128 quantization (int8)
         logits = sh._transform(sh._logits(x))
         top2 = logits.topk(2, dim = -1).values
-        clear = (top2[:, 0] - top2[:, 1]) > 1e-3
+        clear = (top2[:, 0] - top2[:, 1]) > gap * top2[:, 0].abs().clamp(min = 1.0)
         assert torch.equal(ids_f[clear], ids_t[clear])
-        assert torch.allclose(conf_f, conf_t, rtol = 1e-3, atol = 1e-3)
+        assert torch.allclose(conf_f, conf_t, rtol = tol, atol = tol)
         assert torch.equal(emb_f[clear], emb_t[clear])
+        assert torch.equal(emb_f, emb.table[ids_f])
+    # Also exercise m = 3, 4 directly via ext.sparse_head_argmax (both ksplit=1 and ksplit>1 shapes)
+    for m in (3, 4):
+        x = torch.randn((m, k), generator = g).half().to(device) * 0.1
+        ids_f = torch.empty((m,), dtype = torch.long, device = device)
+        conf_f = torch.empty((m,), dtype = torch.float, device = device)
+        emb_f = torch.empty((m, k), dtype = torch.half, device = device)
+        ext.sparse_head_argmax(
+            x, sh.weight_i8 if int8 else sh.weight, sh.bias, sh.n_active, sh.cols, ids_f, conf_f, sh._scratch,
+            sh.emb_rows, emb_f, pre_scale = 1.5, softcap = 10.0, post_scale = 0.8,
+            w_scale = sh.weight_scale if int8 else None,
+        )
+        logits = torch.tanh((sh._logits(x) * 1.5) / 10.0) * 10.0 * 0.8
+        conf_t, idx_t = logits.max(dim = -1)
+        ids_t = sh.cols[idx_t]
+        top2 = logits.topk(2, dim = -1).values
+        clear = (top2[:, 0] - top2[:, 1]) > gap * top2[:, 0].abs().clamp(min = 1.0)
+        assert torch.equal(ids_f[clear], ids_t[clear])
+        assert torch.allclose(conf_f, conf_t, rtol = tol, atol = tol)
         assert torch.equal(emb_f, emb.table[ids_f])
     # Three-dimensional input keeps its leading shape
     x = torch.randn((2, 3, k), generator = g).half().to(device) * 0.1

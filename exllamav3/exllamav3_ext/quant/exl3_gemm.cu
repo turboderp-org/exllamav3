@@ -218,8 +218,9 @@ int exl3_gemm_gr
 #endif
 
 #if !defined(USE_ROCM)
-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
-        exl3_gemv_fp32_first(device, K, size_k, size_n) &&
+    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+        ((size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n)) ||
+         (size_m >= 2 && size_m <= 4 && K >= 5 && K <= 8)) &&
         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
                                   size_m, size_k, size_n, K, half_k, cb, c_fp32,
                                   device, stream, graph))
