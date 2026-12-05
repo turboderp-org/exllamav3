@@ -257,7 +257,9 @@ class PromptFormat_qwen4(PromptFormat):
 
         def start(role, content):
             control("<|im_start|>")
-            text(f"{role}\n{content}")
+            text(f"{role}\n")
+            flush_text()
+            text(content)
 
         def end():
             control("<|im_end|>")

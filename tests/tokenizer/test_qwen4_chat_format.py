@@ -56,4 +56,16 @@ def test_qwen4_prefix_and_completed_turn_keep_protocol_boundaries():
 
     assert ids.count(tok.single_id("<think>")) == 1
     assert ids.count(tok.single_id("</think>")) == 1
-    assert "assistant\n next" in tok.text_calls
+    assert "assistant\n" in tok.text_calls
+    assert " next" in tok.text_calls
+
+
+@pytest.mark.nogpu
+def test_qwen4_leading_newline_starts_a_separate_content_segment():
+    tok = _Tokenizer()
+    fmt = PromptFormat_qwen4("User", "Assistant")
+    fmt.format_ids(tok, "", [("\nHello", None)], True, inject_thinktag=True)
+
+    assert "user\n" in tok.text_calls
+    assert "\nHello" in tok.text_calls
+    assert "user\n\nHello" not in tok.text_calls
