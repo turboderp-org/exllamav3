@@ -87,7 +87,7 @@ class CPUPageCache:
         offset = 0
         for cache in local_caches:
             for layer in cache.layers.values():
-                for t in layer.get_tensors():
+                for t in layer.get_archive_tensors():
                     if t is None:
                         continue
                     assert t.device.type == "cuda", \

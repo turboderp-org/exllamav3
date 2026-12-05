@@ -77,6 +77,10 @@ class CacheLayer(ABC):
     def get_tensors(self):
         pass
 
+    def get_archive_tensors(self):
+        """Tensors persisted for completed full pages in CPU/disk prefix cache tiers."""
+        return self.get_tensors()
+
     @abstractmethod
     def storage_size(self):
         pass

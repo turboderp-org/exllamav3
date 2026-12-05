@@ -556,7 +556,7 @@ def mp_cpu_cache_tensors(local_context: dict, cache_ids: list[int]):
     cache_tensors = []
     for cache_id in cache_ids:
         for module in local_context["kv_modules"]:
-            cache_tensors += [t for t in module.tp_cache_lookup[cache_id].get_tensors() if t is not None]
+            cache_tensors += [t for t in module.tp_cache_lookup[cache_id].get_archive_tensors() if t is not None]
     return cache_tensors
 
 
@@ -623,7 +623,7 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
             heads = module.num_kv_heads
             first = getattr(module, "tp_kv_first", 0)
             total = getattr(module, "tp_kv_total", heads)
-            for idx, t in enumerate([t for t in layer.get_tensors() if t is not None]):
+            for idx, t in enumerate([t for t in layer.get_archive_tensors() if t is not None]):
                 nbytes = t[0].numel() * t.element_size()
                 rows = PAGE_SIZE if t.dim() >= 2 and t.shape[1] == PAGE_SIZE else 1
                 lrb = nbytes // rows
