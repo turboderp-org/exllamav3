@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from ..loader.safetensors import DiskTensorHandle
@@ -78,6 +79,7 @@ class RowTable:
         self._rc_keys = None
         self._rc_vals = None
         self._rc_mask = 0
+        self._rc_lock = threading.Lock()
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -329,12 +331,14 @@ class RowTable:
         async gather handles (empty when all reads completed inline or came from RAM)."""
         if self._rc_keys is not None and uids.numel() > 0:
             slots = uids & self._rc_mask
-            hit = self._rc_keys[slots] == uids
-            if bool(hit.all()):
-                out.copy_(self._rc_vals[slots])
-                return []
-            if bool(hit.any()):
-                out[hit] = self._rc_vals[slots[hit]]
+            with self._rc_lock:
+                hit = self._rc_keys[slots] == uids
+                all_hit = bool(hit.all())
+                if all_hit:
+                    out.copy_(self._rc_vals[slots])
+                    return []
+                if bool(hit.any()):
+                    out[hit] = self._rc_vals[slots[hit]]
             miss_mask = ~hit
             miss_uids = uids[miss_mask]
             miss_out = torch.empty((miss_uids.numel(), self.row_words), dtype = self.row_dtype)
@@ -345,8 +349,9 @@ class RowTable:
                     ext.ngram_gather_wait_cpu(h)
             out[miss_mask] = miss_out
             miss_slots = slots[miss_mask]
-            self._rc_keys[miss_slots] = miss_uids
-            self._rc_vals[miss_slots] = miss_out
+            with self._rc_lock:
+                self._rc_vals[miss_slots] = miss_out
+                self._rc_keys[miss_slots] = miss_uids
             return []
         return self._gather_rows_uncached(uids, out)
 
