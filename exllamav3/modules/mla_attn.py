@@ -1155,10 +1155,11 @@ class MLAttention(Module):
         or 0 for all). q_resid may be a callable, evaluated only when the indexer scores.
 
         A drafter that reuses this layer's selections (params["export_mla_selection"], layer indices)
-        gets them with the exported states, as (bsz, rows, K_pad): every row of a decode step, the last
-        row of a longer chunk. Only selections made here are exported, which covers every forward of a
-        layer with sinks or a window; other layers attend without one below the selection budget, and
-        select inside the graph path above it"""
+        gets them with the exported states, as (bsz, rows, K_pad): every row of a decode or verification
+        step, the last rows of a prefill chunk (a forward with params["last_tokens_only"]). Only
+        selections made here are exported, which covers every forward of a layer with sinks or a
+        window; other layers attend without one below the selection budget, and select inside the
+        graph path above it"""
         sel = self._select(
             x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
             position, positions, position_ids, inv_freq, cache_seqlens,
@@ -1168,7 +1169,10 @@ class MLAttention(Module):
             if states is None:
                 states = params["export_states"] = []
             rows = sel[0].view(bsz, seqlen, -1)
-            states.append(rows if seqlen <= MAX_DECODE_QLEN else rows[:, -1:].clone())
+            # A verification pass can be wider than MAX_DECODE_QLEN (a hybrid draft), and the generator
+            # takes the selection of the last accepted row from it, so only a prefill chunk is cut short
+            last = params.get("last_tokens_only")
+            states.append(rows[:, -last:].clone() if last and last < seqlen else rows)
         return sel
 
 
