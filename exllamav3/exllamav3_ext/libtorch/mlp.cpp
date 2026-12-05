@@ -78,6 +78,8 @@ void BC_GatedMLP::run_bszN_gr
         gelu_mul_gr(g, u, a_n, act_limit, graph);
     else if (act_relu2)
         relu2_mul_gr(g, u, a_n, act_limit, graph);
+    else if (act_softcap)
+        softcap_swiglu_mul_gr(g, u, a_n, act_limit, act_limit2, graph);
 
     exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, graph);
     if (down->bias)

@@ -34,10 +34,12 @@ struct BC_GatedMLP
     bool act_silu;
     bool act_gelu;
     bool act_relu2;
+    bool act_softcap;
     std::shared_ptr<BC_LinearEXL3> gate;
     std::shared_ptr<BC_LinearEXL3> up;
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
+    float act_limit2;
 
     // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
     // the original dedicated bsz-1 path)
@@ -74,7 +76,9 @@ struct BC_GatedMLP
         std::shared_ptr<BC_LinearEXL3> _gate,
         std::shared_ptr<BC_LinearEXL3> _up,
         std::shared_ptr<BC_LinearEXL3> _down,
-        float _act_limit
+        float _act_limit,
+        bool _act_softcap = false,
+        float _act_limit2 = 0.0f
     ) :
         guh                 (std::move(_guh)),
         gu                  (std::move(_gu)),
@@ -89,10 +93,12 @@ struct BC_GatedMLP
         act_silu            (_act_silu),
         act_gelu            (_act_gelu),
         act_relu2           (_act_relu2),
+        act_softcap         (_act_softcap),
         gate                (_gate),
         up                  (_up),
         down                (_down),
-        act_limit           (_act_limit)
+        act_limit           (_act_limit),
+        act_limit2          (_act_limit2)
     {
         TORCH_CHECK(gu_ptrs_trellis.has_value() || (gate && up), "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
         TORCH_CHECK(guh.is_contiguous() && gu.is_contiguous() && guh.size(1) == MAX_BSZN && gu.size(1) == MAX_BSZN,
