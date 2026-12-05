@@ -139,7 +139,11 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("topk"),
     py::arg("compress_ratio"),
     py::arg("raw_plane"),
-    py::arg("pool_plane")
+    py::arg("pool_plane"),
+    py::arg("k_cpu") = c10::nullopt,
+    py::arg("v_cpu") = c10::nullopt,
+    py::arg("sk_cpu") = c10::nullopt,
+    py::arg("sv_cpu") = c10::nullopt
 )
 .def("configure_slot", &BC_Attention::configure_slot,
     py::arg("bsz"),
@@ -241,5 +245,6 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("xv") = c10::nullopt,
     py::arg("conv_state") = c10::nullopt,
     py::arg("conv_slots") = c10::nullopt,
-    py::arg("clip_positions") = c10::nullopt
+    py::arg("clip_positions") = c10::nullopt,
+    py::arg("kv_block_table") = c10::nullopt
 );
