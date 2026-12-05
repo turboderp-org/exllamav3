@@ -1030,7 +1030,7 @@ class Attention(Module):
         return o
 
 
-    def bc_attn_step(self, x, cache, params, block_table, cache_seqlens, host_seqlens = None):
+    def bc_attn_step(self, x, cache, params, block_table, cache_seqlens, host_seqlens = None, kv_block_table = None):
         """
         Graph-captured decode attention block (projections through o_proj as one C++ call,
         replayed as one CUDA graph after warmup). Returns the block output, or None when the
@@ -1064,7 +1064,7 @@ class Attention(Module):
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
             causal = params.get("causal", True), host_seqlens = host_seqlens,
-            xk = xk, xv = xv, **extras
+            xk = xk, xv = xv, kv_block_table = kv_block_table, **extras
         )
 
 
@@ -1216,17 +1216,32 @@ class Attention(Module):
 
         # Graph-captured C++ path for the whole decode attention block (causality is baked
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
+        is_qsa_sysmem = bool(qsa_layer is not None and getattr(qsa_layer, "is_sysmem", False))
+        bt_cpu_sysmem = get_for_device(params, "block_table", "cpu") if is_qsa_sysmem else None
+        kv_bt_sysmem = None
+        if is_qsa_sysmem and _bc_attn_enable and non_causal_spans is None and _bc_slot_ok(bsz, seqlen):
+            kv_bt_sysmem = qsa_layer.prepare_bc_attn_sysmem(
+                bt_cpu_sysmem, qsa_seqlens_cpu, seqlen, is_sparse = qsa_sparse
+            )
+        bc_sysmem_ok = (not is_qsa_sysmem) or (kv_bt_sysmem is not None)
         if (
+            bc_sysmem_ok and
             _bc_attn_enable and non_causal_spans is None and
             _bc_slot_ok(bsz, seqlen)
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
-                                  host_seqlens = qsa_seqlens_cpu)
+                                  host_seqlens = qsa_seqlens_cpu, kv_block_table = kv_bt_sysmem)
             if o is not None:
                 return o
 
         if self.qsa_indexer is not None:
-            qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
+            raw_bt_sysmem = None
+            if is_qsa_sysmem:
+                raw_bt_sysmem = qsa_layer.prepare_write_pages_sysmem(bt_cpu_sysmem, qsa_seqlens_cpu, seqlen)
+            qsa_q_idx = self.qsa_indexer.update_planes(
+                qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params,
+                raw_block_table = raw_bt_sysmem,
+            )
 
         q, k, v, g = self.project_qkv(x, params)
         rel_bias, sinks = self.query_extras(x, params)
@@ -1259,7 +1274,13 @@ class Attention(Module):
             _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
             _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
 
-        if qsa_sparse:
+        if is_qsa_sysmem:
+            qsa_layer.write_kv_gpu_hot(qsa_seqlens_cpu, bt_cpu_sysmem, k, v)
+            if qsa_sparse:
+                o = self.qsa_indexer._sparse_attend_sysmem(qsa_layer, self, q, qsa_q_idx, block_table, bt_cpu_sysmem, qsa_seqlens_cpu)
+            else:
+                o = self.qsa_indexer.dense_attend_sysmem(qsa_layer, self, q, bt_cpu_sysmem, qsa_seqlens_cpu, causal)
+        elif qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
         else:

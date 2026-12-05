@@ -317,6 +317,10 @@ class BCAttn:
                 compress_ratio = idx.compress_ratio,
                 raw_plane = qsa_raw_plane,
                 pool_plane = qsa_pool_plane,
+                k_cpu = (qsa_layer.qk if getattr(qsa_layer, "qk", None) is not None else qsa_layer.k) if getattr(qsa_layer, "is_sysmem", False) else None,
+                v_cpu = (qsa_layer.qv if getattr(qsa_layer, "qv", None) is not None else qsa_layer.v) if getattr(qsa_layer, "is_sysmem", False) else None,
+                sk_cpu = qsa_layer.sk if (getattr(qsa_layer, "is_sysmem", False) and getattr(qsa_layer, "sk", None) is not None) else None,
+                sv_cpu = qsa_layer.sv if (getattr(qsa_layer, "is_sysmem", False) and getattr(qsa_layer, "sv", None) is not None) else None,
             )
         # Inkling2 family: head clips, key / value convolutions, per-query logit terms
         from ..rel_bias import HeadClip
@@ -359,6 +363,8 @@ class BCAttn:
         allocation they address is under 2 GB. The caches (and QSA planes) are the only ones that
         can be larger; the rest are graph statics, partials and the block table"""
         if not ROCM:
+            return False
+        if self.qsa and getattr(self.qsa_layer, "is_sysmem", False):
             return False
         caches = [self.cache_k, self.cache_v, self.k_scales, self.v_scales]
         if self.qsa:
@@ -620,8 +626,9 @@ class BCAttn:
 
         k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
             {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
-             "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
-             "num_pages_per_row": "i32", "append_len": "i32"}
+             "inv_freq": "*fp32:16", "raw_block_table": "*i32:16", "pool_block_table": "*i32:16",
+             "cache_seqlens": "*i32", "raw_num_pages_per_row": "i32",
+             "pool_num_pages_per_row": "i32", "append_len": "i32"}
             | {n: "constexpr" for n in (
                 "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
             dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
@@ -671,18 +678,21 @@ class BCAttn:
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
             ct = "*i32:16" if self.quant else "*fp16:16"
+            has_cpu_cache = bool(self.qsa_layer is not None and getattr(self.qsa_layer, "is_sysmem", False))
             k_sp_split = _compile_kernel(dev, _qsa_sparse_split_kernel,
                 {"q": "*fp16:16", "k_cache": ct, "v_cache": ct, "block_table": "*i32:16",
                  "indices": "*i32:16", "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
                  "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
-                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
+                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16",
+                 "k_cpu_cache": ct, "v_cpu_cache": ct, "k_cpu_scales": "*fp16:16", "v_cpu_scales": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "HAS_CPU_CACHE")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False),
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False,
+                     HAS_CPU_CACHE = has_cpu_cache),
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
@@ -729,6 +739,7 @@ class BCAttn:
         conv_slots: torch.Tensor | None = None,
         conv_mode: int = 0,
         clip_positions: torch.Tensor | None = None,
+        kv_block_table: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
@@ -772,7 +783,8 @@ class BCAttn:
             "BC_Attention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions)
+                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
+                    kv_block_table)
         return y
 
 
@@ -983,11 +995,14 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
         _module_eligible(m, split_inputs) and
         isinstance(layer, (CacheLayer_quant, CacheLayer_fp16)) and
         (not isinstance(layer, CacheLayer_quant) or (
-            layer.compand_a == 0.0 and layer.qk is not None and
-            layer.qk.device == torch.device(m.device)
+            layer.compand_a == 0.0 and (
+                (getattr(layer, "is_sysmem", False) and layer.gpu_qk is not None and layer.gpu_qk.device == torch.device(m.device)) or
+                (layer.qk is not None and layer.qk.device == torch.device(m.device))
+            )
         )) and
         (not isinstance(layer, CacheLayer_fp16) or (
-            layer.k is not None and layer.k.device == torch.device(m.device)
+            (getattr(layer, "is_sysmem", False) and layer.gpu_k is not None and layer.gpu_k.device == torch.device(m.device)) or
+            (layer.k is not None and layer.k.device == torch.device(m.device))
         )) and
         # A QSA module needs the side planes on this layer (fp16 or quantized K/V)
         (qsa_idx is None or (
@@ -998,10 +1013,18 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
         _trace_build(m, None, "attn")
         return None
     if isinstance(layer, CacheLayer_quant):
-        bca = BCAttn(m, layer.qk, layer.qv, layer.sk, layer.sv, layer.k_bits, layer.v_bits,
+        _is_sm = getattr(layer, "is_sysmem", False)
+        bca = BCAttn(m,
+                     layer.gpu_qk if _is_sm else layer.qk,
+                     layer.gpu_qv if _is_sm else layer.qv,
+                     layer.gpu_sk if _is_sm else layer.sk,
+                     layer.gpu_sv if _is_sm else layer.sv,
+                     layer.k_bits, layer.v_bits,
                      qsa_layer = layer if qsa_idx is not None else None)
     else:
-        bca = BCAttn(m, layer.k, layer.v,
+        _k_t = layer.gpu_k if getattr(layer, "is_sysmem", False) else layer.k
+        _v_t = layer.gpu_v if getattr(layer, "is_sysmem", False) else layer.v
+        bca = BCAttn(m, _k_t, _v_t,
                      qsa_layer = layer if qsa_idx is not None else None)
     _trace_build(m, bca, "attn")
     return bca

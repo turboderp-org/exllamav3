@@ -72,15 +72,17 @@ def _qsa_stage_kernel(
         tl.store(k_out + row * D + offs, x)
 
 
-@triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
+@triton.jit(do_not_specialize = ["raw_num_pages_per_row", "pool_num_pages_per_row", "append_len"])
 def _qsa_pool_update_kernel(
-    raw_plane,           # flat (pages * page_size, D) fp16 raw indexer keys
+    raw_plane,           # flat (raw_pages * page_size, D) fp16 raw indexer keys (hot slots or full)
     pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
     k_norm_w,            # (D,) fp16
     inv_freq,            # (ROPE_R // 2,) fp32
-    block_table,         # (bsz, num_pages_per_row) i32
+    raw_block_table,     # (bsz, raw_num_pages_per_row) i32 -> slot in raw_plane
+    pool_block_table,    # (bsz, pool_num_pages_per_row) i32 -> phys page in pool_plane
     cache_seqlens,       # (bsz,) i32, pre-append counts
-    num_pages_per_row,
+    raw_num_pages_per_row,
+    pool_num_pages_per_row,
     append_len,
     page_size: tl.constexpr,
     P: tl.constexpr,
@@ -112,10 +114,13 @@ def _qsa_pool_update_kernel(
     if PASS > 0:
         offs_p = D - PS_W + tl.arange(0, PS_W)
         ps_ok = offs_p >= ROPE_R
-    bt = block_table + b * num_pages_per_row
+    rbt = raw_block_table + b * raw_num_pages_per_row
+    pbt = pool_block_table + b * pool_num_pages_per_row
     # Pools never straddle pages (page_size % P == 0): one scalar page lookup per pool
-    phys0 = tl.load(bt + (pool * P) // page_size)
-    row0 = phys0.to(tl.int64) * page_size + (pool * P) % page_size
+    page_idx = (pool * P) // page_size
+    raw_phys0 = tl.load(rbt + page_idx)
+    pool_phys0 = tl.load(pbt + page_idx)
+    row0 = raw_phys0.to(tl.int64) * page_size + (pool * P) % page_size
 
     if (P & (P - 1)) == 0:
         offs_j = tl.arange(0, P)
@@ -163,7 +168,7 @@ def _qsa_pool_update_kernel(
     r_lo = y_lo * cosv - y_hi * sinv
     r_hi = y_hi * cosv + y_lo * sinv
 
-    prow = pool_plane + (phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)) * D
+    prow = pool_plane + (pool_phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)) * D
     tl.store(prow + offs_h, r_lo)
     tl.store(prow + HALF + offs_h, r_hi)
     if PASS > 0:
@@ -199,6 +204,11 @@ def _qsa_sparse_split_kernel(
     QCK: tl.constexpr = 0,   # packed quantized K pages (bits), 0 = fp16
     QCV: tl.constexpr = 0,   # packed quantized V pages (bits), 0 = fp16
     FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
+    k_cpu_cache = None,
+    v_cpu_cache = None,
+    k_cpu_scales = None,
+    v_cpu_scales = None,
+    HAS_CPU_CACHE: tl.constexpr = False,
 ):
     """Gathered GQA flash-decoding phase 1 over an index list, q_len == 1: one program per
     (batch, kv_head, h_block, split), iterating the row's indices instead of the sequential
@@ -261,12 +271,34 @@ def _qsa_sparse_split_kernel(
             if PAGED:
                 phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
                                mask = valid_n, other = 0)
-                tok = phys.to(tl.int64) * page_size + idx_c % page_size
+                if HAS_CPU_CACHE:
+                    is_hot = phys >= 0
+                    hot_phys = tl.where(is_hot, phys, 0)
+                    cold_phys = tl.where(is_hot, 0, -1 - phys)
+                    tok = hot_phys.to(tl.int64) * page_size + idx_c % page_size
+                    tok_cpu = cold_phys.to(tl.int64) * page_size + idx_c % page_size
+                    has_cold = tl.min(tl.where(valid_n, phys, 0), axis = 0) < 0
+                else:
+                    tok = phys.to(tl.int64) * page_size + idx_c % page_size
             else:
                 tok = idx_c.to(tl.int64)
 
             if QCK > 0:
-                k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
+                if HAS_CPU_CACHE:
+                    k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n & is_hot, QCK, n_kv_heads, head_dim, head_dim)
+                    if has_cold:
+                        k_cold = _qc_load_kt(k_cpu_cache, k_cpu_scales, tok_cpu, kv_head, offs_d, valid_n & (~is_hot), QCK, n_kv_heads, head_dim, head_dim)
+                        k_tile = tl.where(is_hot[None, :], k_tile, k_cold)
+                else:
+                    k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
+            elif HAS_CPU_CACHE:
+                k_ptrs = k_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                k_raw = tl.load(k_ptrs, mask = (valid_n & is_hot)[:, None], other = 0.0)
+                if has_cold:
+                    kc_ptrs = k_cpu_cache + ((tok_cpu[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                    k_cold = tl.load(kc_ptrs, mask = (valid_n & (~is_hot))[:, None], other = 0.0)
+                    k_raw = tl.where(is_hot[:, None], k_raw, k_cold)
+                k_tile = tl.trans(k_raw)
             else:
                 k_ptrs = k_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
                 k_tile = tl.trans(tl.load(k_ptrs, mask = valid_n[:, None], other = 0.0))
@@ -283,7 +315,20 @@ def _qsa_sparse_split_kernel(
 
             if QCV > 0:
                 # Rotated-domain values: partials stay rotated when FINAL=False
-                v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+                if HAS_CPU_CACHE:
+                    v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n & is_hot, QCV, n_kv_heads, head_dim, head_dim)
+                    if has_cold:
+                        v_cold = _qc_load_v(v_cpu_cache, v_cpu_scales, tok_cpu, kv_head, offs_d, valid_n & (~is_hot), QCV, n_kv_heads, head_dim, head_dim)
+                        v_tile = tl.where(is_hot[:, None], v_tile, v_cold)
+                else:
+                    v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+            elif HAS_CPU_CACHE:
+                v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                v_tile = tl.load(v_ptrs, mask = (valid_n & is_hot)[:, None], other = 0.0)
+                if has_cold:
+                    vc_ptrs = v_cpu_cache + ((tok_cpu[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+                    v_cold = tl.load(vc_ptrs, mask = (valid_n & (~is_hot))[:, None], other = 0.0)
+                    v_tile = tl.where(is_hot[:, None], v_tile, v_cold)
             else:
                 v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
                 v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
@@ -326,6 +371,7 @@ def qsa_sparse_attend_rows(
     qc: tuple | None = None,       # (k_scales, v_scales, k_bits, v_bits): k / v are the packed
                                    # int32 pages (CacheLayer_quant), dequantized online
     n_kv_heads: int | None = None, # required with qc (the packed rows carry no head axis)
+    cpu_kv: tuple | None = None,   # (k_cpu, v_cpu) for fp16, or (qk_cpu, qv_cpu, sk_cpu, sv_cpu) for quant
 ) -> torch.Tensor:
     """Eager gathered GQA attention, one index list per query row: the sparse prefill /
     eager-fallback form of the BC sparse decode kernels. block_table = None runs the flat
@@ -356,6 +402,16 @@ def qsa_sparse_attend_rows(
         and indices.is_contiguous() and k_scales.is_contiguous() and v_scales.is_contiguous()
     assert not paged or (block_table.is_contiguous() and block_table.shape[0] == R)
 
+    has_cpu = cpu_kv is not None and paged
+    if has_cpu:
+        if qc is not None:
+            k_cpu, v_cpu, sk_cpu, sv_cpu = cpu_kv
+        else:
+            k_cpu, v_cpu = cpu_kv
+            sk_cpu, sv_cpu = q, q
+    else:
+        k_cpu, v_cpu, sk_cpu, sv_cpu = k, v, q, q
+
     splits = max(1, min(2 * _get_sms(dev) // programs, -(-K_pad // BLOCK_N), 128))
     final = splits == 1
     o = torch.empty((R, H, hd), dtype = torch.half, device = dev)
@@ -367,7 +423,7 @@ def qsa_sparse_attend_rows(
     # layer's device need not be current
     with torch.cuda.device(dev):
         ladder = [(bn, ns) for ns in (2, 1) for bn in halving_ladder(BLOCK_N)]
-        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, BLOCK_H, ladder[0])
+        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, has_cpu, BLOCK_H, ladder[0])
         dummy_f = _get_dummy_f32(dev)
         block_n, num_stages = pick_config(
             dev, "qsa_sparse_split", pick_key, ladder,
@@ -379,6 +435,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = cfg[0], PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = final,
+                k_cpu_cache = k_cpu, v_cpu_cache = v_cpu, k_cpu_scales = sk_cpu, v_cpu_scales = sv_cpu,
+                HAS_CPU_CACHE = has_cpu,
                 num_warps = 4, num_stages = cfg[1],
             ),
         )
@@ -393,6 +451,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = True,
+                k_cpu_cache = k_cpu, v_cpu_cache = v_cpu, k_cpu_scales = sk_cpu, v_cpu_scales = sv_cpu,
+                HAS_CPU_CACHE = has_cpu,
                 num_warps = 4, num_stages = num_stages,
             )
         else:
@@ -406,6 +466,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, FINAL = False,
+                k_cpu_cache = k_cpu, v_cpu_cache = v_cpu, k_cpu_scales = sk_cpu, v_cpu_scales = sv_cpu,
+                HAS_CPU_CACHE = has_cpu,
                 num_warps = 4, num_stages = num_stages,
             )
             rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)
@@ -482,6 +544,7 @@ def _qsa_union_compact_kernel(
     page_size: tl.constexpr,
     PAGED: tl.constexpr,
     BC: tl.constexpr,
+    HAS_CPU_CACHE: tl.constexpr = False,
 ):
     g = tl.program_id(0)
     bm_base = bitmap_i32 + g.to(tl.int64) * nb_words
@@ -502,7 +565,13 @@ def _qsa_union_compact_kernel(
             tok0 = blk * CR
             if PAGED:
                 phys = tl.load(block_table + tok0 // page_size, mask = nz, other = 0)
-                ptok0 = phys * page_size + tok0 % page_size
+                if HAS_CPU_CACHE:
+                    is_hot = phys >= 0
+                    hot_p = tl.where(is_hot, phys, 0)
+                    cold_p = tl.where(is_hot, 0, -1 - phys)
+                    ptok0 = tl.where(is_hot, hot_p * page_size + tok0 % page_size, -1 - (cold_p * page_size + tok0 % page_size))
+                else:
+                    ptok0 = phys * page_size + tok0 % page_size
             else:
                 ptok0 = tok0
             tl.store(up_base + dst, ptok0, mask = nz)
@@ -535,6 +604,9 @@ def _qsa_union_attn_kernel(
     BM: tl.constexpr,
     BLOCK_BLKS: tl.constexpr,
     SPLIT_D: tl.constexpr,
+    k_cpu_cache = None,
+    v_cpu_cache = None,
+    HAS_CPU_CACHE: tl.constexpr = False,
 ):
     kv_head = tl.program_id(0)
     g = tl.program_id(1)
@@ -581,19 +653,43 @@ def _qsa_union_attn_kernel(
     for u0 in range(0, U, BLOCK_BLKS):
         u_off = u0 + ob_idx
         u_valid = u_off < U
-        ptok = tl.load(up_base + u_off, mask = u_valid, other = 0).to(tl.int64) + or_idx
-        kv_valid = u_valid & (ptok < kv_rows)
+        raw_ptok = tl.load(up_base + u_off, mask = u_valid, other = 0)
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
-        kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
-
-        if SPLIT_D:
-            k0 = tl.trans(tl.load(k_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0))
-            scores = tl.dot(q0, k0)
-            k1 = tl.trans(tl.load(k_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0))
-            scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+        if HAS_CPU_CACHE:
+            is_hot = raw_ptok >= 0
+            ptok = tl.where(is_hot, raw_ptok, 0).to(tl.int64) + or_idx
+            ptok_cpu = tl.where(is_hot, 0, -1 - raw_ptok).to(tl.int64) + or_idx
+            has_cold = tl.min(tl.where(u_valid, raw_ptok, 0), axis = 0) < 0
+            kv_valid = u_valid & tl.where(is_hot, ptok < kv_rows, True)
+            kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
+            kv_cpu_base = (ptok_cpu[:, None] * n_kv_heads + kv_head) * head_dim
+            hot_mask = (kv_valid & is_hot)[:, None]
+            cold_mask = (kv_valid & (~is_hot))[:, None]
+            if SPLIT_D:
+                k0_raw = tl.load(k_cache + kv_row_base + od0[None, :], mask = hot_mask, other = 0.0)
+                k1_raw = tl.load(k_cache + kv_row_base + od1[None, :], mask = hot_mask, other = 0.0)
+                if has_cold:
+                    k0_raw = tl.where(is_hot[:, None], k0_raw, tl.load(k_cpu_cache + kv_cpu_base + od0[None, :], mask = cold_mask, other = 0.0))
+                    k1_raw = tl.where(is_hot[:, None], k1_raw, tl.load(k_cpu_cache + kv_cpu_base + od1[None, :], mask = cold_mask, other = 0.0))
+                scores = tl.dot(q0, tl.trans(k0_raw))
+                scores = tl.dot(q1, tl.trans(k1_raw), scores) * qk_scale_log2e
+            else:
+                k_raw = tl.load(k_cache + kv_row_base + offs_d[None, :], mask = hot_mask, other = 0.0)
+                if has_cold:
+                    k_raw = tl.where(is_hot[:, None], k_raw, tl.load(k_cpu_cache + kv_cpu_base + offs_d[None, :], mask = cold_mask, other = 0.0))
+                scores = tl.dot(q_tile, tl.trans(k_raw)) * qk_scale_log2e
         else:
-            k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
-            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+            ptok = raw_ptok.to(tl.int64) + or_idx
+            kv_valid = u_valid & (ptok < kv_rows)
+            kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
+            if SPLIT_D:
+                k0 = tl.trans(tl.load(k_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0))
+                scores = tl.dot(q0, k0)
+                k1 = tl.trans(tl.load(k_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0))
+                scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+            else:
+                k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
+                scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
         valid = valid_m[:, None] & kv_valid[None, :] & ((bmask[None, :] & q_bit[:, None]) != 0)
         if u0 + BLOCK_BLKS + TAIL_GUARD >= U:
@@ -608,14 +704,29 @@ def _qsa_union_attn_kernel(
         l = l * alpha + tl.sum(p, axis = 1)
         ph = p.to(tl.float16)
 
-        if SPLIT_D:
-            v0 = tl.load(v_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0)
-            acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
-            v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0)
-            acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+        if HAS_CPU_CACHE:
+            if SPLIT_D:
+                v0 = tl.load(v_cache + kv_row_base + od0[None, :], mask = hot_mask, other = 0.0)
+                v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = hot_mask, other = 0.0)
+                if has_cold:
+                    v0 = tl.where(is_hot[:, None], v0, tl.load(v_cpu_cache + kv_cpu_base + od0[None, :], mask = cold_mask, other = 0.0))
+                    v1 = tl.where(is_hot[:, None], v1, tl.load(v_cpu_cache + kv_cpu_base + od1[None, :], mask = cold_mask, other = 0.0))
+                acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+                acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+            else:
+                v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = hot_mask, other = 0.0)
+                if has_cold:
+                    v_tile = tl.where(is_hot[:, None], v_tile, tl.load(v_cpu_cache + kv_cpu_base + offs_d[None, :], mask = cold_mask, other = 0.0))
+                acc = tl.dot(ph, v_tile, acc * alpha[:, None])
         else:
-            v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
-            acc = tl.dot(ph, v_tile, acc * alpha[:, None])
+            if SPLIT_D:
+                v0 = tl.load(v_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0)
+                acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+                v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0)
+                acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+            else:
+                v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
+                acc = tl.dot(ph, v_tile, acc * alpha[:, None])
         m = m_new
 
     denom = tl.where(l == 0.0, 1.0, l)
@@ -668,6 +779,7 @@ def qsa_sparse_attend_union(
     block_table: torch.Tensor | None = None,   # (num_pages,) i32 contiguous (PAGED=1) or None
     page_size: int = 0,
     out: torch.Tensor | None = None,
+    cpu_kv: tuple | None = None,
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows."""
     R, H, hd = q.shape
@@ -708,14 +820,17 @@ def qsa_sparse_attend_union(
             K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
             num_warps = 4,
         )
+        has_cpu = cpu_kv is not None and paged
+        k_cpu, v_cpu = cpu_kv if has_cpu else (k, v)
         _qsa_union_compact_kernel[(n_groups,)](
             bitmap, bt_arg, union_phys, union_blks, union_masks, union_len,
             nb, nb_words, max_u,
             CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
+            HAS_CPU_CACHE = has_cpu,
             num_warps = 4,
         )
         kv_rows = k.shape[0]
-        pick_key = (H, kvh, hd, cr, G, BM, split_d)
+        pick_key = (H, kvh, hd, cr, G, BM, split_d, has_cpu)
         block_blks, nw, ns = pick_config(
             dev, "qsa_union_attn", pick_key, cands,
             lambda c: shared_bytes(
@@ -724,6 +839,7 @@ def qsa_sparse_attend_union(
                  R, pos0, kv_rows, max_u),
                 n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
                 scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
+                k_cpu_cache = k_cpu, v_cpu_cache = v_cpu, HAS_CPU_CACHE = has_cpu,
                 num_warps = c[1], num_stages = c[2],
             ),
         )
@@ -732,6 +848,7 @@ def qsa_sparse_attend_union(
             R, pos0, kv_rows, max_u,
             n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
             scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
+            k_cpu_cache = k_cpu, v_cpu_cache = v_cpu, HAS_CPU_CACHE = has_cpu,
             num_warps = nw, num_stages = ns,
         )
     return o

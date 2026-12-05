@@ -84,13 +84,16 @@ class CPUPageCache:
         # is the contiguous slice tensor[page_index]. TP caches have no entry here, since their tensors live in
         # the workers and the ranks hold the host buffers themselves.
         self.segments = []
+        self._sysmem_layers = []
         offset = 0
         for cache in local_caches:
             for layer in cache.layers.values():
+                if getattr(layer, "is_sysmem", False):
+                    self._sysmem_layers.append(layer)
                 for t in layer.get_tensors():
                     if t is None:
                         continue
-                    assert t.device.type == "cuda", \
+                    assert t.device.type in ("cuda", "cpu"), \
                         "Cannot build CPU page cache tier before the model (and its cache tensors) are loaded."
                     page_shape = tuple(t.shape[1:])
                     nbytes = t[0].numel() * t.element_size()
@@ -116,7 +119,7 @@ class CPUPageCache:
 
         self.pagetable = None
         self.disk_tier = None
-        self._devices = sorted({t.device for t, _, _, _ in self.segments}, key = str)
+        self._devices = sorted({t.device for t, _, _, _ in self.segments if t.device.type == "cuda"}, key = str)
 
         # phash -> {slot, prev_hash, access_serial, tokens, pending (Event of a promotion in flight, else
         # None), failed (a promotion that found no readable file)}
@@ -311,8 +314,16 @@ class CPUPageCache:
             self.metrics["dedup_hits"] += 1
             return
         slot = self._new_slot(protect)
+        if self._sysmem_layers:
+            any_flushed = False
+            for layer in self._sysmem_layers:
+                if layer.flush_page_to_cpu(page.page_index, non_blocking = True):
+                    any_flushed = True
+            if any_flushed:
+                for dev in self._devices:
+                    torch.cuda.current_stream(dev).synchronize()
         for v, (t, _, _, _) in zip(self.slot_views[slot] if self.segments else (), self.segments):
-            v.copy_(t[page.page_index], non_blocking = True)
+            v.copy_(t[page.page_index], non_blocking = (t.device.type == "cuda"))
         if self.tp:
             # Each rank copies its own shard of the page
             for m, ids in self.tp_groups:
@@ -417,8 +428,19 @@ class CPUPageCache:
                 self._drop_failed(phash, e)
                 return None
         e["access_serial"] = serial
+        if self._sysmem_layers:
+            had_dirty = False
+            for layer in self._sysmem_layers:
+                if layer.invalidate_hot_page(page_index):
+                    had_dirty = True
+            if had_dirty:
+                for dev in self._devices:
+                    torch.cuda.current_stream(dev).synchronize()
         for v, (t, _, _, _) in zip(self.slot_views[e["slot"]] if self.segments else (), self.segments):
-            t[page_index].copy_(v, non_blocking = True)
+            t[page_index].copy_(v, non_blocking = (t.device.type == "cuda"))
+        if self._sysmem_layers:
+            for layer in self._sysmem_layers:
+                layer.mark_restored_full_page(page_index)
         for m, ids in self.tp_groups:
             m.tp_cpu_cache_fetch(ids, e["slot"], page_index)
         if self.disk_tier is not None:
