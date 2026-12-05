@@ -205,6 +205,8 @@ class MLAttention(Module):
         # sliding window: a query attends to the last `window` positions, its own included. Either one
         # sends attention through the gathered kernel (dsa_attn), which carries both
         self.key_sinks = key_sinks
+        self.key_head_gate = key_head_gate
+        self.key_out_gate = key_out_gate
         self.sinks = None
         self.window = window
         self.out_gate = None
@@ -530,11 +532,15 @@ class MLAttention(Module):
             return to2(x, out_dtype, self.out_dtype)
 
         bsz, seqlen, _ = x.shape
+        # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
+        # (allocation max_devices = 1) and the result is broadcast from it (tp_owner)
         if self.head_gate is not None:
-            assert not self.tp_reduce, "Tensor parallelism does not split the MLA head gate yet"
+            assert not self.tp_reduce or self.tp_owner is not None, \
+                "Tensor parallelism does not split the MLA head gate yet"
             params["mla_head_gate"] = torch.sigmoid(self.head_gate.forward(x, params).float())
         if self.out_gate is not None:
-            assert not self.tp_reduce, "Tensor parallelism does not split the MLA output gate yet"
+            assert not self.tp_reduce or self.tp_owner is not None, \
+                "Tensor parallelism does not split the MLA output gate yet"
         attn_mode = params.get("attn_mode", "flash_attn_nc")
         match attn_mode:
             case "flash_attn":
@@ -1506,9 +1512,10 @@ class MLAttention(Module):
     # no contribution, so the residual stream stays in step on every rank
     _tp_submodules = (
         "q_proj", "q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
-        "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights",
+        "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights", "head_gate", "out_gate",
     )
-    _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate")
+    _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate", "idx_kpool_value", "idx_kpool_norm",
+                   "sinks")
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         stc = self.config.stc
@@ -1584,7 +1591,14 @@ class MLAttention(Module):
                 "index_norm_eps": self.index_norm_eps,
                 "index_kpool": self.index_kpool,
                 "index_kpool_tail": self.index_kpool_tail,
+                "index_kpool_mode": self.index_kpool_mode,
+                "index_keys": self.index_keys,
                 "key_indexer": self.key_indexer,
+                "key_head_gate": self.key_head_gate,
+                "key_out_gate": self.key_out_gate,
+                "key_sinks": self.key_sinks,
+                "window": self.window,
+                "table_rope_settings": self.table_rope_settings,
             },
             "num_q_heads": self.num_q_heads,
             **{name: _export(getattr(self, name)) for name in names},

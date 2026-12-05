@@ -402,7 +402,8 @@ class PLELayer(Module):
     # matmuls whose kernel choice, and so rounding, depends on the device), and the n-gram hash
     # and disk gather run once instead of once per rank. The recurrent state lives on the
     # owner only
-    _tp_submodules = ("ple_embedding", "key_proj", "value_proj", "kv_proj", "norm_key", "norm_query", "norm_conv")
+    _tp_submodules = ("ple_embedding", "key_proj", "value_proj", "kv_proj", "norm_key", "norm_query", "norm_conv",
+                      "head_norm", "value_norm")
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         stc = self.config.stc
@@ -455,10 +456,14 @@ class PLELayer(Module):
                 "ngram_segment": self.ngram_segment,
                 "ngram_fp8_rows": self.ngram_fp8_rows,
                 "stateless": self.stateless,
+                "head_norm_keys": self.head_norm_keys,
+                "value_norm_key": self.value_norm_key,
+                "branch_scale_keys": self.branch_scale_keys,
             },
             **{n: getattr(self, n).tp_export(plan, producer) for n in self._tp_submodules if getattr(self, n) is not None},
             "token_map": producer.send(self.token_map) if self.token_map is not None else None,
             "conv_w": producer.send(self.conv_w) if self.conv_w is not None else None,
+            "branch_scales": producer.send(self.branch_scales) if self.branch_scales is not None else None,
             "recurrent_layers": [rl.tp_export(plan) for rl in self.recurrent_layers],
             "device": self.device,
         }
@@ -483,6 +488,8 @@ class PLELayer(Module):
         module.device = device
         module.tp_owner = module.tp_single_owner(local_context, key)
         module.conv_w = consumer.recv(exported["conv_w"], cuda = True).contiguous() if exported.get("conv_w") is not None else None
+        if exported.get("branch_scales") is not None:
+            module.branch_scales = consumer.recv(exported["branch_scales"], cuda = True).contiguous()
         for rl in exported["recurrent_layers"]:
             rli = rl["cls"](module, **rl["args"])
             rli.alloc(device)
