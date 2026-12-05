@@ -359,7 +359,8 @@ jobs:
           $required = @(
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe",
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvrtc64_*.dll",
-            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\lib\x64\cublas.lib"
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\lib\x64\cublas.lib",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\lib\x64\cublasLt.lib"
           )
           foreach ($pattern in $required) {
             if (-not (Get-ChildItem $pattern -ErrorAction SilentlyContinue)) {
@@ -455,7 +456,8 @@ jobs:
             "$cudaRoot\nvvm\bin\cicc.exe",
             "$cudaRoot\nvvm\bin\x64\nvvm64_*.dll",
             "$cudaRoot\nvvm\libdevice\libdevice.10.bc",
-            "$cudaRoot\lib\x64\cublas.lib"
+            "$cudaRoot\lib\x64\cublas.lib",
+            "$cudaRoot\lib\x64\cublasLt.lib"
           )
           foreach ($pattern in $required) {
             if (-not (Get-ChildItem $pattern -ErrorAction SilentlyContinue)) {

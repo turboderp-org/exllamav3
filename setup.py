@@ -76,8 +76,9 @@ if hip:
     extra_cflags += cuda_flags.hip_include_flags(sources_dir)
     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
 
-# The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu)
-libraries = ["cublas"] if windows else ["hipblas"] if hip else []
+# The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
+# of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
+libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
 
 setup_kwargs = (
     {
