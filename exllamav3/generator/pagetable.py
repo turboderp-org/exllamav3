@@ -1066,8 +1066,8 @@ class PageTable:
                     if any_flushed:
                         torch.cuda.synchronize()
                     for l in sysmem_layers:
-                        l.clear_hot_slots_keep_tail()
-                        l.rotate_sysmem_meta(all_rotations)
+                        l.invalidate_all_hot_pages(clear_tail = False)
+                        l.rotate_raw_k_tails(all_rotations)
                 for cache in c.get_all_tensors():
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                     if cache.device.type == 'cpu':

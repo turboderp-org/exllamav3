@@ -364,6 +364,8 @@ class BCAttn:
         can be larger; the rest are graph statics, partials and the block table"""
         if not ROCM:
             return False
+        if self.qsa and getattr(self.qsa_layer, "is_sysmem", False):
+            return False
         caches = [self.cache_k, self.cache_v, self.k_scales, self.v_scales]
         if self.qsa:
             caches += [self.qsa_layer.raw_k, self.qsa_layer.pooled]
@@ -691,7 +693,7 @@ class BCAttn:
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
                      PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False,
                      HAS_CPU_CACHE = has_cpu_cache),
-                _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = False if has_cpu_cache else pr32)
+                _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
             k_sp_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel,

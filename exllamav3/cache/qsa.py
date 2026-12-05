@@ -7,8 +7,8 @@ from .cache import CacheLayer
 from .fp16 import CacheLayer_fp16
 from .quant import CacheLayer_quant
 from ..constants import PAGE_SIZE
-from ..ext import exllamav3_ext as ext
 from ..util.backend import ROCM
+from exllamav3.ext import exllamav3_ext as ext
 
 
 def _qsa_sysmem_enabled() -> bool:
@@ -30,21 +30,13 @@ def _qsa_warm_budget() -> int:
 
 
 class QSAPlanes:
-    """
-    Mixin adding the QSA indexer's side planes to a K/V cache layer: per-token RAW indexer keys
-    (unnormed, unroped) and per-4-token-block POOLED keys (fp32 mean -> norm -> rope at block
-    start, written once a block completes). PAGE_SIZE is a multiple of the compress ratio, so
-    blocks never straddle pages and page sharing / copy-on-write / defrag carry the planes along
-    with the KV they describe. The planes stay fp16 whatever the K/V storage is: they are the
-    input to every block score, and 128 + 32 values per token is small next to the K/V.
-    """
-
     def _init_planes(self, attention, max_num_tokens: int):
         idx = attention.qsa_indexer
         assert idx is not None
         assert PAGE_SIZE % idx.compress_ratio == 0
         self.compress_ratio = idx.compress_ratio
         self.index_head_dim = idx.head_dim
+        self.indexer_head_dim = idx.head_dim
         self.raw_k_shape = (
             (max_num_tokens // PAGE_SIZE, PAGE_SIZE, idx.head_dim)
             if attention else None
@@ -126,7 +118,7 @@ class _QSASysmemMixin:
         self._prefill_bt_gpu = None
         self._anchor_pages = set()
         self._raw_k_tail_cpu = torch.zeros(
-            (total_pages, self.compress_ratio, self.index_head_dim),
+            (total_pages, self.compress_ratio, self.indexer_head_dim),
             dtype = torch.half,
             device = "cpu",
         )
@@ -217,7 +209,7 @@ class _QSASysmemMixin:
                 st[s] = t
                 slots.append(s)
                 continue
-            # Prefer 1:1 identity slot (slot == p) when p < hot_pages and current tenant is neither pinned nor protected
+            # Prefer 1:1 identity slot (slot == p) when p < hot_pages and occupant is neither pinned nor protected
             vic = -1
             if p < hp and (s2p[p] < 0 or (s2p[p] not in pinned and s2p[p] not in prot)):
                 vic = p
@@ -307,12 +299,12 @@ class _QSASysmemMixin:
         else:
             anchors = self._compute_anchor_pages(pages_list)
             self._anchor_pages = set(anchors)
-            prot = self._anchor_pages | set(write_pages)
+            warm_prot = self._anchor_pages | set(write_pages)
             # Always guarantee write pages are GPU-resident immediately
             for i, wp in enumerate(write_pages):
                 if wp not in p2s:
                     need_load = (past % PAGE_SIZE != 0) if i == 0 else False
-                    self.ensure_gpu_pages([wp], load_from_cpu = need_load, protect = prot)
+                    self.ensure_gpu_pages([wp], load_from_cpu = need_load, protect = warm_prot)
             # Smoothly warm missing sink/recent anchor pages (async DMA, bounded per step so zero stall)
             budget = _qsa_warm_budget()
             if budget > 0:
@@ -320,7 +312,7 @@ class _QSASysmemMixin:
                 if warm_miss:
                     # Prioritize sink pages + most recent pages first
                     take = warm_miss[:budget]
-                    self.ensure_gpu_pages(take, load_from_cpu = True, protect = prot)
+                    self.ensure_gpu_pages(take, load_from_cpu = True, protect = warm_prot)
 
         self._tick += 1
         t = self._tick
@@ -423,46 +415,6 @@ class _QSASysmemMixin:
                 any_flushed = True
         return any_flushed
 
-    def mark_restored_full_page(self, phys_page: int):
-        if phys_page < len(self._page_written_end):
-            self._page_written_end[phys_page] = PAGE_SIZE
-            self._raw_k_tail_block[phys_page] = -1
-
-    def clear_hot_slots_keep_tail(self):
-        if self.page_to_slot:
-            self.page_to_slot.clear()
-            for i in range(len(self.slot_to_page)):
-                self.slot_to_page[i] = -1
-                self.slot_dirty[i] = False
-            self._map_version += 1
-            self._kv_bt_state = None
-            self._cached_bt_key = None
-
-    def rotate_sysmem_meta(self, all_rotations: list[int]):
-        if self._raw_k_tail_cpu is None:
-            return
-        buf_t = torch.empty_like(self._raw_k_tail_cpu[0])
-        buf_b = -1
-        buf_e = 0
-        tail = self._raw_k_tail_cpu
-        tblk = self._raw_k_tail_block
-        wend = self._page_written_end
-        for ri in range(0, len(all_rotations), 2):
-            r_dst = all_rotations[ri]
-            r_src = all_rotations[ri + 1]
-            if r_dst == -1:
-                buf_t.copy_(tail[r_src])
-                buf_b = tblk[r_src]
-                buf_e = wend[r_src]
-            elif r_src == -1:
-                tail[r_dst].copy_(buf_t)
-                tblk[r_dst] = buf_b
-                wend[r_dst] = buf_e
-            else:
-                tail[r_dst].copy_(tail[r_src])
-                tblk[r_dst] = tblk[r_src]
-                wend[r_dst] = wend[r_src]
-
     def invalidate_hot_page(self, phys_page: int) -> bool:
         if phys_page < len(self._raw_k_tail_block):
             self._raw_k_tail_block[phys_page] = -1
@@ -477,7 +429,7 @@ class _QSASysmemMixin:
             return was_dirty
         return False
 
-    def invalidate_all_hot_pages(self):
+    def invalidate_all_hot_pages(self, clear_tail: bool = True):
         if self.page_to_slot:
             self.page_to_slot.clear()
             for i in range(len(self.slot_to_page)):
@@ -486,9 +438,33 @@ class _QSASysmemMixin:
             self._map_version += 1
             self._kv_bt_state = None
             self._cached_bt_key = None
-        for i in range(len(self._raw_k_tail_block)):
-            self._raw_k_tail_block[i] = -1
-            self._page_written_end[i] = 0
+        if clear_tail:
+            for i in range(len(self._raw_k_tail_block)):
+                self._raw_k_tail_block[i] = -1
+                self._page_written_end[i] = 0
+
+    def rotate_raw_k_tails(self, all_rotations: list[int]):
+        """Rotate per-page unaligned raw_k tail buffers in lockstep with PageTable.defrag()."""
+        if self._raw_k_tail_cpu is None or not all_rotations:
+            return
+        buf_t = torch.empty_like(self._raw_k_tail_cpu[0])
+        buf_blk = -1
+        buf_end = 0
+        for ri in range(0, len(all_rotations), 2):
+            r_dst = all_rotations[ri]
+            r_src = all_rotations[ri + 1]
+            if r_dst == -1:
+                buf_t.copy_(self._raw_k_tail_cpu[r_src])
+                buf_blk = self._raw_k_tail_block[r_src]
+                buf_end = self._page_written_end[r_src]
+            elif r_src == -1:
+                self._raw_k_tail_cpu[r_dst].copy_(buf_t)
+                self._raw_k_tail_block[r_dst] = buf_blk
+                self._page_written_end[r_dst] = buf_end
+            else:
+                self._raw_k_tail_cpu[r_dst].copy_(self._raw_k_tail_cpu[r_src])
+                self._raw_k_tail_block[r_dst] = self._raw_k_tail_block[r_src]
+                self._page_written_end[r_dst] = self._page_written_end[r_src]
 
     def _copy_raw_k_tail_page(self, source, from_page: int, to_page: int, num_tokens: int):
         cr = self.compress_ratio
@@ -548,7 +524,7 @@ class CacheLayer_qsa(_QSASysmemMixin, QSAPlanes, CacheLayer_fp16):
             self.gpu_v = torch.zeros(gpu_shape, dtype = torch.half, device = device)
         else:
             self.k = self.v = self.gpu_k = self.gpu_v = None
-        self.raw_k_hot_shape = (self.hot_pages, PAGE_SIZE, self.index_head_dim)
+        self.raw_k_hot_shape = (self.hot_pages, PAGE_SIZE, self.indexer_head_dim)
         self.raw_k = torch.zeros(self.raw_k_hot_shape, dtype = torch.half, device = device)
         self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
 
@@ -636,7 +612,7 @@ class CacheLayer_qsa(_QSASysmemMixin, QSAPlanes, CacheLayer_fp16):
         if not self.is_sysmem:
             return super().storage_size()
         raw_shape = getattr(self, "raw_k_hot_shape", None) or (
-            _qsa_hot_pages(self.raw_k_shape[0]), PAGE_SIZE, self.index_head_dim
+            _qsa_hot_pages(self.raw_k_shape[0]), PAGE_SIZE, self.indexer_head_dim
         )
         planes = (np.prod(raw_shape) + np.prod(self.pooled_shape)) * torch.half.itemsize
         hot_kv = (2 * (self.hot_pages or _qsa_hot_pages(self.shape[0])) * np.prod(self.shape[1:]) * torch.half.itemsize) if self.shape else 0
@@ -705,7 +681,7 @@ class CacheLayer_qsa_quant(_QSASysmemMixin, QSAPlanes, CacheLayer_quant):
         else:
             self.qk = self.qv = self.sk = self.sv = None
             self.gpu_qk = self.gpu_qv = self.gpu_sk = self.gpu_sv = None
-        self.raw_k_hot_shape = (self.hot_pages, PAGE_SIZE, self.index_head_dim)
+        self.raw_k_hot_shape = (self.hot_pages, PAGE_SIZE, self.indexer_head_dim)
         self.raw_k = torch.zeros(self.raw_k_hot_shape, dtype = torch.half, device = device)
         self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
 
@@ -800,7 +776,7 @@ class CacheLayer_qsa_quant(_QSASysmemMixin, QSAPlanes, CacheLayer_quant):
         if not self.is_sysmem:
             return super().storage_size()
         raw_shape = getattr(self, "raw_k_hot_shape", None) or (
-            _qsa_hot_pages(self.raw_k_shape[0]), PAGE_SIZE, self.index_head_dim
+            _qsa_hot_pages(self.raw_k_shape[0]), PAGE_SIZE, self.indexer_head_dim
         )
         planes = (np.prod(raw_shape) + np.prod(self.pooled_shape)) * torch.half.itemsize
         if not self.shape:
