@@ -79,6 +79,25 @@ def test_plan_rejects_multi_group_windows_encoding():
     assert plan_host_cpus([0, 2, (1 << 16) | 0, (1 << 16) | 2, 1, 3], 4, threads = 3, host_cores = 1) is None
 
 
+# Hybrid CPU topology: 4 P-cores (SMT) + 4 E-cores (no SMT), n_physical = 8
+ORDER_HYBRID = [0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7]
+
+
+def test_plan_hybrid_prefers_pcore_siblings_over_ecores():
+    # Workers take cores 0..5 (all 4 P-cores + 2 E-cores); trailing cores 6..7 are E-cores only
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5, 7]
+    # When workers leave at least one P-core free (threads = 3, host_cores = 2 -> cores 6..7 are
+    # still E-cores; core 3 is free if host_cores covers it, otherwise siblings keep host off E-cores)
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 3, host_cores = 5) == [6, 8, 9, 10, 11, 7]
+
+
+def test_plan_respects_env_lps_override(monkeypatch):
+    monkeypatch.setenv("EXL3_MOE_HOST_LPS", "1, 3, 5")
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5]
+    monkeypatch.setenv("EXL3_MOE_HOST_LPS", " , ")
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5, 7]
+
+
 def _current_process_cpus() -> set[int]:
     if sys.platform == "win32":
         import ctypes
