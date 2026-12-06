@@ -31,16 +31,43 @@
 // own translation units under exllamav3_ext/cpu/:
 //   moe_mul1_prep.cpp   -- Hadamard-128, prepare_rows, quantize_row, transform_out
 //   moe_mul1_scalar.cpp -- Scalar fallback kernel
-//   moe_mul1_avx2.cpp   -- AVX2 native + band-2 planar + paired + fractional kernels
-//   moe_mul1_bw.cpp     -- AVX-512 BW + paired-row banded kernels
-//   moe_mul1_vnni.cpp   -- AVX-512 VNNI banded kernels
-//   moe_mul1_vbmi.cpp   -- AVX-512 VBMI byte-permute + split-K kernels
-//   moe_mul1_pool.cpp   -- Physical-core topology and persistent spin-parked Pool
-//   moe_mul1_bench.cpp  -- Sub-1s mini-benchmark for automatic tier selection
+//   moe_mul1_avx2.cpp     -- AVX2 native + band-2 planar + paired + split-K + fractional kernels
+//   moe_mul1_avx_vnni.cpp -- 256-bit VEX AVX-VNNI band-2 planar + split-K kernels
+//   moe_mul1_bw.cpp       -- AVX-512 BW + paired-row banded kernels
+//   moe_mul1_vnni.cpp     -- AVX-512 VNNI banded kernels
+//   moe_mul1_vbmi.cpp     -- AVX-512 VBMI byte-permute + split-K kernels
+//   moe_mul1_pool.cpp     -- Physical-core topology and persistent spin-parked Pool
+//   moe_mul1_bench.cpp    -- Sub-1s mini-benchmark for automatic tier selection
 
 namespace exl3_moe_cpu {
 
 namespace {
+
+bool detect_avx_vnni_cpuid()
+{
+#if !M1_HAVE_AVX_VNNI
+    return false;
+#elif defined(__linux__)
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) return false;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(1));
+    return (eax & (1u << 4)) != 0;
+#else
+    return false;
+#endif
+#elif defined(_WIN32)
+    int l0[4] = {};
+    __cpuid(l0, 0);
+    if (l0[0] < 7) return false;
+    int l7_1[4] = {};
+    __cpuidex(l7_1, 7, 1);
+    return (l7_1[0] & (1 << 4)) != 0;
+#else
+    return false;
+#endif
+}
 
 CpuFeatures detect_hw_features()
 {
@@ -48,6 +75,7 @@ CpuFeatures detect_hw_features()
 #if defined(__GNUC__) && defined(__linux__)
     const bool fma = __builtin_cpu_supports("fma");
     f.avx2_fma = __builtin_cpu_supports("avx2") && fma;
+    f.avx_vnni = f.avx2_fma && detect_avx_vnni_cpuid();
     f.avx512_bw = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                   __builtin_cpu_supports("avx512vl") && fma;
     f.avx512_vnni = f.avx512_bw && __builtin_cpu_supports("avx512vnni");
@@ -75,6 +103,7 @@ CpuFeatures detect_hw_features()
         const bool vbmi = (info[2] & (1u << 1)) != 0;
         const bool avx2 = (info[1] & (1u << 5)) != 0;
         f.avx2_fma = avx2 && fma && ymm_os;
+        f.avx_vnni = f.avx2_fma && detect_avx_vnni_cpuid();
         f.avx512_bw = avx512 && fma && zmm_os;
         f.avx512_vnni = f.avx512_bw && vnni;
         f.avx512_vbmi = f.avx512_vnni && vbmi;
@@ -85,11 +114,13 @@ CpuFeatures detect_hw_features()
 
 bool sup_scalar(const CpuFeatures&) { return true; }
 bool sup_avx2(const CpuFeatures& f) { return f.avx2_fma; }
+bool sup_avx_vnni(const CpuFeatures& f) { return f.avx_vnni; }
 bool sup_bw(const CpuFeatures& f) { return f.avx512_bw; }
 bool sup_vnni(const CpuFeatures& f) { return f.avx512_vnni; }
 bool sup_vbmi(const CpuFeatures& f) { return f.avx512_vbmi; }
 
 bool split_k_none(const MoeCpuMatrix&) { return false; }
+bool split_k_avx2(const MoeCpuMatrix& mat) { return mat.swz && !mat.hb; }
 bool split_k_vbmi(const MoeCpuMatrix& mat) { return mat.hb || mat.bits < 8; }
 
 int swz_none(double, bool) { return 0; }
@@ -113,10 +144,6 @@ void run_scalar_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout,
 {
     run_tiles_scalar(mat, in, tout, m, tn0, tn1);
 }
-void run_avx2_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
-{
-    run_tiles_avx2(mat, in, tout, m, tn0, tn1);
-}
 void run_bw_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
 {
     run_tiles_bw(mat, in, tout, m, tn0, tn1);
@@ -127,11 +154,15 @@ void run_vnni_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, i
 }
 
 constexpr TierDesc g_tiers[NUM_ISAS] = {
-    { Isa::Scalar, "scalar", "scalar",      false, false, false, sup_scalar, split_k_none, swz_none,   planar_none, run_scalar_wrap },
-    { Isa::Avx2,   "avx2",   "avx2",        true,  true,  true,  sup_avx2,   split_k_none, swz_avx2,   planar_avx2, run_avx2_wrap   },
-    { Isa::Bw,     "bw",     "avx512-bw",   true,  true,  true,  sup_bw,     split_k_none, swz_avx512, planar_none, run_bw_wrap     },
-    { Isa::Vnni,   "vnni",   "avx512-vnni", true,  false, false, sup_vnni,   split_k_none, swz_avx512, planar_none, run_vnni_wrap   },
-    { Isa::Vbmi,   "vbmi",   "avx512-vbmi", true,  false, false, sup_vbmi,   split_k_vbmi, swz_avx512, planar_none, run_tiles_vbmi  },
+    // isa              name           display_name       prep   swz2   vnni256 s32    dup    pair   supported     split_k       swz         planar       run                 finish
+    { Isa::Scalar,    "scalar",      "scalar",          false, false, false,  true,  false, false, sup_scalar,   split_k_none, swz_none,   planar_none, run_scalar_wrap,    nullptr              },
+    { Isa::Avx2,      "avx2",        "avx2",            true,  true,  false,  false, true,  true,  sup_avx2,     split_k_none, swz_avx2,   planar_avx2, run_tiles_avx2,     nullptr              },
+    { Isa::Avx2Sk,    "avx2_sk",     "avx2-splitk",     true,  true,  false,  false, true,  true,  sup_avx2,     split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx2,     finish_partials_avx2 },
+    { Isa::AvxVnni,   "avx_vnni",    "avx-vnni",        true,  true,  true,   false, true,  true,  sup_avx_vnni, split_k_none, swz_avx2,   planar_avx2, run_tiles_avx_vnni, nullptr              },
+    { Isa::AvxVnniSk, "avx_vnni_sk", "avx-vnni-splitk", true,  true,  true,   false, true,  true,  sup_avx_vnni, split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx_vnni, finish_partials_avx2 },
+    { Isa::Bw,        "bw",          "avx512-bw",       true,  false, false,  false, true,  true,  sup_bw,       split_k_none, swz_avx512, planar_none, run_bw_wrap,        nullptr              },
+    { Isa::Vnni,      "vnni",        "avx512-vnni",     true,  false, false,  true,  false, false, sup_vnni,     split_k_none, swz_avx512, planar_none, run_vnni_wrap,      nullptr              },
+    { Isa::Vbmi,      "vbmi",        "avx512-vbmi",     true,  false, false,  true,  false, false, sup_vbmi,     split_k_vbmi, swz_avx512, planar_none, run_tiles_vbmi,     finish_partials      },
 };
 
 std::string normalize_tier_str(const std::string& raw)
@@ -150,17 +181,24 @@ const Isa g_max_isa = []{
     if (const char* e = std::getenv("EXL3_MOE_CPU_MAX_ISA"))
     {
         Isa cap;
-        if (parse_isa_name(e, cap)) return cap;
+        if (parse_isa_name(e, cap))
+        {
+            // ISA-family ceilings: capping at avx2 allows avx2 + avx2_sk; capping at avx_vnni
+            // allows up to avx_vnni_sk. heuristic_isa() still picks the non-splitk baseline.
+            if (cap == Isa::Avx2) return Isa::Avx2Sk;
+            if (cap == Isa::AvxVnni) return Isa::AvxVnniSk;
+            return cap;
+        }
     }
     return Isa::Vbmi;
 }();
 
 Isa init_isa()
 {
-    // EXL3_MOE_CPU_TIER=auto|heuristic|scalar|avx2|bw|vnni|vbmi:
+    // EXL3_MOE_CPU_TIER=auto|heuristic|scalar|avx2|avx2_sk|avx_vnni|avx_vnni_sk|bw|vnni|vbmi:
     //   auto (default): starts at heuristic on module import; MoeCpuHost runs the sub-1s
     //                   mini-benchmark on worker startup to pick the fastest supported tier.
-    //   heuristic:      keeps the static highest-supported ranking (vbmi > vnni > bw > avx2 > scalar).
+    //   heuristic:      keeps the static highest-supported ranking (vbmi > vnni > bw > avx_vnni > avx2 > scalar).
     //   <tier name>:    pins that tier directly (falls back to heuristic if unsupported).
     if (const char* e = std::getenv("EXL3_MOE_CPU_TIER"))
     {
@@ -178,7 +216,8 @@ Isa init_isa()
             else
             {
                 std::fprintf(stderr,
-                    " !! EXL3_MOE_CPU_TIER=%s unrecognized (expected auto|heuristic|scalar|avx2|bw|vnni|vbmi); "
+                    " !! EXL3_MOE_CPU_TIER=%s unrecognized "
+                    "(expected auto|heuristic|scalar|avx2|avx2_sk|avx_vnni|avx_vnni_sk|bw|vnni|vbmi); "
                     "falling back to %s\n", s.c_str(), tier_desc(heuristic_isa()).name);
             }
         }
@@ -199,11 +238,13 @@ bool tier_is_allowed(Isa isa)
 
 Isa heuristic_isa()
 {
-    for (int i = NUM_ISAS - 1; i >= 0; --i)
-    {
-        const Isa isa = static_cast<Isa>(i);
+    // Classic non-split-K heuristic ranking (split-K variants are evaluated by the auto benchmark
+    // or selected explicitly via EXL3_MOE_CPU_TIER).
+    static constexpr Isa kOrder[] = {
+        Isa::Vbmi, Isa::Vnni, Isa::Bw, Isa::AvxVnni, Isa::Avx2, Isa::Scalar
+    };
+    for (Isa isa : kOrder)
         if (tier_is_allowed(isa)) return isa;
-    }
     return Isa::Scalar;
 }
 
@@ -212,6 +253,9 @@ bool parse_isa_name(const std::string& raw, Isa& out)
     const std::string s = normalize_tier_str(raw);
     if (s == "scalar") { out = Isa::Scalar; return true; }
     if (s == "avx2") { out = Isa::Avx2; return true; }
+    if (s == "avx2_sk" || s == "avx2-sk" || s == "avx2-splitk" || s == "avx2_splitk") { out = Isa::Avx2Sk; return true; }
+    if (s == "avx_vnni" || s == "avx-vnni" || s == "avxvnni") { out = Isa::AvxVnni; return true; }
+    if (s == "avx_vnni_sk" || s == "avx-vnni-sk" || s == "avx-vnni-splitk" || s == "avxvnni_sk") { out = Isa::AvxVnniSk; return true; }
     if (s == "bw" || s == "avx512bw" || s == "avx512-bw") { out = Isa::Bw; return true; }
     if (s == "vnni" || s == "avx512" || s == "avx512vnni" || s == "avx512-vnni") { out = Isa::Vnni; return true; }
     if (s == "vbmi" || s == "avx512vbmi" || s == "avx512-vbmi") { out = Isa::Vbmi; return true; }
@@ -275,7 +319,8 @@ struct ForwardCtx
     const at::Half* x;
     float* out;
     int m_total;
-    std::vector<Chunk> chunks;
+    const Chunk* chunks = nullptr;
+    int num_chunks = 0;
 
     // workspace, per chunk (pointers into the persistent per-thread arena below: fresh
     // allocations per call cost more in first-touch page faults than the small phases do work)
@@ -313,6 +358,10 @@ struct ForwardArena
     std::vector<int32_t> partials;
     std::unique_ptr<PaddedCounter[]> cursors;
     size_t num_cursors = 0;
+    // Reusable routing buckets & chunk list (eliminates per-layer heap allocations)
+    std::vector<std::vector<std::pair<int, float>>> per_expert;
+    std::vector<int> touched_experts;
+    std::vector<Chunk> chunks;
 
     static ForwardArena& get()
     {
@@ -507,7 +556,7 @@ void decode_out_block(ForwardCtx& c, int block, bool fold)
 {
     const MoeCpuLayer& L = *c.layer;
     const int H = L.hidden_size;
-    const int nc = static_cast<int>(c.chunks.size());
+    const int nc = c.num_chunks;
     for (int j = 0; j < nc; ++j)
     {
         const Chunk& ch = c.chunks[j];
@@ -529,7 +578,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
 {
     ForwardCtx& c = *static_cast<ForwardCtx*>(vctx);
     const MoeCpuLayer& L = *c.layer;
-    const int nc = static_cast<int>(c.chunks.size());
+    const int nc = c.num_chunks;
     const int H = L.hidden_size;
     const int I = L.interm_size;
 
@@ -741,7 +790,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 const KSlice ks { tk * part / P, tk * (part + 1) / P, b * 8, c.partials + static_cast<size_t>(id) * 256 };
                 run_tiles(mat, p, nullptr, p.rows, b * 8, b * 8 + 8, &ks);
                 if (c.grp_done_gu[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
-                finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
+                active_tier_desc().finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
             }
             fold_rows(tout, p, ch.m, I, b * 128, b * 128 + 128);
             if (c.blk_done[j * nb + b].fetch_add(1, std::memory_order_acq_rel) == gu - 1)
@@ -750,7 +799,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
     }
     else
     {
-        const int nc = static_cast<int>(c.chunks.size());
+        const int nc = c.num_chunks;
         const int nb = H / 128;
         int prep_j = -1;
         run_units([&](int id)
@@ -765,7 +814,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 s.pd.tin = c.prep_d[j].tin;
                 int slot = 0;
                 for (int r = 0; r < ch.m; ++r)
-                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot);
+                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot, mat.swz && !mat.hb);
                 s.pd.rows = slot;
                 prep_j = j;
             }
@@ -779,7 +828,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 const KSlice ks { tk * part / P, tk * (part + 1) / P, b * 8, c.partials + static_cast<size_t>(id) * 256 };
                 run_tiles(mat, s.pd, nullptr, s.pd.rows, b * 8, b * 8 + 8, &ks);
                 if (c.grp_done_d[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
-                finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
+                active_tier_desc().finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
             }
             fold_rows(tout, s.pd, ch.m, H, b * 128, b * 128 + 128);
             if (c.out_done[b].fetch_add(1, std::memory_order_acq_rel) == nc - 1)
@@ -925,7 +974,7 @@ void exl3_moe_cpu_select_tier(const std::string& tier)
     Isa target;
     TORCH_CHECK(parse_isa_name(s, target),
                 "exl3_moe_cpu_select_tier: unknown tier '", tier,
-                "' (expected heuristic|scalar|avx2|bw|vnni|vbmi)");
+                "' (expected heuristic|scalar|avx2|avx2_sk|avx_vnni|avx_vnni_sk|bw|vnni|vbmi)");
     TORCH_CHECK(tier_is_allowed(target),
                 "exl3_moe_cpu_select_tier: tier '", tier,
                 "' is not supported on this CPU (or exceeds EXL3_MOE_CPU_MAX_ISA)");
@@ -1077,18 +1126,28 @@ void forward_layer_raw(
     ctx.m_total = m_total;
     std::memset(ctx.out, 0, static_cast<size_t>(m_total) * layer->hidden_size * sizeof(float));
 
-    // Group token assignments by expert, then split into chunks of MAX_M rows
-    std::vector<std::vector<std::pair<int, float>>> per_expert(layer->num_experts);
+    // Group token assignments by expert using persistent thread-local arena (zero per-layer heap allocs)
+    ForwardArena& ar = ForwardArena::get();
+    if (ar.per_expert.size() < static_cast<size_t>(layer->num_experts))
+        ar.per_expert.resize(layer->num_experts);
+    ar.touched_experts.clear();
     for (int t = 0; t < m_total; ++t)
         for (int j = 0; j < top_k; ++j)
         {
             const int32_t e = sel[static_cast<size_t>(t) * top_k + j];
             if (e >= 0 && e < layer->num_experts)
-                per_expert[e].emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+            {
+                auto& lst = ar.per_expert[e];
+                if (lst.empty()) ar.touched_experts.push_back(e);
+                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+            }
         }
-    for (int e = 0; e < layer->num_experts; ++e)
+    if (ar.touched_experts.empty()) return;
+    std::sort(ar.touched_experts.begin(), ar.touched_experts.end());
+    ar.chunks.clear();
+    for (int e : ar.touched_experts)
     {
-        auto& lst = per_expert[e];
+        auto& lst = ar.per_expert[e];
         for (size_t i = 0; i < lst.size(); i += MAX_M)
         {
             Chunk ch;
@@ -1099,16 +1158,18 @@ void forward_layer_raw(
                 ch.token[r] = lst[i + r].first;
                 ch.weight[r] = lst[i + r].second;
             }
-            ctx.chunks.push_back(ch);
+            ar.chunks.push_back(ch);
         }
+        lst.clear();
     }
-    const int nc = static_cast<int>(ctx.chunks.size());
+    ctx.chunks = ar.chunks.data();
+    ctx.num_chunks = static_cast<int>(ar.chunks.size());
+    const int nc = ctx.num_chunks;
     if (!nc) return;
 
     // Workspace: persistent per-thread arena, grown but never shrunk
     const int H = layer->hidden_size;
     const int I = layer->interm_size;
-    ForwardArena& ar = ForwardArena::get();
     auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
     grow(ar.tin_g, static_cast<size_t>(nc) * MAX_SLOTS * H);
     grow(ar.tin_u, static_cast<size_t>(nc) * MAX_SLOTS * H);
@@ -1182,8 +1243,9 @@ void forward_layer_raw(
         const int nw = (n_run > 0 && n_run < g_pool.num_workers) ? n_run : g_pool.num_workers;
         // Split-K partials hold the two GEMV rows of one token (KSlice)
         bool ok_gu = true, ok_d = true;
-        for (const Chunk& ch : ctx.chunks)
+        for (int j = 0; j < ctx.num_chunks; ++j)
         {
+            const Chunk& ch = ctx.chunks[j];
             ok_gu = ok_gu && ch.m == 1 && split_k_ok(layer->ups[ch.expert])
                           && (layer->gates.empty() || split_k_ok(layer->gates[ch.expert]));
             ok_d = ok_d && ch.m == 1 && split_k_ok(layer->downs[ch.expert]);
@@ -1223,12 +1285,15 @@ void forward_layer_raw(
             const int slot = decode ? 1 + 2 * phase : phase;
             double jb = 0;
             if (slot == 1)
-                for (const Chunk& ch : ctx.chunks)
+                for (int j = 0; j < ctx.num_chunks; ++j)
+                {
+                    const Chunk& ch = ctx.chunks[j];
                     jb += trellis_bytes(layer->ups[ch.expert])
                         + (layer->gates.empty() ? 0.0 : (double) trellis_bytes(layer->gates[ch.expert]));
+                }
             else if (slot == 3)
-                for (const Chunk& ch : ctx.chunks)
-                    jb += trellis_bytes(layer->downs[ch.expert]);
+                for (int j = 0; j < ctx.num_chunks; ++j)
+                    jb += trellis_bytes(layer->downs[ctx.chunks[j].expert]);
             const auto t0 = std::chrono::steady_clock::now();
             g_pool.run(phase_fn, &ctx, n_run);
             phase_us[slot] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();

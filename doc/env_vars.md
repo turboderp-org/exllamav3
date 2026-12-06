@@ -538,12 +538,23 @@ Selects the CPU MoE kernel tier:
 - `auto` (default): runs a sub-1s mini-benchmark across all SIMD tiers supported by the current CPU
   (using each tier's packed trellis layout and the worker's pinned thread pool at the model's shape
   and bitrate) when the CPU MoE worker starts, and locks both parent and worker to the fastest tier.
-  Skipped immediately when only one SIMD tier is available (e.g. AVX2-only CPUs).
-- `heuristic`: selects the highest supported tier statically (`vbmi` > `vnni` > `bw` > `avx2` >
-  `scalar`) without benchmarking (the previous default behavior).
-- `vbmi`, `vnni` (`avx512`), `bw` (`avx512bw`), `avx2`, `scalar`: pins a specific kernel tier
-  directly (falls back to `heuristic` if unsupported on the current CPU or capped by
-  `EXL3_MOE_CPU_MAX_ISA`).
+  Skipped immediately when only one SIMD tier is available.
+- `heuristic`: selects the highest supported non-split-K tier statically (`vbmi` > `vnni` > `bw` >
+  `avx_vnni` > `avx2` > `scalar`) without benchmarking (the previous default behavior).
+- `vbmi`, `vnni` (`avx512`), `bw` (`avx512bw`), `avx_vnni` (`avx-vnni`), `avx_vnni_sk`, `avx2`,
+  `avx2_sk`, `scalar`: pins a specific kernel tier directly (falls back to `heuristic` if
+  unsupported on the current CPU or capped by `EXL3_MOE_CPU_MAX_ISA`).
+  - `avx_vnni` / `avx_vnni_sk`: 256-bit VEX AVX-VNNI (`vpdpbusd`) over the band-2 planar layout
+    (Intel Alder/Raptor/Meteor Lake, Zen 5).
+  - `avx2_sk` / `avx_vnni_sk`: split-K along `k` for small-shape decode work balance on the band-2
+    planar layout (automatically evaluated alongside non-split-K in `auto` mode).
+
+### `EXL3_MOE_POOL_SPIN_US` (default: `4000`)
+
+Wall-clock spin budget in microseconds that CPU MoE worker pool threads spin before parking between
+dispatches (on Linux, transitioning into graduated naps; on Windows, parking via `WaitOnAddress`
+with a Dekker wakeup handshake so hot-spinning workers avoid `WakeByAddressAll` syscalls). Set to
+`0` to park immediately after the brief intra-layer `PAUSE` window.
 
 ### `EXL3_MOE_CPU_MAX_ISA` (default: unset)
 

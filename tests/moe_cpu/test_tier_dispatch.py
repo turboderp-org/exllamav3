@@ -49,7 +49,7 @@ def _select_and_lock_check():
             assert ext.exl3_moe_cpu_swizzle_group(4.0) == 0
             assert ext.exl3_moe_cpu_planar_layout(4.0) == 0
             assert not ext.exl3_moe_cpu_has_avx2()
-        elif t == "avx2":
+        elif t in ("avx2", "avx2_sk", "avx_vnni", "avx_vnni_sk"):
             assert ext.exl3_moe_cpu_swizzle_group(4.0) == 2
             assert ext.exl3_moe_cpu_planar_layout(4.0) == 1
             assert ext.exl3_moe_cpu_has_avx2()
@@ -140,11 +140,19 @@ def test_env_tier_modes():
     assert cap["active"] == "scalar"
     assert cap["supported"] == ["scalar"]
 
-    # EXL3_MOE_CPU_TIER=auto + EXL3_MOE_CPU_MAX_ISA=avx2 keeps mode "auto" and caps supported_tiers
+    # EXL3_MOE_CPU_TIER=auto + EXL3_MOE_CPU_MAX_ISA=avx2 keeps mode "auto" and caps at the avx2 family
     if "avx2" in base["supported"]:
         both = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "auto", "EXL3_MOE_CPU_MAX_ISA": "avx2"})
         assert both["tier_mode"] == "auto"
-        assert both["supported"] == ["scalar", "avx2"]
+        assert both["active"] == "avx2"
+        assert both["supported"] == ["scalar", "avx2", "avx2_sk"]
+
+    # Explicit pin to avx2_sk via EXL3_MOE_CPU_TIER
+    if "avx2_sk" in base["supported"]:
+        sk = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "avx2_sk", "EXL3_MOE_CPU_MAX_ISA": ""})
+        assert sk["tier_mode"] == "avx2_sk"
+        assert sk["active"] == "avx2_sk"
+        assert sk["display"] == "avx2-splitk"
 
 
 def test_select_tier_and_live_layer_lock():
@@ -181,9 +189,11 @@ def _parent_child_auto_handshake(tmp_dir: str):
     assert mch.TUNING.tier_mode == "auto"
     assert mch._RESOLVED_TIER is None
 
-    # First host spawn runs the child-side benchmark and locks the parent to the winner
+    # First host pre-spawns (matching model.py) then syncs tier on first layer registration
     host = object.__new__(mch.MoeCpuHost)
     host.proc = None
+    host.shm = None
+    host._tier_synced = False
     host.model_dir = tmp_dir
     host.threads = max(2, min(8, (os.cpu_count() or 2) // 2))
     host.stage_threads = 1
@@ -191,7 +201,8 @@ def _parent_child_auto_handshake(tmp_dir: str):
     host.component = "text"
 
     t0 = time.perf_counter()
-    host._spawn(bench_spec = (1024, 512, 4.0))
+    host._spawn()
+    host._ensure_tier((1024, 512, 4.0))
     dt1 = time.perf_counter() - t0
     resolved = mch._RESOLVED_TIER
     timings = list(mch._RESOLVED_TIER_TIMINGS)
@@ -207,12 +218,15 @@ def _parent_child_auto_handshake(tmp_dir: str):
     # Second host spawn in the same process reuses _RESOLVED_TIER without re-benchmarking
     host2 = object.__new__(mch.MoeCpuHost)
     host2.proc = None
+    host2.shm = None
+    host2._tier_synced = False
     host2.model_dir = tmp_dir
     host2.threads = host.threads
     host2.stage_threads = 1
     host2.pinned = False
     host2.component = "mtp"
-    host2._spawn(bench_spec = (1024, 512, 4.0))
+    host2._spawn()
+    host2._ensure_tier((1024, 512, 4.0))
     assert mch._RESOLVED_TIER == resolved
     host2._send_queue.put(("quit",))
     host2._send_queue.put(None)
@@ -227,6 +241,94 @@ def _parent_child_auto_handshake(tmp_dir: str):
         "supported_simd": [t for t in ext.exl3_moe_cpu_supported_tiers() if t != "scalar"],
         "dt1": dt1,
     }
+
+
+def _avx2_variants_parity_check():
+    """Verify bit-exact / float-rounding parity of avx2_sk (and avx_vnni / avx_vnni_sk when
+    supported) against baseline avx2 across K=1..8, m=1..5 (including split-K at m=1 with small
+    I and single-column pass at m>=3), swizzled and native."""
+    from exllamav3.ext import exllamav3_ext as ext
+    supported = ext.exl3_moe_cpu_supported_tiers()
+    variants = [t for t in ("avx2_sk", "avx_vnni", "avx_vnni_sk") if t in supported]
+    if "avx2" not in supported or not variants:
+        return True
+
+    g = torch.Generator().manual_seed(4321)
+    hid, inter, E, topk = 512, 256, 4, 2   # small inter (nb=2) forces split-K P=4 on >=8 threads
+    threads = max(4, min(16, (os.cpu_count() or 4) // 2))
+
+    def mk_trellis(k, n, K):
+        return torch.randint(-32768, 32767, (k // 16, n // 16, 16 * K), dtype = torch.int16, generator = g)
+
+    def mk_suh(n):
+        s = torch.randint(0, 2, (n,), generator = g).float() * 2 - 1
+        return (s * (0.015 + 0.004 * torch.randn(n, generator = g))).half().contiguous()
+
+    def mk_svh(n):
+        s = torch.randint(0, 2, (n,), generator = g).float() * 2 - 1
+        return (s * (1.0 + 0.1 * torch.randn(n, generator = g))).half().contiguous()
+
+    for K in range(1, 9):
+        gt, gs, gv, ut, us, uv, dt, ds, dv = ([] for _ in range(9))
+        for _ in range(E):
+            gt.append(mk_trellis(hid, inter, K)); gs.append(mk_suh(hid)); gv.append(mk_svh(inter))
+            ut.append(mk_trellis(hid, inter, K)); us.append(mk_suh(hid)); uv.append(mk_svh(inter))
+            dt.append(mk_trellis(inter, hid, K)); ds.append(mk_suh(inter)); dv.append(mk_svh(hid))
+
+        # Precompute swizzled tensors once (all AVX2-family tiers share band-2 + planar layout)
+        ext.exl3_moe_cpu_select_tier("avx2")
+        gt_s = [swizzle(t) for t in gt]
+        ut_s = [swizzle(t) for t in ut]
+        dt_s = [swizzle(t) for t in dt]
+
+        cases = []
+        for tokens in (1, 2, 3, 4, 5):
+            x = torch.randn(tokens, hid, generator = g).half()
+            # Also inject one wide-row outlier case at tokens==1 to test 2-row split-K partials
+            if tokens == 1:
+                x[0, 0] = 64.0
+            sel = torch.tensor([[0, 1]] * tokens, dtype = torch.int64)
+            w = torch.full((tokens, topk), 0.5, dtype = torch.float16)
+            cases.append((tokens, x.contiguous(), sel.contiguous(), w.contiguous()))
+
+        ref = {}
+        for swz in (False, True):
+            ext.exl3_moe_cpu_select_tier("avx2")
+            h = ext.exl3_moe_cpu_make_layer(
+                gt_s if swz else gt, gs, gv,
+                ut_s if swz else ut, us, uv,
+                dt_s if swz else dt, ds, dv,
+                [], [], [], 0, 0.0, 0.0, 1 if swz else 0,
+            )
+            try:
+                for tokens, x, sel, w in cases:
+                    out = torch.zeros(tokens, hid, dtype = torch.float32)
+                    ext.exl3_moe_cpu_forward(h, x, sel, w, out, threads)
+                    ref[(swz, tokens)] = out.clone()
+            finally:
+                ext.exl3_moe_cpu_free_layer(h)
+
+            for vt in variants:
+                ext.exl3_moe_cpu_select_tier(vt)
+                h = ext.exl3_moe_cpu_make_layer(
+                    gt_s if swz else gt, gs, gv,
+                    ut_s if swz else ut, us, uv,
+                    dt_s if swz else dt, ds, dv,
+                    [], [], [], 0, 0.0, 0.0, 1 if swz else 0,
+                )
+                try:
+                    for tokens, x, sel, w in cases:
+                        out = torch.zeros(tokens, hid, dtype = torch.float32)
+                        ext.exl3_moe_cpu_forward(h, x, sel, w, out, threads)
+                        diff = (out - ref[(swz, tokens)]).norm() / ref[(swz, tokens)].norm().clamp_min(1e-6)
+                        assert diff < 1e-5, f"tier={vt} K={K} swz={swz} tokens={tokens} rel_l2={diff:.3e}"
+                finally:
+                    ext.exl3_moe_cpu_free_layer(h)
+    return True
+
+
+def test_avx2_splitk_and_avx_vnni_parity():
+    assert run_isolated(_avx2_variants_parity_check, env = {"EXL3_MOE_CPU_MAX_ISA": ""}) is True
 
 
 def test_parent_child_auto_tier_handshake(tmp_path):

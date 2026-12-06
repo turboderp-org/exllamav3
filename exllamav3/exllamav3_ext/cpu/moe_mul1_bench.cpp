@@ -17,6 +17,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#else
+#include <windows.h>
+#endif
+
 namespace exl3_moe_cpu {
 
 namespace {
@@ -144,6 +151,37 @@ struct IsaRestoreGuard
     ~IsaRestoreGuard() { if (active) g_isa = saved; }
 };
 
+// Pool::ensure() pins its caller (worker 0) to core_order[0]. Restore the caller's thread
+// affinity after benchmarking so the worker's loader thread (and any threads it spawns to
+// read/repack layers) does not stay confined to a single core.
+struct CallerAffinityGuard
+{
+#ifdef __linux__
+    cpu_set_t saved{};
+    bool valid = false;
+    CallerAffinityGuard()
+    {
+        CPU_ZERO(&saved);
+        valid = (pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0);
+    }
+    ~CallerAffinityGuard()
+    {
+        if (valid) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+    }
+#else
+    GROUP_AFFINITY saved{};
+    bool valid = false;
+    CallerAffinityGuard()
+    {
+        valid = (GetThreadGroupAffinity(GetCurrentThread(), &saved) != 0);
+    }
+    ~CallerAffinityGuard()
+    {
+        if (valid) SetThreadGroupAffinity(GetCurrentThread(), &saved, nullptr);
+    }
+#endif
+};
+
 std::mutex g_bench_mutex;
 
 } // namespace
@@ -234,6 +272,7 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
     }
 
     // Native trellis buffer initialized in parallel
+    CallerAffinityGuard affinity_guard;
     const size_t total_u16 = static_cast<size_t>(E) * expert_u16;
     std::vector<uint16_t> native_buf(total_u16);
     {
@@ -366,35 +405,38 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
         if (ms < min_unit_ms) min_unit_ms = ms;
     }
 
-    // Adaptive repetition count: target ~35 ms per sweep per tier (~280 ms total for 4 tiers),
-    // with a hard 90 ms per-sweep cap so even slow CPUs finish well under 1 second.
-    const int target_reps = std::clamp(static_cast<int>(35.0 / std::max(min_unit_ms, 0.05)), 2, 32);
+    // Adaptive repetition count: budget ~140 ms per sweep across all candidate tiers (~280 ms
+    // total for 2 interleaved sweeps regardless of whether 2 or 7 tiers are supported), with
+    // >= 3 samples per sweep (6+ total per tier) for robust median filtering and a hard 90 ms
+    // per-tier sweep cap so even slow CPUs stay comfortably sub-1s.
+    const double per_tier_ms = std::clamp(140.0 / static_cast<double>(candidates.size()), 20.0, 35.0);
+    const int target_reps = std::clamp(static_cast<int>(per_tier_ms / std::max(min_unit_ms, 0.05)), 3, 32);
     constexpr double MAX_SWEEP_MS = 90.0;
 
-    std::vector<double> total_bytes(candidates.size(), 0.0);
-    std::vector<double> total_sec(candidates.size(), 0.0);
+    std::vector<std::vector<double>> unit_samples(candidates.size());
 
-    // Two interleaved sweeps (forward + reverse order) to cancel turbo/thermal drift
+    // Two interleaved sweeps (forward + reverse order) to cancel turbo/thermal drift; per-unit
+    // median rejects single OS scheduler/preemption hiccups on busy multi-core systems.
     for (int sweep = 0; sweep < 2; ++sweep)
     {
         for (size_t k_idx = 0; k_idx < candidates.size(); ++k_idx)
         {
             const size_t ci = (sweep == 0) ? k_idx : (candidates.size() - 1 - k_idx);
             g_isa = candidates[ci];
-            const auto t0 = std::chrono::steady_clock::now();
+            const auto sweep_t0 = std::chrono::steady_clock::now();
             int ran = 0;
             for (int r = 0; r < target_reps; ++r)
             {
+                const auto u0 = std::chrono::steady_clock::now();
                 run_unit(ci, cursor);
+                const double u_sec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - u0).count();
+                unit_samples[ci].push_back(u_sec);
                 ++ran;
                 const double elapsed_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ran >= 2 && elapsed_ms >= MAX_SWEEP_MS) break;
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sweep_t0).count();
+                if (ran >= 3 && elapsed_ms >= MAX_SWEEP_MS) break;
             }
-            const double elapsed_s =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            total_bytes[ci] += static_cast<double>(ran) * unit_bytes;
-            total_sec[ci] += elapsed_s;
         }
     }
 
@@ -407,7 +449,12 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
     scores.reserve(candidates.size());
     for (size_t ci = 0; ci < candidates.size(); ++ci)
     {
-        const double gbps = (total_sec[ci] > 0.0) ? (total_bytes[ci] / total_sec[ci] / 1e9) : 0.0;
+        auto& sv = unit_samples[ci];
+        std::sort(sv.begin(), sv.end());
+        const size_t n_s = sv.size();
+        const double med_sec = (n_s == 0) ? 0.0
+            : (n_s & 1) ? sv[n_s / 2] : 0.5 * (sv[n_s / 2 - 1] + sv[n_s / 2]);
+        const double gbps = (med_sec > 0.0) ? (unit_bytes / med_sec / 1e9) : 0.0;
         scores.push_back({ candidates[ci], gbps });
     }
     std::sort(scores.begin(), scores.end(), [](const Score& a, const Score& b) { return a.gbps > b.gbps; });

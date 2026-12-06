@@ -845,10 +845,12 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 req_tier, req_spec = msg[1], msg[2]
                 if req_tier == "auto":
                     bk, bn, bK = req_spec if req_spec is not None else (2048, 1024, 4.0)
+                    tb0 = time.perf_counter()
                     best, timings = cext.exl3_moe_cpu_benchmark_tiers(
                         threads, int(bk), int(bn), float(bK), TUNING.swizzle, True
                     )
-                    conn.send(("tier", best, timings))
+                    tb_ms = (time.perf_counter() - tb0) * 1000.0
+                    conn.send(("tier", best, timings, tb_ms))
                 elif req_tier:
                     cext.exl3_moe_cpu_select_tier(req_tier)
                 continue
@@ -1061,6 +1063,7 @@ class MoeCpuHost:
         self.shm = None
         self.proc = None
         self.conn = None
+        self._tier_synced = False
         self.seq = 0
         self.next_slot = 0
         self.slot_last_seq = [0] * MOE_MAX_SLOTS
@@ -1108,32 +1111,9 @@ class MoeCpuHost:
         self._promo = {}
         self.batch_recon = TUNING.stream_batch_recon
 
-    def _spawn(self, bench_spec = None):
-        global _RESOLVED_TIER, _RESOLVED_TIER_TIMINGS
+    def _spawn(self):
         if self.proc is not None:
             return
-        tier_arg = _RESOLVED_TIER
-        if tier_arg is None:
-            mode = getattr(TUNING, "tier_mode", "heuristic")
-            if mode == "auto" and bench_spec is not None:
-                simd_tiers = [t for t in ext.exl3_moe_cpu_supported_tiers() if t != "scalar"]
-                if len(simd_tiers) >= 2:
-                    tier_arg = "auto"
-                else:
-                    tier_arg = ext.exl3_moe_cpu_active_tier()
-                    _RESOLVED_TIER = tier_arg
-            else:
-                if bench_spec is not None and mode and mode != "auto":
-                    try:
-                        ext.exl3_moe_cpu_select_tier(mode)
-                    except RuntimeError:
-                        # Unsupported/unrecognized EXL3_MOE_CPU_TIER already warned at extension
-                        # init and fell back to heuristic; keep the active fallback tier.
-                        pass
-                tier_arg = ext.exl3_moe_cpu_active_tier()
-                if bench_spec is not None:
-                    _RESOLVED_TIER = tier_arg
-
         ctx = multiprocessing.get_context("spawn")
         self.conn, child_conn = ctx.Pipe(duplex = True)
         self.proc = ctx.Process(
@@ -1145,36 +1125,12 @@ class MoeCpuHost:
         )
         self.proc.start()
         child_conn.close()
-
-        if tier_arg == "auto":
-            import time
-            self.conn.send(("tier", "auto", bench_spec))
-            timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
-            t0 = time.time()
-            while True:
-                if self.conn.poll(0.05):
-                    msg = self.conn.recv()
-                    if msg[0] == "err":
-                        raise RuntimeError(f"CPU MoE worker tier benchmark failed:\n{msg[1]}")
-                    if msg[0] == "tier":
-                        _RESOLVED_TIER = msg[1]
-                        _RESOLVED_TIER_TIMINGS = list(msg[2])
-                        ext.exl3_moe_cpu_select_tier(_RESOLVED_TIER)
-                        break
-                    raise RuntimeError(f"Unexpected message from CPU MoE worker during tier selection: {msg[0]!r}")
-                if not self.proc.is_alive():
-                    raise RuntimeError("CPU MoE worker process died during tier selection")
-                if time.time() - t0 > timeout:
-                    raise RuntimeError(
-                        f"CPU MoE worker tier benchmark timeout ({timeout:.0f} s; EXL3_MOE_CPU_START_TIMEOUT overrides)")
         # Parent -> child messages go through a queue and a sender thread: a layer spec is tens
         # of KB, and a direct send would block the loading thread until the child's receiver
         # takes it, which it only gets to do between its own loader calls
         import queue
         import threading
         self._send_queue = queue.Queue()
-        if bench_spec is not None and tier_arg != "auto":
-            self._send_queue.put(("tier", tier_arg, None))
         def sender():
             while True:
                 msg = self._send_queue.get()
@@ -1190,6 +1146,67 @@ class MoeCpuHost:
         # the shm views and pipe machinery that shutdown() needs; PDEATHSIG in the child covers
         # the paths where no Python hook runs at all
         cleanupper.register_atexit(self.shutdown)
+
+    def _ensure_tier(self, bench_spec):
+        """Resolve and synchronize the active CPU kernel tier between parent and child worker
+        before the first layer is sent. Separated from _spawn() because model.py pre-spawns the
+        worker before any layer's dimensions or bitrate are known."""
+        global _RESOLVED_TIER, _RESOLVED_TIER_TIMINGS
+        if getattr(self, "_tier_synced", False):
+            return
+        tier_arg = _RESOLVED_TIER
+        if tier_arg is None:
+            mode = getattr(TUNING, "tier_mode", "heuristic")
+            if mode == "auto":
+                simd_tiers = [t for t in ext.exl3_moe_cpu_supported_tiers() if t != "scalar"]
+                if len(simd_tiers) >= 2:
+                    tier_arg = "auto"
+                else:
+                    tier_arg = ext.exl3_moe_cpu_active_tier()
+                    _RESOLVED_TIER = tier_arg
+            else:
+                if mode:
+                    try:
+                        ext.exl3_moe_cpu_select_tier(mode)
+                    except RuntimeError:
+                        # Unsupported/unrecognized EXL3_MOE_CPU_TIER already warned at extension
+                        # init and fell back to heuristic; keep the active fallback tier.
+                        pass
+                tier_arg = ext.exl3_moe_cpu_active_tier()
+                _RESOLVED_TIER = tier_arg
+
+        if tier_arg == "auto":
+            import time
+            self._send_queue.put(("tier", "auto", bench_spec))
+            timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
+            t0 = time.time()
+            while True:
+                if self.conn.poll(0.05):
+                    msg = self.conn.recv()
+                    if msg[0] == "err":
+                        raise RuntimeError(f"CPU MoE worker tier benchmark failed:\n{msg[1]}")
+                    if msg[0] == "tier":
+                        _RESOLVED_TIER = msg[1]
+                        _RESOLVED_TIER_TIMINGS = list(msg[2])
+                        tb_ms = msg[3] if len(msg) > 3 else (time.time() - t0) * 1000.0
+                        ext.exl3_moe_cpu_select_tier(_RESOLVED_TIER)
+                        if _RESOLVED_TIER_TIMINGS:
+                            bk, bn, bK = bench_spec if bench_spec is not None else (2048, 1024, 4.0)
+                            k_str = f"{bK:g}"
+                            summary = ", ".join(f"{name} {gbps:.1f}" for name, gbps in _RESOLVED_TIER_TIMINGS)
+                            disp = ext.exl3_moe_cpu_active_tier_display()
+                            print(f" -- CPU MoE tier benchmark ({int(bk)}x{int(bn)}, K={k_str}, {self.threads} threads, "
+                                  f"{tb_ms:.0f} ms): {summary} GB/s -> {disp}", flush = True)
+                        break
+                    raise RuntimeError(f"Unexpected message from CPU MoE worker during tier selection: {msg[0]!r}")
+                if not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker process died during tier selection")
+                if time.time() - t0 > timeout:
+                    raise RuntimeError(
+                        f"CPU MoE worker tier benchmark timeout ({timeout:.0f} s; EXL3_MOE_CPU_START_TIMEOUT overrides)")
+        else:
+            self._send_queue.put(("tier", tier_arg, None))
+        self._tier_synced = True
 
     def _pump(self, timeout):
         """Receive one message from the child, surfacing errors and death"""
@@ -1324,7 +1341,8 @@ class MoeCpuHost:
                 bench_spec = (int(pd[0]), int(pd[1]), float(pd[2]))
         if bench_spec is None:
             bench_spec = (int(hi), max(128, int(ho)), 4.0)
-        self._spawn(bench_spec)
+        self._spawn()
+        self._ensure_tier(bench_spec)
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
             # activation: BlockSparseMLP.activation_fn_idx (0 silu, 1 gelu, 2 gateless relu2, 3 swiglu_oai,
@@ -1485,9 +1503,6 @@ class MoeCpuHost:
         self._flags_u32 = u32
         self._start_watchdog()
         kern = ext.exl3_moe_cpu_active_tier_display()
-        if _RESOLVED_TIER_TIMINGS:
-            bench_str = ", ".join(f"{name} {gbps:.1f}" for name, gbps in _RESOLVED_TIER_TIMINGS)
-            kern = f"{kern} (auto: {bench_str} GB/s)"
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
         # The worker was spawned before this and pins its own threads; keep the host off them
         _apply_host_affinity(self.threads, TUNING.host_cores)
@@ -2498,6 +2513,7 @@ class MoeCpuHost:
             except Exception:
                 pass
             self.proc = None
+        self._tier_synced = False
         # Full reset: a later re-registration must not resolve stale indices against a child
         # that no longer exists
         self.specs = []

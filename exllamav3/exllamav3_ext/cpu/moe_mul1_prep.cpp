@@ -113,7 +113,7 @@ inline int32_t hsum_epi32_avx2(__m256i v)
 
 // The activation layouts of one int8 row (see PreparedIn); splat_pair takes the 8 values as 4 pairs
 M1_TARGET_AVX2
-inline void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
+M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
 {
     if (splat_pair)
     {
@@ -124,8 +124,11 @@ inline void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t
         const __m256i packed = _mm256_permutevar8x32_epi32(pairs, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(splat_pair), _mm256_castsi256_si128(packed));
     }
-    const __m256i b = _mm256_and_si256(v, _mm256_set1_epi32(0xff));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(splat), _mm256_mullo_epi32(b, _mm256_set1_epi32(0x01010101)));
+    if (splat)
+    {
+        const __m256i b = _mm256_and_si256(v, _mm256_set1_epi32(0xff));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(splat), _mm256_mullo_epi32(b, _mm256_set1_epi32(0x01010101)));
+    }
     // x in both 16-bit slots: the low 16 bits of v are already the two's-complement i16
     // activation; replicate into the high slot
     if (splat_dup)
@@ -156,8 +159,9 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
         const __m256i vl = _mm256_sub_epi32(v, _mm256_slli_epi32(vh, 7));
         vsum_h = _mm256_add_epi32(vsum_h, vh);
         vsum_l = _mm256_add_epi32(vsum_l, vl);
-        store_x8_avx2(vh, splat + i, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
-        store_x8_avx2(vl, splat + k + i, splat_dup ? splat_dup + k + i : nullptr,
+        store_x8_avx2(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+                      splat_pair ? splat_pair + i / 2 : nullptr);
+        store_x8_avx2(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
                       splat_pair ? splat_pair + k / 2 + i / 2 : nullptr);
     }
     q_out[0] = q * 128.0f;
@@ -185,7 +189,8 @@ int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int3
         v = _mm256_min_epi32(hi, _mm256_max_epi32(lo, v));
         vsum = _mm256_add_epi32(vsum, v);
         vzero = _mm256_sub_epi32(vzero, _mm256_cmpeq_epi32(v, _mm256_setzero_si256()));
-        store_x8_avx2(v, splat + i, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
+        store_x8_avx2(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr,
+                      splat_pair ? splat_pair + i / 2 : nullptr);
     }
     s_out = hsum_epi32_avx2(vsum);
     q_out = q;
@@ -246,16 +251,19 @@ void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* 
 }
 
 // int8 quantization of token row r (transformed, in dst) into GEMV row `slot`, one scale per
-// GEMV row; two rows for a token that goes wide. Returns the next free slot
-int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot)
+// GEMV row; two rows for a token that goes wide. Returns the next free slot.
+// swz_int: matrix uses swizzled integer layout (allows skipping unused splat buffers on AVX2/AVX-VNNI)
+int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int)
 {
     const TierDesc& td = active_tier_desc();
-    int32_t* splat = p.splat32 + static_cast<size_t>(slot) * k;
-    // dup/pair are only read by the AVX2/BW maddubs kernels; skip the stores on the VNNI/VBMI tiers
-    int32_t* splat_dup = (p.splat_dup && td.needs_splat_dup)
-        ? p.splat_dup + static_cast<size_t>(slot) * k : nullptr;
-    int32_t* splat_pair = (p.splat_pair && td.needs_splat_pair)
-        ? p.splat_pair + static_cast<size_t>(slot) * (k / 2) : nullptr;
+    const bool avx2_swz_int = swz_int && td.uses_avx2_swz_int;
+    const bool use_vnni256 = avx2_swz_int && td.uses_vnni256_swz_int;
+    const bool need_s32 = td.needs_splat32 || use_vnni256;
+    const bool need_dup = !avx2_swz_int && td.needs_splat_dup;
+    const bool need_pair = !use_vnni256 && td.needs_splat_pair;
+    int32_t* splat = (p.splat32 && need_s32) ? p.splat32 + static_cast<size_t>(slot) * k : nullptr;
+    int32_t* splat_dup = (p.splat_dup && need_dup) ? p.splat_dup + static_cast<size_t>(slot) * k : nullptr;
+    int32_t* splat_pair = (p.splat_pair && need_pair) ? p.splat_pair + static_cast<size_t>(slot) * (k / 2) : nullptr;
     p.slot[r] = static_cast<uint8_t>(slot);
     p.wide[r] = 0;
     float q;
@@ -278,12 +286,15 @@ int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot)
         q = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float rq = 1.0f / q;
         s = 0;
-        for (int i = 0; i < k; ++i)
+        if (splat)
         {
-            int v = static_cast<int>(std::lround(dst[i] * rq));
-            v = std::clamp(v, -127, 127);
-            s += v;
-            splat[i] = static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(v))) * 0x01010101;
+            for (int i = 0; i < k; ++i)
+            {
+                int v = static_cast<int>(std::lround(dst[i] * rq));
+                v = std::clamp(v, -127, 127);
+                s += v;
+                splat[i] = static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(v))) * 0x01010101;
+            }
         }
     }
     p.q[slot] = q;
@@ -329,7 +340,7 @@ void prepare_rows
             }
         }
 
-        slot = quantize_row(dst, k, p, r, slot);
+        slot = quantize_row(dst, k, p, r, slot, mat.swz && !mat.hb);
     }
     p.rows = slot;
 }

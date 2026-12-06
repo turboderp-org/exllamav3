@@ -1,6 +1,6 @@
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 
-#include "moe_mul1_common.h"
+#include "moe_mul1_avx2_planar.h"
 
 namespace exl3_moe_cpu {
 
@@ -52,7 +52,7 @@ constexpr std::array<int32_t, 8> avx2_lane_idx()
 // bitrates collapse to a single unconditional permute, same as VNNI's cheapest case)
 template <int bits, bool hb, int row, bool second_word, int half, int Reg = 0>
 M1_TARGET_AVX2
-inline __m256i avx2_gather_half(const __m256i (&preg)[avx2_regs(bits, hb)])
+M1_ALWAYS_INLINE __m256i avx2_gather_half(const __m256i (&preg)[avx2_regs(bits, hb)])
 {
     // All-compile-time-constant arguments: the compiler folds this to a single constant load,
     // same as a hand-written lookup table. No lambda (this function is target-attributed, and
@@ -269,142 +269,8 @@ void avx2_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int 
 }
 
 // -------------------------------------------------------------------------------------------
-//   AVX2 swizzle: band-2 kernel over the group-2 + planar layout
+//   AVX2 swizzle: band-2 kernel over the group-2 + planar layout (shared helpers in moe_mul1_avx2_planar.h)
 // -------------------------------------------------------------------------------------------
-
-// Integer planes contain eight dwords; fractional planes contain eight chronological
-// halfwords, widened once on load. Neither representation changes the tile byte count.
-constexpr int avx2_planar_regs(int bits, bool hb) { return hb ? rate_k2(bits, true) : bits; }
-
-template <int bits, bool hb>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE void avx2_load_planar(const uint16_t* packed,
-    __m256i (&preg)[avx2_planar_regs(bits, hb)])
-{
-    static_assert(!hb || (bits >= 1 && bits <= 3), "fractional planar rate");
-    static_assert(tile_u16(bits, hb) == avx2_planar_regs(bits, hb) * (hb ? 8 : 16),
-                  "planar loads exactly cover the tile");
-    for (int i = 0; i < avx2_planar_regs(bits, hb); ++i)
-    {
-        if constexpr (hb)
-            preg[i] = _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                reinterpret_cast<const __m128i*>(packed + i * 8)));
-        else
-            preg[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed + i * 16));
-    }
-}
-
-template <int bits, int row, bool second_word, int half>
-constexpr std::array<int32_t, 8> make_halfword_indices()
-{
-    constexpr auto inv = make_tc_perm_inv();
-    std::array<int32_t, 8> idx{};
-    for (int c = 0; c < 8; ++c)
-    {
-        const int end = state_end(bits, true, inv[row * 16 + half * 8 + c]);
-        idx[c] = ((end - (second_word ? 1 : 16)) / 16) % tile_u16(bits, true);
-    }
-    return idx;
-}
-
-template <int bits, int row, int half>
-constexpr bool halfword_planar_ok()
-{
-    constexpr int q = rate_k2(bits, true);
-    constexpr int count = tile_u16(bits, true);
-    constexpr auto inv = make_tc_perm_inv();
-    constexpr auto a = make_halfword_indices<bits, row, false, half>();
-    constexpr auto b = make_halfword_indices<bits, row, true, half>();
-    constexpr int shift = row_shift<bits, true, row>(half * 8) % 16;
-    for (int c = 0; c < 8; ++c)
-    {
-        const int end = state_end(bits, true, inv[row * 16 + half * 8 + c]);
-        if (a[c] < 0 || a[c] >= count || b[c] < 0 || b[c] >= count) return false;
-        if (a[c] % q != a[0] % q || b[c] % q != b[0] % q) return false;
-        if (a[c] / q != (a[0] / q + c) % 8 || b[c] / q != (b[0] / q + c) % 8) return false;
-        if ((16 - end % 16) % 16 != shift ||
-            row_shift<bits, true, row>(half * 8 + c) % 16 != shift) return false;
-        if (a[c] != (b[c] + count - (shift != 0)) % count) return false;
-    }
-    return true;
-}
-
-// The loader stores packed[8*(j%Q)+j/Q] = native[j xor 1]. The xor corrects
-// little-endian dword halfword order; the bytes within each halfword are unchanged.
-template <int bits, int row, bool second_word, int half>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE __m256i avx2_gather_halfword_planar(const __m256i (&preg)[2 * bits + 1])
-{
-    static_assert(bits >= 1 && bits <= 3 && row >= 0 && row < 16 && half >= 0 && half < 2,
-                  "fractional half-row bounds");
-    static_assert(halfword_planar_ok<bits, row, half>(), "fractional plane, lane or shift mismatch");
-    constexpr int q = rate_k2(bits, true);
-    constexpr auto idx = make_halfword_indices<bits, row, second_word, half>();
-    if constexpr (idx[0] / q == 0) return preg[idx[0] % q];
-    const __m256i lane = _mm256_setr_epi32(idx[0] / q, idx[1] / q, idx[2] / q, idx[3] / q,
-                                         idx[4] / q, idx[5] / q, idx[6] / q, idx[7] / q);
-    return _mm256_permutevar8x32_epi32(preg[idx[0] % q], lane);
-}
-
-// Only the selected 16-bit half is meaningful, as in avx2_half_state_planar.
-template <int bits, int row, int half, bool high>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE __m256i avx2_half_state_halfword(const __m256i (&preg)[2 * bits + 1])
-{
-    constexpr int shift = row_shift<bits, true, row>(half * 8) % 16;
-    const __m256i b = avx2_gather_halfword_planar<bits, row, true, half>(preg);
-    __m256i state = b;
-    if constexpr (shift != 0)
-    {
-        const __m256i a = avx2_gather_halfword_planar<bits, row, false, half>(preg);
-        state = _mm256_or_si256(_mm256_slli_epi32(a, 16 - shift), _mm256_srli_epi32(b, shift));
-    }
-    if constexpr (high) return _mm256_slli_epi32(state, 16);
-    else return state;
-}
-
-// Register holding a half-row's source dwords under the planar order: the half-row's dword
-// residue class mod bits. All 8 columns must agree (the orbit property); a disagreement is
-// a layout bug, caught at compile time by the caller's static_assert.
-template <int bits, int row, bool second_word, int half>
-constexpr int planar_reg()
-{
-    constexpr auto idx = make_row_indices<bits, false, row, second_word>();
-    const int r = idx[half * 8] % bits;
-    for (int c = 1; c < 8; ++c)
-        if (idx[half * 8 + c] % bits != r) return -1;
-    return r;
-}
-
-// True when the half-row's lanes are already 0..7 inside the register: GCC does not fold an
-// identity vpermd (it emits the permute plus its constant), so those slots must return the
-// register directly. Most row/half slots qualify at every rate, so the wasted permutes would
-// be a measurable share of the kernel's ALU work.
-template <int bits, int row, bool second_word, int half>
-constexpr bool planar_identity()
-{
-    constexpr auto idx = make_row_indices<bits, false, row, second_word>();
-    for (int c = 0; c < 8; ++c)
-        if (idx[half * 8 + c] / bits != c) return false;
-    return true;
-}
-
-// One vpermd replaces avx2_gather_half's register walk: native dword w of the tile lives at
-// planar position 8 * (w % bits) + w / bits, i.e. in register w % bits at lane w / bits
-template <int bits, int row, bool second_word, int half>
-M1_TARGET_AVX2
-inline __m256i avx2_gather_half_planar(const __m256i (&preg)[bits])
-{
-    static_assert(planar_reg<bits, row, second_word, half>() >= 0, "half-row words span registers");
-    if constexpr (planar_identity<bits, row, second_word, half>())
-        return preg[planar_reg<bits, row, second_word, half>()];
-    constexpr auto idx = make_row_indices<bits, false, row, second_word>();
-    const __m256i lane = _mm256_setr_epi32(
-        idx[half * 8 + 0] / bits, idx[half * 8 + 1] / bits, idx[half * 8 + 2] / bits,
-        idx[half * 8 + 3] / bits, idx[half * 8 + 4] / bits, idx[half * 8 + 5] / bits,
-        idx[half * 8 + 6] / bits, idx[half * 8 + 7] / bits);
-    return _mm256_permutevar8x32_epi32(preg[planar_reg<bits, row, second_word, half>()], lane);
-}
 
 template <int bits, int row>
 M1_TARGET_AVX2
@@ -522,49 +388,8 @@ void avx2_swz2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
 // Paired-row variant of avx2_swz2 on the same band-2 + planar layout, the AVX2 tier's kernel
 // whenever the caller prepared the paired activations (PreparedIn::splat_pair). Tile rows 2p and
 // 2p+1 share one register, each 8-lane half-row's 16-bit state in the low (row 2p) or high
-// (2p+1) half of each dword, and are hashed with 16-bit multiplies: the low half of s * MUL1 is
-// lo16(s * c1), the high half hi16(s * c1) + lo16(s * c2), with c1/c2 the multiplier's halves.
-// Two vpmaddubsw against ones give the per-row bytesums (<= 1020) as i16, and one vpmaddwd per
-// token row against (x[2p], x[2p+1]) folds both k-rows into a single i32: half the per-token
-// work of avx2_accum_row, which bounds the multi-token rows. Same integer sums, so the outputs
-// match avx2_swz2 bitwise.
-//
-// The funnel (b >> s) | (a << (32 - s)) of the state extraction is pruned per half-row: the
-// consumer keeps only one 16-bit half, so the first word's contribution is dead whenever it
-// lands outside that half (s <= 16), which removes its gather and shift for most half-rows
-template <int s>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE __m256i avx2_funnel_lo(__m256i a, __m256i b)   // state in bits 0..15
-{
-    if constexpr (s <= 16) { (void) a; return s ? _mm256_srli_epi32(b, s) : b; }
-    else return _mm256_or_si256(_mm256_srli_epi32(b, s), _mm256_slli_epi32(a, 32 - s));
-}
-
-template <int s>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE __m256i avx2_funnel_hi(__m256i a, __m256i b)   // state in bits 16..31
-{
-    if constexpr (s < 16) { (void) a; return _mm256_slli_epi32(b, 16 - s); }
-    else if constexpr (s == 16) { (void) a; return b; }
-    else return _mm256_or_si256(_mm256_srli_epi32(b, s - 16), _mm256_slli_epi32(a, 48 - s));
-}
-
-template <int bits, int row, int half, bool high, bool hb = false>
-M1_TARGET_AVX2
-M1_ALWAYS_INLINE __m256i avx2_half_state_planar(const __m256i (&preg)[avx2_planar_regs(bits, hb)])
-{
-    if constexpr (hb)
-        return avx2_half_state_halfword<bits, row, half, high>(preg);
-    else
-    {
-        constexpr int sft = row_shift<bits, false, row>(half * 8);
-        const __m256i b = avx2_gather_half_planar<bits, row, true, half>(preg);
-        __m256i a = b;
-        if constexpr (sft > 16) a = avx2_gather_half_planar<bits, row, false, half>(preg);
-        if constexpr (high) return avx2_funnel_hi<sft>(a, b);
-        else return avx2_funnel_lo<sft>(a, b);
-    }
-}
+// (2p+1) half of each dword, and are hashed with 16-bit multiplies. Same integer sums, so the
+// outputs match avx2_swz2 bitwise.
 
 struct Avx2PairConsts
 {
@@ -611,10 +436,13 @@ M1_ALWAYS_INLINE void avx2_pair_rows_accum(const __m256i (&preg)[avx2_planar_reg
 
 template <int bits, int Rows, bool hb = false>
 M1_TARGET_AVX2
-void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1)
+void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1,
+                    const KSlice* ks = nullptr)
 {
     const int tiles_k = mat.k / 16;
     const int kh = mat.k / 2;
+    const int kt0 = ks ? ks->kt0 : 0;
+    const int kt1 = ks ? ks->kt1 : tiles_k;
     constexpr int packed_size = tile_u16(bits, hb);
     const Avx2PairConsts C {
         _mm256_set1_epi16(static_cast<short>(MUL1_MULT & 0xffff)),
@@ -625,34 +453,86 @@ void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, 
 
     for (int pair = tn0; pair < tn1; pair += 2)
     {
-        __m256i accA[Rows][2], accB[Rows][2];
-        for (int i = 0; i < Rows; ++i)
+        const uint16_t* pA0 = mat.trellis
+            + static_cast<size_t>(pair >> 1) * tiles_k * 2 * packed_size
+            + static_cast<size_t>(kt0) * step;
+        const uint16_t* pB0 = pA0 + packed_size;
+        if constexpr (Rows <= 2)
         {
-            accA[i][0] = _mm256_setzero_si256(); accA[i][1] = _mm256_setzero_si256();
-            accB[i][0] = _mm256_setzero_si256(); accB[i][1] = _mm256_setzero_si256();
+            __m256i accA[Rows][2], accB[Rows][2];
+            for (int i = 0; i < Rows; ++i)
+            {
+                accA[i][0] = _mm256_setzero_si256(); accA[i][1] = _mm256_setzero_si256();
+                accB[i][0] = _mm256_setzero_si256(); accB[i][1] = _mm256_setzero_si256();
+            }
+            const uint16_t* pA = pA0;
+            const uint16_t* pB = pB0;
+            for (int tile_k = kt0; tile_k < kt1; ++tile_k, pA += step, pB += step)
+            {
+                const int32_t* px = in.splat_pair + tile_k * 8;
+                __m256i preg[avx2_planar_regs(bits, hb)];
+                avx2_load_planar<bits, hb>(pA, preg);
+                avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accA, C);
+                avx2_load_planar<bits, hb>(pB, preg);
+                avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accB, C);
+            }
+            if (ks)
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    int32_t* dst = ks->raw + i * 128 + (pair - ks->n_base) * 16;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 0), accA[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 8), accA[i][1]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), accB[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 24), accB[i][1]);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* outA = tout + static_cast<size_t>(i) * mat.n + pair * 16;
+                    float* outB = outA + 16;
+                    _mm256_storeu_ps(outA, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outA + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][1]), vscale, corr));
+                    _mm256_storeu_ps(outB, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outB + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][1]), vscale, corr));
+                }
+            }
         }
-        const uint16_t* pA = mat.trellis
-            + static_cast<size_t>(pair >> 1) * tiles_k * 2 * packed_size;
-        const uint16_t* pB = pA + packed_size;
-        for (int tile_k = 0; tile_k < tiles_k; ++tile_k, pA += step, pB += step)
+        else
         {
-            const int32_t* px = in.splat_pair + tile_k * 8;
-            __m256i preg[avx2_planar_regs(bits, hb)];
-            avx2_load_planar<bits, hb>(pA, preg);
-            avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accA, C);
-            avx2_load_planar<bits, hb>(pB, preg);
-            avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accB, C);
-        }
-        for (int i = 0; i < Rows; ++i)
-        {
-            const float scale = mul1_k_inv() * in.q[i];
-            const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
-            float* outA = tout + static_cast<size_t>(i) * mat.n + pair * 16;
-            float* outB = outA + 16;
-            _mm256_storeu_ps(outA, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][0]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outA + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][1]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outB, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][0]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outB + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][1]), _mm256_set1_ps(scale), corr));
+            // Rows >= 3: single-column pass avoids 16-YMM accumulator spilling; second pass hits L1/L2.
+            // Split-K partials only ever carry Rows <= 2 (ch.m == 1).
+            for (int col = 0; col < 2; ++col)
+            {
+                __m256i acc[Rows][2];
+                for (int i = 0; i < Rows; ++i)
+                {
+                    acc[i][0] = _mm256_setzero_si256();
+                    acc[i][1] = _mm256_setzero_si256();
+                }
+                const uint16_t* p = col == 0 ? pA0 : pB0;
+                for (int tile_k = kt0; tile_k < kt1; ++tile_k, p += step)
+                {
+                    const int32_t* px = in.splat_pair + tile_k * 8;
+                    __m256i preg[avx2_planar_regs(bits, hb)];
+                    avx2_load_planar<bits, hb>(p, preg);
+                    avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, acc, C);
+                }
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* out = tout + static_cast<size_t>(i) * mat.n + (pair + col) * 16;
+                    _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][0]), vscale, corr));
+                    _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][1]), vscale, corr));
+                }
+            }
         }
     }
 }
@@ -669,7 +549,27 @@ void avx2_swz2_half_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* 
 
 } // namespace
 
-void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1)
+M1_TARGET_AVX2
+void finish_partials_avx2(const int32_t* raw, int parts, const PreparedIn& in, float* tout, int n, int n_base)
+{
+    for (int i = 0; i < in.rows; ++i)
+    {
+        const float scale = mul1_k_inv() * in.q[i];
+        const __m256 vscale = _mm256_set1_ps(scale);
+        const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+        for (int col = 0; col < 128; col += 8)
+        {
+            __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw + i * 128 + col));
+            for (int part = 1; part < parts; ++part)
+                acc = _mm256_add_epi32(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw + part * 256 + i * 128 + col)));
+            const __m256 out = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), vscale, corr);
+            _mm256_storeu_ps(tout + static_cast<size_t>(i) * n + n_base * 16 + col, out);
+        }
+    }
+}
+
+void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1,
+                    const KSlice* ks)
 {
     // The shared selectors couple group-2 with planar packing. Fractional planes
     // contain halfwords, not dwords: dispatch them before any integer swz branch.
@@ -693,10 +593,10 @@ void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, 
     {
         #define AVX2_SWZ2P_ROWS(B) \
             switch (m) { \
-                case 1: avx2_swz2_pair<B, 1>(mat, in, tout, tn0, tn1); return; \
-                case 2: avx2_swz2_pair<B, 2>(mat, in, tout, tn0, tn1); return; \
-                case 3: avx2_swz2_pair<B, 3>(mat, in, tout, tn0, tn1); return; \
-                default: avx2_swz2_pair<B, 4>(mat, in, tout, tn0, tn1); return; }
+                case 1: avx2_swz2_pair<B, 1>(mat, in, tout, tn0, tn1, ks); return; \
+                case 2: avx2_swz2_pair<B, 2>(mat, in, tout, tn0, tn1, ks); return; \
+                case 3: avx2_swz2_pair<B, 3>(mat, in, tout, tn0, tn1, ks); return; \
+                default: avx2_swz2_pair<B, 4>(mat, in, tout, tn0, tn1, ks); return; }
         switch (mat.bits)
         {
             case 1: AVX2_SWZ2P_ROWS(1)

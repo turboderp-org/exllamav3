@@ -40,6 +40,8 @@ struct Pool
     // Workers at or above this index exit (see ensure); checked only while idle
     std::atomic<int> limit{0};
     std::atomic<int> live{0};
+    // Windows Dekker handshake counter (workers currently parked in WaitOnAddress)
+    std::atomic<int> sleeping{0};
 
     void pin_self(int idx);
     void worker_loop(int idx, uint64_t seen);

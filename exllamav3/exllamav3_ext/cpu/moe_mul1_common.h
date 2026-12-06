@@ -20,8 +20,23 @@
 // No generic lambdas inside target-attributed functions (GCC does not let lambdas inherit the
 // target), hence the recursive-template row unrolling across the kernel TUs.
 
-#if defined(__GNUC__) && defined(__linux__)
+#if defined(__clang__)
+#define M1_HAVE_AVX_VNNI (__clang_major__ >= 12)
+#elif defined(__GNUC__)
+#define M1_HAVE_AVX_VNNI (__GNUC__ >= 11)
+#elif defined(_MSC_VER)
+#define M1_HAVE_AVX_VNNI (_MSC_VER >= 1930)
+#else
+#define M1_HAVE_AVX_VNNI 0
+#endif
+
+#if defined(__clang__) || (defined(__GNUC__) && defined(__linux__))
 #define M1_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#if M1_HAVE_AVX_VNNI
+#define M1_TARGET_AVX_VNNI __attribute__((target("avx2,fma,f16c,avxvnni")))
+#else
+#define M1_TARGET_AVX_VNNI M1_TARGET_AVX2
+#endif
 #define M1_TARGET_BW __attribute__((target("avx512f,avx512bw,avx512vl,fma,f16c")))
 #define M1_TARGET_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")))
 #define M1_TARGET_VBMI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,f16c")))
@@ -36,6 +51,7 @@
 #endif
 #else
 #define M1_TARGET_AVX2
+#define M1_TARGET_AVX_VNNI
 #define M1_TARGET_BW
 #define M1_TARGET_VNNI
 #define M1_TARGET_VBMI
@@ -233,13 +249,25 @@ inline float decode_mul1_scalar(uint16_t state)
 
 // Vbmi = Vnni + AVX512-VBMI (Zen4+, Ice Lake+); kept as a separate tier because Cascade/Cooper
 // Lake have VNNI without VBMI. Bw = AVX-512F/BW/VL without VNNI (Skylake-SP/X): the dword kernel
-// with the AVX2-style accumulate.
-enum class Isa { Scalar = 0, Avx2 = 1, Bw = 2, Vnni = 3, Vbmi = 4 };
-constexpr int NUM_ISAS = 5;
+// with the AVX2-style accumulate. AvxVnni = VEX 256-bit AVX-VNNI (Alder/Raptor/Meteor Lake, Zen5).
+// *_Sk variants enable split-K along k for small-shape decode work balance.
+enum class Isa
+{
+    Scalar    = 0,
+    Avx2      = 1,
+    Avx2Sk    = 2,
+    AvxVnni   = 3,
+    AvxVnniSk = 4,
+    Bw        = 5,
+    Vnni      = 6,
+    Vbmi      = 7,
+};
+constexpr int NUM_ISAS = 8;
 
 struct CpuFeatures
 {
     bool avx2_fma = false;
+    bool avx_vnni = false;
     bool avx512_bw = false;
     bool avx512_vnni = false;
     bool avx512_vbmi = false;
@@ -251,9 +279,12 @@ struct KSlice;
 struct TierDesc
 {
     Isa isa;
-    const char* name;           // canonical short name: scalar, avx2, bw, vnni, vbmi
-    const char* display_name;   // human-readable: scalar, avx2, avx512-bw, avx512-vnni, avx512-vbmi
+    const char* name;           // canonical short name: scalar, avx2, avx2_sk, avx_vnni, avx_vnni_sk, bw, vnni, vbmi
+    const char* display_name;   // human-readable: scalar, avx2, avx2-splitk, avx-vnni, avx-vnni-splitk, avx512-*
     bool uses_avx2_prep;
+    bool uses_avx2_swz_int;     // uses band-2 + planar integer swizzle (may skip redundant splat buffers)
+    bool uses_vnni256_swz_int;  // reads splat32 (not splat_pair/dup) on swizzled integer matrices
+    bool needs_splat32;
     bool needs_splat_dup;
     bool needs_splat_pair;
     bool (*supported)(const CpuFeatures&);
@@ -261,6 +292,7 @@ struct TierDesc
     int (*swizzle_group)(double K, bool fractional_swizzle);
     int (*planar_layout)(double K, bool fractional_swizzle);
     void (*run_tiles)(const MoeCpuMatrix&, const PreparedIn&, float* tout, int m, int tn0, int tn1, const KSlice* ks);
+    void (*finish_partials)(const int32_t* raw, int parts, const PreparedIn& in, float* tout, int n, int n_base);
 };
 
 extern Isa g_isa;
@@ -319,14 +351,19 @@ struct KSlice
 void hadamard_128_scalar(float* v);
 M1_TARGET_AVX2 void hadamard_128_avx2(float* v);
 M1_TARGET_AVX2 M1_NOINLINE void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
-int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot);
+int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int = false);
 void prepare_rows(const MoeCpuMatrix& mat, const at::Half* src_f16, const float* src_f32, int src_stride,
                   const int* token_idx, int m, PreparedIn& p);
 void transform_out(const MoeCpuMatrix& mat, float* tout, int m);
 
 // Kernel tier entry points (each compiled in its own TU)
 void run_tiles_scalar(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1);
-void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1);
+void run_tiles_avx2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1,
+                    const KSlice* ks = nullptr);
+M1_TARGET_AVX2 void finish_partials_avx2(const int32_t* raw, int parts, const PreparedIn& in, float* tout, int n,
+                                         int n_base);
+void run_tiles_avx_vnni(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1,
+                        const KSlice* ks = nullptr);
 void run_tiles_bw(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1);
 void run_tiles_vnni(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1);
 void run_tiles_vbmi(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1,

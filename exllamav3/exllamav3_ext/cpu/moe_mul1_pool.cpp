@@ -217,6 +217,18 @@ void Pool::worker_loop(int idx, uint64_t seen)
     pin_self(idx);
     int idle = 0;
     std::chrono::steady_clock::time_point idle_since{};
+    // Spin budget in wall-clock time rather than fixed PAUSE count: PAUSE is ~140 cycles on
+    // Intel P-cores and ~65 on Zen 4/5, but only ~5-15 cycles on hybrid E-cores where a fixed
+    // 65536-iteration spin parks in ~0.2 ms and triggers an OS wake-up on every layer. Clock
+    // sampling starts only after 4096 PAUSEs so hot intra-layer phase transitions pay zero
+    // clock-read overhead. EXL3_MOE_POOL_SPIN_US overrides (default 4000 us).
+    static const auto spin_budget = [] {
+        const char* e = std::getenv("EXL3_MOE_POOL_SPIN_US");
+        const long long v = e ? std::atoll(e) : 4000;
+        return std::chrono::microseconds(v > 0 ? v : 0);
+    }();
+    std::chrono::steady_clock::time_point spin_start{};
+    bool clock_started = false;
     while (true) {
         const uint64_t g = dispatch.load(std::memory_order_acquire);
         if (g == seen)
@@ -226,29 +238,46 @@ void Pool::worker_loop(int idx, uint64_t seen)
                 live.fetch_sub(1, std::memory_order_release);
                 return;
             }
-            // Matches the outer job-ring poll's threshold (moe_handoff.cu)
-            if (++idle < 65536) { cpu_pause(); continue; }
+            if (++idle < 4096) { cpu_pause(); continue; }
+            if (!clock_started)
+            {
+                spin_start = std::chrono::steady_clock::now();
+                clock_started = true;
+            }
+            if (spin_budget.count() > 0 && std::chrono::steady_clock::now() - spin_start < spin_budget)
+            {
+                idle = 0;
+                cpu_pause();
+                continue;
+            }
 #ifdef __linux__
             {
                 // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
                 // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
-                if (idle == 65536) idle_since = std::chrono::steady_clock::now();
+                if (idle == 4096) idle_since = std::chrono::steady_clock::now();
                 const auto idle_for = std::chrono::steady_clock::now() - idle_since;
                 if (idle_for < std::chrono::milliseconds(100)) std::this_thread::sleep_for(std::chrono::microseconds(100));
                 else if (idle_for < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 else std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                idle = 65536 + 1;
+                idle = 4096 + 1;
             }
 #else
-            // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
-            // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-            // oversleeping the next phase dispatch
-            uint64_t cmp = seen;
-            WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+            // Dekker seq_cst handshake with run()/prime() so WakeByAddressAll is skipped while
+            // all workers are hot-spinning (saves 2 syscalls/layer) with zero lost wakeups.
+            // Never a timed nap on Windows: short sleeps round up to the timer quantum (15.6 ms).
+            sleeping.fetch_add(1, std::memory_order_seq_cst);
+            if (dispatch.load(std::memory_order_seq_cst) == seen &&
+                idx < limit.load(std::memory_order_relaxed))
+            {
+                uint64_t cmp = seen;
+                WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+            }
+            sleeping.fetch_sub(1, std::memory_order_relaxed);
 #endif
             continue;
         }
         idle = 0;
+        clock_started = false;
         seen = g;
 
         // The participant count may sit below this worker's index (pool shrink, or a
@@ -301,9 +330,12 @@ void Pool::ensure(int n)
 // touching fn/ctx. Helpers may safely skip it if real work is published first.
 void Pool::prime()
 {
+#ifdef __linux__
     dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_release);
-#ifndef __linux__
-    WakeByAddressAll(&dispatch);
+#else
+    dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_seq_cst);
+    if (sleeping.load(std::memory_order_seq_cst) > 0)
+        WakeByAddressAll(&dispatch);
 #endif
 }
 
@@ -320,9 +352,12 @@ void Pool::run(PoolFn f, void* c, int n_req)
     fn.store(f, std::memory_order_relaxed);
     const uint64_t d0 = done.load(std::memory_order_acquire);
     ++generation;
+#ifdef __linux__
     dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_release);
-#ifndef __linux__
-    WakeByAddressAll(&dispatch);
+#else
+    dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_seq_cst);
+    if (sleeping.load(std::memory_order_seq_cst) > 0)
+        WakeByAddressAll(&dispatch);
 #endif
     f(c, 0, n);
     while (static_cast<int64_t>(done.load(std::memory_order_acquire) - d0) < n - 1)
