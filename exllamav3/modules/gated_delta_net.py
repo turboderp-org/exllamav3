@@ -29,6 +29,9 @@ _proj_dtype = torch.float if os.environ.get("EXL3_GDN_PROJ_FP32", "0") != "0" el
 _gate_dtype = torch.float if os.environ.get("EXL3_GDN_GATE_FP32", "1") != "0" else torch.half
 # Prefill conv reads the projection output in place (token-major) instead of a transposed bf16 copy
 _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
+# Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
+# on large chunks (e.g. 32k -> 8x4k); 0 disables
+_gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
 from ..cache.recurrent import (
@@ -1331,6 +1334,78 @@ class GatedDeltaNet(Module):
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
 
+        # Torch path. Subdivide long prefill chunks into bounded row blocks carrying the conv and
+        # recurrent states across blocks so projection/conv/norm scratch stays flat above the
+        # sub-chunk size while keeping identical math (FLA scan already sub-chunks at 2048).
+        sub = _gdn_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            not save_history and not spec_step and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            sub_seq = max(1, sub // bsz)
+            if not save_state:
+                # Carry temporary per-call state across sub-chunks for stateless forwards / autosplit_measure
+                conv_state = torch.zeros(
+                    (bsz, self.fdim_qkv, self.conv1d_weight_flat.shape[-1]),
+                    dtype = torch.bfloat16,
+                    device = self.device,
+                )
+                recurrent_state = torch.zeros(
+                    (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
+                    dtype = torch.float,
+                    device = self.device,
+                )
+                recurrent_slots = torch.arange(bsz, dtype = torch.long, device = self.device)
+                slots_scan = recurrent_slots
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                xs = x[:, t0:t1]
+                if not xs.is_contiguous():
+                    xs = xs.contiguous()
+                osub = self._forward_chunk(
+                    xs, params,
+                    conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    True, False, False, None, stage,
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
+                out[:, t0:t1].copy_(osub)
+                del osub
+            x = out
+        else:
+            x = self._forward_chunk(
+                x, params,
+                conv_state, recurrent_state, recurrent_slots, slots_scan, slots_scan_in,
+                save_state, save_history, scan_history, spec_step, stage,
+            )
+
+        # TP reduction
+        if self.tp_reduce:
+            self.tp_collect(params["backend"], x)
+
+        return to2(x, out_dtype, self.out_dtype)
+
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        conv_state,
+        recurrent_state,
+        recurrent_slots,
+        slots_scan,
+        slots_scan_in,
+        save_state: bool,
+        save_history: bool,
+        scan_history: bool,
+        spec_step,
+        stage,
+    ) -> torch.Tensor:
+        bsz, seqlen, _ = x.shape
+        conv_token_major = False
+
         # Torch path. A speculative pass writes its scan inputs (conv output, beta, g) into the
         # cache's staging buffers for the rewind's replay; the gates are produced there directly,
         # the conv output is copied in
@@ -1479,13 +1554,7 @@ class GatedDeltaNet(Module):
         del z
 
         # Output projection
-        x = self.o_proj.forward(core_attn_out, params)
-
-        # TP reduction
-        if self.tp_reduce:
-            self.tp_collect(params["backend"], x)
-
-        return to2(x, out_dtype, self.out_dtype)
+        return self.o_proj.forward(core_attn_out, params)
 
 
     @override
