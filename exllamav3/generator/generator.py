@@ -36,6 +36,9 @@ from ..util import profile_opt
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
+_DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -332,6 +335,7 @@ class Generator:
         self.job_serial = 0
         self.pending_jobs = []
         self.active_jobs = []
+        self._decode_hot = False
 
         # Filter threads
         self.filter_pool = ThreadPoolExecutor(max_workers = 16)
@@ -864,6 +868,12 @@ class Generator:
         # Regular generation
         else:
             draft_tokens = None
+            if _DECODE_HOT and not self._decode_hot:
+                # Keep the CPU MoE workers polling between plain decode steps: the gap between steps
+                # (sampling, host bookkeeping) outlasts their spin budget, and a napping worker wakes
+                # late for the first CPU layer of every step. Cleared below once no job is active
+                set_moe_cpu_hot(self.model.config, text = True, draft = False)
+                self._decode_hot = True
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
         if self.hybrid_draft_tokens:
@@ -875,6 +885,9 @@ class Generator:
         if not self.active_jobs and self.draft_model and self.mtp_draft:
             # No draft follows the last verify: let the workers nap
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
+        if self._decode_hot and not self.active_jobs:
+            set_moe_cpu_hot(self.model.config, text = False, draft = False)
+            self._decode_hot = False
         if round_start is not None and draft_tokens is not None:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
@@ -1758,11 +1771,15 @@ class Generator:
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
         transfers queue on the promotion stream, so only the compute stream is waited on)"""
         config = self.model.config
-        if self.mtp_draft:
+        has_draft_cpu = any(
+            getattr(m, "cpu_component", "text") != "text"
+            for m in (getattr(config.infer_params, "moe_cpu_swap_modules", None) or ())
+        )
+        if self.mtp_draft and has_draft_cpu:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
         torch.cuda.current_stream(device).synchronize()
-        if self.mtp_draft:
+        if self.mtp_draft and has_draft_cpu:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
