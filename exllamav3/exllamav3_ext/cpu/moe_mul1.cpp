@@ -81,8 +81,9 @@ constexpr int WIDE_LEVELS = 127 * 128;
 // A row goes wide when more than 1 / WIDE_ZERO_DIV of its activations would round to zero
 constexpr int WIDE_ZERO_DIV = 16;
 
-#if defined(__GNUC__) && defined(__linux__)
+#if defined(__clang__) || (defined(__GNUC__) && defined(__linux__))
 #define M1_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define M1_TARGET_AVX_VNNI __attribute__((target("avx2,fma,f16c,avxvnni")))
 #define M1_TARGET_BW __attribute__((target("avx512f,avx512bw,avx512vl,fma,f16c")))
 #define M1_TARGET_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")))
 #define M1_TARGET_VBMI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,f16c")))
@@ -97,6 +98,7 @@ constexpr int WIDE_ZERO_DIV = 16;
 #endif
 #else
 #define M1_TARGET_AVX2
+#define M1_TARGET_AVX_VNNI
 #define M1_TARGET_BW
 #define M1_TARGET_VNNI
 #define M1_TARGET_VBMI
@@ -235,6 +237,7 @@ inline float decode_mul1_scalar(uint16_t state)
 // AVX-512F/BW/VL without VNNI (Skylake-SP/X): the dword kernel with the AVX2-style accumulate.
 enum class Isa { Scalar, Avx2, Bw, Vnni, Vbmi };
 extern const Isa g_isa;
+extern const bool g_has_avx_vnni;
 
 // -------------------------------------------------------------------------------------------
 //   Transforms
@@ -367,7 +370,7 @@ inline int32_t hsum_epi32_avx2(__m256i v)
 
 // The activation layouts of one int8 row (see PreparedIn); splat_pair takes the 8 values as 4 pairs
 M1_TARGET_AVX2
-inline void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
+M1_ALWAYS_INLINE void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t* splat_pair = nullptr)
 {
     if (splat_pair)
     {
@@ -378,8 +381,11 @@ inline void store_x8_avx2(__m256i v, int32_t* splat, int32_t* splat_dup, int32_t
         const __m256i packed = _mm256_permutevar8x32_epi32(pairs, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(splat_pair), _mm256_castsi256_si128(packed));
     }
-    const __m256i b = _mm256_and_si256(v, _mm256_set1_epi32(0xff));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(splat), _mm256_mullo_epi32(b, _mm256_set1_epi32(0x01010101)));
+    if (splat)
+    {
+        const __m256i b = _mm256_and_si256(v, _mm256_set1_epi32(0xff));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(splat), _mm256_mullo_epi32(b, _mm256_set1_epi32(0x01010101)));
+    }
     // x in both 16-bit slots: the low 16 bits of v are already the two's-complement i16
     // activation; replicate into the high slot
     if (splat_dup)
@@ -410,8 +416,8 @@ void quantize_row_wide_avx2(const float* dst, int32_t* splat, int32_t* splat_dup
         const __m256i vl = _mm256_sub_epi32(v, _mm256_slli_epi32(vh, 7));
         vsum_h = _mm256_add_epi32(vsum_h, vh);
         vsum_l = _mm256_add_epi32(vsum_l, vl);
-        store_x8_avx2(vh, splat + i, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
-        store_x8_avx2(vl, splat + k + i, splat_dup ? splat_dup + k + i : nullptr,
+        store_x8_avx2(vh, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
+        store_x8_avx2(vl, splat ? splat + k + i : nullptr, splat_dup ? splat_dup + k + i : nullptr,
                       splat_pair ? splat_pair + k / 2 + i / 2 : nullptr);
     }
     q_out[0] = q * 128.0f;
@@ -439,7 +445,7 @@ int quantize_row_avx2(const float* dst, int32_t* splat, int32_t* splat_dup, int3
         v = _mm256_min_epi32(hi, _mm256_max_epi32(lo, v));
         vsum = _mm256_add_epi32(vsum, v);
         vzero = _mm256_sub_epi32(vzero, _mm256_cmpeq_epi32(v, _mm256_setzero_si256()));
-        store_x8_avx2(v, splat + i, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
+        store_x8_avx2(v, splat ? splat + i : nullptr, splat_dup ? splat_dup + i : nullptr, splat_pair ? splat_pair + i / 2 : nullptr);
     }
     s_out = hsum_epi32_avx2(vsum);
     q_out = q;
@@ -476,13 +482,16 @@ void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* 
 
 // int8 quantization of token row r (transformed, in dst) into GEMV row `slot`, one scale per
 // GEMV row; two rows for a token that goes wide. Returns the next free slot
-int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot)
+int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int = false)
 {
-    int32_t* splat = p.splat32 + static_cast<size_t>(slot) * k;
-    // dup is only read by the AVX2/BW maddubs kernels; skip the stores on the VNNI/VBMI tiers
-    int32_t* splat_dup = (p.splat_dup && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
+    const bool avx2_swz_int = swz_int && g_isa == Isa::Avx2;
+    const bool use_vnni256 = avx2_swz_int && g_has_avx_vnni;
+    const bool use_pair_only = avx2_swz_int && !use_vnni256 && p.splat_pair != nullptr;
+    int32_t* splat = use_pair_only ? nullptr : (p.splat32 + static_cast<size_t>(slot) * k);
+    // dup is only read by the AVX2/BW maddubs kernels; skip on VNNI/VBMI and integer-swizzle AVX2 fast paths
+    int32_t* splat_dup = (!avx2_swz_int && p.splat_dup && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
         ? p.splat_dup + static_cast<size_t>(slot) * k : nullptr;
-    int32_t* splat_pair = (p.splat_pair && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
+    int32_t* splat_pair = (!use_vnni256 && p.splat_pair && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
         ? p.splat_pair + static_cast<size_t>(slot) * (k / 2) : nullptr;
     p.slot[r] = static_cast<uint8_t>(slot);
     p.wide[r] = 0;
@@ -557,11 +566,49 @@ void prepare_rows
             }
         }
 
-        slot = quantize_row(dst, k, p, r, slot);
+        slot = quantize_row(dst, k, p, r, slot, mat.swz && !mat.hb);
     }
     p.rows = slot;
 }
 
+struct KSlice
+{
+    int kt0, kt1;
+    int n_base;
+    int32_t* raw;
+};
+
+// Per-column shift counts (or their 32-complements) for the rates whose shift is not uniform over
+// a half-row: a half-integer rate advances 16 * (2 * bits + 1) bits per column, so the shift
+// alternates by 16 between neighbouring columns
+template <int bits, bool hb, int row, int delta, bool complement>
+constexpr std::array<int32_t, 16> make_col_shifts()
+{
+    std::array<int32_t, 16> v{};
+    for (int col = 0; col < 16; ++col)
+    {
+        const int sh = row_shift<bits, hb, row>(col) - delta;
+        v[col] = complement ? 32 - sh : sh;
+    }
+    return v;
+}
+
+template <int bits, bool hb, int row>
+constexpr int min_row_shift()
+{
+    int m = 32;
+    for (int col = 0; col < 16; ++col)
+        m = row_shift<bits, hb, row>(col) < m ? row_shift<bits, hb, row>(col) : m;
+    return m;
+}
+
+template <int bits, bool hb, int row>
+constexpr bool word_pair_ok()
+{
+    return min_row_shift<bits, hb, row>() >= pair_delta(bits, hb);
+}
+
+#ifndef EXL3_MOE_NO_AVX512
 // -------------------------------------------------------------------------------------------
 //   AVX-512 VNNI banded kernel
 // -------------------------------------------------------------------------------------------
@@ -599,30 +646,6 @@ constexpr std::array<int32_t, 16> make_lane_shifts()
     std::array<int32_t, 16> v{};
     for (int i = 0; i < 16; ++i) v[i] = i < 8 ? s0 : s1;
     return v;
-}
-
-// Per-column shift counts (or their 32-complements) for the rates whose shift is not uniform over
-// a half-row: a half-integer rate advances 16 * (2 * bits + 1) bits per column, so the shift
-// alternates by 16 between neighbouring columns
-template <int bits, bool hb, int row, int delta, bool complement>
-constexpr std::array<int32_t, 16> make_col_shifts()
-{
-    std::array<int32_t, 16> v{};
-    for (int col = 0; col < 16; ++col)
-    {
-        const int sh = row_shift<bits, hb, row>(col) - delta;
-        v[col] = complement ? 32 - sh : sh;
-    }
-    return v;
-}
-
-template <int bits, bool hb, int row>
-constexpr int min_row_shift()
-{
-    int m = 32;
-    for (int col = 0; col < 16; ++col)
-        m = row_shift<bits, hb, row>(col) < m ? row_shift<bits, hb, row>(col) : m;
-    return m;
 }
 
 // Shift-merge codes for `row` out of its gathered word vectors; delta = bits extracts row+1
@@ -678,12 +701,6 @@ inline __m512i extract_row(__m512i p0, __m512i p1, __m512i p2, __m512i p3)
 // shift-merge epilogue: measured +7% K1/K2, +6% K5, -2..-5% K4/K6/K7 (7960X). Even the
 // gated-off pair-step body costs ~2% on K4 (deferred dpbusd changes the dependency chains), so
 // non-winning K keep the original row-by-row body verbatim.
-template <int bits, bool hb, int row>
-constexpr bool word_pair_ok()
-{
-    return min_row_shift<bits, hb, row>() >= pair_delta(bits, hb);
-}
-
 template <int bits, bool hb>
 constexpr bool dword_pair_wins() { return !hb && (bits == 1 || bits == 2 || bits == 5); }
 
@@ -1451,13 +1468,6 @@ inline void vbmi_band_rows
 // Split-K slice of one 8-tile group (decode_phase): the band kernels run tile rows [kt0, kt1)
 // only and store their raw int32 accumulators at raw + row * 128 + (tile - n_base) * 16 instead
 // of the scaled output, for the worker completing the group to sum and finish (finish_partials)
-struct KSlice
-{
-    int kt0, kt1;
-    int n_base;
-    int32_t* raw;
-};
-
 template <int bits, bool hb, int rows, int band>
 M1_TARGET_VBMI
 void vbmi_band(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int n0, const KSlice* ks = nullptr)
@@ -1689,6 +1699,34 @@ void finish_partials(const int32_t* raw, int parts, const PreparedIn& in, float*
         }
     }
 }
+#endif  // EXL3_MOE_NO_AVX512
+
+M1_TARGET_AVX2
+void finish_partials_avx2(const int32_t* raw, int parts, const PreparedIn& in, float* tout, int n, int n_base)
+{
+    for (int i = 0; i < in.rows; ++i)
+    {
+        const float scale = mul1_k_inv() * in.q[i];
+        const __m256 vscale = _mm256_set1_ps(scale);
+        const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+        for (int col = 0; col < 128; col += 8)
+        {
+            __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw + i * 128 + col));
+            for (int part = 1; part < parts; ++part)
+                acc = _mm256_add_epi32(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw + part * 256 + i * 128 + col)));
+            const __m256 out = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), vscale, corr);
+            _mm256_storeu_ps(tout + static_cast<size_t>(i) * n + n_base * 16 + col, out);
+        }
+    }
+}
+
+inline void finish_partials_dispatch(const int32_t* raw, int parts, const PreparedIn& in, float* tout, int n, int n_base)
+{
+#ifndef EXL3_MOE_NO_AVX512
+    if (g_isa == Isa::Vbmi) { finish_partials(raw, parts, in, tout, n, n_base); return; }
+#endif
+    finish_partials_avx2(raw, parts, in, tout, n, n_base);
+}
 
 // -------------------------------------------------------------------------------------------
 //   AVX2
@@ -1736,7 +1774,7 @@ constexpr std::array<int32_t, 8> avx2_lane_idx()
 // bitrates collapse to a single unconditional permute, same as VNNI's cheapest case)
 template <int bits, bool hb, int row, bool second_word, int half, int Reg = 0>
 M1_TARGET_AVX2
-inline __m256i avx2_gather_half(const __m256i (&preg)[avx2_regs(bits, hb)])
+M1_ALWAYS_INLINE __m256i avx2_gather_half(const __m256i (&preg)[avx2_regs(bits, hb)])
 {
     // All-compile-time-constant arguments: the compiler folds this to a single constant load,
     // same as a hand-written lookup table. No lambda (this function is target-attributed, and
@@ -2077,7 +2115,7 @@ constexpr bool planar_identity()
 // planar position 8 * (w % bits) + w / bits, i.e. in register w % bits at lane w / bits
 template <int bits, int row, bool second_word, int half>
 M1_TARGET_AVX2
-inline __m256i avx2_gather_half_planar(const __m256i (&preg)[bits])
+M1_ALWAYS_INLINE __m256i avx2_gather_half_planar(const __m256i (&preg)[bits])
 {
     static_assert(planar_reg<bits, row, second_word, half>() >= 0, "half-row words span registers");
     if constexpr (planar_identity<bits, row, second_word, half>())
@@ -2295,10 +2333,12 @@ M1_ALWAYS_INLINE void avx2_pair_rows_accum(const __m256i (&preg)[avx2_planar_reg
 
 template <int bits, int Rows, bool hb = false>
 M1_TARGET_AVX2
-void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1)
+void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1, const KSlice* ks = nullptr)
 {
     const int tiles_k = mat.k / 16;
     const int kh = mat.k / 2;
+    const int kt0 = ks ? ks->kt0 : 0;
+    const int kt1 = ks ? ks->kt1 : tiles_k;
     constexpr int packed_size = tile_u16(bits, hb);
     const Avx2PairConsts C {
         _mm256_set1_epi16(static_cast<short>(MUL1_MULT & 0xffff)),
@@ -2309,34 +2349,219 @@ void avx2_swz2_pair(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, 
 
     for (int pair = tn0; pair < tn1; pair += 2)
     {
-        __m256i accA[Rows][2], accB[Rows][2];
+        const uint16_t* pA0 = mat.trellis
+            + static_cast<size_t>(pair >> 1) * tiles_k * 2 * packed_size
+            + static_cast<size_t>(kt0) * step;
+        const uint16_t* pB0 = pA0 + packed_size;
+        if constexpr (Rows <= 2)
+        {
+            __m256i accA[Rows][2], accB[Rows][2];
+            for (int i = 0; i < Rows; ++i)
+            {
+                accA[i][0] = _mm256_setzero_si256(); accA[i][1] = _mm256_setzero_si256();
+                accB[i][0] = _mm256_setzero_si256(); accB[i][1] = _mm256_setzero_si256();
+            }
+            const uint16_t* pA = pA0;
+            const uint16_t* pB = pB0;
+            for (int tile_k = kt0; tile_k < kt1; ++tile_k, pA += step, pB += step)
+            {
+                const int32_t* px = in.splat_pair + tile_k * 8;
+                __m256i preg[avx2_planar_regs(bits, hb)];
+                avx2_load_planar<bits, hb>(pA, preg);
+                avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accA, C);
+                avx2_load_planar<bits, hb>(pB, preg);
+                avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accB, C);
+            }
+            if (ks)
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    int32_t* dst = ks->raw + i * 128 + (pair - ks->n_base) * 16;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 0), accA[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 8), accA[i][1]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), accB[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 24), accB[i][1]);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* outA = tout + static_cast<size_t>(i) * mat.n + pair * 16;
+                    float* outB = outA + 16;
+                    _mm256_storeu_ps(outA, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outA + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][1]), vscale, corr));
+                    _mm256_storeu_ps(outB, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outB + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][1]), vscale, corr));
+                }
+            }
+        }
+        else
+        {
+            // Rows >= 3: single-column pass avoids 16-YMM accumulator spilling; second pass hits L1/L2
+            for (int col = 0; col < 2; ++col)
+            {
+                __m256i acc[Rows][2];
+                for (int i = 0; i < Rows; ++i)
+                {
+                    acc[i][0] = _mm256_setzero_si256();
+                    acc[i][1] = _mm256_setzero_si256();
+                }
+                const uint16_t* p = col == 0 ? pA0 : pB0;
+                for (int tile_k = kt0; tile_k < kt1; ++tile_k, p += step)
+                {
+                    const int32_t* px = in.splat_pair + tile_k * 8;
+                    __m256i preg[avx2_planar_regs(bits, hb)];
+                    avx2_load_planar<bits, hb>(p, preg);
+                    avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, acc, C);
+                }
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* out = tout + static_cast<size_t>(i) * mat.n + (pair + col) * 16;
+                    _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][0]), vscale, corr));
+                    _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][1]), vscale, corr));
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+//   256-bit AVX-VNNI (Alder Lake / Raptor Lake / Meteor Lake): native vpdpbusd on planar layout
+//   Bit-identical to avx2_swz2 / avx2_swz2_pair (same exact integer dot product).
+// -------------------------------------------------------------------------------------------
+
+template <int bits, int Rows, int row = 0>
+M1_TARGET_AVX_VNNI
+M1_ALWAYS_INLINE void avx_vnni_rows_accum(
+    const __m256i (&preg)[bits], const int32_t* splat32, int k, __m256i (&acc)[Rows][2],
+    const __m256i& mult, const __m256i& mask16)
+{
+    if constexpr (row < 16)
+    {
+        const __m256i st_lo = avx2_half_state_planar<bits, row, 0, false, false>(preg);
+        const __m256i st_hi = avx2_half_state_planar<bits, row, 1, false, false>(preg);
+        __m256i codes_lo = st_lo;
+        if constexpr (row_shift<bits, false, row>(0) != 16) codes_lo = _mm256_and_si256(st_lo, mask16);
+        __m256i codes_hi = st_hi;
+        if constexpr (row_shift<bits, false, row>(8) != 16) codes_hi = _mm256_and_si256(st_hi, mask16);
+        const __m256i prod_lo = _mm256_mullo_epi32(codes_lo, mult);
+        const __m256i prod_hi = _mm256_mullo_epi32(codes_hi, mult);
+        #pragma GCC unroll 4
         for (int i = 0; i < Rows; ++i)
         {
-            accA[i][0] = _mm256_setzero_si256(); accA[i][1] = _mm256_setzero_si256();
-            accB[i][0] = _mm256_setzero_si256(); accB[i][1] = _mm256_setzero_si256();
+            const __m256i xs = _mm256_set1_epi32(splat32[static_cast<size_t>(i) * k + row]);
+#if defined(_MSC_VER) && !defined(__clang__)
+            // MSVC requires the _avx_ intrinsic to emit VEX-encoded AVX-VNNI instead of EVEX AVX-512VL+VNNI
+            acc[i][0] = _mm256_dpbusd_avx_epi32(acc[i][0], prod_lo, xs);
+            acc[i][1] = _mm256_dpbusd_avx_epi32(acc[i][1], prod_hi, xs);
+#else
+            acc[i][0] = _mm256_dpbusd_epi32(acc[i][0], prod_lo, xs);
+            acc[i][1] = _mm256_dpbusd_epi32(acc[i][1], prod_hi, xs);
+#endif
         }
-        const uint16_t* pA = mat.trellis
-            + static_cast<size_t>(pair >> 1) * tiles_k * 2 * packed_size;
-        const uint16_t* pB = pA + packed_size;
-        for (int tile_k = 0; tile_k < tiles_k; ++tile_k, pA += step, pB += step)
+        avx_vnni_rows_accum<bits, Rows, row + 1>(preg, splat32, k, acc, mult, mask16);
+    }
+}
+
+template <int bits, int Rows>
+M1_TARGET_AVX_VNNI
+void avx_vnni_swz2(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1, const KSlice* ks = nullptr)
+{
+    const int tiles_k = mat.k / 16;
+    const int kt0 = ks ? ks->kt0 : 0;
+    const int kt1 = ks ? ks->kt1 : tiles_k;
+    constexpr int packed_size = tile_u16(bits, false);
+    const __m256i mult = _mm256_set1_epi32(static_cast<int32_t>(MUL1_MULT));
+    const __m256i mask16 = _mm256_set1_epi32(0xffff);
+    const size_t step = static_cast<size_t>(2) * packed_size;
+
+    for (int pair = tn0; pair < tn1; pair += 2)
+    {
+        const uint16_t* pA0 = mat.trellis
+            + static_cast<size_t>(pair >> 1) * tiles_k * 2 * packed_size
+            + static_cast<size_t>(kt0) * step;
+        const uint16_t* pB0 = pA0 + packed_size;
+        if constexpr (Rows <= 2)
         {
-            const int32_t* px = in.splat_pair + tile_k * 8;
-            __m256i preg[avx2_planar_regs(bits, hb)];
-            avx2_load_planar<bits, hb>(pA, preg);
-            avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accA, C);
-            avx2_load_planar<bits, hb>(pB, preg);
-            avx2_pair_rows_accum<bits, Rows, hb>(preg, px, kh, accB, C);
+            __m256i accA[Rows][2], accB[Rows][2];
+            for (int i = 0; i < Rows; ++i)
+            {
+                accA[i][0] = _mm256_setzero_si256(); accA[i][1] = _mm256_setzero_si256();
+                accB[i][0] = _mm256_setzero_si256(); accB[i][1] = _mm256_setzero_si256();
+            }
+            const uint16_t* pA = pA0;
+            const uint16_t* pB = pB0;
+            for (int tile_k = kt0; tile_k < kt1; ++tile_k, pA += step, pB += step)
+            {
+                const int32_t* sp = in.splat32 + tile_k * 16;
+                __m256i preg[bits];
+                avx2_load_planar<bits, false>(pA, preg);
+                avx_vnni_rows_accum<bits, Rows>(preg, sp, mat.k, accA, mult, mask16);
+                avx2_load_planar<bits, false>(pB, preg);
+                avx_vnni_rows_accum<bits, Rows>(preg, sp, mat.k, accB, mult, mask16);
+            }
+            if (ks)
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    int32_t* dst = ks->raw + i * 128 + (pair - ks->n_base) * 16;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 0), accA[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 8), accA[i][1]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), accB[i][0]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 24), accB[i][1]);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* outA = tout + static_cast<size_t>(i) * mat.n + pair * 16;
+                    float* outB = outA + 16;
+                    _mm256_storeu_ps(outA, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outA + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][1]), vscale, corr));
+                    _mm256_storeu_ps(outB, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][0]), vscale, corr));
+                    _mm256_storeu_ps(outB + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][1]), vscale, corr));
+                }
+            }
         }
-        for (int i = 0; i < Rows; ++i)
+        else
         {
-            const float scale = mul1_k_inv() * in.q[i];
-            const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
-            float* outA = tout + static_cast<size_t>(i) * mat.n + pair * 16;
-            float* outB = outA + 16;
-            _mm256_storeu_ps(outA, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][0]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outA + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accA[i][1]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outB, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][0]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(outB + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(accB[i][1]), _mm256_set1_ps(scale), corr));
+            for (int col = 0; col < 2; ++col)
+            {
+                __m256i acc[Rows][2];
+                for (int i = 0; i < Rows; ++i)
+                {
+                    acc[i][0] = _mm256_setzero_si256();
+                    acc[i][1] = _mm256_setzero_si256();
+                }
+                const uint16_t* p = col == 0 ? pA0 : pB0;
+                for (int tile_k = kt0; tile_k < kt1; ++tile_k, p += step)
+                {
+                    const int32_t* sp = in.splat32 + tile_k * 16;
+                    __m256i preg[bits];
+                    avx2_load_planar<bits, false>(p, preg);
+                    avx_vnni_rows_accum<bits, Rows>(preg, sp, mat.k, acc, mult, mask16);
+                }
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const float scale = mul1_k_inv() * in.q[i];
+                    const __m256 vscale = _mm256_set1_ps(scale);
+                    const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+                    float* out = tout + static_cast<size_t>(i) * mat.n + (pair + col) * 16;
+                    _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][0]), vscale, corr));
+                    _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][1]), vscale, corr));
+                }
+            }
         }
     }
 }
@@ -2456,10 +2681,41 @@ Isa detect_isa()
         else return hw;
         if (cap < hw) hw = cap;
     }
+#ifdef EXL3_MOE_NO_AVX512
+    if (hw > Isa::Avx2) hw = Isa::Avx2;
+#endif
     return hw;
 }
 
 const Isa g_isa = []{ return detect_isa(); }();
+
+const bool g_has_avx_vnni = []{
+    if (g_isa != Isa::Avx2) return false;
+    if (const char* e = std::getenv("EXL3_MOE_CPU_AVX_VNNI"))
+        if (e[0] == '0') return false;
+#if defined(_MSC_VER) && !defined(__clang__) && (_MSC_VER < 1930)
+    return false;
+#elif defined(__linux__)
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) return false;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(1));
+    return (eax & (1u << 4)) != 0;
+#else
+    return false;
+#endif
+#elif defined(_WIN32)
+    int l0[4] = {};
+    __cpuid(l0, 0);
+    if (l0[0] < 7) return false;
+    int l7_1[4] = {};
+    __cpuidex(l7_1, 7, 1);
+    return (l7_1[0] & (1 << 4)) != 0;
+#else
+    return false;
+#endif
+}();
 
 // Layout policy is immutable after extension load, like the ISA cap. Fractional packing
 // is opt-in: its first streamed use can require the existing GPU inverse ring.
@@ -2476,6 +2732,7 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
 {
     if (tn0 >= tn1) return;
     switch (g_isa) {
+#ifndef EXL3_MOE_NO_AVX512
         case Isa::Vbmi:
         {
             if (mat.hb)
@@ -2652,6 +2909,12 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
             }
             return;
         }
+#else
+        case Isa::Vbmi:
+        case Isa::Vnni:
+        case Isa::Bw:
+            return;
+#endif
         case Isa::Avx2:
         {
             // The shared selectors couple group-2 with planar packing. Fractional planes
@@ -2672,14 +2935,35 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                 }
                 #undef AVX2_HB_SWZ2_ROWS
             }
+            if (mat.swz && !mat.hb && g_has_avx_vnni)
+            {
+                #define AVX_VNNI_SWZ2_ROWS(B) \
+                    switch (m) { \
+                        case 1: avx_vnni_swz2<B, 1>(mat, in, tout, tn0, tn1, ks); return; \
+                        case 2: avx_vnni_swz2<B, 2>(mat, in, tout, tn0, tn1, ks); return; \
+                        case 3: avx_vnni_swz2<B, 3>(mat, in, tout, tn0, tn1, ks); return; \
+                        default: avx_vnni_swz2<B, 4>(mat, in, tout, tn0, tn1, ks); return; }
+                switch (mat.bits)
+                {
+                    case 1: AVX_VNNI_SWZ2_ROWS(1)
+                    case 2: AVX_VNNI_SWZ2_ROWS(2)
+                    case 3: AVX_VNNI_SWZ2_ROWS(3)
+                    case 4: AVX_VNNI_SWZ2_ROWS(4)
+                    case 5: AVX_VNNI_SWZ2_ROWS(5)
+                    case 6: AVX_VNNI_SWZ2_ROWS(6)
+                    case 7: AVX_VNNI_SWZ2_ROWS(7)
+                    default: AVX_VNNI_SWZ2_ROWS(8)
+                }
+                #undef AVX_VNNI_SWZ2_ROWS
+            }
             if (mat.swz && in.splat_pair)
             {
                 #define AVX2_SWZ2P_ROWS(B) \
                     switch (m) { \
-                        case 1: avx2_swz2_pair<B, 1>(mat, in, tout, tn0, tn1); return; \
-                        case 2: avx2_swz2_pair<B, 2>(mat, in, tout, tn0, tn1); return; \
-                        case 3: avx2_swz2_pair<B, 3>(mat, in, tout, tn0, tn1); return; \
-                        default: avx2_swz2_pair<B, 4>(mat, in, tout, tn0, tn1); return; }
+                        case 1: avx2_swz2_pair<B, 1>(mat, in, tout, tn0, tn1, ks); return; \
+                        case 2: avx2_swz2_pair<B, 2>(mat, in, tout, tn0, tn1, ks); return; \
+                        case 3: avx2_swz2_pair<B, 3>(mat, in, tout, tn0, tn1, ks); return; \
+                        default: avx2_swz2_pair<B, 4>(mat, in, tout, tn0, tn1, ks); return; }
                 switch (mat.bits)
                 {
                     case 1: AVX2_SWZ2P_ROWS(1)
@@ -2974,6 +3258,7 @@ struct Pool
     // Workers at or above this index exit (see ensure); checked only while idle
     std::atomic<int> limit{0};
     std::atomic<int> live{0};
+    std::atomic<int> sleeping{0};
 
     // seen: the dispatch word at spawn time, which belongs to a run that already completed
     void worker_loop(int idx, uint64_t seen)
@@ -2981,6 +3266,15 @@ struct Pool
         pin_self(idx);
         int idle = 0;
         std::chrono::steady_clock::time_point idle_since{};
+        // Spin budget in time, not PAUSE iterations: PAUSE is ~140 cycles on big cores but a few on
+        // Alder Lake E-cores, where 65536 iterations parked the worker after ~0.2 ms and every layer's
+        // dispatch then paid a WaitOnAddress wake-up (EXL3_MOE_POOL_SPIN_US, default 4 ms)
+        static const auto spin_budget = [] {
+            const char* e = std::getenv("EXL3_MOE_POOL_SPIN_US");
+            const long long v = e ? std::atoll(e) : 4000;
+            return std::chrono::microseconds(v > 0 ? v : 0);
+        }();
+        std::chrono::steady_clock::time_point spin_start{};
         while (true) {
             const uint64_t g = dispatch.load(std::memory_order_acquire);
             if (g == seen)
@@ -2991,7 +3285,18 @@ struct Pool
                     return;
                 }
                 // Matches the outer job-ring poll's threshold (moe_handoff.cu)
-                if (++idle < 65536) { cpu_pause(); continue; }
+                if (++idle < 65536)
+                {
+                    if (idle == 1) spin_start = std::chrono::steady_clock::now();
+                    cpu_pause();
+                    continue;
+                }
+                if (idle == 65536 && std::chrono::steady_clock::now() - spin_start < spin_budget)
+                {
+                    idle = 65536 - 4096;
+                    cpu_pause();
+                    continue;
+                }
 #ifdef __linux__
                 {
                     // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
@@ -3004,11 +3309,16 @@ struct Pool
                     idle = 65536 + 1;
                 }
 #else
-                // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
-                // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-                // oversleeping the next phase dispatc
-                uint64_t cmp = seen;
-                WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+                // Dekker seq_cst handshake with run()/prime() so WakeByAddressAll is skipped while
+                // all workers are hot-spinning (saves 2 syscalls/layer) with zero lost wakeups.
+                sleeping.fetch_add(1, std::memory_order_seq_cst);
+                if (dispatch.load(std::memory_order_seq_cst) == seen &&
+                    idx < limit.load(std::memory_order_relaxed))
+                {
+                    uint64_t cmp = seen;
+                    WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+                }
+                sleeping.fetch_sub(1, std::memory_order_relaxed);
 #endif
                 continue;
             }
@@ -3065,9 +3375,10 @@ struct Pool
     // touching fn/ctx. Helpers may safely skip it if real work is published first.
     void prime()
     {
-        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_release);
+        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_seq_cst);
 #ifndef __linux__
-        WakeByAddressAll(&dispatch);
+        if (sleeping.load(std::memory_order_seq_cst) > 0)
+            WakeByAddressAll(&dispatch);
 #endif
     }
 
@@ -3084,9 +3395,10 @@ struct Pool
         fn.store(f, std::memory_order_relaxed);
         const uint64_t d0 = done.load(std::memory_order_acquire);
         ++generation;
-        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_release);
+        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_seq_cst);
 #ifndef __linux__
-        WakeByAddressAll(&dispatch);
+        if (sleeping.load(std::memory_order_seq_cst) > 0)
+            WakeByAddressAll(&dispatch);
 #endif
         f(c, 0, n);
         while (static_cast<int64_t>(done.load(std::memory_order_acquire) - d0) < n - 1)
@@ -3192,6 +3504,9 @@ struct ForwardArena
     std::vector<int32_t> partials;
     std::unique_ptr<PaddedCounter[]> cursors;
     size_t num_cursors = 0;
+    std::vector<std::vector<std::pair<int, float>>> per_expert;
+    std::vector<int> touched_experts;
+    std::vector<Chunk> chunks;
 
     static ForwardArena& get()
     {
@@ -3583,7 +3898,15 @@ void forward_phase(void* vctx, int worker, int num_workers)
 // transform, activation, the down input's transform; the final transform and accumulate)
 // run on whichever worker completes a 128-column block last. Same arithmetic in the same
 // order as the five-phase path, so the results agree bitwise
-inline bool split_k_ok(const MoeCpuMatrix& mat) { return g_isa == Isa::Vbmi && (mat.hb || mat.bits < 8); }
+inline bool split_k_ok(const MoeCpuMatrix& mat)
+{
+    static const bool avx2_split_k = []{
+        const char* e = std::getenv("EXL3_MOE_CPU_AVX2_SPLIT_K");
+        return !(e && e[0] == '0');
+    }();
+    return (g_isa == Isa::Vbmi && (mat.hb || mat.bits < 8))
+        || (avx2_split_k && g_isa == Isa::Avx2 && mat.swz && !mat.hb);
+}
 
 // Split-K slices per 8-tile group for a decode phase of `groups` groups on nw workers. Small
 // jobs have fewer groups than workers, or a few more: whole groups would leave workers idle or
@@ -3667,7 +3990,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 const KSlice ks { tk * part / P, tk * (part + 1) / P, b * 8, c.partials + static_cast<size_t>(id) * 256 };
                 run_tiles(mat, p, nullptr, p.rows, b * 8, b * 8 + 8, &ks);
                 if (c.grp_done_gu[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
-                finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
+                finish_partials_dispatch(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
             }
             fold_rows(tout, p, ch.m, I, b * 128, b * 128 + 128);
             if (c.blk_done[j * nb + b].fetch_add(1, std::memory_order_acq_rel) == gu - 1)
@@ -3691,7 +4014,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 s.pd.tin = c.prep_d[j].tin;
                 int slot = 0;
                 for (int r = 0; r < ch.m; ++r)
-                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot);
+                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot, mat.swz && !mat.hb);
                 s.pd.rows = slot;
                 prep_j = j;
             }
@@ -3705,7 +4028,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 const KSlice ks { tk * part / P, tk * (part + 1) / P, b * 8, c.partials + static_cast<size_t>(id) * 256 };
                 run_tiles(mat, s.pd, nullptr, s.pd.rows, b * 8, b * 8 + 8, &ks);
                 if (c.grp_done_d[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
-                finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
+                finish_partials_dispatch(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
             }
             fold_rows(tout, s.pd, ch.m, H, b * 128, b * 128 + 128);
             if (c.out_done[b].fetch_add(1, std::memory_order_acq_rel) == nc - 1)
@@ -4013,18 +4336,28 @@ void exl3_moe_cpu_forward_raw(
     ctx.m_total = m_total;
     std::memset(ctx.out, 0, static_cast<size_t>(m_total) * layer->hidden_size * sizeof(float));
 
-    // Group token assignments by expert, then split into chunks of MAX_M rows
-    std::vector<std::vector<std::pair<int, float>>> per_expert(layer->num_experts);
+    // Group token assignments by expert using persistent thread-local arena (zero per-layer heap allocs)
+    ForwardArena& ar = ForwardArena::get();
+    if (ar.per_expert.size() < static_cast<size_t>(layer->num_experts))
+        ar.per_expert.resize(layer->num_experts);
+    ar.touched_experts.clear();
     for (int t = 0; t < m_total; ++t)
         for (int j = 0; j < top_k; ++j)
         {
             const int32_t e = sel[static_cast<size_t>(t) * top_k + j];
             if (e >= 0 && e < layer->num_experts)
-                per_expert[e].emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+            {
+                auto& lst = ar.per_expert[e];
+                if (lst.empty()) ar.touched_experts.push_back(e);
+                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+            }
         }
-    for (int e = 0; e < layer->num_experts; ++e)
+    if (ar.touched_experts.empty()) return;
+    std::sort(ar.touched_experts.begin(), ar.touched_experts.end());
+    ar.chunks.clear();
+    for (int e : ar.touched_experts)
     {
-        auto& lst = per_expert[e];
+        auto& lst = ar.per_expert[e];
         for (size_t i = 0; i < lst.size(); i += MAX_M)
         {
             Chunk ch;
@@ -4035,16 +4368,17 @@ void exl3_moe_cpu_forward_raw(
                 ch.token[r] = lst[i + r].first;
                 ch.weight[r] = lst[i + r].second;
             }
-            ctx.chunks.push_back(ch);
+            ar.chunks.push_back(ch);
         }
+        lst.clear();
     }
+    ctx.chunks.swap(ar.chunks);
     const int nc = static_cast<int>(ctx.chunks.size());
     if (!nc) return;
 
     // Workspace: persistent per-thread arena, grown but never shrunk
     const int H = layer->hidden_size;
     const int I = layer->interm_size;
-    ForwardArena& ar = ForwardArena::get();
     auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
     grow(ar.tin_g, static_cast<size_t>(nc) * MAX_SLOTS * H);
     grow(ar.tin_u, static_cast<size_t>(nc) * MAX_SLOTS * H);
@@ -4175,6 +4509,7 @@ void exl3_moe_cpu_forward_raw(
             g_pool.run(phase_fn, &ctx, n_run);
         }
     }
+    ctx.chunks.swap(ar.chunks);
     if (prof && ++prof_jobs % 512 == 0)
     {
         printf(" -- moe_cpu prof (%ld jobs, us/job): prep_gu %.1f | gemv_gu %.1f (%.1f GB/s)"
