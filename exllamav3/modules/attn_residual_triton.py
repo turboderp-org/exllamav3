@@ -3,6 +3,7 @@ import torch
 import triton
 import triton.language as tl
 from ..util.backend import ROCM
+from .attention_fn.smem import pick_config, shared_bytes
 
 # The message gates of a block-attention-residual site for prefill-sized inputs (see attn_residual.py):
 #
@@ -132,6 +133,18 @@ def gate_many_ok(gates: int, rows: int, dim: int, rank: int) -> bool:
     )
 
 
+def _ladder(stock):
+    """stock (BM, BD, warps, stages), then fewer pipeline stages, then halved row tiles. BD is kept,
+    since gate_many_ok has checked dim against it."""
+    bm, bd, warps, stages = stock
+    cands = []
+    while bm >= 16:
+        for st in range(stages, 0, -1):
+            cands.append((bm, bd, warps, st))
+        bm //= 2
+    return cands
+
+
 def gate_many(
     a: torch.Tensor,
     m: torch.Tensor,
@@ -177,16 +190,35 @@ def gate_many(
     d = torch.empty((gates, rows, rank), dtype = torch.float, device = a.device)
     # Triton compiles for, and launches on, the current device
     with torch.cuda.device(a.device):
-        bm, bd, warps, stages = GATE_DOWN_CFG
+        # Stock tiles first, then fewer stages, then smaller row tiles: at rank 64 the stock tiles need
+        # more shared memory than parts like GB10 (sm_121) grant
+        stock = GATE_DOWN_CFG
         if not ROCM and rank > 64:
-            stages = min(stages, 2)
+            stock = stock[:3] + (min(stock[3], 2),)
+        bm, bd, warps, stages = pick_config(
+            a.device, "attn_res_gate_down", (dim, rank, down.dtype),
+            _ladder(stock),
+            lambda c: shared_bytes(
+                _gate_down_kernel, (a, m, rms_a, rms_m, down, d, rows, n_a, dim, rank, c[0], c[1]),
+                num_warps = c[2], num_stages = c[3],
+            ),
+        )
         _gate_down_kernel[(triton.cdiv(rows, bm), gates)](
             a, m, rms_a, rms_m, down, d, rows, n_a, dim, rank, bm, bd,
             num_warps = warps, num_stages = stages,
         )
-        bm, bd, warps, stages = GATE_FINISH_CFG
+        stock = GATE_FINISH_CFG
         if not ROCM and rank <= 64 and dim % 128 == 0:
-            bd = 128
+            stock = (stock[0], 128) + stock[2:]
+        bm, bd, warps, stages = pick_config(
+            a.device, "attn_res_gate_finish", (dim, rank, forget.dtype, norm_w.shape[0]),
+            _ladder(stock),
+            lambda c: shared_bytes(
+                _gate_finish_kernel,
+                (d, forget, gain, a, m, norm_w, out, rows, n_a, norm_w.shape[0], dim, rank, float(norm_eps), c[0], c[1]),
+                num_warps = c[2], num_stages = c[3],
+            ),
+        )
         _gate_finish_kernel[(triton.cdiv(rows, bm), gates)](
             d, forget, gain, a, m, norm_w, out, rows, n_a, norm_w.shape[0], dim, rank, float(norm_eps), bm, bd,
             num_warps = warps, num_stages = stages,

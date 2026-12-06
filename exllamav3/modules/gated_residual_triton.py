@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 from ..util.backend import ROCM
-from .attention_fn.smem import pick_config, shared_bytes
+from .attention_fn.smem import pick_config, shared_bytes, device_capability
 
 # Fast non-TP fp16 Tensor-Core prefill path for GatedResidual (see hyperconnections.py):
 #
@@ -294,8 +294,15 @@ def gr_mix_triton(
 
         # Kernel 1 tile selection (cached per architecture + shape bucket via smem.pick_config)
         r_bucket = 0 if R <= 1024 else 1
+        gb10 = not ROCM and device_capability(dev) == (12, 1)
         if ROCM:
             dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
+        elif gb10 and r_bucket == 0:
+            # GB10 (few SMs, unified memory): wider row tiles win despite the smaller grid, most of all on
+            # short chunks
+            dots_cands = [(32, 64, 4, 2) if has_apply else (32, 32, 4, 3), (16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
+        elif gb10 and not has_apply:
+            dots_cands = [(32, 32, 8, 4), (64, 32, 8, 3), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 1)]
         elif r_bucket == 0:
             dots_cands = [(16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
         elif has_apply:
