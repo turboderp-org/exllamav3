@@ -234,6 +234,12 @@ def _apply_host_affinity(threads: int, host_cores: int):
         print(f" !! CPU MoE host affinity: {err}; host threads left unpinned")
         return
     _HOST_ORIG_CPUS = orig
+    # Cap PyTorch's CPU OpenMP pool to the host's pinned LP budget: leaving 24+ libgomp/vcomp
+    # threads spinning on 1-2 LPs causes catastrophic barrier thrashing on CPU tensor ops
+    # (e.g. TableEmbedding / RAM RowTable index_select & unique at 32k tokens)
+    host_threads = max(1, len(cpus))
+    if torch.get_num_threads() > host_threads:
+        torch.set_num_threads(host_threads)
     print(f" -- CPU MoE host affinity: host on LPs {[enc & 0xFFFF for enc in cpus]}")
 
 

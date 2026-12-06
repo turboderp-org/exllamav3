@@ -132,12 +132,14 @@ def test_worker_spawned_after_host_pin_can_restore_full_mask():
 @pytest.fixture
 def fresh_host_affinity(monkeypatch):
     calls = []
+    orig_threads = mch.torch.get_num_threads()
     monkeypatch.setattr(mch, "apply_process_affinity", lambda cpus: calls.append(list(cpus)) or None)
     monkeypatch.setattr(mch, "process_cpus", lambda: list(range(8)))
     monkeypatch.setattr(mch, "_HOST_AFFINITY_THREADS", None)
     monkeypatch.setattr(mch, "_HOST_ORIG_CPUS", None)
     monkeypatch.setattr(mch.ext, "exl3_moe_cpu_core_order", lambda: (ORDER_SMT, 4))
-    return calls
+    yield calls
+    mch.torch.set_num_threads(orig_threads)
 
 
 def test_tuning_defaults_threads_to_physical_minus_host(monkeypatch):
@@ -169,6 +171,7 @@ def test_host_affinity_applied_once_per_process(fresh_host_affinity, capsys):
     mch._apply_host_affinity(threads = 4, host_cores = 1)      # wider later host: notice only
     assert fresh_host_affinity == [[6, 7]]
     assert mch._HOST_ORIG_CPUS == list(range(8))
+    assert mch.torch.get_num_threads() <= 2
     out = capsys.readouterr().out
     assert "host on LPs [6, 7]" in out
     assert "planned for 3 workers" in out
