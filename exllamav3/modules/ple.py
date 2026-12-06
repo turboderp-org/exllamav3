@@ -763,6 +763,12 @@ class PLELayer(Module):
                     history, _, _ = self._build_decode_history([int(input_ids.item())], params)
                     if history is not None:
                         self.ple_embedding.prefetch_decode(history)
+                    return
+                # Multi-token decode (speculative verification, batched rows): the same async C++
+                # gather, so cold rows load while the first blocks run instead of stalling the
+                # host (and with it the GPU) inline at this layer
+                history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
+                self.ple_embedding.prefetch_decode(history)
                 return
         history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
         self.ple_embedding.prefetch(history)
