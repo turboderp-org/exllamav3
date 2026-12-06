@@ -1568,6 +1568,18 @@ class DiskPageCache:
     # -- writer thread -----------------------------------------------------------------------------------------
 
     def _writer_loop(self):
+        # Write-behind runs at background I/O (and memory) priority on Windows so it yields the disk
+        # to foreground reads (the streamed n-gram table, cache restores) instead of colliding with
+        # decode; EXL3_DISK_CACHE_BG_IO=0 keeps normal priority
+        if os.name == "nt" and os.environ.get("EXL3_DISK_CACHE_BG_IO", "1") != "0":
+            try:
+                import ctypes
+                k32 = ctypes.WinDLL("kernel32")
+                k32.GetCurrentThread.restype = ctypes.c_void_p
+                k32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+                k32.SetThreadPriority(k32.GetCurrentThread(), 0x00010000)   # THREAD_MODE_BACKGROUND_BEGIN
+            except Exception:
+                pass
         conn = self._connect()
         try:
             while True:
