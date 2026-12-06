@@ -493,6 +493,45 @@ class GatedResidual(Module):
         self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
 
+    @staticmethod
+    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device) -> torch.Tensor:
+        stc = config.stc
+        w_key = f"{key_prefix}.weight"
+        if stc.has_tensor(w_key) or not stc.has_tensor(f"{key_prefix}.trellis"):
+            return stc.get_tensor(w_key, device, no_defer = True, arena = False)
+
+        # Fallback for checkpoints with EXL3-quantized hyper-connection projections
+        from .linear import Linear
+        in_f = (
+            int(stc.get_tensor(f"{key_prefix}.suh", "cpu", no_defer = True, arena = False).shape[0])
+            if stc.has_tensor(f"{key_prefix}.suh")
+            else int(stc.get_tensor(f"{key_prefix}.su", "cpu", no_defer = True, arena = False).shape[0]) * 32
+        )
+        out_f = (
+            int(stc.get_tensor(f"{key_prefix}.svh", "cpu", no_defer = True, arena = False).shape[0])
+            if stc.has_tensor(f"{key_prefix}.svh")
+            else int(stc.get_tensor(f"{key_prefix}.sv", "cpu", no_defer = True, arena = False).shape[0]) * 32
+        )
+        recon_dev = device if device.type != "cpu" else (
+            torch.device("cuda") if torch.cuda.is_available() else device
+        )
+        was_deferred = bool(getattr(stc, "deferred_mode", False))
+        was_arena = bool(getattr(stc, "deferred_arena", True))
+        if was_deferred:
+            stc.end_deferred_load()
+        try:
+            lin = Linear(config, key_prefix, in_f, out_f, qmap = None)
+            lin.load(recon_dev)
+            w = lin.inner.get_weight_tensor()
+            if w.shape == (in_f, out_f):
+                w = w.T
+            w = w.to(device = device, dtype = torch.half).contiguous()
+            lin.unload()
+        finally:
+            if was_deferred:
+                stc.begin_deferred_load(arena = was_arena)
+        return w
+
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
         """keep_source_weights: keep the fp16 projection tables after the kernel-layout copies
@@ -503,8 +542,8 @@ class GatedResidual(Module):
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
         # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        down = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_down", device)
+        up = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_up", device)
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
