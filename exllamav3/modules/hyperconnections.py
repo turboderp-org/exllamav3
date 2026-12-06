@@ -456,7 +456,7 @@ class GatedResidual(Module):
     """
 
     FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
-    DECODE_FOLD_MAX_R = 2       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,

@@ -191,12 +191,12 @@ def test_tiled_tables_match_stored(device):
 
 @pytest.mark.parametrize("D, rank", [(1024, 320), (2560, 320)])     # generic and decode-fast shapes
 def test_weighted_copy_handoff(device, D, rank):
-    # apply_ of one site emits the next site's weighted stream copy when not folding (R = 3..8, or TP);
+    # apply_ of one site emits the next site's weighted stream copy when not folding (TP, or ROCm);
     # the next mix must use it and agree with the in-kernel weighting to fp32 rounding, and both with the reference
     a, b = make_site(device, D, rank, True, seed = 1), make_site(device, D, rank, True, seed = 2)
     GatedResidual.link_sites([a, b])
     assert a.next_site is b and b.next_site is None
-    for R, base_params in ((1, {"backend": True}), (3, {}), (8, {})):
+    for R, base_params in ((1, {"backend": True}), (3, {"backend": True}), (8, {"backend": True})):
         torch.manual_seed(R)
         x = torch.randn(1, R, 4, D, device = device) * 3.0
         y = torch.randn(1, R, D, device = device, dtype = torch.half)
@@ -232,9 +232,9 @@ def test_weighted_copy_handoff(device, D, rank):
 
 @pytest.mark.cuda_only
 @pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4, 5, 8])
 def test_decode_folded_apply_and_flush(device, y_dtype, R):
-    # Decode rows (R <= 2, non-TP CUDA): apply_ defers into the next linked GatedResidual's gr_mix,
+    # Decode rows (R <= DECODE_FOLD_MAX_R, non-TP CUDA): apply_ defers into the next linked GatedResidual's gr_mix,
     # ping-ponging the static post buffers across chained sites without aliasing, and flushing cleanly
     # before export_state_norm_keys or explicit hc_flush.
     D, rank = 2560, 320
@@ -310,7 +310,7 @@ def test_weighted_copy_rejected_when_stale(device):
     R = 4
     x = torch.randn(1, R, 4, D, device = device) * 3.0
     y = torch.randn(1, R, D, device = device, dtype = torch.half)
-    params = {}
+    params = {"backend": True}
     a.apply_(x, y, torch.rand(1, R, 4, device = device), None, params)
     ref_post, ref_mixed = b._mix_ref(x)
     # same site, different stream tensor (a moved copy): must not use the entry
