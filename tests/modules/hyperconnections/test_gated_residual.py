@@ -433,3 +433,62 @@ def test_prefill_folded_apply_and_flush(device, y_dtype):
         a.apply_(x_tp, y1, p1, None, p_tp)
         assert "hc_pending" not in p_tp
         assert rel(x_tp, x_ref) < 1e-6
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_load_exl3_projections(device, tmp_path, deferred):
+    from testlib.checkpoint import module_config
+    from testlib import exl3 as exl3_lib
+
+    H, D, rank = 4, 256, 128
+    key = "site"
+    gen = exl3_lib.generator(42)
+
+    down_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_down", H * D, rank, 4, gen, codebook = "mcg")
+    up_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_up", rank, H * D, 4, gen, codebook = "mcg")
+    tensors = {
+        f"{key}.hc_norm.weight": (torch.randn(H * D, generator = gen) * 0.1).half(),
+        f"{key}.block_inject_weight.weight": (torch.randn(H, H * D, generator = gen) * 0.05).half(),
+        **down_t,
+        **up_t,
+    }
+
+    config = module_config(tensors, tmp_path)
+    try:
+        m = GatedResidual(
+            config = config, key = key, hc_mult = H, hidden_size = D,
+            rms_norm_eps = 1e-6, use_combine = True,
+        )
+        if deferred:
+            config.stc.begin_deferred_load()
+            try:
+                m.load(device, keep_source_weights = True)
+            finally:
+                config.stc.end_deferred_load()
+        else:
+            m.load(device, keep_source_weights = True)
+
+        ref_down = exl3_lib.dequant(
+            down_t[f"{key}.input_mix_weight_down.trellis"].to(device),
+            down_t[f"{key}.input_mix_weight_down.suh"],
+            down_t[f"{key}.input_mix_weight_down.svh"],
+            4, codebook = "mcg",
+        ).T
+        ref_up = exl3_lib.dequant(
+            up_t[f"{key}.input_mix_weight_up.trellis"].to(device),
+            up_t[f"{key}.input_mix_weight_up.suh"],
+            up_t[f"{key}.input_mix_weight_up.svh"],
+            4, codebook = "mcg",
+        ).T
+
+        assert m.rank == rank
+        assert torch.allclose(m.down_h, ref_down, atol = 1e-3, rtol = 1e-3)
+        assert torch.allclose(m.up_h, ref_up, atol = 1e-3, rtol = 1e-3)
+
+        x = torch.randn(1, 16, H, D, device = device)
+        ref_post, ref_mixed = m._mix_ref(x)
+        post, mixed = m._mix(x)
+        assert rel(mixed, ref_mixed.view(16, D)) < 3e-3
+        assert rel(post, ref_post.view(16, H)) < 1e-3
+    finally:
+        config.stc.close()

@@ -497,39 +497,22 @@ class GatedResidual(Module):
     def _load_proj_weight(config: Config, key_prefix: str, device: torch.device) -> torch.Tensor:
         stc = config.stc
         w_key = f"{key_prefix}.weight"
-        if stc.has_tensor(w_key) or not stc.has_tensor(f"{key_prefix}.trellis"):
+        if stc.has_tensor(w_key) or not stc.has_tensor_group(key_prefix, [["sv", "svh"], ["su", "suh"], "trellis"]):
             return stc.get_tensor(w_key, device, no_defer = True, arena = False)
 
         # Fallback for checkpoints with EXL3-quantized hyper-connection projections
         from .linear import Linear
-        in_f = (
-            int(stc.get_tensor(f"{key_prefix}.suh", "cpu", no_defer = True, arena = False).shape[0])
-            if stc.has_tensor(f"{key_prefix}.suh")
-            else int(stc.get_tensor(f"{key_prefix}.su", "cpu", no_defer = True, arena = False).shape[0]) * 32
-        )
-        out_f = (
-            int(stc.get_tensor(f"{key_prefix}.svh", "cpu", no_defer = True, arena = False).shape[0])
-            if stc.has_tensor(f"{key_prefix}.svh")
-            else int(stc.get_tensor(f"{key_prefix}.sv", "cpu", no_defer = True, arena = False).shape[0]) * 32
-        )
+        trellis_key = f"{key_prefix}.trellis"
+        shape = stc.find_stc(trellis_key).get_tensor_meta(trellis_key)[trellis_key]["shape"]
+        in_f, out_f = shape[0] * 16, shape[1] * 16
         recon_dev = device if device.type != "cpu" else (
             torch.device("cuda") if torch.cuda.is_available() else device
         )
-        was_deferred = bool(getattr(stc, "deferred_mode", False))
-        was_arena = bool(getattr(stc, "deferred_arena", True))
-        if was_deferred:
-            stc.end_deferred_load()
-        try:
-            lin = Linear(config, key_prefix, in_f, out_f, qmap = None)
+        with stc.eager_load():
+            lin = Linear(config, key_prefix, in_f, out_f, qmap = None, pad_to = 16)
             lin.load(recon_dev)
-            w = lin.inner.get_weight_tensor()
-            if w.shape == (in_f, out_f):
-                w = w.T
-            w = w.to(device = device, dtype = torch.half).contiguous()
+            w = lin.inner.get_weight_tensor().T.to(device = device, dtype = torch.half).contiguous()
             lin.unload()
-        finally:
-            if was_deferred:
-                stc.begin_deferred_load(arena = was_arena)
         return w
 
     @override
