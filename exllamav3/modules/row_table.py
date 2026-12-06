@@ -1,7 +1,8 @@
 from __future__ import annotations
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+import threading
 import torch
 from ..loader.safetensors import DiskTensorHandle
 from ..ext import exllamav3_ext as ext
@@ -73,13 +74,15 @@ class RowTable:
         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
         self._decode_pending = None # single in-flight C++ async decode prefetch
         self._decode_warm_streak = 0
+        self._rc_lock = threading.Lock()
+        self._rc_keys = None
+        self._rc_vals = None
+        self._rc_key_dtype = np.int32
+        self._rc_cap = 0
+        self._rc_row_bytes = 0
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
-        self._rc_keys = None
-        self._rc_vals = None
-        self._rc_mask = 0
-        self._rc_lock = threading.Lock()
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -106,19 +109,22 @@ class RowTable:
         self.row_dtype = stores[0].dtype
         self._rc_keys = None
         self._rc_vals = None
-        self._rc_mask = 0
+        self._rc_cap = 0
+        self._rc_row_bytes = 0
         rc_mb = int(os.environ.get("EXL3_NGRAM_CACHE_MB", "0"))
         if self.on_disk and rc_mb > 0 and self.num_rows > 0:
             row_bytes = self.row_words * torch.empty((), dtype = self.row_dtype).element_size()
-            # Reserve 8 bytes per slot for int64 key + row_bytes for value
-            max_slots = (rc_mb * 1024 * 1024) // (row_bytes + 8)
-            cap = 1 << (max(1, max_slots).bit_length() - 1)
+            use_i32 = self.num_rows < (1 << 31) - 1
+            key_bytes = 4 if use_i32 else 8
+            cap = (rc_mb * 1024 * 1024) // (row_bytes + key_bytes)
             if cap >= 1024:
-                self._rc_keys = torch.full((cap,), -1, dtype = torch.int64)
-                self._rc_vals = torch.empty((cap, self.row_words), dtype = self.row_dtype)
-                self._rc_mask = cap - 1
-                actual_mb = cap * (row_bytes + 8) / (1024 * 1024)
-                print(f" -- NGram RAM cache ({self.key}): {cap:,} rows ({actual_mb:.0f} MiB, row={row_bytes}B)")
+                self._rc_key_dtype = np.int32 if use_i32 else np.int64
+                self._rc_keys = np.full((cap,), -1, dtype = self._rc_key_dtype)
+                self._rc_vals = np.empty((cap, row_bytes), dtype = np.uint8)
+                self._rc_cap = int(cap)
+                self._rc_row_bytes = int(row_bytes)
+                actual_mb = cap * (row_bytes + key_bytes) / (1024 * 1024)
+                print(f" -- NGram RAM cache ({self.key}): {cap:,} rows ({actual_mb:.0f} MiB, row={row_bytes}B, key={key_bytes}B)")
 
     def open(self, stc, stream_from_disk: bool, allow_bf16: bool = False, what: str | None = None,
              lock: bool = False):
@@ -187,7 +193,8 @@ class RowTable:
         self._pins = []
         self._rc_keys = None
         self._rc_vals = None
-        self._rc_mask = 0
+        self._rc_cap = 0
+        self._rc_row_bytes = 0
 
     def export(self, stc) -> dict:
         """
@@ -256,6 +263,9 @@ class RowTable:
             for h in entry["handles"]:
                 if h:
                     ext.ngram_gather_wait_cpu(h)
+            commit = entry.get("commit")
+            if commit is not None:
+                commit(copy_out = False)
         except BaseException:
             pass
         entry["pin"].held = False
@@ -326,34 +336,66 @@ class RowTable:
                 return e
         return None
 
-    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
-        """Start gathering rows into the pinned staging buffer. Returns a list of non-zero C++
-        async gather handles (empty when all reads completed inline or came from RAM)."""
+    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> tuple[list[int], object | None]:
+        """Start gathering rows into the pinned staging buffer. Returns (handles, commit_cb) where
+        handles is a list of non-zero C++ async gather handles (empty when all reads completed
+        inline or came from RAM) and commit_cb, if not None, must be called once all handles have
+        been waited on to copy missed rows into `out` and populate the RAM cache."""
         if self._rc_keys is not None and uids.numel() > 0:
-            slots = uids & self._rc_mask
+            n_u = uids.numel()
+            uids_np = uids.numpy()
+            # Explicit bounds check before cache lookup so negative/out-of-range row IDs (e.g. -1,
+            # which equals the empty-slot sentinel) raise instead of returning uninitialized memory.
+            lo = int(uids_np.min())
+            hi = int(uids_np.max())
+            if lo < 0 or hi >= self.num_rows:
+                raise IndexError(
+                    f"Row index out of range for {self.key}: [{lo}, {hi}] not in [0, {self.num_rows})"
+                )
+            out_u8 = out.view(torch.uint8).reshape(n_u, self._rc_row_bytes).numpy()
+            # Fibonacci multiplicative mix + Lemire fastrange: uniform across arbitrary cap without power-of-2 waste
+            h32 = uids_np.astype(np.uint32) * np.uint32(2654435761)
+            slots = ((h32.astype(np.uint64) * np.uint64(self._rc_cap)) >> np.uint64(32)).astype(np.intp)
+            keys_cmp = uids_np.astype(self._rc_key_dtype, copy = False)
             with self._rc_lock:
-                hit = self._rc_keys[slots] == uids
-                all_hit = bool(hit.all())
-                if all_hit:
-                    out.copy_(self._rc_vals[slots])
-                    return []
-                if bool(hit.any()):
-                    out[hit] = self._rc_vals[slots[hit]]
-            miss_mask = ~hit
-            miss_uids = uids[miss_mask]
-            miss_out = torch.empty((miss_uids.numel(), self.row_words), dtype = self.row_dtype)
-            # Gather only missed rows synchronously from disk, then populate RAM cache
+                hit = self._rc_keys[slots] == keys_cmp
+                if hit.all():
+                    out_u8[:] = self._rc_vals[slots]
+                    return [], None
+                if hit.any():
+                    out_u8[hit] = self._rc_vals[slots[hit]]
+            miss_idx = np.flatnonzero(~hit)
+            miss_uids = torch.from_numpy(np.ascontiguousarray(uids_np[miss_idx], dtype = np.int64))
+            miss_out = torch.empty((len(miss_idx), self.row_words), dtype = self.row_dtype)
             handles = self._gather_rows_uncached(miss_uids, miss_out)
-            for h in handles:
-                if h:
-                    ext.ngram_gather_wait_cpu(h)
-            out[miss_mask] = miss_out
-            miss_slots = slots[miss_mask]
-            with self._rc_lock:
-                self._rc_vals[miss_slots] = miss_out
-                self._rc_keys[miss_slots] = miss_uids
-            return []
-        return self._gather_rows_uncached(uids, out)
+            miss_slots = slots[miss_idx]
+            miss_keys = keys_cmp[miss_idx]
+
+            def _commit(copy_out: bool = True):
+                miss_u8 = miss_out.view(torch.uint8).reshape(len(miss_idx), self._rc_row_bytes).numpy()
+                if copy_out:
+                    out_u8[miss_idx] = miss_u8
+                # Deduplicate colliding slots within the batch before writing so keys and vals are
+                # strictly paired to the same row even under high slot contention.
+                if len(miss_slots) > 1:
+                    _, uniq_pos = np.unique(miss_slots, return_index = True)
+                    u_slots = miss_slots[uniq_pos]
+                    u_keys = miss_keys[uniq_pos]
+                    u_vals = miss_u8[uniq_pos]
+                else:
+                    u_slots = miss_slots
+                    u_keys = miss_keys
+                    u_vals = miss_u8
+                with self._rc_lock:
+                    if self._rc_keys is not None:
+                        self._rc_vals[u_slots] = u_vals
+                        self._rc_keys[u_slots] = u_keys
+
+            if not handles:
+                _commit(copy_out = True)
+                return [], None
+            return handles, _commit
+        return self._gather_rows_uncached(uids, out), None
 
     def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
@@ -404,10 +446,12 @@ class RowTable:
     def _gather_rows(self, uids: torch.Tensor, out: torch.Tensor):
         """Gather rows into the pinned staging buffer, routing shard segments (contiguous in
         the list, which must be sorted for a table of several shards) to their tensor/handle."""
-        handles = self._gather_rows_async(uids, out)
+        handles, commit = self._gather_rows_async(uids, out)
         if handles:
             for h in handles:
                 ext.ngram_gather_wait_cpu(h)
+            if commit is not None:
+                commit(copy_out = True)
             if self.on_disk and uids.numel() <= 64:
                 self._decode_warm_streak = 0
         elif self.on_disk and uids.numel() <= 64:
@@ -431,7 +475,7 @@ class RowTable:
                 pin.event.synchronize()
             uids, in_order = resolve(ids_c, pin)
             U = uids.numel()
-            handles = self._gather_rows_async(uids, pin.packed[:U])
+            handles, commit = self._gather_rows_async(uids, pin.packed[:U])
         except BaseException:
             pin.held = False
             raise
@@ -445,6 +489,7 @@ class RowTable:
             "U": U,
             "in_order": in_order,
             "handles": handles,
+            "commit": commit,
         }
 
     def prefetch(self, ids: torch.Tensor, n: int, resolve):
@@ -515,6 +560,9 @@ class RowTable:
                 for h in dec_entry["handles"]:
                     if h:
                         ext.ngram_gather_wait_cpu(h)
+                commit = dec_entry.get("commit")
+                if commit is not None:
+                    commit(copy_out = True)
                 U, in_order = dec_entry["U"], dec_entry["in_order"]
             else:
                 U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)
