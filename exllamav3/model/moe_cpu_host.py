@@ -171,6 +171,21 @@ class MoeCpuTuning:
         # on the GPU side
         self.mtile = os.environ.get("EXL3_MOE_MTILE", "1") != "0"
 
+        # CPU kernel tier selection policy (EXL3_MOE_CPU_TIER):
+        #   auto (default): sub-1s mini-benchmark of all hardware-supported SIMD tiers on worker
+        #                   startup, picking the fastest tier for the active layout & thread count.
+        #   heuristic:      static highest-supported tier (vbmi > vnni > bw > avx2 > scalar).
+        #   <tier name>:    pin a specific tier (scalar, avx2, bw, vnni, vbmi).
+        # When EXL3_MOE_CPU_MAX_ISA is set without EXL3_MOE_CPU_TIER, default to heuristic so
+        # legacy ISA-cap tests and scripts always exercise the exact tier they capped to.
+        tier_env = os.environ.get("EXL3_MOE_CPU_TIER", "").strip().lower()
+        if tier_env:
+            self.tier_mode = tier_env
+        elif os.environ.get("EXL3_MOE_CPU_MAX_ISA", "").strip():
+            self.tier_mode = "heuristic"
+        else:
+            self.tier_mode = "auto"
+
         # --- debug / kill switches ---
         self.stream_debug = bool(os.environ.get("EXL3_MOE_STREAM_DEBUG"))
         self.cpu_prof = bool(os.environ.get("EXL3_MOE_CPU_PROF"))
@@ -185,6 +200,11 @@ ext.exl3_moe_cpu_set_memops(TUNING.memops)
 # pre-pin mask (_HOST_ORIG_CPUS) so their pool can pin outside the host's LPs
 _HOST_AFFINITY_THREADS: int | None = None
 _HOST_ORIG_CPUS: list[int] | None = None
+
+# Resolved CPU kernel tier for this process (shared across parent, worker(s), and reloads so
+# every layer's packed trellis layout matches the parent's GPU unswizzle/swap views)
+_RESOLVED_TIER: str | None = None
+_RESOLVED_TIER_TIMINGS: list[tuple[str, float]] = []
 
 
 def _apply_host_affinity(threads: int, host_cores: int):
@@ -821,6 +841,17 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             t_wait = time.perf_counter()
             msg = inbox.get()
             t_wait = time.perf_counter() - t_wait
+            if msg[0] == "tier":
+                req_tier, req_spec = msg[1], msg[2]
+                if req_tier == "auto":
+                    bk, bn, bK = req_spec if req_spec is not None else (2048, 1024, 4.0)
+                    best, timings = cext.exl3_moe_cpu_benchmark_tiers(
+                        threads, int(bk), int(bn), float(bK), TUNING.swizzle, True
+                    )
+                    conn.send(("tier", best, timings))
+                elif req_tier:
+                    cext.exl3_moe_cpu_select_tier(req_tier)
+                continue
             if msg[0] == "layer":
                 t_layer = time.perf_counter()
                 spec = msg[1]
@@ -1077,9 +1108,32 @@ class MoeCpuHost:
         self._promo = {}
         self.batch_recon = TUNING.stream_batch_recon
 
-    def _spawn(self):
+    def _spawn(self, bench_spec = None):
+        global _RESOLVED_TIER, _RESOLVED_TIER_TIMINGS
         if self.proc is not None:
             return
+        tier_arg = _RESOLVED_TIER
+        if tier_arg is None:
+            mode = getattr(TUNING, "tier_mode", "heuristic")
+            if mode == "auto" and bench_spec is not None:
+                simd_tiers = [t for t in ext.exl3_moe_cpu_supported_tiers() if t != "scalar"]
+                if len(simd_tiers) >= 2:
+                    tier_arg = "auto"
+                else:
+                    tier_arg = ext.exl3_moe_cpu_active_tier()
+                    _RESOLVED_TIER = tier_arg
+            else:
+                if bench_spec is not None and mode and mode != "auto":
+                    try:
+                        ext.exl3_moe_cpu_select_tier(mode)
+                    except RuntimeError:
+                        # Unsupported/unrecognized EXL3_MOE_CPU_TIER already warned at extension
+                        # init and fell back to heuristic; keep the active fallback tier.
+                        pass
+                tier_arg = ext.exl3_moe_cpu_active_tier()
+                if bench_spec is not None:
+                    _RESOLVED_TIER = tier_arg
+
         ctx = multiprocessing.get_context("spawn")
         self.conn, child_conn = ctx.Pipe(duplex = True)
         self.proc = ctx.Process(
@@ -1091,12 +1145,36 @@ class MoeCpuHost:
         )
         self.proc.start()
         child_conn.close()
+
+        if tier_arg == "auto":
+            import time
+            self.conn.send(("tier", "auto", bench_spec))
+            timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
+            t0 = time.time()
+            while True:
+                if self.conn.poll(0.05):
+                    msg = self.conn.recv()
+                    if msg[0] == "err":
+                        raise RuntimeError(f"CPU MoE worker tier benchmark failed:\n{msg[1]}")
+                    if msg[0] == "tier":
+                        _RESOLVED_TIER = msg[1]
+                        _RESOLVED_TIER_TIMINGS = list(msg[2])
+                        ext.exl3_moe_cpu_select_tier(_RESOLVED_TIER)
+                        break
+                    raise RuntimeError(f"Unexpected message from CPU MoE worker during tier selection: {msg[0]!r}")
+                if not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker process died during tier selection")
+                if time.time() - t0 > timeout:
+                    raise RuntimeError(
+                        f"CPU MoE worker tier benchmark timeout ({timeout:.0f} s; EXL3_MOE_CPU_START_TIMEOUT overrides)")
         # Parent -> child messages go through a queue and a sender thread: a layer spec is tens
         # of KB, and a direct send would block the loading thread until the child's receiver
         # takes it, which it only gets to do between its own loader calls
         import queue
         import threading
         self._send_queue = queue.Queue()
+        if bench_spec is not None and tier_arg != "auto":
+            self._send_queue.put(("tier", tier_arg, None))
         def sender():
             while True:
                 msg = self._send_queue.get()
@@ -1239,7 +1317,14 @@ class MoeCpuHost:
                 self.aux[idx] = aux
             return idx
         assert not self.started, "cannot register layers after the worker has started"
-        self._spawn()
+        bench_spec = None
+        if proj_dims:
+            pd = proj_dims.get("u") or proj_dims.get("g") or proj_dims.get("d")
+            if pd:
+                bench_spec = (int(pd[0]), int(pd[1]), float(pd[2]))
+        if bench_spec is None:
+            bench_spec = (int(hi), max(128, int(ho)), 4.0)
+        self._spawn(bench_spec)
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
             # activation: BlockSparseMLP.activation_fn_idx (0 silu, 1 gelu, 2 gateless relu2, 3 swiglu_oai,
@@ -1399,10 +1484,10 @@ class MoeCpuHost:
         self.started = True
         self._flags_u32 = u32
         self._start_watchdog()
-        kern = "avx512-vbmi" if ext.exl3_moe_cpu_has_avx512_vbmi() else \
-               ("avx512-vnni" if ext.exl3_moe_cpu_has_avx512_vnni() else \
-               ("avx512-bw" if ext.exl3_moe_cpu_has_avx512_bw() else \
-               ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar")))
+        kern = ext.exl3_moe_cpu_active_tier_display()
+        if _RESOLVED_TIER_TIMINGS:
+            bench_str = ", ".join(f"{name} {gbps:.1f}" for name, gbps in _RESOLVED_TIER_TIMINGS)
+            kern = f"{kern} (auto: {bench_str} GB/s)"
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
         # The worker was spawned before this and pins its own threads; keep the host off them
         _apply_host_affinity(self.threads, TUNING.host_cores)

@@ -233,6 +233,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_cpu_has_avx512_bw", &exl3_moe_cpu_has_avx512_bw, "exl3_moe_cpu_has_avx512_bw");
     m.def("exl3_moe_cpu_has_avx512_vnni", &exl3_moe_cpu_has_avx512_vnni, "exl3_moe_cpu_has_avx512_vnni");
     m.def("exl3_moe_cpu_has_avx512_vbmi", &exl3_moe_cpu_has_avx512_vbmi, "exl3_moe_cpu_has_avx512_vbmi");
+    m.def("exl3_moe_cpu_active_tier", &exl3_moe_cpu_active_tier, "exl3_moe_cpu_active_tier");
+    m.def("exl3_moe_cpu_active_tier_display", &exl3_moe_cpu_active_tier_display, "exl3_moe_cpu_active_tier_display");
+    m.def("exl3_moe_cpu_supported_tiers", &exl3_moe_cpu_supported_tiers, "exl3_moe_cpu_supported_tiers");
+    m.def("exl3_moe_cpu_select_tier", &exl3_moe_cpu_select_tier, "exl3_moe_cpu_select_tier");
+    m.def("exl3_moe_cpu_benchmark_tiers", &exl3_moe_cpu_benchmark_tiers, "exl3_moe_cpu_benchmark_tiers",
+          py::arg("threads"), py::arg("k") = 2048, py::arg("n") = 1024, py::arg("K") = 4.0,
+          py::arg("swizzled") = true, py::arg("select_best") = true,
+          py::call_guard<py::gil_scoped_release>());
     m.def("exl3_moe_cpu_swizzle_group", &exl3_moe_cpu_swizzle_group, "exl3_moe_cpu_swizzle_group");
     m.def("exl3_moe_cpu_planar_layout", &exl3_moe_cpu_planar_layout, "exl3_moe_cpu_planar_layout");
     m.def("exl3_mgemm", &exl3_mgemm, "exl3_mgemm",

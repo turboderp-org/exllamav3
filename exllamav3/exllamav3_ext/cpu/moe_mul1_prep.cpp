@@ -85,8 +85,8 @@ namespace {
 
 inline void hadamard_128(float* v)
 {
-    if (g_isa != Isa::Scalar) hadamard_128_avx2(v);
-    else                      hadamard_128_scalar(v);
+    if (active_tier_desc().uses_avx2_prep) hadamard_128_avx2(v);
+    else                                   hadamard_128_scalar(v);
 }
 
 M1_TARGET_AVX2
@@ -249,17 +249,18 @@ void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* 
 // GEMV row; two rows for a token that goes wide. Returns the next free slot
 int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot)
 {
+    const TierDesc& td = active_tier_desc();
     int32_t* splat = p.splat32 + static_cast<size_t>(slot) * k;
-    // dup is only read by the AVX2/BW maddubs kernels; skip the stores on the VNNI/VBMI tiers
-    int32_t* splat_dup = (p.splat_dup && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
+    // dup/pair are only read by the AVX2/BW maddubs kernels; skip the stores on the VNNI/VBMI tiers
+    int32_t* splat_dup = (p.splat_dup && td.needs_splat_dup)
         ? p.splat_dup + static_cast<size_t>(slot) * k : nullptr;
-    int32_t* splat_pair = (p.splat_pair && (g_isa == Isa::Avx2 || g_isa == Isa::Bw))
+    int32_t* splat_pair = (p.splat_pair && td.needs_splat_pair)
         ? p.splat_pair + static_cast<size_t>(slot) * (k / 2) : nullptr;
     p.slot[r] = static_cast<uint8_t>(slot);
     p.wide[r] = 0;
     float q;
     int32_t s;
-    if (g_isa != Isa::Scalar)
+    if (td.uses_avx2_prep)
     {
         const float amax = row_absmax_avx2(dst, k);
         const int zeros = quantize_row_avx2(dst, splat, splat_dup, splat_pair, k, amax, q, s);
@@ -305,7 +306,7 @@ void prepare_rows
     {
         float* dst = p.tin + static_cast<size_t>(slot) * k;
         const size_t src_off = static_cast<size_t>(token_idx[r]) * src_stride;
-        if (g_isa != Isa::Scalar)
+        if (active_tier_desc().uses_avx2_prep)
         {
             prepare_block_avx2(src_f16 ? reinterpret_cast<const void*>(src_f16 + src_off)
                                        : reinterpret_cast<const void*>(src_f32 + src_off),
@@ -335,7 +336,7 @@ void prepare_rows
 
 void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
 {
-    if (g_isa != Isa::Scalar) { transform_out_avx2(mat, tout, m); return; }
+    if (active_tier_desc().uses_avx2_prep) { transform_out_avx2(mat, tout, m); return; }
 
     for (int r = 0; r < m; ++r)
         for (int block = 0; block < mat.n; block += 128)

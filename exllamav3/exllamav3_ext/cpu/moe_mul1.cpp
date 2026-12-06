@@ -36,27 +36,22 @@
 //   moe_mul1_vnni.cpp   -- AVX-512 VNNI banded kernels
 //   moe_mul1_vbmi.cpp   -- AVX-512 VBMI byte-permute + split-K kernels
 //   moe_mul1_pool.cpp   -- Physical-core topology and persistent spin-parked Pool
+//   moe_mul1_bench.cpp  -- Sub-1s mini-benchmark for automatic tier selection
 
 namespace exl3_moe_cpu {
 
 namespace {
 
-Isa detect_isa()
+CpuFeatures detect_hw_features()
 {
-    Isa hw;
+    CpuFeatures f{};
 #if defined(__GNUC__) && defined(__linux__)
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma"))
-    {
-        if (__builtin_cpu_supports("avx512vnni"))
-            hw = __builtin_cpu_supports("avx512vbmi") ? Isa::Vbmi : Isa::Vnni;
-        else
-            hw = Isa::Bw;
-    }
-    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
-        hw = Isa::Avx2;
-    else
-        hw = Isa::Scalar;
+    const bool fma = __builtin_cpu_supports("fma");
+    f.avx2_fma = __builtin_cpu_supports("avx2") && fma;
+    f.avx512_bw = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                  __builtin_cpu_supports("avx512vl") && fma;
+    f.avx512_vnni = f.avx512_bw && __builtin_cpu_supports("avx512vnni");
+    f.avx512_vbmi = f.avx512_vnni && __builtin_cpu_supports("avx512vbmi");
 #else
     // __builtin_cpu_supports checks OS state-saving internally; this branch must do it by hand:
     // CPUID feature bits report hardware capability only, so without OSXSAVE + XCR0 checks a
@@ -64,11 +59,7 @@ Isa detect_isa()
     // the first vector instruction. FMA (leaf 1) mirrors the Linux branch's avx2+fma gate.
     int l0[4];
     __cpuid(l0, 0);
-    if (l0[0] < 7)
-    {
-        hw = Isa::Scalar;
-    }
-    else
+    if (l0[0] >= 7)
     {
         int l1[4];
         __cpuid(l1, 1);
@@ -83,35 +74,159 @@ Isa detect_isa()
         const bool vnni = (info[2] & (1u << 11)) != 0;
         const bool vbmi = (info[2] & (1u << 1)) != 0;
         const bool avx2 = (info[1] & (1u << 5)) != 0;
-        hw = (avx512 && fma && zmm_os) ? (vnni ? (vbmi ? Isa::Vbmi : Isa::Vnni) : Isa::Bw)
-           : (avx2 && fma && ymm_os)    ? Isa::Avx2
-           :                              Isa::Scalar;
+        f.avx2_fma = avx2 && fma && ymm_os;
+        f.avx512_bw = avx512 && fma && zmm_os;
+        f.avx512_vnni = f.avx512_bw && vnni;
+        f.avx512_vbmi = f.avx512_vnni && vbmi;
     }
 #endif
+    return f;
+}
 
-    // EXL3_MOE_CPU_MAX_ISA=scalar|avx2|bw|vnni|vbmi: cap detection at a lower tier for testing
-    // (e.g. exercising the AVX2 path on AVX512-VNNI hardware, or the dword scheme on VBMI
-    // hardware). Never upgrades past what the CPU actually supports; an unrecognized value is
-    // ignored.
+bool sup_scalar(const CpuFeatures&) { return true; }
+bool sup_avx2(const CpuFeatures& f) { return f.avx2_fma; }
+bool sup_bw(const CpuFeatures& f) { return f.avx512_bw; }
+bool sup_vnni(const CpuFeatures& f) { return f.avx512_vnni; }
+bool sup_vbmi(const CpuFeatures& f) { return f.avx512_vbmi; }
+
+bool split_k_none(const MoeCpuMatrix&) { return false; }
+bool split_k_vbmi(const MoeCpuMatrix& mat) { return mat.hb || mat.bits < 8; }
+
+int swz_none(double, bool) { return 0; }
+int swz_avx2(double K, bool frac)
+{
+    const int bits = static_cast<int>(K);
+    if (K == bits && bits >= 1 && bits <= 8) return 2;
+    if (frac && K == bits + 0.5 && bits >= 1 && bits <= 3) return 2;
+    return 0;
+}
+int swz_avx512(double K, bool)
+{
+    const int bits = static_cast<int>(K);
+    return bits != 8 ? 8 : 0;
+}
+
+int planar_none(double, bool) { return 0; }
+int planar_avx2(double K, bool frac) { return swz_avx2(K, frac) == 2 ? 1 : 0; }
+
+void run_scalar_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
+{
+    run_tiles_scalar(mat, in, tout, m, tn0, tn1);
+}
+void run_avx2_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
+{
+    run_tiles_avx2(mat, in, tout, m, tn0, tn1);
+}
+void run_bw_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
+{
+    run_tiles_bw(mat, in, tout, m, tn0, tn1);
+}
+void run_vnni_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1, const KSlice*)
+{
+    run_tiles_vnni(mat, in, tout, m, tn0, tn1);
+}
+
+constexpr TierDesc g_tiers[NUM_ISAS] = {
+    { Isa::Scalar, "scalar", "scalar",      false, false, false, sup_scalar, split_k_none, swz_none,   planar_none, run_scalar_wrap },
+    { Isa::Avx2,   "avx2",   "avx2",        true,  true,  true,  sup_avx2,   split_k_none, swz_avx2,   planar_avx2, run_avx2_wrap   },
+    { Isa::Bw,     "bw",     "avx512-bw",   true,  true,  true,  sup_bw,     split_k_none, swz_avx512, planar_none, run_bw_wrap     },
+    { Isa::Vnni,   "vnni",   "avx512-vnni", true,  false, false, sup_vnni,   split_k_none, swz_avx512, planar_none, run_vnni_wrap   },
+    { Isa::Vbmi,   "vbmi",   "avx512-vbmi", true,  false, false, sup_vbmi,   split_k_vbmi, swz_avx512, planar_none, run_tiles_vbmi  },
+};
+
+std::string normalize_tier_str(const std::string& raw)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+    std::string s = raw.substr(a, b - a);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+const CpuFeatures g_hw = detect_hw_features();
+
+const Isa g_max_isa = []{
     if (const char* e = std::getenv("EXL3_MOE_CPU_MAX_ISA"))
     {
-        std::string s(e);
-        for (char& c : s) c = (char) std::tolower((unsigned char) c);
         Isa cap;
-        if (s == "scalar") cap = Isa::Scalar;
-        else if (s == "avx2") cap = Isa::Avx2;
-        else if (s == "bw" || s == "avx512bw") cap = Isa::Bw;
-        else if (s == "vnni" || s == "avx512") cap = Isa::Vnni;
-        else if (s == "vbmi") cap = Isa::Vbmi;
-        else return hw;
-        if (cap < hw) hw = cap;
+        if (parse_isa_name(e, cap)) return cap;
     }
-    return hw;
+    return Isa::Vbmi;
+}();
+
+Isa init_isa()
+{
+    // EXL3_MOE_CPU_TIER=auto|heuristic|scalar|avx2|bw|vnni|vbmi:
+    //   auto (default): starts at heuristic on module import; MoeCpuHost runs the sub-1s
+    //                   mini-benchmark on worker startup to pick the fastest supported tier.
+    //   heuristic:      keeps the static highest-supported ranking (vbmi > vnni > bw > avx2 > scalar).
+    //   <tier name>:    pins that tier directly (falls back to heuristic if unsupported).
+    if (const char* e = std::getenv("EXL3_MOE_CPU_TIER"))
+    {
+        const std::string s = normalize_tier_str(e);
+        if (!s.empty() && s != "auto" && s != "heuristic")
+        {
+            Isa req;
+            if (parse_isa_name(s, req))
+            {
+                if (tier_is_allowed(req)) return req;
+                std::fprintf(stderr,
+                    " !! EXL3_MOE_CPU_TIER=%s is not supported on this CPU (or exceeds EXL3_MOE_CPU_MAX_ISA); "
+                    "falling back to %s\n", s.c_str(), tier_desc(heuristic_isa()).name);
+            }
+            else
+            {
+                std::fprintf(stderr,
+                    " !! EXL3_MOE_CPU_TIER=%s unrecognized (expected auto|heuristic|scalar|avx2|bw|vnni|vbmi); "
+                    "falling back to %s\n", s.c_str(), tier_desc(heuristic_isa()).name);
+            }
+        }
+    }
+    return heuristic_isa();
 }
 
 } // namespace
 
-Isa g_isa = detect_isa();
+const TierDesc& tier_desc(Isa isa) { return g_tiers[static_cast<int>(isa)]; }
+const TierDesc& active_tier_desc() { return g_tiers[static_cast<int>(g_isa)]; }
+const CpuFeatures& hw_features() { return g_hw; }
+
+bool tier_is_allowed(Isa isa)
+{
+    return tier_desc(isa).supported(g_hw) && static_cast<int>(isa) <= static_cast<int>(g_max_isa);
+}
+
+Isa heuristic_isa()
+{
+    for (int i = NUM_ISAS - 1; i >= 0; --i)
+    {
+        const Isa isa = static_cast<Isa>(i);
+        if (tier_is_allowed(isa)) return isa;
+    }
+    return Isa::Scalar;
+}
+
+bool parse_isa_name(const std::string& raw, Isa& out)
+{
+    const std::string s = normalize_tier_str(raw);
+    if (s == "scalar") { out = Isa::Scalar; return true; }
+    if (s == "avx2") { out = Isa::Avx2; return true; }
+    if (s == "bw" || s == "avx512bw" || s == "avx512-bw") { out = Isa::Bw; return true; }
+    if (s == "vnni" || s == "avx512" || s == "avx512vnni" || s == "avx512-vnni") { out = Isa::Vnni; return true; }
+    if (s == "vbmi" || s == "avx512vbmi" || s == "avx512-vbmi") { out = Isa::Vbmi; return true; }
+    return false;
+}
+
+// Layout policy for AVX2 fractional packing is immutable after extension load.
+// Opt-in: its first streamed use can require the existing GPU inverse ring.
+const bool g_fractional_swizzle = []{
+    const char* e = std::getenv("EXL3_MOE_CPU_FRACTIONAL_SWIZZLE");
+    const char* swz = std::getenv("EXL3_MOE_CPU_SWIZZLE");
+    return e && std::strcmp(e, "1") == 0 && !(swz && std::strcmp(swz, "0") == 0);
+}();
+
+Isa g_isa = init_isa();
 
 } // namespace exl3_moe_cpu
 
@@ -121,27 +236,13 @@ using namespace exl3_moe_cpu;
 
 std::atomic<bool> g_prof_enabled { false };
 
-// Layout policy is immutable after extension load, like the ISA cap. Fractional packing
-// is opt-in: its first streamed use can require the existing GPU inverse ring.
-const bool g_fractional_swizzle = []{
-    const char* e = std::getenv("EXL3_MOE_CPU_FRACTIONAL_SWIZZLE");
-    const char* swz = std::getenv("EXL3_MOE_CPU_SWIZZLE");
-    return e && std::strcmp(e, "1") == 0 && !(swz && std::strcmp(swz, "0") == 0);
-}();
-
 // ks (split-K slice, see KSlice): VBMI tier only and never K8, which that tier routes to the VNNI
 // kernels; decode_phase checks split_k_ok first
 void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1,
                const KSlice* ks = nullptr)
 {
     if (tn0 >= tn1) return;
-    switch (g_isa) {
-        case Isa::Vbmi:   run_tiles_vbmi(mat, in, tout, m, tn0, tn1, ks); return;
-        case Isa::Vnni:   run_tiles_vnni(mat, in, tout, m, tn0, tn1); return;
-        case Isa::Bw:     run_tiles_bw(mat, in, tout, m, tn0, tn1); return;
-        case Isa::Avx2:   run_tiles_avx2(mat, in, tout, m, tn0, tn1); return;
-        case Isa::Scalar: run_tiles_scalar(mat, in, tout, m, tn0, tn1); return;
-    }
+    active_tier_desc().run_tiles(mat, in, tout, m, tn0, tn1, ks);
 }
 
 // -------------------------------------------------------------------------------------------
@@ -556,7 +657,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
 // transform, activation, the down input's transform; the final transform and accumulate)
 // run on whichever worker completes a 128-column block last. Same arithmetic in the same
 // order as the five-phase path, so the results agree bitwise
-inline bool split_k_ok(const MoeCpuMatrix& mat) { return g_isa == Isa::Vbmi && (mat.hb || mat.bits < 8); }
+inline bool split_k_ok(const MoeCpuMatrix& mat) { return active_tier_desc().supports_split_k(mat); }
 
 // Split-K slices per 8-tile group for a decode phase of `groups` groups on nw workers. Small
 // jobs have fewer groups than workers, or a few more: whole groups would leave workers idle or
@@ -779,6 +880,58 @@ bool exl3_moe_cpu_has_avx512_bw() { return g_isa >= Isa::Bw; }
 bool exl3_moe_cpu_has_avx512_vnni() { return g_isa >= Isa::Vnni; }
 bool exl3_moe_cpu_has_avx512_vbmi() { return g_isa == Isa::Vbmi; }
 
+std::string exl3_moe_cpu_active_tier() { return active_tier_desc().name; }
+std::string exl3_moe_cpu_active_tier_display() { return active_tier_desc().display_name; }
+
+std::vector<std::string> exl3_moe_cpu_supported_tiers()
+{
+    std::vector<std::string> out;
+    for (int i = 0; i < NUM_ISAS; ++i)
+    {
+        const Isa isa = static_cast<Isa>(i);
+        if (tier_is_allowed(isa)) out.emplace_back(tier_desc(isa).name);
+    }
+    return out;
+}
+
+namespace exl3_moe_cpu {
+bool has_live_layers()
+{
+    std::lock_guard<std::mutex> lock(g_layers_mutex);
+    for (const MoeCpuLayer* l : g_layers)
+        if (l != nullptr) return true;
+    return false;
+}
+} // namespace exl3_moe_cpu
+
+void exl3_moe_cpu_select_tier(const std::string& tier)
+{
+    std::lock_guard<std::mutex> lock(g_layers_mutex);
+    for (const MoeCpuLayer* l : g_layers)
+        TORCH_CHECK(l == nullptr, "exl3_moe_cpu_select_tier: cannot change tier while CPU MoE layers are registered");
+
+    std::string s = tier;
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    s = s.substr(a, b - a);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    if (s == "heuristic")
+    {
+        g_isa = heuristic_isa();
+        return;
+    }
+    Isa target;
+    TORCH_CHECK(parse_isa_name(s, target),
+                "exl3_moe_cpu_select_tier: unknown tier '", tier,
+                "' (expected heuristic|scalar|avx2|bw|vnni|vbmi)");
+    TORCH_CHECK(tier_is_allowed(target),
+                "exl3_moe_cpu_select_tier: tier '", tier,
+                "' is not supported on this CPU (or exceeds EXL3_MOE_CPU_MAX_ISA)");
+    g_isa = target;
+}
+
 // Packed-layout rules (see moe_mul1.h). Band-8 feeds the AVX-512 band kernels (bw/vnni/vbmi
 // share the structure); K8 is exempt (it routes to the dword kernel, which gains nothing);
 // half rates ride the hb template instances there. Band-2 + planar feeds the AVX2 kernels
@@ -786,19 +939,12 @@ bool exl3_moe_cpu_has_avx512_vbmi() { return g_isa == Isa::Vbmi; }
 // avx2_swz2 header comment); half rates use chronological halfword planes only when opted in.
 int exl3_moe_cpu_swizzle_group(double K)
 {
-    const int bits = static_cast<int>(K);
-    if (g_isa >= Isa::Bw) return bits != 8 ? 8 : 0;
-    if (g_isa == Isa::Avx2)
-    {
-        if (K == bits && bits >= 1 && bits <= 8) return 2;
-        if (g_fractional_swizzle && K == bits + 0.5 && bits >= 1 && bits <= 3) return 2;
-    }
-    return 0;
+    return active_tier_desc().swizzle_group(K, g_fractional_swizzle);
 }
 
 int exl3_moe_cpu_planar_layout(double K)
 {
-    return g_isa == Isa::Avx2 && exl3_moe_cpu_swizzle_group(K) == 2 ? 1 : 0;
+    return active_tier_desc().planar_layout(K, g_fractional_swizzle);
 }
 
 static MoeCpuMatrix make_matrix
@@ -907,18 +1053,20 @@ void exl3_moe_cpu_free_layer(int64_t handle)
     }
 }
 
-void exl3_moe_cpu_forward_raw(
-    int64_t handle,
+namespace exl3_moe_cpu {
+
+void forward_layer_raw(
+    const MoeCpuLayer* layer,
     const at::Half* x,
     const int32_t* sel,
     const at::Half* wts,
     float* out,
     int rows,
     int topk,
-    int threads
+    int threads,
+    bool allow_prof
 )
 {
-    const MoeCpuLayer* layer = get_layer(handle);
     const int m_total = rows;
     const int top_k = topk;
 
@@ -1005,14 +1153,14 @@ void exl3_moe_cpu_forward_raw(
 
     // Per-phase wall time, reported every 512 jobs; enabled once at worker startup via
     // exl3_moe_cpu_set_prof (MoeCpuTuning.cpu_prof in moe_cpu_host.py, EXL3_MOE_CPU_PROF env)
-    const bool prof = g_prof_enabled.load(std::memory_order_relaxed);
+    const bool prof = allow_prof && g_prof_enabled.load(std::memory_order_relaxed);
     static double phase_us[6] = {};
     static double phase_bytes[6] = {};
     static long prof_jobs = 0;
 
     // The SIMD tiers run every job as two dispatches (decode_phase), from single tokens through
     // speculative verification to prefill tails; the five-phase schedule remains for the scalar tier
-    const bool decode = g_isa != Isa::Scalar;
+    const bool decode = active_tier_desc().uses_avx2_prep;
     if (decode)
     {
         const size_t num_blk = static_cast<size_t>(nc) * (I / 128);
@@ -1103,6 +1251,22 @@ void exl3_moe_cpu_forward_raw(
     }
 }
 
+} // namespace exl3_moe_cpu
+
+void exl3_moe_cpu_forward_raw(
+    int64_t handle,
+    const at::Half* x,
+    const int32_t* sel,
+    const at::Half* wts,
+    float* out,
+    int rows,
+    int topk,
+    int threads
+)
+{
+    forward_layer_raw(get_layer(handle), x, sel, wts, out, rows, topk, threads, true);
+}
+
 void exl3_moe_cpu_forward
 (
     int64_t handle,
@@ -1166,6 +1330,12 @@ bool exl3_moe_cpu_has_avx2() { return false; }
 bool exl3_moe_cpu_has_avx512_bw() { return false; }
 bool exl3_moe_cpu_has_avx512_vnni() { return false; }
 bool exl3_moe_cpu_has_avx512_vbmi() { return false; }
+std::string exl3_moe_cpu_active_tier() { return "scalar"; }
+std::string exl3_moe_cpu_active_tier_display() { return "scalar"; }
+std::vector<std::string> exl3_moe_cpu_supported_tiers() { return {}; }
+void exl3_moe_cpu_select_tier(const std::string&) { NO_MOE_CPU(); }
+std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu_benchmark_tiers(
+    int64_t, int64_t, int64_t, double, bool, bool) { NO_MOE_CPU(); return { "scalar", {} }; }
 int exl3_moe_cpu_swizzle_group(double) { return 0; }
 int exl3_moe_cpu_planar_layout(double) { return 0; }
 int64_t exl3_moe_cpu_make_layer(

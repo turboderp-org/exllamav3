@@ -531,19 +531,35 @@ Experts packed per weight-staging batch (one stage job, one DMA, and, below
 the structural size of the job descriptor's expert-id array; raising the ceiling itself costs
 only a small amount of shared-memory overprovisioning, not runtime.
 
-### `EXL3_MOE_CPU_MAX_ISA` (default: unset, auto-detect)
+### `EXL3_MOE_CPU_TIER` (default: `auto`)
+
+Selects the CPU MoE kernel tier:
+
+- `auto` (default): runs a sub-1s mini-benchmark across all SIMD tiers supported by the current CPU
+  (using each tier's packed trellis layout and the worker's pinned thread pool at the model's shape
+  and bitrate) when the CPU MoE worker starts, and locks both parent and worker to the fastest tier.
+  Skipped immediately when only one SIMD tier is available (e.g. AVX2-only CPUs).
+- `heuristic`: selects the highest supported tier statically (`vbmi` > `vnni` > `bw` > `avx2` >
+  `scalar`) without benchmarking (the previous default behavior).
+- `vbmi`, `vnni` (`avx512`), `bw` (`avx512bw`), `avx2`, `scalar`: pins a specific kernel tier
+  directly (falls back to `heuristic` if unsupported on the current CPU or capped by
+  `EXL3_MOE_CPU_MAX_ISA`).
+
+### `EXL3_MOE_CPU_MAX_ISA` (default: unset)
 
 Caps the CPU kernel's runtime ISA detection at `scalar`, `avx2`, `bw`/`avx512bw`,
 `vnni`/`avx512`, or `vbmi`, for testing a lower-tier kernel path on hardware that supports
-better. The `bw` tier covers AVX-512F/BW/VL hardware without VNNI (Skylake-SP/X: 1st-gen Xeon
+better. When set without `EXL3_MOE_CPU_TIER`, defaults tier selection to `heuristic` (capped at
+this level) so test suites and scripts exercise the exact capped tier; set
+`EXL3_MOE_CPU_TIER=auto` alongside it to benchmark only tiers up to this cap. The `bw` tier covers
+AVX-512F/BW/VL hardware without VNNI (Skylake-SP/X: 1st-gen Xeon
 Scalable, Core-X), which previously fell through to `avx2`: the `vnni` dword kernel with the
 AVX2 tier's vpmaddubsw/vpmaddwd accumulate, ~1.5x the `avx2` tier's cold-expert decode
 throughput on a Xeon Gold 6148. The `vbmi` tier
 (AVX512-VBMI byte-gather state extraction, Zen 4+ / Ice Lake+; Cascade/Cooper Lake have VNNI
 without VBMI and stay on the `vnni` tier) is 15-70% faster than the dword scheme depending on
 bitrate. Never upgrades past what the CPU actually supports; unrecognized values are ignored.
-Read once per process (parent and worker independently), so it must be set before either is
-started. The `scalar` tier disables packed weight layouts; `avx2` has its own layout rules (see
+The `scalar` tier disables packed weight layouts; `avx2` has its own layout rules (see
 `EXL3_MOE_CPU_SWIZZLE`).
 
 ### `EXL3_MOE_CPU_WIDE` (default: `1`)

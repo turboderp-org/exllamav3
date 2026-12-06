@@ -228,15 +228,56 @@ inline float decode_mul1_scalar(uint16_t state)
 }
 
 // -------------------------------------------------------------------------------------------
-//   ISA state & prepared input structs
+//   ISA capabilities, tier descriptors & prepared input structs
 // -------------------------------------------------------------------------------------------
 
 // Vbmi = Vnni + AVX512-VBMI (Zen4+, Ice Lake+); kept as a separate tier because Cascade/Cooper
 // Lake have VNNI without VBMI. Bw = AVX-512F/BW/VL without VNNI (Skylake-SP/X): the dword kernel
 // with the AVX2-style accumulate.
-enum class Isa { Scalar, Avx2, Bw, Vnni, Vbmi };
+enum class Isa { Scalar = 0, Avx2 = 1, Bw = 2, Vnni = 3, Vbmi = 4 };
+constexpr int NUM_ISAS = 5;
+
+struct CpuFeatures
+{
+    bool avx2_fma = false;
+    bool avx512_bw = false;
+    bool avx512_vnni = false;
+    bool avx512_vbmi = false;
+};
+
+struct PreparedIn;
+struct KSlice;
+
+struct TierDesc
+{
+    Isa isa;
+    const char* name;           // canonical short name: scalar, avx2, bw, vnni, vbmi
+    const char* display_name;   // human-readable: scalar, avx2, avx512-bw, avx512-vnni, avx512-vbmi
+    bool uses_avx2_prep;
+    bool needs_splat_dup;
+    bool needs_splat_pair;
+    bool (*supported)(const CpuFeatures&);
+    bool (*supports_split_k)(const MoeCpuMatrix&);
+    int (*swizzle_group)(double K, bool fractional_swizzle);
+    int (*planar_layout)(double K, bool fractional_swizzle);
+    void (*run_tiles)(const MoeCpuMatrix&, const PreparedIn&, float* tout, int m, int tn0, int tn1, const KSlice* ks);
+};
+
 extern Isa g_isa;
 extern const bool g_wide_rows;
+extern const bool g_fractional_swizzle;
+
+const TierDesc& tier_desc(Isa isa);
+const TierDesc& active_tier_desc();
+const CpuFeatures& hw_features();
+bool tier_is_allowed(Isa isa);
+Isa heuristic_isa();
+bool parse_isa_name(const std::string& raw, Isa& out);
+bool has_live_layers();
+// Direct forward on a caller-owned layer (used by moe_mul1_bench.cpp without touching g_layers)
+void forward_layer_raw(const MoeCpuLayer* layer, const at::Half* x, const int32_t* sel,
+                       const at::Half* wts, float* out, int rows, int topk, int threads,
+                       bool allow_prof = true);
 
 struct PreparedIn
 {
