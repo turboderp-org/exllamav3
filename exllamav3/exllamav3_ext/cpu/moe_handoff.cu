@@ -533,8 +533,8 @@ void exl3_moe_cpu_worker_run
             }
             if (idle == 65536 && std::chrono::steady_clock::now() - spin_start < poll_spin)
             {
-                // Keep the pool primed too: its workers park on their own (shorter) budget
-                if (prime_pool) exl3_moe_cpu_pool_prime((int) threads);
+                // Pool workers keep their own time-based spin budget (EXL3_MOE_POOL_SPIN_US),
+                // so no redundant per-check pool prime is needed here
                 idle = 65536 - 4096;
                 cpu_pause_();
                 continue;

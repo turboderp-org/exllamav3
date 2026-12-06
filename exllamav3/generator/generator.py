@@ -45,6 +45,7 @@ class Generator:
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
     _sparse_flag = False
+    _decode_hot = False
 
     def __init__(
         self,
@@ -1771,15 +1772,16 @@ class Generator:
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
         transfers queue on the promotion stream, so only the compute stream is waited on)"""
         config = self.model.config
-        has_draft_cpu = any(
-            getattr(m, "cpu_component", "text") != "text"
-            for m in (getattr(config.infer_params, "moe_cpu_swap_modules", None) or ())
-        )
-        if self.mtp_draft and has_draft_cpu:
+        # Only move hot polling away from the main text worker when a non-"text" CPU worker exists
+        # (covers both whole-layer and split-expert MTP offload; when moe_cpu_hosts is absent on
+        # stand-in configs, fall through to set_moe_cpu_hot which no-ops if no hosts exist)
+        hosts = getattr(config, "moe_cpu_hosts", None)
+        handoff_hot = self.mtp_draft and (hosts is None or any(c != "text" for c in hosts))
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
         torch.cuda.current_stream(device).synchronize()
-        if self.mtp_draft and has_draft_cpu:
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
