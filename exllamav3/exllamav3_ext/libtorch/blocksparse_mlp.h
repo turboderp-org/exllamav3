@@ -262,4 +262,12 @@ struct BC_BlockSparseMLP
         at::Tensor& interm_a,
         at::Tensor& out
     );
+
+    void update_slot_trellis
+    (
+        int slot,
+        at::Tensor g_tr,
+        at::Tensor u_tr,
+        at::Tensor d_tr
+    );
 };

@@ -952,3 +952,33 @@ void BC_BlockSparseMLP::run_single_expert_dq
     hgemm_recon(interm_a, dq_temp_down, out);
     had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
 }
+
+void BC_BlockSparseMLP::update_slot_trellis
+(
+    int slot,
+    at::Tensor g_tr,
+    at::Tensor u_tr,
+    at::Tensor d_tr
+)
+{
+    TORCH_CHECK(slot >= 0 && slot < (int) ups.size(), "BC_BlockSparseMLP::update_slot_trellis: slot out of range");
+    const c10::cuda::OptionalCUDAGuard device_guard(up_ptrs_trellis.defined() ? up_ptrs_trellis.device() : ups[slot]->trellis.device());
+    int64_t up_ptr = (u_tr.defined() && u_tr.numel() > 0) ? (int64_t) u_tr.data_ptr() : 0;
+    int64_t dn_ptr = (d_tr.defined() && d_tr.numel() > 0) ? (int64_t) d_tr.data_ptr() : 0;
+    int64_t gt_ptr = gated ? ((g_tr.defined() && g_tr.numel() > 0) ? (int64_t) g_tr.data_ptr() : 0) : up_ptr;
+    ups[slot]->trellis = u_tr;
+    downs[slot]->trellis = d_tr;
+    if (gated) gates[slot]->trellis = g_tr;
+    up_ptrs_trellis_cpu.data_ptr<int64_t>()[slot] = up_ptr;
+    down_ptrs_trellis_cpu.data_ptr<int64_t>()[slot] = dn_ptr;
+    gate_ptrs_trellis_cpu.data_ptr<int64_t>()[slot] = gt_ptr;
+    if (up_ptrs_trellis.defined()) up_ptrs_trellis[slot].fill_(up_ptr);
+    if (down_ptrs_trellis.defined()) down_ptrs_trellis[slot].fill_(dn_ptr);
+    if (gate_ptrs_trellis.defined() && (gated || gate_ptrs_trellis.data_ptr() != up_ptrs_trellis.data_ptr()))
+        gate_ptrs_trellis[slot].fill_(gt_ptr);
+    if (gu_trellis_ptr.defined())
+    {
+        gu_trellis_ptr[slot][0].fill_(gt_ptr);
+        gu_trellis_ptr[slot][1].fill_(up_ptr);
+    }
+}

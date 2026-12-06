@@ -5,6 +5,7 @@
 #include <pybind11/pybind11.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -332,12 +333,30 @@ static bool probe_runs_warm(
 #endif
 }
 
+// Page-cache eviction mode for Linux disk-streamed tables:
+//   "1": evict read pages after every gather
+//   "prefill" (default): evict only large prefill-sized gathers (U >= 512) so single-token
+//       decode rows stay warm in the page cache for RWF_NOWAIT inline hits
+//   "0": disable fadvise eviction
+static inline bool gather_dontneed_for_rows(int64_t U)
+{
+    static const int mode = []() {
+        const char* e = std::getenv("EXL3_NGRAM_DONTNEED");
+        if (!e || !e[0]) return 2;   // default: prefill-only
+        if (e[0] == '0') return 0;
+        if (e[0] == '1') return 1;
+        return 2;
+    }();
+    return mode == 1 || (mode == 2 && U >= 512);
+}
+
 struct GatherJob
 {
     int fd;
     int64_t base_offset;
     int64_t row_bytes;
     int64_t uid_base;
+    bool dontneed = false;
     const int64_t* up;
     uint8_t* op;
     std::shared_ptr<MmapRegion> mmap_reg;
@@ -389,6 +408,14 @@ struct GatherPool
                                     (size_t) (nbytes - pos), (off_t) (off + pos));
                 if (got <= 0) { c->failed.store(true); return; }
                 pos += got;
+            }
+            if (c->dontneed && nbytes > 0)
+            {
+                const int64_t ps = 4096;
+                int64_t a0 = off & ~(ps - 1);
+                int64_t a1 = (off + nbytes + ps - 1) & ~(ps - 1);
+                if (a1 > a0)
+                    posix_fadvise(c->fd, (off_t) a0, (off_t) (a1 - a0), POSIX_FADV_DONTNEED);
             }
             i = j;
         }
@@ -561,6 +588,7 @@ void ngram_gather_cpu
     job.base_offset = base_offset;
     job.row_bytes = row_bytes;
     job.uid_base = uid_base;
+    job.dontneed = gather_dontneed_for_rows(U);
     job.up = up;
     job.op = op;
 
@@ -675,6 +703,7 @@ int64_t ngram_gather_start_cpu
     job->base_offset = base_offset;
     job->row_bytes = row_bytes;
     job->uid_base = uid_base;
+    job->dontneed = gather_dontneed_for_rows(U);
     job->uids_owned.assign(up, up + U);
     job->up = job->uids_owned.data();
     job->op = op;

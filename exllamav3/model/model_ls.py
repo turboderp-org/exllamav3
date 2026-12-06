@@ -93,6 +93,10 @@ class Model_LSMixin(ABC):
                 if attached_modules:
                     self._load_attached(attached_modules.get(idx, ()), device)
                 progress.update(idx + 1)
+        # Release stloader file handles (and its 128 MiB CUDA pinned staging pool) without
+        # closing active DiskTensorHandles used by streamed embedding / n-gram tables.
+        for fn in list(config.stc.handles):
+            config.stc.release_file(fn)
 
 
     def default_load_shape_dtype(self, chunk_size):

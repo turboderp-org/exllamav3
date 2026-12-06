@@ -270,6 +270,11 @@ class GTensorCache:
     #     else:
     #         self.cache[key] = (refc - 1, v)
 
+    def drop_tag(self, tag: str):
+        suffix = f"/{tag}"
+        for k in [k for k in self.cache if k.endswith(suffix)]:
+            del self.cache[k]
+
     def drop_all(self):
         self.cache.clear()
         self.gen += 1

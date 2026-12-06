@@ -213,6 +213,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_gemv_int8_max_k", &exl3_gemv_int8_max_k, "exl3_gemv_int8_max_k");
     m.def("exl3_moe_cpu_make_layer", &exl3_moe_cpu_make_layer, "exl3_moe_cpu_make_layer");
     m.def("exl3_moe_cpu_free_layer", &exl3_moe_cpu_free_layer, "exl3_moe_cpu_free_layer");
+    m.def("exl3_moe_cpu_repack_trellis", &exl3_moe_cpu_repack_trellis, "exl3_moe_cpu_repack_trellis");
+    m.def("exl3_moe_cpu_attach_cold", &exl3_moe_cpu_attach_cold, "exl3_moe_cpu_attach_cold");
+    m.def("exl3_moe_cpu_deactivate_cold", &exl3_moe_cpu_deactivate_cold, "exl3_moe_cpu_deactivate_cold");
+    m.def("exl3_moe_cpu_close_cold_fds", &exl3_moe_cpu_close_cold_fds, "exl3_moe_cpu_close_cold_fds");
     m.def("exl3_moe_cpu_forward", &exl3_moe_cpu_forward, "exl3_moe_cpu_forward",
           py::call_guard<py::gil_scoped_release>());
     m.def("exl3_moe_cpu_has_avx2", &exl3_moe_cpu_has_avx2, "exl3_moe_cpu_has_avx2");

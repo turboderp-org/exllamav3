@@ -17,7 +17,22 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#else
+// min/max macro suppression is handled globally (-DNOMINMAX in setup.py): this TU uses
+// std::min/max/clamp throughout
+#include <intrin.h>
+#include <windows.h>
+#pragma comment(lib, "Synchronization.lib")   // WaitOnAddress / WakeByAddressAll (Pool)
+#endif
 
 // CPU MoE expert GEMM coordinator for mul1 EXL3 tensors.
 //
@@ -316,6 +331,9 @@ struct PaddedCounter
 struct ForwardCtx
 {
     const MoeCpuLayer* layer;
+    const MoeCpuMatrix* gates = nullptr;
+    const MoeCpuMatrix* ups = nullptr;
+    const MoeCpuMatrix* downs = nullptr;
     const at::Half* x;
     float* out;
     int m_total;
@@ -535,17 +553,17 @@ void decode_gu_block(ForwardCtx& c, int j, int block)
     const MoeCpuLayer& L = *c.layer;
     const int I = L.interm_size;
     const int e = c.chunks[j].expert;
-    const bool gated = !L.gates.empty();
+    const bool gated = c.gates != nullptr;
     for (int r = 0; r < c.chunks[j].m; ++r)
     {
         const size_t ro = static_cast<size_t>(r) * I;
         float* g = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I + ro;
         float* u = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I + ro;
-        if (gated) transform_out_block(L.gates[e], g, block);
-        transform_out_block(L.ups[e], u, block);
+        if (gated) transform_out_block(c.gates[e], g, block);
+        transform_out_block(c.ups[e], u, block);
         apply_activation(L, g + block, u + block, 128);
         const float* a = gated ? g : u;
-        prepare_block_avx2(a + block, false, L.downs[e].suh + block, c.prep_d[j].tin + ro + block, 128);
+        prepare_block_avx2(a + block, false, c.downs[e].suh + block, c.prep_d[j].tin + ro + block, 128);
     }
 }
 
@@ -560,7 +578,7 @@ void decode_out_block(ForwardCtx& c, int block, bool fold)
     for (int j = 0; j < nc; ++j)
     {
         const Chunk& ch = c.chunks[j];
-        const MoeCpuMatrix& mat = L.downs[ch.expert];
+        const MoeCpuMatrix& mat = c.downs[ch.expert];
         float* d = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
         if (fold) fold_rows(d, c.prep_d[j], ch.m, H, block, block + 128);
         for (int r = 0; r < ch.m; ++r)
@@ -587,12 +605,12 @@ void forward_phase(void* vctx, int worker, int num_workers)
         case 0:
         {
             // Prepare gate and up inputs, distributed over (chunk, gate/up)
-            const int gu = L.gates.empty() ? 1 : 2;
+            const int gu = c.gates == nullptr ? 1 : 2;
             for (int j = worker; j < nc * gu; j += num_workers)
             {
                 const Chunk& ch = c.chunks[j / gu];
                 const bool up = gu == 1 || (j % gu);
-                const MoeCpuMatrix& mat = up ? L.ups[ch.expert] : L.gates[ch.expert];
+                const MoeCpuMatrix& mat = up ? c.ups[ch.expert] : c.gates[ch.expert];
                 PreparedIn& p = (up ? c.prep_u : c.prep_g)[j / gu];
                 prepare_rows(mat, c.x, nullptr, H, ch.token, ch.m, p);
             }
@@ -602,12 +620,12 @@ void forward_phase(void* vctx, int worker, int num_workers)
         case 1:
         {
             // Gate + up GEMVs (see assign_gemvs)
-            const int gu = L.gates.empty() ? 1 : 2;
+            const int gu = c.gates == nullptr ? 1 : 2;
             assign_gemvs(worker, num_workers, nc * gu, I / 16, [&](int j, int t0, int t1)
             {
                 const Chunk& ch = c.chunks[j / gu];
                 const bool up = gu == 1 || (j % gu);
-                const MoeCpuMatrix& mat = up ? L.ups[ch.expert] : L.gates[ch.expert];
+                const MoeCpuMatrix& mat = up ? c.ups[ch.expert] : c.gates[ch.expert];
                 const PreparedIn& p = (up ? c.prep_u : c.prep_g)[j / gu];
                 float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j / gu) * MAX_SLOTS * I;
                 run_rows(mat, p, tout, t0, t1);
@@ -619,7 +637,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
         {
             // Output transform for gate/up, activation, prepare down input; per chunk. Gated: act(g)
             // * u accumulated into g; gateless: relu2 applied to u in place
-            const bool gated = !L.gates.empty();
+            const bool gated = c.gates != nullptr;
             for (int j = worker; j < nc; j += num_workers) {
                 const Chunk& ch = c.chunks[j];
                 float* g = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I;
@@ -627,15 +645,15 @@ void forward_phase(void* vctx, int worker, int num_workers)
                 if (gated)
                 {
                     fold_rows(g, c.prep_g[j], ch.m, I, 0, I);
-                    transform_out(L.gates[ch.expert], g, ch.m);
+                    transform_out(c.gates[ch.expert], g, ch.m);
                 }
                 fold_rows(u, c.prep_u[j], ch.m, I, 0, I);
-                transform_out(L.ups[ch.expert], u, ch.m);
+                transform_out(c.ups[ch.expert], u, ch.m);
                 const size_t count = static_cast<size_t>(ch.m) * I;
                 float* a = gated ? g : u;
                 apply_activation(L, g, u, count);
                 static const int idx4[MAX_M] = {0, 1, 2, 3};   // (token rows, after the fold)
-                prepare_rows(L.downs[ch.expert], nullptr, a, I, idx4, ch.m, c.prep_d[j]);
+                prepare_rows(c.downs[ch.expert], nullptr, a, I, idx4, ch.m, c.prep_d[j]);
             }
             break;
         }
@@ -647,7 +665,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
             {
                 const Chunk& ch = c.chunks[j];
                 float* tout = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
-                run_rows(L.downs[ch.expert], c.prep_d[j], tout, t0, t1);
+                run_rows(c.downs[ch.expert], c.prep_d[j], tout, t0, t1);
             });
             break;
         }
@@ -671,7 +689,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
                 const Chunk& ch = c.chunks[j];
                 float* d = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
                 fold_rows(d, c.prep_d[j], ch.m, H, 0, H);
-                transform_out(L.downs[ch.expert], d, ch.m);
+                transform_out(c.downs[ch.expert], d, ch.m);
             }
             break;
         }
@@ -763,7 +781,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
     {
         // Gate and up groups of a block are adjacent, so a worker usually completes both and
         // finishes the block itself
-        const int gu = L.gates.empty() ? 1 : 2;
+        const int gu = c.gates == nullptr ? 1 : 2;
         const int nb = I / 128;
         int prep_j[2] = { -1, -1 };
         run_units([&](int id)
@@ -773,7 +791,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
             const int b = (gid % (nb * gu)) / gu;
             const bool up = gu == 1 || (gid % gu);
             const Chunk& ch = c.chunks[j];
-            const MoeCpuMatrix& mat = up ? L.ups[ch.expert] : L.gates[ch.expert];
+            const MoeCpuMatrix& mat = up ? c.ups[ch.expert] : c.gates[ch.expert];
             PreparedIn& p = up ? s.pu : s.pg;
             if (prep_j[up] != j)
             {
@@ -808,7 +826,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
             const int j = gid / nb;
             const int b = gid % nb;
             const Chunk& ch = c.chunks[j];
-            const MoeCpuMatrix& mat = L.downs[ch.expert];
+            const MoeCpuMatrix& mat = c.downs[ch.expert];
             if (prep_j != j)
             {
                 s.pd.tin = c.prep_d[j].tin;
@@ -837,6 +855,120 @@ void decode_phase(void* vctx, int worker, int num_workers)
     }
 }
 
+} // namespace
+
+static const MoeCpuLayer* get_layer(int64_t handle);
+
+namespace {
+
+std::mutex g_cold_fd_mu;
+std::unordered_map<std::string, int> g_cold_fds;
+
+int cold_get_fd(const std::string& path)
+{
+#ifdef __linux__
+    std::lock_guard<std::mutex> lock(g_cold_fd_mu);
+    auto it = g_cold_fds.find(path);
+    if (it != g_cold_fds.end()) return it->second;
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    TORCH_CHECK(fd >= 0, "cold pool: failed to open ", path, " (errno=", errno, ")");
+    g_cold_fds.emplace(path, fd);
+    return fd;
+#else
+    TORCH_CHECK(false, "cold pool disk streaming is only supported on Linux");
+    return -1;
+#endif
+}
+
+inline void pread_exact(int fd, void* dst, size_t bytes, int64_t offset, bool dontneed)
+{
+#ifdef __linux__
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < bytes)
+    {
+        ssize_t r = ::pread(fd, p + done, bytes - done, static_cast<off_t>(offset + done));
+        if (r < 0)
+        {
+            if (errno == EINTR) continue;
+            TORCH_CHECK(false, "cold pool: pread failed (errno=", errno, ")");
+        }
+        TORCH_CHECK(r > 0, "cold pool: unexpected EOF at offset ", offset + static_cast<int64_t>(done));
+        done += static_cast<size_t>(r);
+    }
+    if (dontneed && bytes >= 4096)
+    {
+        const off_t page_mask = ~static_cast<off_t>(4095);
+        const off_t beg = (static_cast<off_t>(offset) + 4095) & page_mask;
+        const off_t end = (static_cast<off_t>(offset + bytes)) & page_mask;
+        if (end > beg)
+            ::posix_fadvise(fd, beg, end - beg, POSIX_FADV_DONTNEED);
+    }
+#else
+    (void) fd; (void) dst; (void) bytes; (void) offset; (void) dontneed;
+    TORCH_CHECK(false, "cold pool disk streaming is only supported on Linux");
+#endif
+}
+
+// Byte-for-byte C++ equivalent of _copy_repacked in moe_cpu_host.py.
+void repack_trellis_cpu(uint16_t* dst, const uint16_t* src, int tk, int tn, int ps, int group, int planar)
+{
+    if (!group)
+    {
+        std::memcpy(dst, src, static_cast<size_t>(tk) * tn * ps * sizeof(uint16_t));
+        return;
+    }
+    TORCH_CHECK(tn % group == 0, "repack_trellis_cpu: tn=", tn, " not divisible by group=", group);
+    const size_t tile_elems = static_cast<size_t>(ps);
+    if (!planar)
+    {
+        for (int kt = 0; kt < tk; ++kt)
+        {
+            for (int nt = 0; nt < tn; ++nt)
+            {
+                const int g = nt / group;
+                const int m = nt % group;
+                const uint16_t* st = src + (static_cast<size_t>(kt) * tn + nt) * tile_elems;
+                uint16_t* dt = dst + ((static_cast<size_t>(g) * tk + kt) * group + m) * tile_elems;
+                std::memcpy(dt, st, tile_elems * sizeof(uint16_t));
+            }
+        }
+        return;
+    }
+    if (ps % 16 == 8)
+    {
+        TORCH_CHECK(group == 2, "repack_trellis_cpu: fractional planar layout requires group 2");
+        const int q = ps / 8;
+        for (int kt = 0; kt < tk; ++kt)
+        {
+            for (int nt = 0; nt < tn; ++nt)
+            {
+                const int g = nt / group;
+                const int m = nt % group;
+                const uint16_t* st = src + (static_cast<size_t>(kt) * tn + nt) * tile_elems;
+                uint16_t* dt = dst + ((static_cast<size_t>(g) * tk + kt) * group + m) * tile_elems;
+                for (int p = 0; p < q; ++p)
+                    for (int l = 0; l < 8; ++l)
+                        dt[p * 8 + l] = st[(l * q + p) ^ 1];
+            }
+        }
+        return;
+    }
+    const int bits = ps / 16;
+    for (int kt = 0; kt < tk; ++kt)
+    {
+        for (int nt = 0; nt < tn; ++nt)
+        {
+            const int g = nt / group;
+            const int m = nt % group;
+            const uint32_t* st = reinterpret_cast<const uint32_t*>(src + (static_cast<size_t>(kt) * tn + nt) * tile_elems);
+            uint32_t* dt = reinterpret_cast<uint32_t*>(dst + ((static_cast<size_t>(g) * tk + kt) * group + m) * tile_elems);
+            for (int lane = 0; lane < 8; ++lane)
+                for (int pl = 0; pl < bits; ++pl)
+                    dt[pl * 8 + lane] = st[lane * bits + pl];
+        }
+    }
+}
 struct StageCtx
 {
     const MoeCpuLayer* layer;
@@ -849,6 +981,178 @@ inline size_t trellis_bytes(const MoeCpuMatrix& m)
 {
     return static_cast<size_t>(m.k / 16) * (m.n / 16) * tile_u16(m.bits, m.hb != 0) * 2;
 }
+
+inline size_t align64_sz(size_t x) { return (x + 63) & ~size_t(63); }
+
+void cold_load_proj(uint8_t* dst, const MoeCpuMatrix& m, const ColdProjSrc& src, std::vector<uint8_t>& raw, bool dontneed)
+{
+    const size_t bytes = trellis_bytes(m);
+    TORCH_CHECK(src.fd >= 0 && src.bytes == bytes, "cold pool: mismatched bytesize expected ", bytes, " got ", src.bytes);
+    const double K = m.bits + (m.hb ? 0.5 : 0.0);
+    const int group = m.swz ? exl3_moe_cpu_swizzle_group(K) : 0;
+    const int planar = group ? exl3_moe_cpu_planar_layout(K) : 0;
+    if (!group)
+    {
+        pread_exact(src.fd, dst, bytes, src.offset, dontneed);
+        return;
+    }
+    if (raw.size() < bytes) raw.resize(bytes);
+    pread_exact(src.fd, raw.data(), bytes, src.offset, dontneed);
+    const int ps = 16 * m.bits + (m.hb ? 8 : 0);
+    repack_trellis_cpu(reinterpret_cast<uint16_t*>(dst), reinterpret_cast<const uint16_t*>(raw.data()),
+                       m.k / 16, m.n / 16, ps, group, planar);
+}
+
+void cold_load_slot(ColdSlot& slot, const MoeCpuLayer* layer, int e, const ColdExpertEntry& ent, bool dontneed)
+{
+    const bool gated = ent.gated;
+    const size_t gb = gated ? trellis_bytes(layer->gates[e]) : 0;
+    const size_t ub = trellis_bytes(layer->ups[e]);
+    const size_t db = trellis_bytes(layer->downs[e]);
+    slot.off_g = 0;
+    slot.off_u = gated ? align64_sz(gb) : 0;
+    slot.off_d = align64_sz(slot.off_u + ub);
+    const size_t need = slot.off_d + db;
+    if (slot.buf.size() < need) slot.buf.resize(need);
+    thread_local std::vector<uint8_t> tls_raw;
+    if (gated) cold_load_proj(slot.buf.data() + slot.off_g, layer->gates[e], ent.g, tls_raw, dontneed);
+    cold_load_proj(slot.buf.data() + slot.off_u, layer->ups[e], ent.u, tls_raw, dontneed);
+    cold_load_proj(slot.buf.data() + slot.off_d, layer->downs[e], ent.d, tls_raw, dontneed);
+}
+
+void cold_stage_matrix(const MoeCpuLayer* layer, int e, int mi, const MoeCpuMatrix& m, uint8_t* dst)
+{
+    ColdPool* pool = layer->cold.get();
+    const size_t bytes = trellis_bytes(m);
+    const bool gated = !layer->gates.empty();
+    int hit_slot = -1;
+    {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        for (int s = 0; s < static_cast<int>(pool->slots.size()); ++s)
+        {
+            if (pool->slots[s].expert_id == e)
+            {
+                pool->slots[s].pin_count++;
+                hit_slot = s;
+                break;
+            }
+        }
+    }
+    if (hit_slot >= 0)
+    {
+        const ColdSlot& sl = pool->slots[hit_slot];
+        const size_t off = (gated && mi == 0) ? sl.off_g : (mi == (gated ? 1 : 0) ? sl.off_u : sl.off_d);
+        std::memcpy(dst, sl.buf.data() + off, bytes);
+        {
+            std::lock_guard<std::mutex> lk(pool->mu);
+            pool->slots[hit_slot].pin_count--;
+        }
+        pool->cv.notify_all();
+        return;
+    }
+    ColdExpertEntry ent;
+    {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        TORCH_CHECK(static_cast<size_t>(e) < pool->entries.size() && pool->entries[e].active,
+                    "cold pool: inactive cold expert ", e);
+        ent = pool->entries[e];
+    }
+    const ColdProjSrc& src = (gated && mi == 0) ? ent.g : (mi == (gated ? 1 : 0) ? ent.u : ent.d);
+    thread_local std::vector<uint8_t> tls_raw;
+    cold_load_proj(dst, m, src, tls_raw, pool->dontneed);
+}
+
+void cold_acquire_wave(
+    ColdPool* pool,
+    const MoeCpuLayer* layer,
+    const std::vector<int>& cold_ids,
+    std::vector<int>& out_slots
+)
+{
+    out_slots.resize(cold_ids.size());
+    std::vector<std::pair<int, ColdExpertEntry>> to_load;
+    {
+        std::unique_lock<std::mutex> lk(pool->mu);
+        for (size_t i = 0; i < cold_ids.size(); ++i)
+        {
+            const int e = cold_ids[i];
+            int found = -1;
+            for (int s = 0; s < static_cast<int>(pool->slots.size()); ++s)
+            {
+                if (pool->slots[s].expert_id == e)
+                {
+                    found = s;
+                    break;
+                }
+            }
+            if (found >= 0)
+            {
+                pool->slots[found].pin_count++;
+                pool->slots[found].lru_tick = ++pool->tick;
+                out_slots[i] = found;
+                continue;
+            }
+            int victim = -1;
+            while (victim < 0)
+            {
+                uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+                for (int s = 0; s < static_cast<int>(pool->slots.size()); ++s)
+                {
+                    if (pool->slots[s].pin_count == 0 && pool->slots[s].lru_tick < best_tick)
+                    {
+                        best_tick = pool->slots[s].lru_tick;
+                        victim = s;
+                    }
+                }
+                if (victim < 0) pool->cv.wait(lk);
+            }
+            pool->slots[victim].expert_id = -1;
+            pool->slots[victim].pin_count = 1;
+            pool->slots[victim].lru_tick = ++pool->tick;
+            out_slots[i] = victim;
+            TORCH_CHECK(static_cast<size_t>(e) < pool->entries.size() && pool->entries[e].active,
+                        "cold pool: inactive cold expert ", e);
+            to_load.emplace_back(static_cast<int>(i), pool->entries[e]);
+        }
+    }
+    if (!to_load.empty())
+    {
+        for (const auto& item : to_load)
+        {
+            const int wi = item.first;
+            const int e = cold_ids[wi];
+            const int sidx = out_slots[wi];
+            cold_load_slot(pool->slots[sidx], layer, e, item.second, pool->dontneed);
+        }
+        {
+            std::lock_guard<std::mutex> lk(pool->mu);
+            for (const auto& item : to_load)
+                pool->slots[out_slots[item.first]].expert_id = cold_ids[item.first];
+        }
+        pool->cv.notify_all();
+    }
+}
+
+void cold_release_wave(ColdPool* pool, const std::vector<int>& held_slots)
+{
+    if (!pool || held_slots.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        for (int sidx : held_slots)
+        {
+            if (sidx >= 0 && sidx < static_cast<int>(pool->slots.size()) && pool->slots[sidx].pin_count > 0)
+                pool->slots[sidx].pin_count--;
+        }
+    }
+    pool->cv.notify_all();
+}
+
+struct ColdPinGuard
+{
+    ColdPool* pool = nullptr;
+    std::vector<int> held;
+    ~ColdPinGuard() { cold_release_wave(pool, held); }
+};
 
 // Staged bytes are copied verbatim, packed or not: the GPU restores the native tile order (and
 // in-tile dword/halfword order) after the DMA (moe_unswizzle_trellis), which is one read + one write at VRAM
@@ -875,20 +1179,29 @@ void stage_phase(void* vctx, int worker, int num_workers)
         const int mi = u % nmat;
         size_t off = static_cast<size_t>(u / nmat) * per_expert;
         const MoeCpuMatrix* m;
-        if (gated && mi == 0)      { m = &c.layer->gates[e]; }
-        else if (mi == (gated ? 1 : 0)) { m = &c.layer->ups[e]; off += gb; }
-        else                       { m = &c.layer->downs[e]; off += gb + ub; }
-        stage_copy_trellis(c.dst + off, *m);
+        int mi_kind;
+        if (gated && mi == 0)           { m = &c.layer->gates[e]; mi_kind = 0; }
+        else if (mi == (gated ? 1 : 0)) { m = &c.layer->ups[e]; off += gb; mi_kind = 1; }
+        else                            { m = &c.layer->downs[e]; off += gb + ub; mi_kind = 2; }
+        if (c.layer->cold && static_cast<size_t>(e) < c.layer->is_cold.size() && c.layer->is_cold[e])
+            cold_stage_matrix(c.layer, e, mi_kind, *m, c.dst + off);
+        else
+            stage_copy_trellis(c.dst + off, *m);
     }
 }
 
 } // namespace
 
-static const MoeCpuLayer* get_layer(int64_t handle)
+static MoeCpuLayer* get_layer_mut(int64_t handle)
 {
     std::lock_guard<std::mutex> lock(g_layers_mutex);
     TORCH_CHECK(handle >= 0 && handle < static_cast<int64_t>(g_layers.size()) && g_layers[handle], "invalid CPU MoE layer handle");
     return g_layers[handle];
+}
+
+static const MoeCpuLayer* get_layer(int64_t handle)
+{
+    return get_layer_mut(handle);
 }
 
 void exl3_moe_cpu_set_prof(bool enabled)
@@ -1005,16 +1318,21 @@ static MoeCpuMatrix make_matrix
     bool swizzled
 )
 {
-    TORCH_CHECK(trellis.device().is_cpu() && trellis.is_contiguous(), "trellis must be contiguous CPU");
-    TORCH_CHECK(trellis.dim() == 3, "trellis must be [k/16, n/16, 16K], 16K + 8 at a half-integer rate");
+    const bool is_cold_stub = (trellis.dim() == 4 && trellis.size(0) == 0);
+    TORCH_CHECK(trellis.device().is_cpu(), "trellis must be CPU");
+    if (!is_cold_stub)
+    {
+        TORCH_CHECK(trellis.is_contiguous(), "trellis must be contiguous CPU");
+        TORCH_CHECK(trellis.dim() == 3, "trellis must be [k/16, n/16, 16K], 16K + 8 at a half-integer rate");
+    }
     MoeCpuMatrix m;
-    m.trellis = reinterpret_cast<const uint16_t*>(trellis.data_ptr());
+    m.trellis = is_cold_stub ? nullptr : reinterpret_cast<const uint16_t*>(trellis.data_ptr());
     m.suh = reinterpret_cast<const at::Half*>(suh.data_ptr());
     m.svh = reinterpret_cast<const at::Half*>(svh.data_ptr());
     m.bias = bias ? reinterpret_cast<const at::Half*>(bias->data_ptr()) : nullptr;
-    m.k = static_cast<int>(trellis.size(0)) * 16;
-    m.n = static_cast<int>(trellis.size(1)) * 16;
-    const int tile_w = static_cast<int>(trellis.size(2));
+    m.k = static_cast<int>(trellis.size(is_cold_stub ? 1 : 0)) * 16;
+    m.n = static_cast<int>(trellis.size(is_cold_stub ? 2 : 1)) * 16;
+    const int tile_w = static_cast<int>(trellis.size(is_cold_stub ? 3 : 2));
     m.bits = tile_w / 16;
     m.hb = tile_w % 16 == 8 ? 1 : 0;
     TORCH_CHECK(tile_w % 16 == 0 || (m.hb && m.bits <= 3), "unsupported trellis tile width ", tile_w);
@@ -1065,19 +1383,23 @@ int64_t exl3_moe_cpu_make_layer
     layer->activation = static_cast<int>(activation);
     layer->act_limit = static_cast<float>(act_limit);
     layer->act_limit2 = static_cast<float>(act_limit2);
+    layer->is_cold.assign(E, 0);
     for (size_t e = 0; e < E; ++e) {
         if (gated) {
             layer->gates.push_back(make_matrix(gate_trellis[e], gate_suh[e], gate_svh[e],
                                                gate_bias.empty() ? nullptr : &gate_bias[e], swz));
-            for (auto& t : {gate_trellis[e], gate_suh[e], gate_svh[e]})
-                layer->refs.push_back(t);
+            if (gate_trellis[e].numel() > 0) layer->refs.push_back(gate_trellis[e]);
+            layer->refs.push_back(gate_suh[e]);
+            layer->refs.push_back(gate_svh[e]);
             if (!gate_bias.empty()) layer->refs.push_back(gate_bias[e]);
         }
         layer->ups.push_back(make_matrix(up_trellis[e], up_suh[e], up_svh[e],
                                          up_bias.empty() ? nullptr : &up_bias[e], swz));
         layer->downs.push_back(make_matrix(down_trellis[e], down_suh[e], down_svh[e],
                                            down_bias.empty() ? nullptr : &down_bias[e], swz));
-        for (auto& t : {up_trellis[e], up_suh[e], up_svh[e], down_trellis[e], down_suh[e], down_svh[e]})
+        if (up_trellis[e].numel() > 0) layer->refs.push_back(up_trellis[e]);
+        if (down_trellis[e].numel() > 0) layer->refs.push_back(down_trellis[e]);
+        for (auto& t : {up_suh[e], up_svh[e], down_suh[e], down_svh[e]})
             layer->refs.push_back(t);
         if (!up_bias.empty()) layer->refs.push_back(up_bias[e]);
         if (!down_bias.empty()) layer->refs.push_back(down_bias[e]);
@@ -1088,6 +1410,14 @@ int64_t exl3_moe_cpu_make_layer
                 "expert shape mismatch");
 
     std::lock_guard<std::mutex> lock(g_layers_mutex);
+    for (size_t i = 0; i < g_layers.size(); ++i)
+    {
+        if (g_layers[i] == nullptr)
+        {
+            g_layers[i] = layer_owner.release();
+            return static_cast<int64_t>(i);
+        }
+    }
     g_layers.push_back(layer_owner.release());
     return static_cast<int64_t>(g_layers.size() - 1);
 }
@@ -1099,75 +1429,222 @@ void exl3_moe_cpu_free_layer(int64_t handle)
     {
         delete g_layers[handle];
         g_layers[handle] = nullptr;
+        while (!g_layers.empty() && g_layers.back() == nullptr)
+            g_layers.pop_back();
     }
+}
+
+void exl3_moe_cpu_repack_trellis(at::Tensor& dst, const at::Tensor& src, int64_t group, int64_t planar)
+{
+    TORCH_CHECK(dst.device().is_cpu() && src.device().is_cpu(), "repack_trellis: tensors must be CPU");
+    TORCH_CHECK(dst.is_contiguous() && src.is_contiguous(), "repack_trellis: tensors must be contiguous");
+    TORCH_CHECK(src.dim() == 3 && dst.sizes() == src.sizes(), "repack_trellis: matching 3D shapes required");
+    TORCH_CHECK(src.element_size() == 2 && dst.element_size() == 2, "repack_trellis: uint16/int16 required");
+    repack_trellis_cpu(
+        reinterpret_cast<uint16_t*>(dst.data_ptr()),
+        reinterpret_cast<const uint16_t*>(src.data_ptr()),
+        static_cast<int>(src.size(0)),
+        static_cast<int>(src.size(1)),
+        static_cast<int>(src.size(2)),
+        static_cast<int>(group),
+        static_cast<int>(planar)
+    );
+}
+
+void exl3_moe_cpu_attach_cold
+(
+    int64_t handle,
+    const std::vector<int64_t>& expert_ids,
+    const std::vector<std::string>& gate_paths,
+    const std::vector<int64_t>& gate_offs,
+    const std::vector<int64_t>& gate_bytes,
+    const std::vector<std::string>& up_paths,
+    const std::vector<int64_t>& up_offs,
+    const std::vector<int64_t>& up_bytes,
+    const std::vector<std::string>& down_paths,
+    const std::vector<int64_t>& down_offs,
+    const std::vector<int64_t>& down_bytes,
+    const std::vector<at::Tensor>& gate_suh,
+    const std::vector<at::Tensor>& gate_svh,
+    const std::vector<at::Tensor>& gate_bias,
+    const std::vector<at::Tensor>& up_suh,
+    const std::vector<at::Tensor>& up_svh,
+    const std::vector<at::Tensor>& up_bias,
+    const std::vector<at::Tensor>& down_suh,
+    const std::vector<at::Tensor>& down_svh,
+    const std::vector<at::Tensor>& down_bias,
+    int64_t cold_slots
+)
+{
+    MoeCpuLayer* layer = get_layer_mut(handle);
+    const bool gated = !layer->gates.empty();
+    const size_t n = expert_ids.size();
+    TORCH_CHECK(up_paths.size() == n && up_offs.size() == n && up_bytes.size() == n, "up cold spec mismatch");
+    TORCH_CHECK(down_paths.size() == n && down_offs.size() == n && down_bytes.size() == n, "down cold spec mismatch");
+    if (gated)
+        TORCH_CHECK(gate_paths.size() == n && gate_offs.size() == n && gate_bytes.size() == n, "gate cold spec mismatch");
+
+    const bool has_u_aux = !up_suh.empty();
+    const bool has_g_aux = !gate_suh.empty();
+    const bool has_d_aux = !down_suh.empty();
+    if (has_u_aux) TORCH_CHECK(up_suh.size() == n && up_svh.size() == n && (up_bias.empty() || up_bias.size() == n), "up aux size mismatch");
+    if (has_d_aux) TORCH_CHECK(down_suh.size() == n && down_svh.size() == n && (down_bias.empty() || down_bias.size() == n), "down aux size mismatch");
+    if (gated && has_g_aux) TORCH_CHECK(gate_suh.size() == n && gate_svh.size() == n && (gate_bias.empty() || gate_bias.size() == n), "gate aux size mismatch");
+
+    if (!layer->cold)
+    {
+        layer->cold = std::make_unique<ColdPool>();
+        const char* dn_env = std::getenv("EXL3_MOE_COLD_DONTNEED");
+        layer->cold->dontneed = !dn_env || dn_env[0] != '0';
+        layer->cold->num_slots = std::max(1, static_cast<int>(cold_slots > 0 ? cold_slots : 16));
+        layer->cold->slots.resize(layer->cold->num_slots);
+        layer->cold->entries.resize(layer->num_experts);
+    }
+    else if (cold_slots > 0 && static_cast<int>(cold_slots) > layer->cold->num_slots)
+    {
+        std::lock_guard<std::mutex> lk(layer->cold->mu);
+        layer->cold->num_slots = static_cast<int>(cold_slots);
+        layer->cold->slots.resize(layer->cold->num_slots);
+    }
+
+    int max_e = layer->num_experts;
+    for (int64_t eid : expert_ids)
+    {
+        TORCH_CHECK(eid >= 0, "negative cold expert id");
+        if (static_cast<int>(eid) + 1 > max_e) max_e = static_cast<int>(eid) + 1;
+    }
+
+    if (max_e > layer->num_experts)
+    {
+        const MoeCpuMatrix g0 = gated ? layer->gates[0] : MoeCpuMatrix{};
+        const MoeCpuMatrix u0 = layer->ups[0];
+        const MoeCpuMatrix d0 = layer->downs[0];
+        if (gated) layer->gates.resize(max_e, g0);
+        layer->ups.resize(max_e, u0);
+        layer->downs.resize(max_e, d0);
+        layer->is_cold.resize(max_e, 0);
+        layer->cold->entries.resize(max_e);
+        layer->num_experts = max_e;
+    }
+
+    std::unique_lock<std::mutex> lk(layer->cold->mu);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const int e = static_cast<int>(expert_ids[i]);
+        // Evict if already cached in a cold slot
+        for (auto& sl : layer->cold->slots)
+        {
+            while (sl.expert_id == -1 && sl.pin_count > 0)
+                layer->cold->cv.wait(lk);
+            if (sl.expert_id == e)
+            {
+                while (sl.pin_count > 0)
+                    layer->cold->cv.wait(lk);
+                sl.expert_id = -1;
+                sl.lru_tick = 0;
+            }
+        }
+        ColdExpertEntry ent;
+        ent.active = true;
+        ent.gated = gated;
+        if (gated)
+        {
+            ent.g = { cold_get_fd(gate_paths[i]), gate_offs[i], static_cast<size_t>(gate_bytes[i]) };
+            layer->gates[e].trellis = nullptr;
+            if (has_g_aux)
+            {
+                layer->gates[e].suh = reinterpret_cast<const at::Half*>(gate_suh[i].data_ptr());
+                layer->gates[e].svh = reinterpret_cast<const at::Half*>(gate_svh[i].data_ptr());
+                layer->gates[e].bias = !gate_bias.empty() && gate_bias[i].defined() && gate_bias[i].numel() > 0
+                    ? reinterpret_cast<const at::Half*>(gate_bias[i].data_ptr()) : nullptr;
+                layer->refs.push_back(gate_suh[i]);
+                layer->refs.push_back(gate_svh[i]);
+                if (!gate_bias.empty() && gate_bias[i].defined() && gate_bias[i].numel() > 0)
+                    layer->refs.push_back(gate_bias[i]);
+            }
+        }
+        ent.u = { cold_get_fd(up_paths[i]), up_offs[i], static_cast<size_t>(up_bytes[i]) };
+        layer->ups[e].trellis = nullptr;
+        if (has_u_aux)
+        {
+            layer->ups[e].suh = reinterpret_cast<const at::Half*>(up_suh[i].data_ptr());
+            layer->ups[e].svh = reinterpret_cast<const at::Half*>(up_svh[i].data_ptr());
+            layer->ups[e].bias = !up_bias.empty() && up_bias[i].defined() && up_bias[i].numel() > 0
+                ? reinterpret_cast<const at::Half*>(up_bias[i].data_ptr()) : nullptr;
+            layer->refs.push_back(up_suh[i]);
+            layer->refs.push_back(up_svh[i]);
+            if (!up_bias.empty() && up_bias[i].defined() && up_bias[i].numel() > 0)
+                layer->refs.push_back(up_bias[i]);
+        }
+        ent.d = { cold_get_fd(down_paths[i]), down_offs[i], static_cast<size_t>(down_bytes[i]) };
+        layer->downs[e].trellis = nullptr;
+        if (has_d_aux)
+        {
+            layer->downs[e].suh = reinterpret_cast<const at::Half*>(down_suh[i].data_ptr());
+            layer->downs[e].svh = reinterpret_cast<const at::Half*>(down_svh[i].data_ptr());
+            layer->downs[e].bias = !down_bias.empty() && down_bias[i].defined() && down_bias[i].numel() > 0
+                ? reinterpret_cast<const at::Half*>(down_bias[i].data_ptr()) : nullptr;
+            layer->refs.push_back(down_suh[i]);
+            layer->refs.push_back(down_svh[i]);
+            if (!down_bias.empty() && down_bias[i].defined() && down_bias[i].numel() > 0)
+                layer->refs.push_back(down_bias[i]);
+        }
+        layer->cold->entries[e] = ent;
+        layer->is_cold[e] = 1;
+    }
+}
+
+void exl3_moe_cpu_deactivate_cold(int64_t handle, const std::vector<int64_t>& expert_ids)
+{
+    MoeCpuLayer* layer = get_layer_mut(handle);
+    if (!layer->cold) return;
+    std::unique_lock<std::mutex> lk(layer->cold->mu);
+    for (int64_t eid : expert_ids)
+    {
+        if (eid < 0 || eid >= layer->num_experts) continue;
+        const int e = static_cast<int>(eid);
+        layer->is_cold[e] = 0;
+        if (static_cast<size_t>(e) < layer->cold->entries.size())
+            layer->cold->entries[e].active = false;
+        for (auto& sl : layer->cold->slots)
+        {
+            if (sl.expert_id == e)
+            {
+                while (sl.pin_count > 0)
+                    layer->cold->cv.wait(lk);
+                sl.expert_id = -1;
+                sl.lru_tick = 0;
+            }
+        }
+    }
+}
+
+void exl3_moe_cpu_close_cold_fds()
+{
+#ifdef __linux__
+    std::lock_guard<std::mutex> lock(g_cold_fd_mu);
+    for (auto& kv : g_cold_fds)
+    {
+        if (kv.second >= 0) ::close(kv.second);
+    }
+    g_cold_fds.clear();
+#endif
 }
 
 namespace exl3_moe_cpu {
 
-void forward_layer_raw(
+static void run_forward_wave(
     const MoeCpuLayer* layer,
-    const at::Half* x,
-    const int32_t* sel,
-    const at::Half* wts,
-    float* out,
+    ForwardCtx& ctx,
     int rows,
-    int topk,
     int threads,
-    bool allow_prof
+    ForwardArena& ar,
+    bool allow_prof,
+    bool count_prof
 )
 {
-    const int m_total = rows;
-    const int top_k = topk;
-
-    ForwardCtx ctx;
-    ctx.layer = layer;
-    ctx.x = x;
-    ctx.out = out;
-    ctx.m_total = m_total;
-    std::memset(ctx.out, 0, static_cast<size_t>(m_total) * layer->hidden_size * sizeof(float));
-
-    // Group token assignments by expert using persistent thread-local arena (zero per-layer heap allocs)
-    ForwardArena& ar = ForwardArena::get();
-    if (ar.per_expert.size() < static_cast<size_t>(layer->num_experts))
-        ar.per_expert.resize(layer->num_experts);
-    ar.touched_experts.clear();
-    for (int t = 0; t < m_total; ++t)
-        for (int j = 0; j < top_k; ++j)
-        {
-            const int32_t e = sel[static_cast<size_t>(t) * top_k + j];
-            if (e >= 0 && e < layer->num_experts)
-            {
-                auto& lst = ar.per_expert[e];
-                if (lst.empty()) ar.touched_experts.push_back(e);
-                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
-            }
-        }
-    if (ar.touched_experts.empty()) return;
-    std::sort(ar.touched_experts.begin(), ar.touched_experts.end());
-    ar.chunks.clear();
-    for (int e : ar.touched_experts)
-    {
-        auto& lst = ar.per_expert[e];
-        for (size_t i = 0; i < lst.size(); i += MAX_M)
-        {
-            Chunk ch;
-            ch.expert = e;
-            ch.m = static_cast<int>(std::min<size_t>(MAX_M, lst.size() - i));
-            for (int r = 0; r < ch.m; ++r)
-            {
-                ch.token[r] = lst[i + r].first;
-                ch.weight[r] = lst[i + r].second;
-            }
-            ar.chunks.push_back(ch);
-        }
-        lst.clear();
-    }
-    ctx.chunks = ar.chunks.data();
-    ctx.num_chunks = static_cast<int>(ar.chunks.size());
     const int nc = ctx.num_chunks;
     if (!nc) return;
-
-    // Workspace: persistent per-thread arena, grown but never shrunk
     const int H = layer->hidden_size;
     const int I = layer->interm_size;
     auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
@@ -1204,8 +1681,6 @@ void forward_layer_raw(
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     g_pool.ensure(threads > 0 ? threads : 1);
 
-    // Small-job worker cap (see Pool::run): enough cores to saturate RAM bandwidth on a
-    // couple of expert GEMVs, few enough to keep the phase barriers tight
     static const int small_cap = [](){
         const char* e = getenv("EXL3_MOE_CPU_SMALL_WORKERS");
         return e ? atoi(e) : 0;
@@ -1225,7 +1700,7 @@ void forward_layer_raw(
     if (decode)
     {
         const size_t num_blk = static_cast<size_t>(nc) * (I / 128);
-        const size_t num_grp_gu = num_blk * (layer->gates.empty() ? 1 : 2);
+        const size_t num_grp_gu = num_blk * (ctx.gates == nullptr ? 1 : 2);
         const size_t num_grp_d = static_cast<size_t>(nc) * (H / 128);
         const size_t n = num_blk + H / 128 + num_grp_gu + num_grp_d;
         if (ar.num_counters < n)
@@ -1239,22 +1714,19 @@ void forward_layer_raw(
         ctx.grp_done_gu = ctx.out_done + H / 128;
         ctx.grp_done_d = ctx.grp_done_gu + num_grp_gu;
 
-        // Participants as Pool::run counts them
         const int nw = (n_run > 0 && n_run < g_pool.num_workers) ? n_run : g_pool.num_workers;
-        // Split-K partials hold the two GEMV rows of one token (KSlice)
         bool ok_gu = true, ok_d = true;
         for (int j = 0; j < ctx.num_chunks; ++j)
         {
             const Chunk& ch = ctx.chunks[j];
-            ok_gu = ok_gu && ch.m == 1 && split_k_ok(layer->ups[ch.expert])
-                          && (layer->gates.empty() || split_k_ok(layer->gates[ch.expert]));
-            ok_d = ok_d && ch.m == 1 && split_k_ok(layer->downs[ch.expert]);
+            ok_gu = ok_gu && ch.m == 1 && split_k_ok(ctx.ups[ch.expert])
+                          && (ctx.gates == nullptr || split_k_ok(ctx.gates[ch.expert]));
+            ok_d = ok_d && ch.m == 1 && split_k_ok(ctx.downs[ch.expert]);
         }
         ctx.parts[0] = decode_parts(static_cast<int>(num_grp_gu), nw, ok_gu);
         ctx.parts[1] = decode_parts(static_cast<int>(num_grp_d), nw, ok_d);
         ctx.units[0] = static_cast<int>(num_grp_gu) * ctx.parts[0];
         ctx.units[1] = static_cast<int>(num_grp_d) * ctx.parts[1];
-        // Split-K slices' raw accumulators, indexed by unit
         if (ctx.parts[0] > 1 || ctx.parts[1] > 1)
         {
             grow(ar.partials, static_cast<size_t>(std::max(ctx.units[0], ctx.units[1])) * 256);
@@ -1278,22 +1750,18 @@ void forward_layer_raw(
         ctx.phase = phase;
         if (prof)
         {
-            // Trellis bytes the GEMV phases must stream (per-job, summed over chunks): the
-            // GB/s below says whether a phase runs at the machine's read-bandwidth wall
-            // (only byte-reducing levers remain) or well under it (job structure still costs).
-            // Decode's two dispatches report as the two GEMV phases
             const int slot = decode ? 1 + 2 * phase : phase;
             double jb = 0;
             if (slot == 1)
                 for (int j = 0; j < ctx.num_chunks; ++j)
                 {
                     const Chunk& ch = ctx.chunks[j];
-                    jb += trellis_bytes(layer->ups[ch.expert])
-                        + (layer->gates.empty() ? 0.0 : (double) trellis_bytes(layer->gates[ch.expert]));
+                    jb += trellis_bytes(ctx.ups[ch.expert])
+                        + (ctx.gates == nullptr ? 0.0 : (double) trellis_bytes(ctx.gates[ch.expert]));
                 }
             else if (slot == 3)
                 for (int j = 0; j < ctx.num_chunks; ++j)
-                    jb += trellis_bytes(layer->downs[ctx.chunks[j].expert]);
+                    jb += trellis_bytes(ctx.downs[ctx.chunks[j].expert]);
             const auto t0 = std::chrono::steady_clock::now();
             g_pool.run(phase_fn, &ctx, n_run);
             phase_us[slot] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -1304,7 +1772,7 @@ void forward_layer_raw(
             g_pool.run(phase_fn, &ctx, n_run);
         }
     }
-    if (prof && ++prof_jobs % 512 == 0)
+    if (prof && count_prof && ++prof_jobs % 512 == 0)
     {
         printf(" -- moe_cpu prof (%ld jobs, us/job): prep_gu %.1f | gemv_gu %.1f (%.1f GB/s)"
                " | act+prep_d %.1f | gemv_d %.1f (%.1f GB/s) | tf_d/finish %.1f | accum %.1f\n",
@@ -1313,6 +1781,160 @@ void forward_layer_raw(
                phase_us[3] / prof_jobs, phase_bytes[3] / phase_us[3] / 1000.0,
                phase_us[4] / prof_jobs, phase_us[5] / prof_jobs);
         fflush(stdout);
+    }
+}
+
+void forward_layer_raw(
+    const MoeCpuLayer* layer,
+    const at::Half* x,
+    const int32_t* sel,
+    const at::Half* wts,
+    float* out,
+    int rows,
+    int topk,
+    int threads,
+    bool allow_prof
+)
+{
+    const int m_total = rows;
+    const int top_k = topk;
+    std::memset(out, 0, static_cast<size_t>(m_total) * layer->hidden_size * sizeof(float));
+
+    // Group token assignments by expert using persistent thread-local arena (zero per-layer heap allocs on RAM path)
+    ForwardArena& ar = ForwardArena::get();
+    if (ar.per_expert.size() < static_cast<size_t>(layer->num_experts))
+        ar.per_expert.resize(layer->num_experts);
+    ar.touched_experts.clear();
+    for (int t = 0; t < m_total; ++t)
+        for (int j = 0; j < top_k; ++j)
+        {
+            const int32_t e = sel[static_cast<size_t>(t) * top_k + j];
+            if (e >= 0 && e < layer->num_experts)
+            {
+                auto& lst = ar.per_expert[e];
+                if (lst.empty()) ar.touched_experts.push_back(e);
+                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+            }
+        }
+    if (ar.touched_experts.empty()) return;
+    std::sort(ar.touched_experts.begin(), ar.touched_experts.end());
+
+    const bool has_cold_pool = layer->cold != nullptr;
+    bool any_cold = false;
+    if (has_cold_pool)
+    {
+        for (int e : ar.touched_experts)
+        {
+            if (static_cast<size_t>(e) < layer->is_cold.size() && layer->is_cold[e])
+            {
+                any_cold = true;
+                break;
+            }
+        }
+    }
+
+    if (!any_cold)
+    {
+        ar.chunks.clear();
+        for (int e : ar.touched_experts)
+        {
+            auto& lst = ar.per_expert[e];
+            for (size_t i = 0; i < lst.size(); i += MAX_M)
+            {
+                Chunk ch;
+                ch.expert = e;
+                ch.m = static_cast<int>(std::min<size_t>(MAX_M, lst.size() - i));
+                for (int r = 0; r < ch.m; ++r)
+                {
+                    ch.token[r] = lst[i + r].first;
+                    ch.weight[r] = lst[i + r].second;
+                }
+                ar.chunks.push_back(ch);
+            }
+            lst.clear();
+        }
+        ForwardCtx ctx;
+        ctx.layer = layer;
+        ctx.gates = layer->gates.empty() ? nullptr : layer->gates.data();
+        ctx.ups = layer->ups.data();
+        ctx.downs = layer->downs.data();
+        ctx.x = x;
+        ctx.out = out;
+        ctx.m_total = m_total;
+        ctx.chunks = ar.chunks.data();
+        ctx.num_chunks = static_cast<int>(ar.chunks.size());
+        run_forward_wave(layer, ctx, rows, threads, ar, allow_prof, true);
+        return;
+    }
+
+    std::vector<Chunk> ram_chunks;
+    std::vector<int> cold_eids;
+    std::vector<std::vector<Chunk>> cold_chunks;
+    for (int e : ar.touched_experts)
+    {
+        auto& lst = ar.per_expert[e];
+        const bool cold_e = static_cast<size_t>(e) < layer->is_cold.size() && layer->is_cold[e];
+        std::vector<Chunk>* dst_vec = &ram_chunks;
+        if (cold_e)
+        {
+            cold_eids.push_back(e);
+            cold_chunks.emplace_back();
+            dst_vec = &cold_chunks.back();
+        }
+        for (size_t i = 0; i < lst.size(); i += MAX_M)
+        {
+            Chunk ch;
+            ch.expert = e;
+            ch.m = static_cast<int>(std::min<size_t>(MAX_M, lst.size() - i));
+            for (int r = 0; r < ch.m; ++r)
+            {
+                ch.token[r] = lst[i + r].first;
+                ch.weight[r] = lst[i + r].second;
+            }
+            dst_vec->push_back(ch);
+        }
+        lst.clear();
+    }
+
+    const int max_wave = std::max(1, layer->cold->num_slots);
+    const bool gated = !layer->gates.empty();
+    std::vector<MoeCpuMatrix> eff_g = layer->gates;
+    std::vector<MoeCpuMatrix> eff_u = layer->ups;
+    std::vector<MoeCpuMatrix> eff_d = layer->downs;
+
+    for (size_t c0 = 0; c0 < cold_eids.size(); c0 += max_wave)
+    {
+        const size_t c1 = std::min(cold_eids.size(), c0 + max_wave);
+        std::vector<int> wave_ids(cold_eids.begin() + c0, cold_eids.begin() + c1);
+        ColdPinGuard guard { layer->cold.get(), {} };
+        cold_acquire_wave(layer->cold.get(), layer, wave_ids, guard.held);
+
+        ar.chunks.clear();
+        if (c0 == 0 && !ram_chunks.empty())
+            ar.chunks.insert(ar.chunks.end(), ram_chunks.begin(), ram_chunks.end());
+
+        for (size_t wi = 0; wi < wave_ids.size(); ++wi)
+        {
+            const int e = wave_ids[wi];
+            const ColdSlot& sl = layer->cold->slots[guard.held[wi]];
+            if (gated) eff_g[e].trellis = reinterpret_cast<const uint16_t*>(sl.buf.data() + sl.off_g);
+            eff_u[e].trellis = reinterpret_cast<const uint16_t*>(sl.buf.data() + sl.off_u);
+            eff_d[e].trellis = reinterpret_cast<const uint16_t*>(sl.buf.data() + sl.off_d);
+            for (const Chunk& ch : cold_chunks[c0 + wi])
+                ar.chunks.push_back(ch);
+        }
+
+        ForwardCtx ctx;
+        ctx.layer = layer;
+        ctx.gates = gated ? eff_g.data() : nullptr;
+        ctx.ups = eff_u.data();
+        ctx.downs = eff_d.data();
+        ctx.x = x;
+        ctx.out = out;
+        ctx.m_total = m_total;
+        ctx.chunks = ar.chunks.data();
+        ctx.num_chunks = static_cast<int>(ar.chunks.size());
+        run_forward_wave(layer, ctx, rows, threads, ar, allow_prof, c1 == cold_eids.size());
     }
 }
 
@@ -1329,7 +1951,7 @@ void exl3_moe_cpu_forward_raw(
     int threads
 )
 {
-    forward_layer_raw(get_layer(handle), x, sel, wts, out, rows, topk, threads, true);
+    exl3_moe_cpu::forward_layer_raw(get_layer(handle), x, sel, wts, out, rows, topk, threads, true);
 }
 
 void exl3_moe_cpu_forward
@@ -1410,6 +2032,18 @@ int64_t exl3_moe_cpu_make_layer(
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
     int64_t, double, double, int64_t) { NO_MOE_CPU(); return 0; }
 void exl3_moe_cpu_free_layer(int64_t) {}
+void exl3_moe_cpu_repack_trellis(at::Tensor&, const at::Tensor&, int64_t, int64_t) { NO_MOE_CPU(); }
+void exl3_moe_cpu_attach_cold(
+    int64_t, const std::vector<int64_t>&,
+    const std::vector<std::string>&, const std::vector<int64_t>&, const std::vector<int64_t>&,
+    const std::vector<std::string>&, const std::vector<int64_t>&, const std::vector<int64_t>&,
+    const std::vector<std::string>&, const std::vector<int64_t>&, const std::vector<int64_t>&,
+    const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
+    const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
+    const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
+    int64_t) { NO_MOE_CPU(); }
+void exl3_moe_cpu_deactivate_cold(int64_t, const std::vector<int64_t>&) {}
+void exl3_moe_cpu_close_cold_fds() {}
 void exl3_moe_cpu_forward_raw(int64_t, const at::Half*, const int32_t*, const at::Half*, float*, int, int, int) { NO_MOE_CPU(); }
 void exl3_moe_cpu_forward(int64_t, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t) { NO_MOE_CPU(); }
 #endif

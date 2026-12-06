@@ -12,6 +12,10 @@
 #include "stloader_cu.cuh"
 #include <cerrno>
 #include <cstring>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // A run is one contiguous file read covering one or more jobs. Small gaps between jobs (tensors
 // in the same region that load elsewhere, e.g. to a different device) are read through and
@@ -117,6 +121,39 @@ static bool read_range(FILE* file, size_t file_offset, size_t bytesize, uint8_t*
 
     return true;
 }
+
+#ifdef __linux__
+// Evict read-once weight pages from the OS page cache so loading tens of GB of checkpoints
+// does not bloat Linux page cache and trigger reclaim pressure on memory-constrained hosts.
+// Boundary partial pages are kept intact to avoid re-reading neighbouring small tensors.
+static bool stloader_dontneed_enabled()
+{
+    static const bool enabled = []() {
+        const char* e = std::getenv("EXL3_STLOADER_DONTNEED");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+static void stloader_drop_page_cache(FILE* file, size_t offset, size_t bytesize)
+{
+    if (!file || !stloader_dontneed_enabled()) return;
+    int fd = fileno(file);
+    if (fd < 0) return;
+    if (bytesize == 0 && offset == 0)
+    {
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        return;
+    }
+    const size_t ps = 4096;
+    size_t start = (offset + ps - 1) & ~(ps - 1);
+    size_t end = (offset + bytesize) & ~(ps - 1);
+    if (end > start)
+        posix_fadvise(fd, (off_t) start, (off_t) (end - start), POSIX_FADV_DONTNEED);
+}
+#else
+static inline void stloader_drop_page_cache(FILE*, size_t, size_t) {}
+#endif
 
 // Message for a failed read_range(), distinguishing a real I/O error from a range that runs past
 // the end of the file
@@ -443,6 +480,11 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
         std::lock_guard<std::mutex> lock(batch_err_mtx);
         return batch_err.empty() ? "stloader: unknown error" : batch_err;
     }
+    for (const LoadRun& r : runs)
+    {
+        FILE* f = reinterpret_cast<FILE*>(jobs[r.first_job].handles[0]);
+        stloader_drop_page_cache(f, r.file_base, r.span);
+    }
     return "";
 }
 
@@ -531,6 +573,7 @@ void stloader_read
     Py_END_ALLOW_THREADS
 
     TORCH_CHECK(!error.is_failed(), error.msg);
+    stloader_drop_page_cache(reinterpret_cast<FILE*>(handles[0]), offset, size);
 }
 
 // One stream per worker thread, since the workers seek and fread concurrently. On Linux the
@@ -572,6 +615,7 @@ void stloader_close_file(std::vector<uintptr_t> handles)
     {
         if (i > 0 && handles[i] == handles[0]) continue;   // shared stream, closed once
         FILE* file = reinterpret_cast<FILE*>(handles[i]);
+        stloader_drop_page_cache(file, 0, 0);
         fclose(file);
     }
 
@@ -626,6 +670,8 @@ void stloader_deferred_cpu(std::vector<TensorLoadJob> const& jobs)
     Py_END_ALLOW_THREADS
 
     TORCH_CHECK(!error.is_failed(), error.msg);
+    for (TensorLoadJob const& job : jobs)
+        stloader_drop_page_cache(reinterpret_cast<FILE*>(job.handles[0]), job.file_offset, job.bytesize);
 }
 
 // Batch front end: the caller describes a whole deferred pass as one int64 tensor, one row per

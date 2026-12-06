@@ -58,7 +58,14 @@ class LinearFP16:
         )
 
     def unload(self):
-        pass
+        self.bc = None
+        self.weight = None
+        self.bias = None
+        self._pinned_store = None
+        arena = getattr(self, "_pinned_arena", None)
+        if arena is not None:
+            self._pinned_arena = None
+            arena.close()
 
     def get_tensors(self, key: str):
         t = {}

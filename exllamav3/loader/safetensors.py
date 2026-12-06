@@ -441,6 +441,31 @@ class SafetensorsCollection:
         self.deferred_arena = True
 
 
+    def clone_reader(self) -> "SafetensorsCollection":
+        """Create an isolated reader sharing parsed header metadata for concurrent CPU loading."""
+        cloned = SafetensorsCollection.__new__(SafetensorsCollection)
+        cloned.directory = self.directory
+        cloned.tensor_file_map = self.tensor_file_map
+        cloned.file_headers = self.file_headers
+        cloned.handles = {f: None for f in self.tensor_files}
+        cloned.load_method = self.load_method
+        cloned.tensor_name_fixes = self.tensor_name_fixes
+        cloned.metrics = STCMetrics()
+        cloned.first_open_time = None
+        cloned.disk_handles = []
+        cloned.checked_markers = self.checked_markers
+        cloned.tensor_files = self.tensor_files
+        cloned.new_tensors = None
+        cloned.deferred_mode = False
+        cloned._reset_deferred()
+        cloned.arena = {}
+        cloned.arena_enable = False
+        cloned.deferred_arena = False
+        if "_get_tensor_file_map_trie" in self.__dict__:
+            cloned.__dict__["_get_tensor_file_map_trie"] = self.__dict__["_get_tensor_file_map_trie"]
+        return cloned
+
+
     def add_tensor_files(
         self,
         directory: str,
@@ -635,6 +660,23 @@ class SafetensorsCollection:
         self.disk_handles.append(handle)
         return handle
 
+    def get_tensor_location(
+        self,
+        key: str,
+        optional: bool = False,
+    ) -> tuple[str, int, int, list, torch.dtype] | None:
+        """Return (filename, abs_offset, bytesize, shape, dtype) without opening handles or tracking disk_handles."""
+        filename = self.tensor_file_map.get(key)
+        if filename is None:
+            if not optional:
+                raise ValueError(f"Required tensor {key} not found in any *.safetensors file in {self.directory}")
+            return None
+        header = self.file_headers[filename]
+        h = header[key]
+        dtype, _, _ = convert_dtype(h["dtype"])
+        beg, end = h["data_offsets"]
+        return (filename, header["_header_offset"] + beg, end - beg, list(h["shape"]), dtype)
+
 
     def get_codebook_marker(self, key: str, value: int) -> torch.Tensor | None:
         """
@@ -701,8 +743,11 @@ class SafetensorsCollection:
         their tensors are gone (model unload)"""
         self.arena = {}
 
+    def release_arena_tag_prefix(self, prefix: str):
+        for k in [k for k in self.arena if isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], tuple) and k[1][0] == prefix]:
+            del self.arena[k]
 
-    def _arena_alloc(self, shape, dtype: torch.dtype, device: torch.device, zeros: bool, enabled: bool = True):
+    def _arena_alloc(self, shape, dtype: torch.dtype, device: torch.device, zeros: bool, enabled: bool = True, arena_block = None):
         """Persistent weight-tensor allocation: carve from the device's slab blocks while a
         deferred-load bracket is open, falling back to a plain allocation otherwise (or when the
         caller opts out with enabled = False: a tensor the module only derives other layouts from
@@ -721,24 +766,28 @@ class SafetensorsCollection:
         if type(device) is not torch.device:
             device = torch.device(device)
         nbytes = math.prod(shape) * dtype.itemsize
+        tag, block_bytes = arena_block if arena_block is not None else (None, self.ARENA_BLOCK)
+        max_tensor = block_bytes if arena_block is not None else self.ARENA_MAX_TENSOR
         if not (enabled and self.arena_enable and self.deferred_mode and self.deferred_arena and device.type == "cuda"
-                and 0 < nbytes <= self.ARENA_MAX_TENSOR):
+                and 0 < nbytes <= max_tensor):
             return (torch.zeros if zeros else torch.empty)(shape, dtype = dtype, device = device)
-        blocks = self.arena.setdefault(device.index, [])
+        arena_key = (device.index, tag) if tag is not None else device.index
+        blocks = self.arena.setdefault(arena_key, [])
         align = self.ARENA_ALIGN
         for entry in blocks:
             off = -(-entry[1] // align) * align
             if off + nbytes <= entry[3]:
                 break
         else:
-            entry = self._arena_entry(torch.empty(self.ARENA_BLOCK, dtype = torch.uint8, device = device), 0)
+            entry = self._arena_entry(torch.empty(block_bytes, dtype = torch.uint8, device = device), 0)
             off = 0
             blocks.append(entry)
             if len(blocks) > self.ARENA_MAX_OPEN:
                 # index-based removal: list.remove would compare entries elementwise (tensors)
                 del blocks[min(range(len(blocks)), key = lambda i: blocks[i][3] - blocks[i][1])]
         entry[1] = off + nbytes
-        if entry[3] - entry[1] < self.ARENA_PRUNE:
+        prune = align if arena_block is not None else self.ARENA_PRUNE
+        if entry[3] - entry[1] < prune:
             blocks[:] = [e for e in blocks if e is not entry]
         # off is ARENA_ALIGN-aligned, so a whole number of elements of any dtype
         t = torch.empty(0, dtype = dtype, device = device).set_(entry[2], off // dtype.itemsize, shape)
@@ -763,6 +812,7 @@ class SafetensorsCollection:
         pad_to: tuple = None,
         fidx: int = None,
         arena: bool = True,
+        arena_block = None,
     ) -> torch.Tensor | None:
         """arena = False: allocate outside the loader's slab blocks. For tensors the module reads
         once to build its own layouts and then drops; slab-backed, their bytes would stay
@@ -850,7 +900,8 @@ class SafetensorsCollection:
                     final_shape = pad_to if pad_to is not None else load_shape_t
                     final_dtype = dtype if not (bf16_to_fp16 or fp32_to_fp16) else torch.float16
                     tensor = self._arena_alloc(final_shape, final_dtype, device,
-                                               zeros = final_shape != load_shape_t, enabled = arena)
+                                               zeros = final_shape != load_shape_t, enabled = arena,
+                                               arena_block = arena_block)
                     if transpose or fp32_to_fp16 or final_shape != load_shape_t:
                         # transient staging: NOT from the arena (freed after the fill; it would
                         # pin its block as dead weight)
@@ -898,7 +949,8 @@ class SafetensorsCollection:
                         and not (dtype == torch.float and float2half) \
                         and not transpose and pad_to is None
                     if final:
-                        tensor = self._arena_alloc(shape, dtype, device, zeros = False, enabled = arena)
+                        tensor = self._arena_alloc(shape, dtype, device, zeros = False, enabled = arena,
+                                                   arena_block = arena_block)
                     else:
                         tensor = torch.empty(shape, dtype = dtype, device = device)
                     assert tensor.is_contiguous()
@@ -1127,6 +1179,12 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         return self.main
 
 
+    def clone_reader(self) -> "VariantSafetensorsCollection":
+        cloned = VariantSafetensorsCollection(self.main.clone_reader())
+        cloned.stcs = [(filters, rx, s.clone_reader()) for filters, rx, s in self.stcs]
+        return cloned
+
+
     def release_file(self, filename: str):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
             stc.release_file(filename)
@@ -1256,6 +1314,16 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         return stc.get_tensor_handle(key, *args, **kwargs)
 
 
+    def get_tensor_location(
+        self,
+        key: str,
+        *args,
+        **kwargs,
+    ) -> tuple[str, int, int, list, torch.dtype] | None:
+        stc = self.find_stc(key)
+        return stc.get_tensor_location(key, *args, **kwargs)
+
+
     def get_codebook_marker(self, key: str, value: int) -> torch.Tensor | None:
         return self.find_stc(key).get_codebook_marker(key, value)
 
@@ -1299,3 +1367,7 @@ class VariantSafetensorsCollection(SafetensorsCollection):
     def release_arena(self):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
             stc.release_arena()
+
+    def release_arena_tag_prefix(self, prefix: str):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.release_arena_tag_prefix(prefix)
