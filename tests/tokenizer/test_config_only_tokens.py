@@ -1,0 +1,50 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from exllamav3 import Tokenizer
+from tokenizers import Tokenizer as HFTokenizer, decoders, models, pre_tokenizers
+
+pytestmark = pytest.mark.nogpu
+
+
+@pytest.fixture
+def tokenizer(tmp_path):
+    backend = HFTokenizer(models.BPE(vocab = {"t": 0, "Ġ": 1, "Ċ": 2}, merges = []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
+    backend.decoder = decoders.ByteLevel()
+    backend.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "added_tokens_decoder": {
+            "10": {"content": "<|marker|>", "special": True},
+            "11": {"content": "<ordinary>", "special": False},
+            "12": {"content": "<pad>", "special": True},
+        },
+    }))
+    return Tokenizer(SimpleNamespace(
+        directory = tmp_path, bos_token_id = None, eos_token_id = None, pad_token_id = 12,
+        eos_token_id_list = [],
+    ))
+
+
+def test_decode_special_token_declared_only_in_config(tokenizer):
+    special = "<|marker|>"
+    ids = tokenizer.encode(f"t{special}t", encode_special_tokens = True)
+    assert ids.tolist() == [[0, 10, 0]]
+    assert tokenizer.decode(ids, decode_special_tokens = True) == [f"t{special}t"]
+    assert tokenizer.decode(ids) == ["tt"]
+
+
+def test_decode_ordinary_token_declared_only_in_config(tokenizer):
+    ids = tokenizer.encode("t<ordinary>t")
+    assert ids.tolist() == [[0, 11, 0]]
+    assert tokenizer.decode(ids) == ["t<ordinary>t"]
+    assert tokenizer.decode(ids, decode_special_tokens = True) == ["t<ordinary>t"]
+
+
+@pytest.mark.parametrize("decode_special_tokens", [False, True])
+def test_decode_ignores_config_only_pad_and_unknown_id(tokenizer, decode_special_tokens):
+    ids = torch.tensor([[12, 0, 99, 0]])
+    assert tokenizer.decode(ids, decode_special_tokens = decode_special_tokens) == ["tt"]
