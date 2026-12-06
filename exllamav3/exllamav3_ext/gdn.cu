@@ -770,8 +770,8 @@ __device__ __forceinline__ void scan_body_128
     __shared__ float sh_k[HEAD_DIM];
     __shared__ float sh_q[HEAD_DIM];
     // Per-k-slice partials, reduced in a fixed order by the consumer (see the generic kernel)
-    __shared__ float sh_dot1[SUBK][HEAD_DIM];
-    __shared__ float sh_dot2[SUBK][HEAD_DIM];
+    __shared__ float sh_dot1[SUBK][V_CHUNK_DIM];
+    __shared__ float sh_dot2[SUBK][V_CHUNK_DIM];
     __shared__ float sh_g[CHANNELWISE ? HEAD_DIM : 1];
 
     // Each thread owns one v column over BTS k rows of its head's state and nothing else reads them
@@ -792,39 +792,82 @@ __device__ __forceinline__ void scan_body_128
         const bfloat16* gl_k = mixed_qkv + (num_k_heads + k_head) * HEAD_DIM;
         const bfloat16* gl_v = mixed_qkv + (2 * num_k_heads * HEAD_DIM) + head * HEAD_DIM + v_start;
 
-        float q = __bfloat162float(gl_q[t]);
-        float k = __bfloat162float(gl_k[t]);
-
-        float sumq = q * q;
-        float sumk = k * k;
-        #pragma unroll
-        for(int offset = 16; offset > 0; offset /= 2)
+        if constexpr (V_SPLIT == 4)
         {
-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-        }
-        if (lane == 0)
-        {
-            sh_red[0][warp] = sumq;
-            sh_red[1][warp] = sumk;
-        }
-        __syncthreads();
+            // Block is (32, 4) = 128 threads = 4 warps (warp id = bt, lane = t).
+            // All 4 warps cooperate to load & L2-normalize the 128 Q/K elements with identical
+            // reduction order to the 512-thread path, eliminating 384 idle threads & 75% reg waste.
+            const int qk_idx = bt * V_CHUNK_DIM + t;
+            float q = __bfloat162float(gl_q[qk_idx]);
+            float k = __bfloat162float(gl_k[qk_idx]);
 
-        sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
-        sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
-        #pragma unroll
-        for(int offset = 16; offset > 0; offset /= 2)
-        {
-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-        }
+            float sumq = q * q;
+            float sumk = k * k;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+            if (t == 0)
+            {
+                sh_red[0][bt] = sumq;
+                sh_red[1][bt] = sumk;
+            }
+            __syncthreads();
 
-        q = q * rsqrtf(sumq + 1e-6f);
-        k = k * rsqrtf(sumk + 1e-6f);
-        sh_k[t] = k;
-        sh_q[t] = q;
-        if constexpr (CHANNELWISE)
-            sh_g[t] = __expf(g[head * HEAD_DIM + t]);
+            sumq = t < HEAD_DIM / 32 ? sh_red[0][t] : 0.0f;
+            sumk = t < HEAD_DIM / 32 ? sh_red[1][t] : 0.0f;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+
+            q = q * rsqrtf(sumq + 1e-6f);
+            k = k * rsqrtf(sumk + 1e-6f);
+            sh_k[qk_idx] = k;
+            sh_q[qk_idx] = q;
+            if constexpr (CHANNELWISE)
+                sh_g[qk_idx] = __expf(g[head * HEAD_DIM + qk_idx]);
+        }
+        else
+        {
+            float q = __bfloat162float(gl_q[t]);
+            float k = __bfloat162float(gl_k[t]);
+
+            float sumq = q * q;
+            float sumk = k * k;
+            #pragma unroll
+            for(int offset = 16; offset > 0; offset /= 2)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+            if (lane == 0)
+            {
+                sh_red[0][warp] = sumq;
+                sh_red[1][warp] = sumk;
+            }
+            __syncthreads();
+
+            sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
+            sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
+            #pragma unroll
+            for(int offset = 16; offset > 0; offset /= 2)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+
+            q = q * rsqrtf(sumq + 1e-6f);
+            k = k * rsqrtf(sumk + 1e-6f);
+            sh_k[t] = k;
+            sh_q[t] = q;
+            if constexpr (CHANNELWISE)
+                sh_g[t] = __expf(g[head * HEAD_DIM + t]);
+        }
 
         __syncthreads();
 
@@ -934,7 +977,7 @@ void cuda_recurrent_gated_delta_rule_kernel
 }
 
 template <int MODE, int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__(128 * SUBK)
+__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
 void cuda_recurrent_gated_delta_rule_kernel_128
 (
                                                 // k_head_dim = v_head_dim = 128
@@ -991,7 +1034,7 @@ void scan_replay_kernel
 }
 
 template <int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__(128 * SUBK)
+__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
 void scan_replay_kernel_128
 (
     const ScanReplayJobBatch batch,
@@ -1110,6 +1153,7 @@ void cuda_recurrent_gated_delta_rule_gr
 
     dim3 blocks(bsz, num_v_heads, v_split);  // group * num_k_heads
     dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+    dim3 threads_128(128 / v_split, SUBK);
     int history_stride = recurrent_state.size(1);
 
     float scale = 1.0f / sqrtf(k_head_dim);
@@ -1135,9 +1179,9 @@ void cuda_recurrent_gated_delta_rule_gr
     // recurrent_state is kernel param 3, slots is param 12 and slots_in is param 15, patched when
     // running in a graph (slots_in only on speculative-pass slots, where it is recorded)
     // LAUNCH_RULE(kernel, template args...): the state element type is appended from state_half
-    #define LAUNCH_RULE_T(TS, K, ...)                                                     \
+    #define LAUNCH_RULE_T(TS, TH, K, ...)                                                 \
     {                                                                                     \
-        K<__VA_ARGS__, TS><<<blocks, threads, 0, stream>>>(KERNEL_ARGS);                  \
+        K<__VA_ARGS__, TS><<<blocks, TH, 0, stream>>>(KERNEL_ARGS);                       \
         if (graph)                                                                        \
         {                                                                                 \
             graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_state, 3);       \
@@ -1149,29 +1193,34 @@ void cuda_recurrent_gated_delta_rule_gr
     }
     #define LAUNCH_RULE(K, ...)                                                           \
     {                                                                                     \
-        if (state_half) LAUNCH_RULE_T(__half, K, __VA_ARGS__)                             \
-        else            LAUNCH_RULE_T(float, K, __VA_ARGS__)                              \
+        if (state_half) LAUNCH_RULE_T(__half, threads, K, __VA_ARGS__)                    \
+        else            LAUNCH_RULE_T(float, threads, K, __VA_ARGS__)                     \
+    }
+    #define LAUNCH_RULE_128(K, ...)                                                       \
+    {                                                                                     \
+        if (state_half) LAUNCH_RULE_T(__half, threads_128, K, __VA_ARGS__)                \
+        else            LAUNCH_RULE_T(float, threads_128, K, __VA_ARGS__)                 \
     }
 
     if (channelwise)
     {
         if (!history)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
+            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
+            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
         }
         else
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
+            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
+            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
         }
     }
     else if (!history)
     {
         if (k_head_dim == 128 && v_head_dim == 128)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
+            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
+            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
         }
         else if (threads.x <= 128)
         {
@@ -1186,8 +1235,8 @@ void cuda_recurrent_gated_delta_rule_gr
     {
         if (k_head_dim == 128 && v_head_dim == 128)
         {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
+            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
+            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
         }
         else if (threads.x <= 128)
         {
@@ -1198,6 +1247,7 @@ void cuda_recurrent_gated_delta_rule_gr
                               LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_SPEC, 1, false)
         else TORCH_CHECK(false, "Max head dim exceeded");
     }
+    #undef LAUNCH_RULE_128
     #undef LAUNCH_RULE
     #undef LAUNCH_RULE_T
     #undef KERNEL_ARGS
@@ -2682,6 +2732,7 @@ void batched_scan_replay
     // v-split that keeps bsz = 1 passes occupied applies here as well
     int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
     dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+    dim3 threads_128(128 / v_split, SUBK);
 
     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
     {
@@ -2705,8 +2756,8 @@ void batched_scan_replay
         }
         #define LAUNCH_REPLAY_128(...)                                                                                      \
         {                                                                                                                   \
-            if (state_half) scan_replay_kernel_128<__VA_ARGS__, __half><<<blocks, threads, 0, stream>>>(batch, num_k_heads, num_v_heads, scale); \
-            else            scan_replay_kernel_128<__VA_ARGS__, float><<<blocks, threads, 0, stream>>>(batch, num_k_heads, num_v_heads, scale);  \
+            if (state_half) scan_replay_kernel_128<__VA_ARGS__, __half><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale); \
+            else            scan_replay_kernel_128<__VA_ARGS__, float><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale);  \
         }
         if (channelwise)
         {
