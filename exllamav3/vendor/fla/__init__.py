@@ -52,8 +52,8 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if use_qk_l2norm_in_kernel:
-        q, _ = l2norm_fwd(q)
-        k, _ = l2norm_fwd(k)
+        q, _ = l2norm_fwd(q, return_rstd = False)
+        k, _ = l2norm_fwd(k, return_rstd = False)
     g = chunk_local_cumsum(g, chunk_size = chunk_size, scale = RCP_LN2)
     # WY representation: fused kkt + solve_tril + recompute_w_u. u is the new v
     w, u, _ = chunk_gated_delta_rule_fwd_intra(k = k, v = v, g = g, beta = beta, chunk_size = chunk_size)
@@ -100,8 +100,8 @@ def chunk_kda(
     if scale is None:
         scale = K ** -0.5
     if use_qk_l2norm_in_kernel:
-        q, _ = l2norm_fwd(q)
-        k, _ = l2norm_fwd(k)
+        q, _ = l2norm_fwd(q, return_rstd = False)
+        k, _ = l2norm_fwd(k, return_rstd = False)
     g = chunk_local_cumsum(g, chunk_size = chunk_size, scale = RCP_LN2)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q = q, k = k, v = v, gk = g, beta = beta, scale = scale, chunk_size = chunk_size,
