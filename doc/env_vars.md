@@ -1008,6 +1008,18 @@ token as soon as it is known, so the row is read while the host finishes the ste
 Windows the row is read when the next forward pass asks for it). Also settable per load via
 `config.infer_params.embed_stream_from_disk` or `--embed_disk` in `model_init`-based scripts.
 
+### `EXL3_DISK_CACHE_BG_IO` (default: `1`)
+
+Run the `DiskPageCache` background write-behind thread at low priority so cache flushes yield the
+disk and OS page cache to foreground reads (e.g. disk-streamed n-gram/embedding tables and cache
+restores) instead of stalling decode or prefill. On Windows, sets `THREAD_MODE_BACKGROUND_BEGIN`
+on the writer thread (background I/O, CPU and memory priority). On Linux, lowers only the writer
+thread's CPU nice (`19`) and I/O priority (`IOPRIO_CLASS_IDLE`, falling back to lowest
+best-effort), and paces large page/state writes with 4 MiB `sync_file_range` writeback windows
+plus `posix_fadvise(POSIX_FADV_DONTNEED)` so buffered writeback does not burst NVMe queues or
+evict hot read pages from the OS page cache. Set to `0` to keep normal priority and unpaced
+buffered writes.
+
 ### `EXL3_AUTOSPLIT_WORSTCASE` (default: `1`)
 
 The layer-split autosplit loader measures each module's transient VRAM with one forward of a
