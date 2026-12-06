@@ -230,7 +230,8 @@ class HyperConnection(Module):
             hc_flush(params)
             pend = None
         if _hc_fold and hc == 4 and b * s <= _HC_FOLD_MAX_R and streams.dtype == torch.float and D % 4 == 0 \
-                and streams.is_contiguous() and not self.carry_pre:
+                and streams.is_contiguous() and not self.carry_pre \
+                and not ("quant_preserve" in params or "capture" in params):
             fold_norm = norm is not None and self._fold_norm_ok(norm, D)
             if pend is not None or fold_norm:
                 params.pop("hc_pending", None)
@@ -273,7 +274,12 @@ class HyperConnection(Module):
     def _mix_unfused(self, streams: torch.Tensor, params: dict):
         hc = self.hc_mult
         b, s, H, D = streams.shape
-        if hc == 4 and streams.dtype == torch.float and D % 4 == 0 and streams.is_contiguous():
+        # Conversion (capture/advance) must take the torch path: the ext kernel reads its
+        # partials workspace in a way that only holds when a same-shape call has already
+        # primed the shared scratch, which never happens in the converter's per-module
+        # passes (fresh buffers -> uninitialized reads -> NaN). The torch path is exact.
+        if hc == 4 and streams.dtype == torch.float and D % 4 == 0 and streams.is_contiguous() \
+                and not ("quant_preserve" in params or "capture" in params):
             R = b * s
             st = streams.view(R, H, D)
             chunks = ext.hc_mix_num_chunks(R, H * D)
@@ -367,7 +373,8 @@ class HyperConnection(Module):
             return post.unsqueeze(-1) * y.float().unsqueeze(-2) + x
         if H == 4 and x.dtype == torch.float and x.is_contiguous() and D % 4 == 0 \
                 and y.dtype in (torch.float, torch.half) and y.is_contiguous() \
-                and post.dtype == torch.float and post.is_contiguous() and comb.is_contiguous():
+                and post.dtype == torch.float and post.is_contiguous() and comb.is_contiguous() \
+                and not converting:
             R = b * s
             if converting:
                 # The stored input state stays as it is: the fused update runs on a copy (one stream-sized
@@ -1033,7 +1040,8 @@ class HyperHead(Module):
         if self.mean:
             return x.mean(dim = 2)
         b, s, H, D = x.shape
-        if H == 4 and x.dtype == torch.float and D % 4 == 0 and x.is_contiguous():
+        if H == 4 and x.dtype == torch.float and D % 4 == 0 and x.is_contiguous() \
+                and not ("quant_preserve" in params or "capture" in params):
             R = b * s
             chunks = ext.hc_mix_num_chunks(R, H * D)
             # Decode-class row counts take the static workspaces (same rule as _mix); prefill

@@ -1387,6 +1387,15 @@ class DSV4Attention(Module):
         del t
 
 
+    def _allow_bc_dsa(self) -> bool:
+        """Subclasses with extra output ops (ERNIE 5.5 o_gate / VHA) override to decline
+        the whole-step C++ CUDA graph paths that bypass _project_qkv/_project_o_grouped."""
+        return True
+
+    def _after_q_res(self, q_res: torch.Tensor, params: dict):
+        """Hook called right after q_res is computed on the x_fan path."""
+        pass
+
     def _forward_cached(self, x, params, out_dtype):
         """attn_mode flash_attn: kernel-based path over the per-job ring state and the paged
         pools. Each batch row appends to its slot's ring and, through its block-table row,
@@ -1506,7 +1515,7 @@ class DSV4Attention(Module):
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
+        if self._allow_bc_dsa() and dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1773,7 +1782,7 @@ class DSV4Attention(Module):
         # projected this job's rows (pre). The graph knows a layer's own pool, ring and indexer
         # (it takes a layer without the per-head q norm): V4.1's pool readers, the owners whose
         # index keys come from idx_wk, the shared top-k and the candidate blocks are not in it
-        if pre is None and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
+        if pre is None and self._allow_bc_dsa() and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
                 and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
                 and self.candidate_mode is None:
             if not hasattr(self, "_bc_dsa"):
@@ -1838,6 +1847,7 @@ class DSV4Attention(Module):
                 cptr
             )
             q_res = self.q_norm.forward(fouts[0].view(1, seq, -1), params, out_dtype = torch.half)
+            self._after_q_res(q_res, params)
             kv = fouts[1].view(1, seq, 1, self.head_dim)
 
             if topk_regime and self.q_fan is not None:

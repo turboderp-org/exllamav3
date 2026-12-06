@@ -30,6 +30,8 @@ struct BC_DSV4Attention
     std::shared_ptr<BC_LinearEXL3> wo_b;
     std::shared_ptr<BC_LinearEXL3> idx_wq_b;        // csa only
     c10::optional<at::Tensor> idx_weights_w;        // (hidden, H_i) fp16 (cublas, static in)
+    std::shared_ptr<BC_LinearEXL3> o_gate;          // ERNIE 5.5: optional sigmoid gate on wo_b input
+    c10::optional<at::Tensor> vha_mix;              // ERNIE 5.5: optional (H, H) fp16 head-mixing matrix
 
     std::shared_ptr<BC_DSV4Compressor> comp_bc;     // null for sliding layers
     std::shared_ptr<BC_DSV4Compressor> idx_bc;      // csa only
@@ -98,6 +100,8 @@ struct BC_DSV4Attention
         at::Tensor y_st;                                // (seq, hidden) out dtype fp32
         c10::optional<at::Tensor> fan_c_ptrs;           // (F,) int64 -> slot statics
         c10::optional<at::Tensor> fan_ahad;             // (F, seq, hidden) half
+        c10::optional<at::Tensor> ogate_st;             // (seq, G * o_lora) half
+        c10::optional<at::Tensor> vha_out_st;           // (G, seq, hpg * hd) half
 
         std::shared_ptr<TritonKernel> k_split, k_combine, k_fewq;
         std::unique_ptr<Graph> graph;
@@ -133,10 +137,13 @@ struct BC_DSV4Attention
         c10::optional<at::Tensor> _fan_svh = {}, c10::optional<at::Tensor> _fan_n = {},
         c10::optional<at::Tensor> _fan_indices = {},
         c10::optional<at::Tensor> _pool_s = {}, c10::optional<at::Tensor> _pool_stage = {},
-        c10::optional<at::Tensor> _h32 = {}, int _pool_bits = 0
+        c10::optional<at::Tensor> _h32 = {}, int _pool_bits = 0,
+        std::shared_ptr<BC_LinearEXL3> _o_gate = nullptr,
+        c10::optional<at::Tensor> _vha_mix = {}
     ) :
         q_a(_q_a), q_b(_q_b), wkv(_wkv), wo_b(_wo_b), idx_wq_b(_idx_wq_b),
         idx_weights_w(std::move(_idx_weights_w)),
+        o_gate(_o_gate), vha_mix(std::move(_vha_mix)),
         comp_bc(_comp_bc), idx_bc(_idx_bc),
         woa_trellis(std::move(_woa_trellis)), woa_suh(std::move(_woa_suh)),
         woa_svh(std::move(_woa_svh)), woa_indices(std::move(_woa_indices)),
@@ -186,7 +193,9 @@ struct BC_DSV4Attention
         std::shared_ptr<TritonKernel> k_combine,
         std::shared_ptr<TritonKernel> k_fewq,
         c10::optional<at::Tensor> fan_c_ptrs = {},
-        c10::optional<at::Tensor> fan_ahad = {}
+        c10::optional<at::Tensor> fan_ahad = {},
+        c10::optional<at::Tensor> ogate_st = {},
+        c10::optional<at::Tensor> vha_out_st = {}
     );
 
     void run_gr(const at::Tensor& x, int seq, int regime, int pos, int win_beg,
@@ -217,6 +226,8 @@ struct BC_DSV4BatchAttention
     std::shared_ptr<BC_LinearEXL3> wo_b;
     std::shared_ptr<BC_LinearEXL3> idx_wq_b;        // csa only
     c10::optional<at::Tensor> idx_weights_w;
+    std::shared_ptr<BC_LinearEXL3> o_gate;          // ERNIE 5.5: optional sigmoid gate on wo_b input
+    c10::optional<at::Tensor> vha_mix;              // ERNIE 5.5: optional (H, H) fp16 head-mixing matrix
 
     // wo_a group slices (multilinear) + the x-side projection fan
     at::Tensor woa_trellis, woa_suh, woa_svh, woa_indices;
@@ -274,6 +285,7 @@ struct BC_DSV4BatchAttention
         at::Tensor fan_c_ptrs;                      // (F,) int64 -> slot statics
         at::Tensor fan_ahad;                        // (F, R, hidden) half
         c10::optional<at::Tensor> fan2_c_ptrs, fan2_ahad;
+        c10::optional<at::Tensor> ogate_st, vha_out_st;
         std::shared_ptr<TritonKernel> k_split, k_combine, k_fewq;
         std::unique_ptr<Graph> graph;
     };
@@ -311,10 +323,13 @@ struct BC_DSV4BatchAttention
         c10::optional<at::Tensor> _fan2_indices = {},
         int _fan2_k = 0, bool _fan2_mcg = false, bool _fan2_mul1 = false,
         c10::optional<at::Tensor> _pool_s = {}, c10::optional<at::Tensor> _pool_stage = {},
-        c10::optional<at::Tensor> _h32 = {}, int _pool_bits = 0
+        c10::optional<at::Tensor> _h32 = {}, int _pool_bits = 0,
+        std::shared_ptr<BC_LinearEXL3> _o_gate = nullptr,
+        c10::optional<at::Tensor> _vha_mix = {}
     ) :
         q_b(_q_b), wo_b(_wo_b), idx_wq_b(_idx_wq_b),
         idx_weights_w(std::move(_idx_weights_w)),
+        o_gate(_o_gate), vha_mix(std::move(_vha_mix)),
         woa_trellis(std::move(_woa_trellis)), woa_suh(std::move(_woa_suh)),
         woa_svh(std::move(_woa_svh)), woa_indices(std::move(_woa_indices)),
         woa_k(_woa_k), woa_mcg(_woa_mcg), woa_mul1(_woa_mul1),
@@ -373,7 +388,9 @@ struct BC_DSV4BatchAttention
         std::shared_ptr<TritonKernel> k_combine,
         std::shared_ptr<TritonKernel> k_fewq,
         c10::optional<at::Tensor> fan2_c_ptrs = {},
-        c10::optional<at::Tensor> fan2_ahad = {}
+        c10::optional<at::Tensor> fan2_ahad = {},
+        c10::optional<at::Tensor> ogate_st = {},
+        c10::optional<at::Tensor> vha_out_st = {}
     );
 
     void run_gr(const at::Tensor& x, int B, int S, Slot& s, class Graph* graph);

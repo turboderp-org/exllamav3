@@ -598,6 +598,11 @@ class MLAttention(Module):
             rope.rope_settings.rotate_dims, 0,
         )
 
+    def _indexer_post_rope_(self, x4):
+        """Optional per-arch transform on roped indexer q/k, (..., D_i), applied in place.
+        ERNIE 5.5 applies a fixed orthonormal Hadamard (hadacore) here; default no-op."""
+        return x4
+
     def _indexer_keys(self, x, params, position, positions, position_ids, inv_freq):
         """Roped indexer keys for the current chunk, (bsz, seqlen, index_head_dim). Only the
         first qk_rope_head_dim dims rotate (interleaved pairing, same table as the main
@@ -610,6 +615,7 @@ class MLAttention(Module):
         bsz, seqlen, D_i = k.shape
         k = k.view(bsz, seqlen, 1, D_i)
         self._indexer_rope_(k, position, positions, position_ids, inv_freq)
+        self._indexer_post_rope_(k)
         k = k.view(bsz, seqlen, D_i)
         if self.index_kpool:
             # Pack the per-token pool-gate scores next to the key: pooled keys are rebuilt
@@ -629,14 +635,30 @@ class MLAttention(Module):
         from .attention_fn.dsa_triton import dsa_indexer_scores
         from ..ext import exllamav3_ext as ext
 
+        # ERNIE 5.5: the indexer selects over [0, seq - window) per row (the trailing sliding
+        # window is excluded from top-k and merged back in below), matching the reference
+        # clamp of the indexer KV range. 0 = plain DSA
+        idx_win = getattr(self, "index_window", 0)
+
+        t_max = max(host_seqlens) + seqlen
+        if t_max <= self.index_topk + idx_win:
+            # Every visible position fits inside the selection budget: build causal [0..pos]
+            # directly without running the indexer projections, scoring kernel, or top-k
+            k_pad = -(-t_max // 32) * 32
+            pos = torch.repeat_interleave(
+                torch.as_tensor(host_seqlens, device = x.device, dtype = torch.int32), seqlen
+            ) + torch.arange(seqlen, device = x.device, dtype = torch.int32).repeat(bsz)
+            cols = torch.arange(k_pad, device = x.device, dtype = torch.int32).unsqueeze(0)
+            return torch.where(cols <= pos.unsqueeze(1), cols, cols.new_full((), -1))
+
         H_i, D_i = self.index_n_heads, self.index_head_dim
         q_idx = self.idx_wq_b.forward(q_resid, params).view(bsz, seqlen, H_i, D_i).contiguous()
         self._indexer_rope_(q_idx, position, positions, position_ids, inv_freq)
+        self._indexer_post_rope_(q_idx)
         # Raw head weights; the scoring kernel folds in the D_i**-0.5 and H_i**-0.5 scales and
         # runs the relu-weighted reduction in fp32, matching the reference
         w = self.idx_weights.forward(x, params)
 
-        t_max = max(host_seqlens) + seqlen
         k_pad = -(-min(self.index_topk, t_max) // 32) * 32
         indices = torch.empty((bsz * seqlen, k_pad), dtype = torch.int32, device = x.device)
         # Row slabs bound the transient score matrix in one direction, tiles over the visible
@@ -664,7 +686,7 @@ class MLAttention(Module):
                     if k_idx_chunk is not None:
                         return dsa_indexer_scores(
                             q_idx[b, r0:r1], w[b, r0:r1], k_idx_chunk[b][t0:t1],
-                            pos0 - t0, 1, t1 - t0, scores = scores_out,
+                            pos0 - t0 - idx_win, 1, t1 - t0, scores = scores_out,
                         )
                     epp = idx_pool.shape[1]
                     bt = block_table[b]
@@ -672,7 +694,7 @@ class MLAttention(Module):
                         bt = bt[t0 // epp : -(-t1 // epp)]
                     return dsa_indexer_scores(
                         q_idx[b, r0:r1], w[b, r0:r1], idx_pool.view(-1, D_i),
-                        pos0 - t0, 1, t1 - t0, scores = scores_out,
+                        pos0 - t0 - idx_win, 1, t1 - t0, scores = scores_out,
                         block_table = bt, epp = epp,
                     )
 
@@ -710,6 +732,27 @@ class MLAttention(Module):
                 out_slab.fill_(-1)
                 out_slab[:, :k_sel] = torch.where(
                     run_scr > -float("inf"), run_idx, run_idx.new_full((), -1))
+        if idx_win:
+            # Merge the trailing sliding window back in: each row becomes
+            # [topk[:n] | seq-w .. seq-1 | -1 ...] in absolute positions (n = the shifted
+            # causal bound leaves exactly min(seq - w, topk) valid topk entries; -1 padding
+            # is skipped by the sparse kernel, so appending after the padded block is
+            # equivalent to the reference's packed layout)
+            R = bsz * seqlen
+            w32 = -(-idx_win // 32) * 32
+            merged = torch.full((R, k_pad + w32), -1, dtype = torch.int32, device = x.device)
+            merged[:, :k_pad] = indices
+            pos = torch.repeat_interleave(
+                torch.as_tensor(host_seqlens, device = x.device, dtype = torch.long), seqlen
+            ) + torch.arange(seqlen, device = x.device, dtype = torch.long).repeat(bsz)
+            w_row = (pos + 1).clamp(max = idx_win)
+            win_pos = (pos + 1).unsqueeze(1) - w_row.unsqueeze(1) + \
+                torch.arange(idx_win, device = x.device, dtype = torch.long).unsqueeze(0)
+            win_valid = torch.arange(idx_win, device = x.device, dtype = torch.long) \
+                .unsqueeze(0) < w_row.unsqueeze(1)
+            merged[:, k_pad:k_pad + idx_win] = torch.where(
+                win_valid, win_pos, merged.new_full((), -1)).to(torch.int32)
+            return merged
         return indices
 
 

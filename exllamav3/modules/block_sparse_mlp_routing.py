@@ -476,3 +476,41 @@ def routing_sqrtsp_hash(bsz, cfg, y, params):
         cfg.gate_sb,
     )
     return selected_experts, routing_weights
+
+
+def routing_ernie(bsz, cfg, y, params):
+    """ERNIE 5.5 split-feature dual router. cfg.gate_tensor is the checkpoint's fused
+    (2E, H) gate: scores = sigmoid(x @ W[:E]) + sigmoid(x @ W[E:]). Selection is noaux_tc
+    top-K over scores + e_score_correction_bias; weights are the unbiased selected scores,
+    renormalized, then scaled by the per-expert routed_scaling_factor_param (matching
+    ernie5_5_routing: normalize first, scale after). Torch composition in fp32 -- the
+    two GEMMs are trivial next to the expert work, and the selection margins sit below
+    fp16 resolution at 512 experts."""
+    E, K = cfg.num_experts, cfg.num_experts_per_tok
+    xf = y.view(-1, y.shape[-1]).float()
+    gate = cfg.gate_tensor.float()
+    logits = xf @ gate.t() if gate.shape[-1] == xf.shape[-1] else xf @ gate
+    # (R, 2E): first half experts 0..E-1, second half the same experts' second feature split
+    scores = torch.sigmoid(logits[:, :E]) + torch.sigmoid(logits[:, E:])
+    bias = cfg.e_score_correction_bias.float() if cfg.e_score_correction_bias is not None else None
+    sel_scores = scores if bias is None else scores + bias.unsqueeze(0)
+    if params.get("activate_all_experts"):
+        # Conversion capture: every row selects every expert, in sorted (id) order --
+        # the contract capture_pass_experts relies on when it filters rows per pass
+        selected_experts = torch.arange(E, dtype = torch.long, device = y.device).repeat((xf.shape[0], 1))
+        routing_weights = scores
+    else:
+        topk = torch.topk(sel_scores, K, dim = -1, sorted = False)
+        selected_experts = topk.indices.long()
+        routing_weights = scores.gather(1, selected_experts)
+    routing_weights = routing_weights / routing_weights.sum(dim = -1, keepdim = True).clamp_min(1e-20)
+    if cfg.per_expert_scale is not None:
+        # per-selected-expert scale (the std router's kernel gathers the same way)
+        routing_weights = routing_weights * cfg.per_expert_scale.float()[selected_experts]
+    elif cfg.routed_scaling_factor is not None:
+        routing_weights = routing_weights * cfg.routed_scaling_factor
+    if bsz == 1 and not params.get("activate_all_experts"):
+        cfg.selected_experts_bsz1.copy_(selected_experts)
+        cfg.routing_weights_bsz1.copy_(routing_weights.half())
+        return cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+    return selected_experts, routing_weights.half()
