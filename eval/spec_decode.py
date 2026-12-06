@@ -88,7 +88,6 @@ def measure(generator, tokenizer, sampler, max_new_tokens, stats_sink = None):
                     break
 
         new_tokens = result["new_tokens"]
-        gen_tps = new_tokens / result["time_generate"]
         if "accepted_draft_tokens" in result:
             dacc = result["accepted_draft_tokens"]
             drej = result["rejected_draft_tokens"]
@@ -104,7 +103,7 @@ def measure(generator, tokenizer, sampler, max_new_tokens, stats_sink = None):
             all_results[category] = []
         all_results[category].append({
             "new_tokens": new_tokens,
-            "gen_tps": gen_tps,
+            "time_generate": result["time_generate"],
             "dacc": dacc,
             "drej": drej,
             "rounds": rounds,
@@ -120,8 +119,8 @@ def measure(generator, tokenizer, sampler, max_new_tokens, stats_sink = None):
     aggregated = {}
     for category, cat_results in all_results.items():
         tps = (
-            sum(m["gen_tps"] * m["new_tokens"] for m in cat_results) /
-            sum(m["new_tokens"] for m in cat_results)
+            sum(m["new_tokens"] for m in cat_results) /
+            sum(m["time_generate"] for m in cat_results)
         )
         rounds = sum(m["rounds"] for m in cat_results if m["rounds"] is not None)
         dacc = sum(m["dacc"] for m in cat_results if m["dacc"] is not None)
