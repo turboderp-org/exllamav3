@@ -16,6 +16,7 @@
     // GEMM shape has TILESIZE_K = 16), so a wrong fused-MoE output on RDNA points there first
     #include "../rocm/quant/exl3_gemm_inner_rdna.cuh"
     #include "../rocm/quant/exl3_moe_inner_rdna.cuh"
+    #include "../rocm/quant/exl3_moe_inner_i8_rdna.cuh"
 #else
     #include "exl3_gemm_inner.cuh"
 #endif
@@ -73,10 +74,9 @@ void moe_gemm_tile
 
 // Pipelined mainloop (rocm/quant/exl3_moe_inner_rdna.cuh): one expert GEMM of size_m rows in row tiles of
 // 64 / 48 / 32 / 16 (the smallest that covers the rest, capped at 64), sharing each dequantized B
-// fragment across the row blocks. Mixed-K kernels (t_bits == 0) keep the 16-row tile only, so the K
-// switch does not multiply into three row-tile copies. The mainloop takes half-integer rates as the
-// pseudo width EXL3_HALF_BITS(K) (exl3_gemv_tiles_rdna.cuh); mixed half-integer rates never reach it
-// (the host routes them to the non-pipelined kernel)
+// fragment across the row blocks. Mixed-K mul1 kernels (t_bits == 0, cb == 2) also handle half-integer
+// rates (1.5 / 2.5 / 3.5 bpw) and wide row tiles (64 / 32 / 16) for the common 2.0..4.0 bpw mixed rates,
+// so mixed-bitrate models (e.g. 3.0/3.5 or 3.0/4.0) stay pipelined and amortize B loads at prefill.
 template<int t_bits, int cb, int N_TILE, bool t_half>
 __device__ __forceinline__
 void moe_gemm_rows_pipe
@@ -93,9 +93,14 @@ void moe_gemm_rows_pipe
 {
     constexpr int PB = t_half ? EXL3_HALF_BITS(t_bits) : t_bits;
     #define PIPE_ARGS(MT) in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks
+    #define PIPE_DISPATCH_WIDE(BITS) \
+        do { \
+            if (size_m > 24) { moe_pipe::moe_gemm_pipe<BITS, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; } \
+            else             { moe_pipe::moe_gemm_pipe<BITS, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; } \
+        } while (0)
     while (size_m > 0)
     {
-        int tm;
+        int tm = 16;
         if constexpr (t_bits)
         {
             if (size_m > 48)      { moe_pipe::moe_gemm_pipe<PB, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; }
@@ -103,9 +108,28 @@ void moe_gemm_rows_pipe
             else if (size_m > 16) { moe_pipe::moe_gemm_pipe<PB, cb, 2, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(32)); tm = 32; }
             else                  { moe_pipe::moe_gemm_pipe<PB, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; }
         }
+        else if constexpr (cb == 2)
+        {
+            // Runtime K in half-bit units (integer + mul1 half-integer rates), with wide row tiles
+            // for 2.0..4.0 bpw where mixed-bitrate MoE models spend nearly all of prefill
+            switch (K)
+            {
+                case 2:  moe_pipe::moe_gemm_pipe<1, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 3:  moe_pipe::moe_gemm_pipe<EXL3_HALF_BITS(1), cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 4:  PIPE_DISPATCH_WIDE(2); break;
+                case 5:  PIPE_DISPATCH_WIDE(EXL3_HALF_BITS(2)); break;
+                case 6:  PIPE_DISPATCH_WIDE(3); break;
+                case 7:  PIPE_DISPATCH_WIDE(EXL3_HALF_BITS(3)); break;
+                case 8:  PIPE_DISPATCH_WIDE(4); break;
+                case 10: moe_pipe::moe_gemm_pipe<5, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 12: moe_pipe::moe_gemm_pipe<6, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 14: moe_pipe::moe_gemm_pipe<7, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 16: moe_pipe::moe_gemm_pipe<8, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+            }
+        }
         else
         {
-            // Runtime K in half-bit units, integer rates only (see above)
+            // Runtime K in half-bit units, integer rates only (mcg)
             switch (K)
             {
                 case 2:  moe_pipe::moe_gemm_pipe<1, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
@@ -117,32 +141,65 @@ void moe_gemm_rows_pipe
                 case 14: moe_pipe::moe_gemm_pipe<7, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 16: moe_pipe::moe_gemm_pipe<8, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
             }
-            tm = 16;
         }
         in_addr += tm * size_k;
         out_addr += tm * size_n;
         size_m -= tm;
     }
+    #undef PIPE_DISPATCH_WIDE
     #undef PIPE_ARGS
+}
+
+// Pipelined INT8 WMMA mainloop (rocm/quant/exl3_moe_inner_i8_rdna.cuh): mul1 only, compile-time K.
+// Input rows sit in-place inside each row's 2*size_k-byte half slot ([0..size_k) int8 + float scale at size_k),
+// so advancing `const half* in_addr += tm * size_k` advances by tm * 2*size_k bytes automatically.
+template<int t_bits, int N_TILE, bool t_half>
+__device__ __forceinline__
+void moe_gemm_rows_pipe_i8
+(
+    const half* in_addr,
+    const uint16_t* trellis,
+    half* out_addr,
+    int size_m,
+    const int size_k,
+    const int size_n,
+    int* __restrict__ locks
+)
+{
+    constexpr int PB = t_half ? EXL3_HALF_BITS(t_bits) : t_bits;
+    #define PIPE_I8_ARGS(MT) in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks
+    while (size_m > 0)
+    {
+        int tm;
+        if (size_m > 48)      { moe_pipe_i8::moe_gemm_pipe_i8<PB, 4, MOE_TILESIZE_K, N_TILE>(PIPE_I8_ARGS(64)); tm = 64; }
+        else if (size_m > 32) { moe_pipe_i8::moe_gemm_pipe_i8<PB, 3, MOE_TILESIZE_K, N_TILE>(PIPE_I8_ARGS(48)); tm = 48; }
+        else if (size_m > 16) { moe_pipe_i8::moe_gemm_pipe_i8<PB, 2, MOE_TILESIZE_K, N_TILE>(PIPE_I8_ARGS(32)); tm = 32; }
+        else                  { moe_pipe_i8::moe_gemm_pipe_i8<PB, 1, MOE_TILESIZE_K, N_TILE>(PIPE_I8_ARGS(16)); tm = 16; }
+        in_addr += tm * size_k;
+        out_addr += tm * size_n;
+        size_m -= tm;
+    }
+    #undef PIPE_I8_ARGS
 }
 
 // The pipelined instances are built for EXL3_MOE_PIPE_WPE waves per SIMD, so two blocks fit one WGP; the
 // host launches that many only after the runtime occupancy query confirms it (exl3_moe.cu)
-#define EXL3_MOE_KERNEL_ATTR __attribute__((amdgpu_waves_per_eu(PIPE ? EXL3_MOE_PIPE_WPE : 1)))
+#define EXL3_MOE_KERNEL_ATTR __attribute__((amdgpu_waves_per_eu((PIPE || PIPE_I8) ? EXL3_MOE_PIPE_WPE : 1)))
 
 #else
 #define EXL3_MOE_KERNEL_ATTR
 #endif
 
 // PIPE (RDNA only): true = the g/u/d GEMMs run the pipelined mainloop (EXL3_ROCM_MOE_PIPE=1, default),
-// false = the shared inner through moe_gemm_tile (the CUDA path, EXL3_ROCM_MOE_PIPE=0 on RDNA)
-template<int t_bits, int MOE_TILESIZE_N, int cb, int M_TILE = MOE_TILESIZE_M, bool t_half = false, bool PIPE = false>
+// false = the shared inner through moe_gemm_tile (the CUDA path, EXL3_ROCM_MOE_PIPE=0 on RDNA).
+// PIPE_I8 (RDNA only, mul1): true = INT8 WMMA pipelined mainloop (EXL3_ROCM_MOE_INT8=1, gfx11/gfx12).
+template<int t_bits, int MOE_TILESIZE_N, int cb, int M_TILE = MOE_TILESIZE_M, bool t_half = false, bool PIPE = false, bool PIPE_I8 = false>
 __global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
 EXL3_MOE_KERNEL_ATTR
 void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
 {
 #if !defined(USE_ROCM)
-    static_assert(!PIPE, "the pipelined mainloop exists for RDNA only");
+    static_assert(!PIPE && !PIPE_I8, "the pipelined mainloops exist for RDNA only");
 #endif
     const int group_idx = blockIdx.z;
     const int block_idx = blockIdx.x;
@@ -236,8 +293,42 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         auto had_gather_gu_in = [&]()
         {
             const int warps_per_token = hidden_dim / 128;
-            const int total_warps = token_count * warps_per_token;
             const int64_t* top_x = token_sorted + start;
+#if defined(USE_ROCM)
+            if constexpr (PIPE_I8)
+            {
+                const int lane = threadIdx.x & 31;
+                const int total_jobs = gated ? (token_count * 2) : token_count;
+                for (int job = warp_idx0; job < total_jobs; job += warps_per_group)
+                {
+                    const int row = gated ? (job >> 1) : job;
+                    const bool is_up = gated ? ((job & 1) != 0) : true;
+                    const int token_idx = (int) top_x[row];
+                    const half* in_row = hidden_state + (size_t) token_idx * hidden_dim;
+                    const half* suh = is_up ? exp_up_suh : exp_gate_suh;
+                    half* dst_h = (is_up ? temp_state_u : temp_state_g) + (size_t) row * hidden_dim;
+                    float local_amax = 0.0f;
+                    for (int ch = 0; ch < warps_per_token; ++ch)
+                    {
+                        had_hf_r_128_inner<true, false>(
+                            in_row + ch * 128,
+                            dst_h + ch * 128,
+                            suh + ch * 128,
+                            0.088388347648f
+                        );
+                        half4 v = ((const half4*) (dst_h + ch * 128))[lane];
+                        local_amax = fmaxf(local_amax, fmaxf(
+                            fmaxf(fabsf(__half2float(__low2half(v.x))), fabsf(__half2float(__high2half(v.x)))),
+                            fmaxf(fabsf(__half2float(__low2half(v.y))), fabsf(__half2float(__high2half(v.y))))
+                        ));
+                    }
+                    moe_pipe_i8::quantize_row_inplace_wave(dst_h, hidden_dim, local_amax, lane);
+                }
+                group_barrier(group_idx, group_size, barrier_counters_sense);
+                return;
+            }
+#endif
+            const int total_warps = token_count * warps_per_token;
             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
             {
                 int token_idx = top_x[warp_idx / warps_per_token];
@@ -299,6 +390,42 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         auto had_guad = [&]()
         {
             const int warps_per_token = intermediate_dim / 128;
+#if defined(USE_ROCM)
+            if constexpr (PIPE_I8)
+            {
+                const int lane = threadIdx.x & 31;
+                for (int row = warp_idx0; row < token_count; row += warps_per_group)
+                {
+                    half* row_g = temp_intermediate_g + (size_t) row * intermediate_dim;
+                    half* row_u = temp_intermediate_u + (size_t) row * intermediate_dim;
+                    float local_amax = 0.0f;
+                    for (int ch = 0; ch < warps_per_token; ++ch)
+                    {
+                        had_hf_r_128_guad_inner
+                        (
+                            row_g + ch * 128,
+                            row_u + ch * 128,
+                            row_g + ch * 128,
+                            exp_gate_svh + ch * 128,
+                            exp_up_svh + ch * 128,
+                            exp_down_suh + ch * 128,
+                            0.088388347648f,
+                            act_limit,
+                            act_limit2,
+                            act_function
+                        );
+                        half4 v = ((const half4*) (row_g + ch * 128))[lane];
+                        local_amax = fmaxf(local_amax, fmaxf(
+                            fmaxf(fabsf(__half2float(__low2half(v.x))), fabsf(__half2float(__high2half(v.x)))),
+                            fmaxf(fabsf(__half2float(__low2half(v.y))), fabsf(__half2float(__high2half(v.y))))
+                        ));
+                    }
+                    moe_pipe_i8::quantize_row_inplace_wave(row_g, intermediate_dim, local_amax, lane);
+                }
+                group_barrier(group_idx, group_size, barrier_counters_sense);
+                return;
+            }
+#endif
             const int total_warps = token_count * warps_per_token;
             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
             {
@@ -339,7 +466,9 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
             const int K             = p == 0 ? K_gate : (p == 1 ? K_up : K_down);
             const int size_k        = p == 2 ? intermediate_dim : hidden_dim;
             const int size_n        = p == 2 ? hidden_dim : intermediate_dim;
-            if constexpr (PIPE)
+            if constexpr (PIPE_I8)
+                moe_gemm_rows_pipe_i8<t_bits, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, token_count, size_k, size_n, locks);
+            else if constexpr (PIPE)
                 moe_gemm_rows_pipe<t_bits, cb, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, token_count, size_k, size_n, locks, K);
             else
                 gemm(in_addr, out_addr, trellis, K, size_k, size_n);
