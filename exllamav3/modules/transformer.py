@@ -168,6 +168,14 @@ class TransformerBlock(Module):
         if pending is not None and not fuse_in:
             x += pending
 
+        if params.get("_gr_export_next") and not (self.attn and self.attn_hc):
+            params.pop("_gr_export_next", None)
+            s_gr = params.get("export_states")
+            if s_gr is None:
+                s_gr = params["export_states"] = []
+            x_fb = x.mean(dim = 2) if x.ndim == 4 else x
+            s_gr.append(x_fb.to(torch.half).clamp_(-65504.0, 65504.0))
+
         if self.attn:
             if self.attn_hc:
                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
@@ -178,6 +186,11 @@ class TransformerBlock(Module):
                 elif not isinstance(y, tuple):
                     # (a tuple: one normed input per role, see AttnResidual.mix_norm)
                     y = y.half()
+                if params.pop("_gr_export_next", False):
+                    s_gr = params.get("export_states")
+                    if s_gr is None:
+                        s_gr = params["export_states"] = []
+                    s_gr.append(y.clone().clamp_(-65504.0, 65504.0))
             elif fuse_in:
                 y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
             elif self.attn_norm:
@@ -241,6 +254,12 @@ class TransformerBlock(Module):
                 return x
             else:
                 x += y
+
+        num_layers = getattr(self.config, "num_hidden_layers", None)
+        has_next_layer = (num_layers is None) or (self.layer_idx + 1 < num_layers)
+        if export_state and has_next_layer and self.attn_hc is not None and type(self.attn_hc).__name__ == "GatedResidual":
+            params["_gr_export_next"] = True
+            export_state = False
 
         if export_state:
             hc_flush(params)
