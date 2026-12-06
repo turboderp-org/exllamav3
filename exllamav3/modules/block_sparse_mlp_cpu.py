@@ -707,16 +707,17 @@ class BlockSparseMLP_CPU:
         if overlap_opt and self._split_map is None and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
             E_cpu = self.cpu_host.specs[self.cpu_layer_idx]["num_experts"]
             total_bins = self.cpu_split_first + E_cpu
-            all_flat = selected_experts.reshape(-1)
-            all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
-            all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
-            all_h = all_counts1.tolist()
-            gpu_list = all_h[1 : 1 + self.cpu_split_first]
-            cpu_list = all_h[1 + self.cpu_split_first : 1 + total_bins]
-            gpu_sent = all_h[0] + sum(cpu_list)
-            cpu_neg = all_h[0] + sum(gpu_list)
-            self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
-            pre_cpu_counts = (cpu_neg, cpu_list)
+            if total_bins == self.num_experts:
+                all_flat = selected_experts.reshape(-1)
+                all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
+                all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
+                all_h = all_counts1.tolist()
+                gpu_list = all_h[1 : 1 + self.cpu_split_first]
+                cpu_list = all_h[1 + self.cpu_split_first : 1 + total_bins]
+                gpu_sent = all_h[0] + sum(cpu_list)
+                cpu_neg = all_h[0] + sum(gpu_list)
+                self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
+                pre_cpu_counts = (cpu_neg, cpu_list)
         partial, pending = self.cpu_host.begin_prefill(
             self.cpu_layer_idx, y, sel_cpu, routing_weights,
             precomputed_counts = pre_cpu_counts, defer_compute = overlap_opt)

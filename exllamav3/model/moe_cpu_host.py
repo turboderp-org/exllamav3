@@ -2161,12 +2161,12 @@ class MoeCpuHost:
             self.v_stage_tail[0] = stail + 1
             self.wslot_prev_seq[ws] = seq
 
-            used = (len(batch) * exp_b) // 2
+            nbytes = len(batch) * exp_b
             with torch.cuda.stream(copy_stream):
                 if st["wslot_used"][ws]:
                     copy_stream.wait_event(st["wconsumed_ev"][ws])
                 ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
-                st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
+                ext.cuda_memcpy_async(st["vram_slots"][ws].data_ptr(), self.wviews[ws].data_ptr(), nbytes, 1)
                 ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
 
         if restore and st["native_slots"] is None:
