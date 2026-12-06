@@ -1339,15 +1339,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
                 # between the readback and the launches stays short
                 A = flat_expert_local.shape[0]
-                expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
-                expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
+                self._split_prefill_gpu_counts = None
                 fused_ok = self.fused_mode_buffers is not None
-                if fused_ok and num_tokens <= self.fused_rows:
-                    expert_count_list = None
-                    cnt = None
+                if pre_gpu_cnt is not None and len(pre_gpu_cnt) == E + 1:
+                    import numpy as np
+                    expert_count_list = pre_gpu_cnt
+                    cnt = np.asarray(pre_gpu_cnt, dtype = np.int64)
+                    expert_count = host_to_device(torch.from_numpy(cnt), y.device)
                 else:
-                    cnt = expert_count.cpu().numpy()
-                    expert_count_list = cnt.tolist()
+                    expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
+                    expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                    if fused_ok and num_tokens <= self.fused_rows:
+                        expert_count_list = None
+                        cnt = None
+                    else:
+                        cnt = expert_count.cpu().numpy()
+                        expert_count_list = cnt.tolist()
                 # Tier plan: fused kernel for experts up to self.fused_rows rows, batched reconstruct groups
                 # above that up to the tile cap, per-expert reconstruct beyond
                 recon = None

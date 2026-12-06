@@ -1979,45 +1979,166 @@ class MoeCpuHost:
         if msg[0] != "ok":
             raise RuntimeError(f"CPU MoE worker expert install failed: {msg[1] if len(msg) > 1 else msg}")
 
-    def submit_prefill(self, layer_idx, y, selected_experts, routing_weights):
+    def _coalesced_h2d_arena(self, raw, batch, blocks, exp_b):
+        """Issue true async H2D DMAs out of the cudaHostRegister'd arena on the current
+        stream (copy_stream). PyTorch tensor.copy_(non_blocking=True) does not recognise
+        externally registered memory as pinned and falls back to synchronous pageable
+        staging copies (amplifying single-channel RAM traffic 3x). Adjacent experts in the
+        same arena chunk with contiguous offsets are coalesced into one cudaMemcpyAsync."""
+        raw_base = raw.data_ptr()
+        n = len(batch)
+        bi = 0
+        while bi < n:
+            ci, off = blocks[batch[bi]]
+            run_bi = bi
+            run_off = off
+            run_len = 1
+            while bi + run_len < n:
+                ci2, off2 = blocks[batch[bi + run_len]]
+                if ci2 == ci and off2 == run_off + run_len * exp_b:
+                    run_len += 1
+                else:
+                    break
+            src_ptr = self.arena_views[ci].data_ptr() + run_off
+            dst_ptr = raw_base + run_bi * exp_b
+            ext.cuda_memcpy_async(dst_ptr, src_ptr, run_len * exp_b, 1)
+            bi += run_len
+
+    def _order_streamed_experts(self, streamed, counts_h, fused_t):
+        """Group streamed experts by execution tier (heavy recon, mid m_tile=64, small)
+        while preserving ascending worker-slot order inside each tier so physically
+        adjacent experts in the arena still coalesce into larger H2D DMAs."""
+        if not fused_t:
+            return sorted(streamed)
+        heavy = []
+        mid64 = []
+        small = []
+        for e in streamed:
+            c = counts_h[e]
+            if c > fused_t:
+                heavy.append(e)
+            elif c > 32:
+                mid64.append(e)
+            else:
+                small.append(e)
+        heavy.sort()
+        mid64.sort()
+        small.sort()
+        return heavy + mid64 + small
+
+    def _enqueue_stream_batch_dma(self, layer_idx, batch, st, spec, y_device, blocks, pinned_chunks,
+                                  exp_b, gb, ub, pd, layout, restore, abort):
+        """Enqueue one batch's H2D DMA + optional unswizzle on copy_stream and return its wslot."""
+        copy_stream = st["copy_stream"]
+        ws = self.next_wslot
+        self.next_wslot = (self.next_wslot + 1) % self.num_wslots
+        self.wseq += 1
+        seq = self.wseq
+
+        if blocks is not None and (pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)):
+            with torch.cuda.stream(copy_stream):
+                if st["wslot_used"][ws]:
+                    copy_stream.wait_event(st["wconsumed_ev"][ws])
+                raw = st["vram_slots"][ws]
+                self._coalesced_h2d_arena(raw, batch, blocks, exp_b)
+        else:
+            stail = int(self.v_stage_tail[0])
+            while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
+                import time
+                if self.v_abort[0] or not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker failed (stage ring stall)")
+                time.sleep(0.0002)
+            job = self.v_stage_jobs[stail % MOE_STAGE_RING]
+            _set_job_seq(job, seq)
+            job[1] = layer_idx
+            job[2] = len(batch)
+            job[3] = 0
+            job[4] = ws
+            job[5] = 1    # MOE_JOB_KIND_STAGE
+            job[6] = self.wslot_prev_seq[ws] & 0xFFFFFFFF
+            for bi, e in enumerate(batch):
+                job[7 + bi] = e
+            self.v_stage_tail[0] = stail + 1
+            self.wslot_prev_seq[ws] = seq
+
+            used = (len(batch) * exp_b) // 2
+            with torch.cuda.stream(copy_stream):
+                if st["wslot_used"][ws]:
+                    copy_stream.wait_event(st["wconsumed_ev"][ws])
+                ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
+                st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
+                ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
+
+        if restore and st["native_slots"] is None:
+            st["native_slots"] = self._device_buffers(y_device, spec)["native_slots"]
+            copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(copy_stream):
+            if restore:
+                for pi, (name, off) in enumerate((("g", 0), ("u", gb), ("d", gb + ub))):
+                    if not pd.get(name):
+                        continue
+                    k, n, K = pd[name]
+                    ext.moe_unswizzle_trellis(
+                        st["vram_slots"][ws], st["native_slots"][ws], len(batch), exp_b, off,
+                        k // 16, n // 16, K, layout[pi][0], layout[pi][1])
+            st["wready_ev"][ws].record(copy_stream)
+        st["wslot_used"][ws] = True
+        return ws
+
+    def submit_prefill(self, layer_idx, y, selected_experts, routing_weights, precomputed_counts = None):
         """
-        Split the routed-expert workload by per-expert token count: hot experts (count >=
-        stream_t) have their weights staged by the worker, DMA'd through the pinned ring to a
-        small VRAM ring on a copy stream, and computed on the GPU via the reconstruct path,
-        while the cold tail runs on the CPU, compressed to the rows that still have at least one
-        unmasked assignment. Tail jobs are issued before the streamed batches and collected
-        after them, so the CPU works the tail while the GPU streams. Falls back to the plain CPU
-        path when nothing qualifies.
+        Split the routed-expert workload by per-expert token count (synchronous single-call wrapper).
+        """
+        partial, pending = self.begin_prefill(
+            layer_idx, y, selected_experts, routing_weights,
+            precomputed_counts = precomputed_counts, defer_compute = False)
+        if pending is not None:
+            return self.finish_prefill(pending)
+        return partial
+
+    def begin_prefill(self, layer_idx, y, selected_experts, routing_weights,
+                      precomputed_counts = None, defer_compute = True):
+        """
+        Two-phase prefill helper. When `defer_compute=True` and streamed experts exist,
+        launches the CPU tail (if any) plus the first `num_wslots` batches of async H2D DMA +
+        unswizzle on copy_stream and returns `(None, state)` immediately so the caller's
+        GPU-resident experts overlap the initial H2D latency. Call `finish_prefill(state)`
+        after GPU-resident work completes to consume all streamed batches and collect tail.
         """
         spec = self.specs[layer_idx]
         rows = y.shape[0]
         if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
                 or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
-            return self.submit(layer_idx, y, selected_experts, routing_weights)
+            return self.submit(layer_idx, y, selected_experts, routing_weights), None
 
         with torch.cuda.device(y.device):
             st = self._ensure_stream_state(y.device)
             E = spec["num_experts"]
             flat = selected_experts.reshape(-1)
-            # Shifted histogram so any -1 sentinels land in bin 0 instead of polluting expert 0.
-            # scatter_add, not torch.bincount: bincount hides two blocking min/max reductions
-            # (negative-input validation and output sizing), leaving the tolist below as the only
-            # sync before the tail-row compression
-            shifted = flat + 1
-            counts1 = torch.zeros(E + 1, dtype = torch.long, device = flat.device)
-            counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
-            counts1_h = counts1.tolist()
-            neg, counts_h = counts1_h[0], counts1_h[1:]
+            if precomputed_counts is not None:
+                neg, counts_h = precomputed_counts
+                shifted = None
+            else:
+                shifted = flat + 1
+                counts1 = torch.zeros(E + 1, dtype = torch.long, device = flat.device)
+                counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
+                counts1_h = counts1.tolist()
+                neg, counts_h = counts1_h[0], counts1_h[1:]
             streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            total_cpu = sum(counts_h)
+            n_str = sum(counts_h[e] for e in streamed)
             if TUNING.stream_debug:
-                n_str = sum(counts_h[e] for e in streamed)
                 print(f" -- stream L{layer_idx}: rows {rows}, streamed experts "
-                      f"{len(streamed)}/{E}, assignments {n_str}/{sum(counts_h)}")
+                      f"{len(streamed)}/{E}, assignments {n_str}/{total_cpu}")
             if not streamed:
-                return self.submit(layer_idx, y, selected_experts, routing_weights)
-            return self._submit_prefill_streamed(
+                return self.submit(layer_idx, y, selected_experts, routing_weights), None
+
+            state = self._prepare_prefill_streamed(
                 layer_idx, y, selected_experts, routing_weights, spec, streamed, st,
-                counts_h, flat, shifted, neg)
+                counts_h, flat, shifted, neg, total_cpu - n_str)
+            if not defer_compute:
+                return self.finish_prefill(state), None
+            return None, state
 
     def _stream_fused_t(self, spec, aux, h):
         """Fused-kernel row capacity for a streamed layer, 0 when the layer isn't eligible
@@ -2092,21 +2213,14 @@ class MoeCpuHost:
         batched = recon.worst_case_bytes(A, slot_mode = False) if recon is not None else 0
         return fixed, max(per_expert, batched)
 
-    def _submit_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
-                                 streamed, st, counts_h, flat, shifted, neg):
-        from ..modules.moe_batch_recon import RECON_ROWS
+    def _prepare_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
+                                  streamed, st, counts_h, flat, shifted, neg, tail_assign):
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
         topk = selected_experts.shape[1]
-        # One spare row: the batched reconstruct tier's padding sink (never read back)
-        out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
-        out = out_ext[:rows]
 
-        # Group assignments by expert once: every expert's token segment is then a slice at
-        # host-known prefix offsets. Anything per-expert/per-batch from here on is sync-free —
-        # per-expert nonzero() would pin the host to the stream position and collapse the
-        # copy-stream lookahead into lockstep with compute
+        # Group assignments by expert once on compute stream (sync-free)
         order = torch.argsort(flat)
         token_sorted = torch.div(order, topk, rounding_mode = "floor")
         weight_sorted = routing_weights.reshape(-1).index_select(0, order)
@@ -2114,25 +2228,28 @@ class MoeCpuHost:
         for c in counts_h:
             offs.append(offs[-1] + c)
 
-        # CPU tail: mask streamed assignments, then compress to rows that still carry work (a
-        # nearly-fully-streamed layer otherwise pays a full cap_rows-chunked pass of no-ops).
-        # Issue only; the waits and readbacks come after the streamed batches are enqueued.
-        # The streamed table is built host-side and indexed with the shifted ids (entry 0 is the
-        # -1 sentinel, always False), replacing the index_put/clamp/compare/and kernel chain
-        table = np.zeros(E + 1, dtype = np.bool_)
-        for e in streamed:
-            table[e + 1] = True
-        smask1 = host_to_device(torch.from_numpy(table), y.device)
-        is_streamed = smask1.index_select(0, shifted)
-        sel_tail = flat.masked_fill(is_streamed, -1).view(rows, topk)
-        tidx = (sel_tail >= 0).any(dim = 1).nonzero(as_tuple = True)[0]
-        n_tail = tidx.shape[0]
+        # CPU tail: skip the entire mask + nonzero() stream sync when host already knows
+        # every CPU assignment was promoted to the streamed GPU path (common at chunk=4096)
         tail_jobs = None
-        if n_tail:
-            out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
-            tail_jobs, rtmp = self._issue_compute(
-                layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
-                routing_weights.index_select(0, tidx), spec, out_t, h)
+        tidx = None
+        out_t = None
+        rtmp = None
+        if tail_assign > 0:
+            if shifted is None:
+                shifted = flat + 1
+            table = np.zeros(E + 1, dtype = np.bool_)
+            for e in streamed:
+                table[e + 1] = True
+            smask1 = host_to_device(torch.from_numpy(table), y.device)
+            is_streamed = smask1.index_select(0, shifted)
+            sel_tail = flat.masked_fill(is_streamed, -1).view(rows, topk)
+            tidx = (sel_tail >= 0).any(dim = 1).nonzero(as_tuple = True)[0]
+            n_tail = tidx.shape[0]
+            if n_tail:
+                out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
+                tail_jobs, rtmp = self._issue_compute(
+                    layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
+                    routing_weights.index_select(0, tidx), spec, out_t, h)
 
         aux = self.aux[layer_idx]
         pd = spec["proj_dims"]
@@ -2141,243 +2258,216 @@ class MoeCpuHost:
         per_slot = min(self.wslot_size // exp_b, self.batch_experts)
         gated = pd.get("g") is not None
         abort = self.gpu_base_ptr + 128
-        copy_stream = st["copy_stream"]
-        # Pinned arena: per-expert (chunk, offset) of the DMA source; None = staged path. Experts
-        # in chunks past the registered ones (see _attach_chunk) go through the staged path too,
-        # decided per batch below
         blocks = self.layer_blocks[layer_idx] if self.pinned else None
         pinned_chunks = self.arena_registered
-
-        # Packed-layout policy of this layer's projections (see _stream_layout): packed bytes
-        # are restored to native order after the DMA, so the kernels below always see native
         layout, restore = self._stream_layout(spec)
 
-        # Mid-tier experts (count <= fused_t) run through the fused MoE kernel per staged batch;
-        # experts too hot for the temp buffers take the per-expert reconstruct path. Same
-        # eligibility as support_fused on the GPU side: mul1 (given), silu/gelu gated or relu2
-        # gateless, no per-expert biases, no padded dims
         fused_t = self._stream_fused_t(spec, aux, h)
-        recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
-        recon_ctx = None
-        fbufs = None
-        if fused_t and any(counts_h[e] <= fused_t for e in streamed):
-            fbufs = self._stream_fused_bufs(st, spec, y.device)
+        ordered_streamed = self._order_streamed_experts(streamed, counts_h, fused_t)
+        batches = [ordered_streamed[i0 : i0 + per_slot]
+                   for i0 in range(0, len(ordered_streamed), per_slot)]
 
-        for i0 in range(0, len(streamed), per_slot):
-            batch = streamed[i0:i0 + per_slot]
-            ws = self.next_wslot
-            self.next_wslot = (self.next_wslot + 1) % self.num_wslots
-            self.wseq += 1
-            seq = self.wseq
+        # Prefetch up to `num_wslots` initial batches onto copy_stream immediately so H2D DMA
+        # overlaps the caller's GPU-resident expert compute
+        prefetched_ws = []
+        n_prefetch = min(len(batches), self.num_wslots)
+        for bi in range(n_prefetch):
+            ws = self._enqueue_stream_batch_dma(
+                layer_idx, batches[bi], st, spec, y.device, blocks, pinned_chunks,
+                exp_b, gb, ub, pd, layout, restore, abort)
+            prefetched_ws.append(ws)
 
-            if blocks is not None and (pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)):
-                # Pinned arena: DMA each expert's contiguous block straight out of the
-                # registered arena mapping on the copy stream (no worker involvement, the
-                # stager thread stays idle)
-                with torch.cuda.stream(copy_stream):
-                    if st["wslot_used"][ws]:
-                        copy_stream.wait_event(st["wconsumed_ev"][ws])
-                    raw = st["vram_slots"][ws]
-                    for bi, e in enumerate(batch):
-                        ci, off = blocks[e]
-                        raw[bi * exp_b // 2 : (bi + 1) * exp_b // 2].copy_(
-                            self.arena_views[ci][off // 2 : (off + exp_b) // 2],
-                            non_blocking = True)
-            else:
-                # Stage job: its own ring, consumed by the worker's dedicated stager thread, so
-                # the weight memcpys overlap the compute pool's work on the tail
-                stail = int(self.v_stage_tail[0])
-                while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
-                    import time
-                    if self.v_abort[0] or not self.proc.is_alive():
-                        raise RuntimeError("CPU MoE worker failed (stage ring stall)")
-                    time.sleep(0.0002)
-                job = self.v_stage_jobs[stail % MOE_STAGE_RING]
-                _set_job_seq(job, seq)
-                job[1] = layer_idx
-                job[2] = len(batch)
-                job[3] = 0
-                job[4] = ws
-                job[5] = 1    # MOE_JOB_KIND_STAGE
-                job[6] = self.wslot_prev_seq[ws] & 0xFFFFFFFF   # compared cyclically by the worker
-                for bi, e in enumerate(batch):
-                    job[7 + bi] = e
-                self.v_stage_tail[0] = stail + 1
-                self.wslot_prev_seq[ws] = seq
+        return dict(
+            layer_idx = layer_idx, y = y, spec = spec, st = st, counts_h = counts_h,
+            token_sorted = token_sorted, weight_sorted = weight_sorted, offs = offs,
+            tail_jobs = tail_jobs, tidx = tidx, out_t = out_t, rtmp = rtmp,
+            aux = aux, pd = pd, gb = gb, ub = ub, db = db, exp_b = exp_b,
+            gated = gated, abort = abort, blocks = blocks, pinned_chunks = pinned_chunks,
+            layout = layout, restore = restore, fused_t = fused_t,
+            batches = batches, prefetched_ws = prefetched_ws, next_enqueue = n_prefetch,
+        )
 
-                used = (len(batch) * exp_b) // 2
-                with torch.cuda.stream(copy_stream):
-                    if st["wslot_used"][ws]:
-                        copy_stream.wait_event(st["wconsumed_ev"][ws])
-                    ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
-                    st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
-                    ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
+    def finish_prefill(self, state):
+        from ..modules.moe_batch_recon import RECON_ROWS
+        layer_idx = state["layer_idx"]
+        y = state["y"]
+        spec = state["spec"]
+        st = state["st"]
+        counts_h = state["counts_h"]
+        token_sorted = state["token_sorted"]
+        weight_sorted = state["weight_sorted"]
+        offs = state["offs"]
+        tail_jobs = state["tail_jobs"]
+        tidx = state["tidx"]
+        out_t = state["out_t"]
+        rtmp = state["rtmp"]
+        aux = state["aux"]
+        pd = state["pd"]
+        gb, ub = state["gb"], state["ub"]
+        exp_b = state["exp_b"]
+        gated = state["gated"]
+        abort = state["abort"]
+        blocks = state["blocks"]
+        pinned_chunks = state["pinned_chunks"]
+        layout = state["layout"]
+        restore = state["restore"]
+        fused_t = state["fused_t"]
+        batches = state["batches"]
+        ws_queue = state["prefetched_ws"]
+        next_enq = state["next_enqueue"]
 
-            if restore and st["native_slots"] is None:
-                # First batch on this device that needs native-order bytes: adopt the ring the
-                # measured load allocated, or allocate it now (manual loads) on the compute
-                # stream. The caching allocator ties the block to the stream it was carved on,
-                # so the copy stream's first write into it is ordered after that stream
-                st["native_slots"] = self._device_buffers(y.device, spec)["native_slots"]
-                copy_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(copy_stream):
-                if restore:
-                    # Restore native tile and dword/halfword order on the copy stream, one launch per
-                    # projection over the whole batch (group-0 projections in an otherwise
-                    # packed layer take the plain-copy path in the same kernel)
-                    for pi, (name, off) in enumerate((("g", 0), ("u", gb), ("d", gb + ub))):
-                        if not pd.get(name):
+        rows = y.shape[0]
+        h = y.shape[1]
+
+        with torch.cuda.device(y.device):
+            # Allocate out_ext only now (after GPU-resident scratch has been freed) to avoid
+            # inflating peak VRAM
+            out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
+            out = out_ext[:rows]
+            recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
+            recon_ctx = None
+            fbufs = None
+            if fused_t and any(counts_h[e] <= fused_t for b in batches for e in b):
+                fbufs = self._stream_fused_bufs(st, spec, y.device)
+
+            for bidx, batch in enumerate(batches):
+                ws = ws_queue[bidx]
+                torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
+                vslot = st["native_slots"][ws] if restore else st["vram_slots"][ws]
+                per_e = [(bi, e, token_sorted[offs[e] : offs[e] + counts_h[e]],
+                          weight_sorted[offs[e] : offs[e] + counts_h[e]])
+                         for bi, e in enumerate(batch)]
+
+                n_fused = sum(1 for _, e, _, _ in per_e if counts_h[e] <= fused_t) if fused_t else 0
+                if TUNING.stream_debug:
+                    print(f" --   batch L{layer_idx} ws{ws}: {len(batch)} experts, fused_t {fused_t}, "
+                          f"n_fused {n_fused}, counts {[counts_h[e] for e in batch]}")
+                if n_fused:
+                    base = vslot.data_ptr()
+                    tbl = [[] for _ in range(9)]
+                    for bi, e, _, _ in per_e:
+                        bb = bi * exp_b
+                        if gated:
+                            tbl[0].append(base + bb)
+                            tbl[1].append(aux["suh_g"][e].data_ptr())
+                            tbl[2].append(aux["svh_g"][e].data_ptr())
+                        tbl[3].append(base + bb + gb)
+                        tbl[4].append(aux["suh_u"][e].data_ptr())
+                        tbl[5].append(aux["svh_u"][e].data_ptr())
+                        tbl[6].append(base + bb + gb + ub)
+                        tbl[7].append(aux["suh_d"][e].data_ptr())
+                        tbl[8].append(aux["svh_d"][e].data_ptr())
+                    if not gated:
+                        for i in (0, 1, 2):
+                            tbl[i] = tbl[i + 3]
+                    tblt = host_to_device(torch.tensor(tbl, dtype = torch.int64), y.device)
+                    batch_counts = [counts_h[e] for _, e, _, _ in per_e]
+                    ec = host_to_device(torch.tensor(batch_counts + [0], dtype = torch.long), y.device)
+                    tok = torch.cat([seg for _, _, seg, _ in per_e])
+                    wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
+                    Ku, Kd = pd["u"][2], pd["d"][2]
+                    Kg = pd["g"][2] if gated else Ku
+                    fc = [c for c in batch_counts if c <= fused_t]
+                    t1 = sum(1 for c in fc if 16 < c <= 32)
+                    t2 = sum(1 for c in fc if c > 32)
+                    tiers = [(t2, 33, fused_t, 64), (t1, 17, 32, 32), (len(fc) - t1 - t2, 1, 16, 16)] \
+                        if TUNING.mtile and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
+                    for n_act, lo, hi, mt in tiers:
+                        if not n_act:
                             continue
-                        k, n, K = pd[name]
-                        ext.moe_unswizzle_trellis(
-                            st["vram_slots"][ws], st["native_slots"][ws], len(batch), exp_b, off,
-                            k // 16, n // 16, K, layout[pi][0], layout[pi][1])
-                st["wready_ev"][ws].record(copy_stream)
-            st["wslot_used"][ws] = True
+                        ord_t = None
+                        if mt == 64 and n_act > 1:
+                            # Schedule heaviest experts first across SMs to avoid tail wave imbalance
+                            ord_idx = [bi for bi, c in enumerate(batch_counts) if lo <= c <= hi]
+                            ord_idx.sort(key = lambda bi: -batch_counts[bi])
+                            ord_t = host_to_device(torch.tensor(ord_idx, dtype = torch.int32), y.device)
+                        ext.exl3_moe(
+                            y, out, ec, tok, wts,
+                            fbufs[0], fbufs[1], fbufs[2], fbufs[3],
+                            spec["activation"], Kg, Ku, Kd,
+                            tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
+                            tblt[6], tblt[7], tblt[8],
+                            False, True, False, True, False, True,
+                            float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
+                            n_act, None, None, lo, hi, mt, ord_t
+                        )
 
-            # Compute the batch on the current stream once the DMA lands
-            torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
-            vslot = st["native_slots"][ws] if restore else st["vram_slots"][ws]
-            per_e = [(bi, e, token_sorted[offs[e] : offs[e] + counts_h[e]],
-                      weight_sorted[offs[e] : offs[e] + counts_h[e]])
-                     for bi, e in enumerate(batch)]
-
-            # Mid tier: one fused kernel over the batch's cooler experts. Heavy experts stay in
-            # the descriptor (the kernel skips counts above the temp-row capacity) so the
-            # token_sorted segments line up with expert_count
-            n_fused = sum(1 for _, e, _, _ in per_e if counts_h[e] <= fused_t) if fused_t else 0
-            if TUNING.stream_debug:
-                print(f" --   batch L{layer_idx} ws{ws}: {len(batch)} experts, fused_t {fused_t}, "
-                      f"n_fused {n_fused}, counts {[counts_h[e] for e in batch]}")
-            if n_fused:
-                base = vslot.data_ptr()
-                tbl = [[] for _ in range(9)]
-                for bi, e, _, _ in per_e:
-                    bb = bi * exp_b
-                    if gated:
-                        tbl[0].append(base + bb)
-                        tbl[1].append(aux["suh_g"][e].data_ptr())
-                        tbl[2].append(aux["svh_g"][e].data_ptr())
-                    tbl[3].append(base + bb + gb)
-                    tbl[4].append(aux["suh_u"][e].data_ptr())
-                    tbl[5].append(aux["svh_u"][e].data_ptr())
-                    tbl[6].append(base + bb + gb + ub)
-                    tbl[7].append(aux["suh_d"][e].data_ptr())
-                    tbl[8].append(aux["svh_d"][e].data_ptr())
-                if not gated:
-                    # Placeholder gate tables, never dereferenced (gate GEMM is skipped)
-                    for i in (0, 1, 2):
-                        tbl[i] = tbl[i + 3]
-                tblt = host_to_device(torch.tensor(tbl, dtype = torch.int64), y.device)
-                ec = host_to_device(torch.tensor([counts_h[e] for _, e, _, _ in per_e] + [0], dtype = torch.long), y.device)
-                tok = torch.cat([seg for _, _, seg, _ in per_e])
-                wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
-                Ku, Kd = pd["u"][2], pd["d"][2]
-                Kg = pd["g"][2] if gated else Ku
-                # Row-tile tiers as on the GPU side (block_sparse_mlp): one launch per tile over
-                # its expert range. Streamed experts are mul1 by construction
-                fc = [counts_h[e] for _, e, _, _ in per_e if counts_h[e] <= fused_t]
-                t1 = sum(1 for c in fc if 16 < c <= 32)
-                t2 = sum(1 for c in fc if c > 32)
-                tiers = [(t2, 33, fused_t, 64), (t1, 17, 32, 32), (len(fc) - t1 - t2, 1, 16, 16)] \
-                    if TUNING.mtile and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
-                for n_act, lo, hi, mt in tiers:
-                    if not n_act:
+                heavy = [(bi, e) for bi, e, _, _ in per_e if not (fused_t and counts_h[e] <= fused_t)]
+                if recon is not None:
+                    row_cap = min(recon.max_rows, RECON_ROWS)
+                    single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
+                    heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= row_cap]
+                else:
+                    single = heavy
+                    heavy = []
+                if heavy:
+                    if recon_ctx is None:
+                        hi = spec["hi"]
+                        y_in = y if y.shape[1] == hi else torch.nn.functional.pad(y, (0, hi - y.shape[1]))
+                        recon_ctx = (
+                            torch.cat([y_in, torch.zeros((1, hi), dtype = y.dtype, device = y.device)]),
+                            torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype,
+                                                                device = y.device)]),
+                            torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half,
+                                                                         device = y.device)]),
+                        )
+                    y_ext, tok_ext, w_ext = recon_ctx
+                    base = vslot.data_ptr()
+                    slot_of = {e: bi for bi, e in heavy}
+                    for grp in recon.plan([e for _, e in heavy], lambda e: counts_h[e]):
+                        bb = [base + slot_of[e] * exp_b for e in grp]
+                        recon.run_group(
+                            y_ext, out_ext, tok_ext, w_ext,
+                            grp, [offs[e] for e in grp], [counts_h[e] for e in grp],
+                            ptrs = (bb if gated else None, [b + gb for b in bb], [b + gb + ub for b in bb]))
+                    heavy = []
+                single_ids = {e for _, e in single} if recon is not None else None
+                for bi, e, idx, wseg in per_e:
+                    if fused_t and counts_h[e] <= fused_t:
                         continue
-                    ext.exl3_moe(
-                        y, out, ec, tok, wts,
-                        fbufs[0], fbufs[1], fbufs[2], fbufs[3],
-                        spec["activation"], Kg, Ku, Kd,
-                        tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
-                        tblt[6], tblt[7], tblt[8],
-                        False, True, False, True, False, True,
-                        float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
-                        n_act, None, None, lo, hi, mt, None
-                    )
-
-            # Heavy tier: batched reconstruct (groups of experts, a handful of launches per
-            # group; see moe_batch_recon.py) when eligible, else per expert
-            heavy = [(bi, e) for bi, e, _, _ in per_e if not (fused_t and counts_h[e] <= fused_t)]
-            if recon is not None:
-                # Experts above the batched tier's row cap stay on the per-expert loop (large
-                # slabs pad and stream more than they save in launches)
-                row_cap = min(recon.max_rows, RECON_ROWS)
-                single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
-                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= row_cap]
-            else:
-                # No batched tier (EXL3_MOE_STREAM_BATCH_RECON=0 or biased experts): every
-                # heavy expert runs on the per-expert loop below
-                single = heavy
-                heavy = []
-            if heavy:
-                if recon_ctx is None:
-                    # Padding sources / sinks: a zero input row, an output sink row (out is a
-                    # view of the first `rows` rows of out_ext) and sentinel entries after the
-                    # sorted assignment lists
+                    if single_ids is not None and e not in single_ids:
+                        continue
+                    boff = (bi * exp_b) // 2
+                    xg = y.index_select(0, idx)
                     hi = spec["hi"]
-                    y_in = y if y.shape[1] == hi else torch.nn.functional.pad(y, (0, hi - y.shape[1]))
-                    recon_ctx = (
-                        torch.cat([y_in, torch.zeros((1, hi), dtype = y.dtype, device = y.device)]),
-                        torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype,
-                                                            device = y.device)]),
-                        torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half,
-                                                                     device = y.device)]),
-                    )
-                y_ext, tok_ext, w_ext = recon_ctx
-                base = vslot.data_ptr()
-                slot_of = {e: bi for bi, e in heavy}
-                for grp in recon.plan([e for _, e in heavy], lambda e: counts_h[e]):
-                    # Trellis addresses inside the VRAM slot, per projection
-                    bb = [base + slot_of[e] * exp_b for e in grp]
-                    recon.run_group(
-                        y_ext, out_ext, tok_ext, w_ext,
-                        grp, [offs[e] for e in grp], [counts_h[e] for e in grp],
-                        ptrs = (bb if gated else None, [b + gb for b in bb], [b + gb + ub for b in bb]))
-                heavy = []
-            single_ids = {e for _, e in single} if recon is not None else None
-            for bi, e, idx, wseg in per_e:
-                if fused_t and counts_h[e] <= fused_t:
-                    continue
-                if single_ids is not None and e not in single_ids:
-                    continue
-                boff = (bi * exp_b) // 2
-                xg = y.index_select(0, idx)
-                # Zero-pad to the quantized input width (the had transform requires it)
-                hi = spec["hi"]
-                if xg.shape[1] != hi:
-                    xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
-                we = wseg.float().unsqueeze(1)
-                def tview(off_b, dims):
-                    k, n, K = dims
-                    numel = (k // 16) * (n // 16) * int(16 * K)
-                    return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
-                        .view(k // 16, n // 16, int(16 * K))
-                # Same output dtypes as the resident experts: the intermediate as the model's
-                # interm_dtype, the down projection fp32 (the activation casts to half for the
-                # down GEMM either way)
-                idt = torch.float if spec.get("interm_fp32") else torch.half
-                if gated:
-                    gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
-                                         aux["suh_g"][e], aux["svh_g"][e],
-                                         aux["bias_g"][e] if aux.get("bias_g") else None,
+                    if xg.shape[1] != hi:
+                        xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
+                    we = wseg.float().unsqueeze(1)
+                    def tview(off_b, dims):
+                        k, n, K = dims
+                        numel = (k // 16) * (n // 16) * int(16 * K)
+                        return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
+                            .view(k // 16, n // 16, int(16 * K))
+                    idt = torch.float if spec.get("interm_fp32") else torch.half
+                    if gated:
+                        gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
+                                             aux["suh_g"][e], aux["svh_g"][e],
+                                             aux["bias_g"][e] if aux.get("bias_g") else None,
+                                             st["w_scratch"], out_dtype = idt)
+                    uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
+                                         aux["suh_u"][e], aux["svh_u"][e],
+                                         aux["bias_u"][e] if aux.get("bias_u") else None,
                                          st["w_scratch"], out_dtype = idt)
-                uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
-                                     aux["suh_u"][e], aux["svh_u"][e],
-                                     aux["bias_u"][e] if aux.get("bias_u") else None,
-                                     st["w_scratch"], out_dtype = idt)
-                a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
-                dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
-                                     aux["suh_d"][e], aux["svh_d"][e],
-                                     aux["bias_d"][e] if aux.get("bias_d") else None,
-                                     st["w_scratch"], out_dtype = torch.float)
-                out.index_add_(0, idx, dy[:, :h] * we)
-            st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
+                    a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
+                    dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
+                                         aux["suh_d"][e], aux["svh_d"][e],
+                                         aux["bias_d"][e] if aux.get("bias_d") else None,
+                                         st["w_scratch"], out_dtype = torch.float)
+                    out.index_add_(0, idx, dy[:, :h] * we)
+                st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
 
-        # Collect the CPU tail (by now usually complete) and merge
-        if tail_jobs:
-            self._collect_compute(tail_jobs, out_t, rtmp, h)
-            out.index_add_(0, tidx, out_t)
-        return out
+                # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
+                if next_enq < len(batches):
+                    nws = self._enqueue_stream_batch_dma(
+                        layer_idx, batches[next_enq], st, spec, y.device, blocks, pinned_chunks,
+                        exp_b, gb, ub, pd, layout, restore, abort)
+                    ws_queue.append(nws)
+                    next_enq += 1
+
+            if tail_jobs:
+                self._collect_compute(tail_jobs, out_t, rtmp, h)
+                out.index_add_(0, tidx, out_t)
+            return out
 
     def unregister(self):
         # Called per offloaded layer on unload; shut down when the model releases the last
