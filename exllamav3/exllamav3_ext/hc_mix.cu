@@ -1550,10 +1550,10 @@ void gr_mix
 #else
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
 #endif
-    const bool fold_fast = fast && yp_p != nullptr && R <= 2;
+    const bool fold_fast = fast && yp_p != nullptr && R <= 4;
     if (yp_p != nullptr && !fold_fast)
     {
-        // Flush deferred apply on paths that don't fuse it (ROCm, R > 2, LR == 0, odd LR, >48 KB smem)
+        // Flush deferred apply on paths that don't fuse it (ROCm, R > 4, LR == 0, odd LR, >48 KB smem)
         hc_apply(streams, y_prev.value(), post_prev.value(), c10::nullopt, c10::nullopt, c10::nullopt);
         yp_p = nullptr;
         pp_p = nullptr;
@@ -1582,8 +1582,9 @@ void gr_mix
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
                     (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
 
-            if (R == 1) { if (yp_half) { LAUNCH_FOLD(1, half) } else { LAUNCH_FOLD(1, float) } }
-            else        { if (yp_half) { LAUNCH_FOLD(2, half) } else { LAUNCH_FOLD(2, float) } }
+            if (R == 1)      { if (yp_half) { LAUNCH_FOLD(1, half) } else { LAUNCH_FOLD(1, float) } }
+            else if (R == 2) { if (yp_half) { LAUNCH_FOLD(2, half) } else { LAUNCH_FOLD(2, float) } }
+            else             { if (yp_half) { LAUNCH_FOLD(4, half) } else { LAUNCH_FOLD(4, float) } }
             #undef LAUNCH_FOLD
         }
         else
