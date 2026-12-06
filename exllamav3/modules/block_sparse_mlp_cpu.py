@@ -733,14 +733,19 @@ class BlockSparseMLP_CPU:
         if self._split_map is None:
             return (selected_experts - self.cpu_split_first).clamp_min(-1)
         n = selected_experts.numel()
-        buf = self._split_selcpu_t
-        if buf is None or buf.numel() < n:
-            buf = self._split_selcpu_t = torch.empty(
-                max(n, 64), dtype = torch.long, device = selected_experts.device)
-        sel_cpu = buf[:n].view(selected_experts.shape)
+        if n <= 2048:
+            buf = self._split_selcpu_t
+            if buf is None or buf.numel() < n:
+                buf = self._split_selcpu_t = torch.empty(
+                    max(n, 64), dtype = torch.long, device = selected_experts.device)
+            buf = buf[:n]
+        else:
+            # Prefill-sized selections stay transient so 40+ layers don't pin multi-MB buffers
+            buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
+        sel_cpu = buf.view(selected_experts.shape)
         ext.moe_split_map(
             selected_experts.view(-1), self._split_map, self._split_hist,
-            buf[:n], self.cpu_split_first)
+            buf, self.cpu_split_first)
         return sel_cpu
 
     def cpu_offload_issue(self, shape, y, selected_experts, routing_weights, params):
@@ -766,13 +771,16 @@ class BlockSparseMLP_CPU:
         final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
         return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
 
-    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape):
+    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
         """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
         enqueues a flag wait ahead of the readback, so the add consumes the worker's output
         exactly when it is ready). Fused handles add in place straight from the pinned slot
         (or skip the readback entirely for a job with no CPU-resident picks)."""
         if cpu_pending is not None:
             if isinstance(cpu_pending, tuple) and cpu_pending[0] == "streamed_prefill":
+                if fhs_ext is not None and final_hidden_states is not None:
+                    self.cpu_host.finish_prefill(cpu_pending[1], out_ext = fhs_ext)
+                    return final_hidden_states
                 cpu_partial = self.cpu_host.finish_prefill(cpu_pending[1])
             elif isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
                 f2 = final_hidden_states.view(-1, final_hidden_states.shape[-1])
@@ -786,8 +794,12 @@ class BlockSparseMLP_CPU:
                 cpu_partial = self.cpu_host.submit_collect(cpu_pending)
         if cpu_partial is not None:
             # Whole-layer offload: the worker's output is the routed sum
-            final_hidden_states = cpu_partial.view(shape) if final_hidden_states is None \
-                else final_hidden_states + cpu_partial.view(shape)
+            if final_hidden_states is None:
+                final_hidden_states = cpu_partial.view(shape)
+            elif fhs_ext is not None:
+                final_hidden_states += cpu_partial.view(shape)
+            else:
+                final_hidden_states = final_hidden_states + cpu_partial.view(shape)
         return final_hidden_states
 
     def cpu_split_permuted(self) -> bool:

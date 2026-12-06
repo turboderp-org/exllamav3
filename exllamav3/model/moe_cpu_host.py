@@ -2393,7 +2393,9 @@ class MoeCpuHost:
             batches = batches, prefetched_ws = prefetched_ws, next_enqueue = n_prefetch,
         )
 
-    def finish_prefill(self, state):
+    def finish_prefill(self, state, out_ext = None):
+        """Phase 2 of overlapped streamed prefill. When `out_ext` ((rows + 1, h) fp32) is
+        provided, accumulates directly into it instead of allocating a separate output buffer."""
         from ..modules.moe_batch_recon import RECON_ROWS
         layer_idx = state["layer_idx"]
         y = state["y"]
@@ -2426,9 +2428,13 @@ class MoeCpuHost:
         h = y.shape[1]
 
         with torch.cuda.device(y.device):
-            # Allocate out_ext only now (after GPU-resident scratch has been freed) to avoid
-            # inflating peak VRAM
-            out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
+            # Reuse caller's fhs_ext when provided (eliminates duplicate out_ext + out-of-place add);
+            # otherwise allocate only now (after GPU-resident scratch has been freed)
+            if (
+                out_ext is None or out_ext.shape != (rows + 1, h) or
+                out_ext.dtype != torch.float or out_ext.device != y.device
+            ):
+                out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
             out = out_ext[:rows]
             recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
             recon_ctx = None
@@ -2510,8 +2516,10 @@ class MoeCpuHost:
                     if recon_ctx is None:
                         hi = spec["hi"]
                         y_in = y if y.shape[1] == hi else torch.nn.functional.pad(y, (0, hi - y.shape[1]))
+                        # exl3_moe_rows only indexes valid [0, rows) rows (zeros padded rows itself),
+                        # so y_in needs no sentinel row copy
                         recon_ctx = (
-                            torch.cat([y_in, torch.zeros((1, hi), dtype = y.dtype, device = y.device)]),
+                            y_in if y_in.is_contiguous() else y_in.contiguous(),
                             torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype,
                                                                 device = y.device)]),
                             torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half,
@@ -2528,38 +2536,52 @@ class MoeCpuHost:
                             ptrs = (bb if gated else None, [b + gb for b in bb], [b + gb + ub for b in bb]))
                     heavy = []
                 single_ids = {e for _, e in single} if recon is not None else None
+                dq_sub = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
                 for bi, e, idx, wseg in per_e:
                     if fused_t and counts_h[e] <= fused_t:
                         continue
                     if single_ids is not None and e not in single_ids:
                         continue
                     boff = (bi * exp_b) // 2
-                    xg = y.index_select(0, idx)
                     hi = spec["hi"]
-                    if xg.shape[1] != hi:
-                        xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
-                    we = wseg.float().unsqueeze(1)
                     def tview(off_b, dims):
                         k, n, K = dims
                         numel = (k // 16) * (n // 16) * int(16 * K)
                         return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
                             .view(k // 16, n // 16, int(16 * K))
                     idt = torch.float if spec.get("interm_fp32") else torch.half
-                    if gated:
-                        gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
-                                             aux["suh_g"][e], aux["svh_g"][e],
-                                             aux["bias_g"][e] if aux.get("bias_g") else None,
+                    n_e = idx.shape[0]
+                    step = dq_sub if (dq_sub > 0 and n_e > dq_sub) else n_e
+                    for r0 in range(0, n_e, step):
+                        r1 = min(r0 + step, n_e)
+                        idx_s = idx[r0:r1]
+                        xg = y.index_select(0, idx_s)
+                        if xg.shape[1] != hi:
+                            xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
+                        we = wseg[r0:r1].float().unsqueeze(1)
+                        if gated:
+                            gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
+                                                 aux["suh_g"][e], aux["svh_g"][e],
+                                                 aux["bias_g"][e] if aux.get("bias_g") else None,
+                                                 st["w_scratch"], out_dtype = idt)
+                        uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
+                                             aux["suh_u"][e], aux["svh_u"][e],
+                                             aux["bias_u"][e] if aux.get("bias_u") else None,
                                              st["w_scratch"], out_dtype = idt)
-                    uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
-                                         aux["suh_u"][e], aux["svh_u"][e],
-                                         aux["bias_u"][e] if aux.get("bias_u") else None,
-                                         st["w_scratch"], out_dtype = idt)
-                    a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
-                    dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
-                                         aux["suh_d"][e], aux["svh_d"][e],
-                                         aux["bias_d"][e] if aux.get("bias_d") else None,
-                                         st["w_scratch"], out_dtype = torch.float)
-                    out.index_add_(0, idx, dy[:, :h] * we)
+                        del xg
+                        a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
+                        if gated:
+                            del gy
+                        del uy
+                        dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
+                                             aux["suh_d"][e], aux["svh_d"][e],
+                                             aux["bias_d"][e] if aux.get("bias_d") else None,
+                                             st["w_scratch"], out_dtype = torch.float)
+                        del a
+                        dy_h = dy[:, :h]
+                        dy_h.mul_(we)
+                        out.index_add_(0, idx_s, dy_h)
+                        del dy, dy_h
                 st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
 
                 # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
