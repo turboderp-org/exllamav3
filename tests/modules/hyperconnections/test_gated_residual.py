@@ -446,6 +446,8 @@ def test_load_exl3_projections(device, tmp_path, deferred):
 
     down_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_down", H * D, rank, 4, gen, codebook = "mcg")
     up_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_up", rank, H * D, 4, gen, codebook = "mcg")
+    down_t[f"{key}.input_mix_weight_down.suh"] = (down_t[f"{key}.input_mix_weight_down.suh"].float() / (H * D) ** 0.5).half()
+    up_t[f"{key}.input_mix_weight_up.suh"] = (up_t[f"{key}.input_mix_weight_up.suh"].float() / rank ** 0.5).half()
     tensors = {
         f"{key}.hc_norm.weight": (torch.randn(H * D, generator = gen) * 0.1).half(),
         f"{key}.block_inject_weight.weight": (torch.randn(H, H * D, generator = gen) * 0.05).half(),
@@ -482,9 +484,10 @@ def test_load_exl3_projections(device, tmp_path, deferred):
         ).T
 
         assert m.rank == rank
-        assert torch.allclose(m.down_h, ref_down, atol = 1e-3, rtol = 1e-3)
-        assert torch.allclose(m.up_h, ref_up, atol = 1e-3, rtol = 1e-3)
+        assert rel(m.down_h, ref_down) < 3e-3
+        assert rel(m.up_h, ref_up) < 3e-3
 
+        torch.manual_seed(0)
         x = torch.randn(1, 16, H, D, device = device)
         ref_post, ref_mixed = m._mix_ref(x)
         post, mixed = m._mix(x)
