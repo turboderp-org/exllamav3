@@ -1356,7 +1356,7 @@ class GatedDeltaNet(Module):
                     dtype = torch.float,
                     device = self.device,
                 )
-                recurrent_slots = torch.arange(bsz, dtype = torch.long, device = self.device)
+                recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
                 slots_scan = recurrent_slots
             out = None
             for t0 in range(0, seqlen, sub_seq):
