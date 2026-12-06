@@ -22,6 +22,9 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
+# Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
+_gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
@@ -748,6 +751,7 @@ class GatedResidual(Module):
         else:
             if pend is not None:
                 hc_flush(params)
+            sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:
                 # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
                 # reuses segments across chunk sizes), never statics
@@ -757,29 +761,37 @@ class GatedResidual(Module):
                     return buf[: numel].view(shape)
                 Mpad = self.proj_h.shape[0]
                 proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
-                S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
-                Rpad = -(-R // 64) * 64
                 post = ws((R, H), torch.float) if self.use_combine else None
                 mixed = ws((R, Dh), torch.half)
-                ext.gr_mix_tiled(
-                    s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
-                    ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((R, H), torch.float),
-                    ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
-                )
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    S = ext.gr_mix_tiled_slices(Rn, Dh, Mpad)
+                    Rpad = -(-Rn // 64) * 64
+                    ext.gr_mix_tiled(
+                        s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                        ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
+                        ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
+                        post[r0:r1] if post is not None else None, mixed[r0:r1]
+                    )
             else:
                 self._require_source_weights("the cuBLAS path")
                 post = torch.empty((R, H), dtype = torch.float, device = dev) \
                     if self.use_combine else None
-                normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
-                ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
-                             self.rms_eps, 0.0, 1.0, False, False, H)
-                dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
-                t = F.silu(dm[:, : self.rank] / H)
-                if self.use_combine:
-                    post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-                g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
-                mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
-                         * normed.float().view(R, H, Dh)).mean(dim = -2).half()
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    normed = torch.empty((Rn * H, Dh), dtype = torch.half, device = dev)
+                    ext.rms_norm(s3[r0:r1].view(Rn * H, Dh), self.w_h, normed,
+                                 self.rms_eps, 0.0, 1.0, False, False, H)
+                    dm = torch.matmul(normed.view(Rn, H * Dh), self.proj_h[: self.proj_m].t())  # (Rn, rank [+ H])
+                    t = F.silu(dm[:, : self.rank] / H)
+                    if self.use_combine:
+                        post[r0:r1].copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
+                    g = torch.matmul(t, self.up_h.t())                             # (Rn, H * Dh)
+                    mixed[r0:r1].copy_((torch.sigmoid(g.float()).view(Rn, H, Dh)
+                                        * normed.float().view(Rn, H, Dh)).mean(dim = -2).half())
         return post, mixed
 
     def mix(self, streams: torch.Tensor, params: dict):
