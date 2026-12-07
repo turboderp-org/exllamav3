@@ -177,7 +177,8 @@ def gated_delta_rule_fn(
                 if save_state and state is not None:
                     recurrent_state[so, 0].copy_(new_state.squeeze(0))
                 core_attn_out.append(core_attn)
-            return torch.cat(core_attn_out, dim = 0).to(torch.bfloat16)
+            out_cat = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+            return out_cat if out_cat.dtype == torch.bfloat16 else out_cat.to(torch.bfloat16)
 
         core_attn_out = torch.empty(
             (bsz, seqlen, num_v_heads, v_head_dim),
@@ -228,7 +229,7 @@ def gated_delta_rule_fn(
                 recurrent_state[so, 0].copy_(new_state.squeeze(0))
             core_attn_out.append(core_attn)
 
-        core_attn_out = torch.cat(core_attn_out, dim = 0)
+        core_attn_out = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
 
     # Fused recurrent rule
     else:

@@ -517,8 +517,6 @@ __device__ __forceinline__ void dp4a_gemv_tile
         {
             const half* a0_ptr = A_f16 + (size_t) rows[0] * a_stride;
             const half* a1_ptr = A_f16 + (size_t) rows[1] * a_stride;
-            float sa0 = warp_sum_a_f16(a0_ptr, ks0, ks1, lane);
-            float sa1 = warp_sum_a_f16(a1_ptr, ks0, ks1, lane);
             float fa0_0 = 0.0f, fa1_0 = 0.0f;
             float fa0_1 = 0.0f, fa1_1 = 0.0f;
             stream_4tiles<K, HALF>(bp, slice_stride, ks0, ks1, lane, stage,
@@ -545,12 +543,67 @@ __device__ __forceinline__ void dp4a_gemv_tile
                     fa1_1 = fmaf(b0, f4, fa1_1); fa1_1 = fmaf(b1, f5, fa1_1);
                     fa1_1 = fmaf(b2, f6, fa1_1); fa1_1 = fmaf(b3, f7, fa1_1);
                 });
+            float sa0 = warp_sum_a_f16(a0_ptr, ks0, ks1, lane);
+            float sa1 = warp_sum_a_f16(a1_ptr, ks0, ks1, lane);
             float* red0 = sh_red + (wk * RCAP + 0) * TCOLS;
             red0[col0 + 0] = fmaf(K_INV, fa0_0, K_RESID * sa0);
             red0[col0 + 8] = fmaf(K_INV, fa1_0, K_RESID * sa0);
             float* red1 = sh_red + (wk * RCAP + 1) * TCOLS;
             red1[col0 + 0] = fmaf(K_INV, fa0_1, K_RESID * sa1);
             red1[col0 + 8] = fmaf(K_INV, fa1_1, K_RESID * sa1);
+        }
+        else if (nrows <= 4)
+        {
+            // Common 3..4 collision in speculative decoding: accumulate in registers (zero SMEM RMW).
+            const half* a0_ptr = A_f16 + (size_t) rows[0] * a_stride;
+            const half* a1_ptr = A_f16 + (size_t) rows[1] * a_stride;
+            const half* a2_ptr = A_f16 + (size_t) rows[2] * a_stride;
+            const half* a3_ptr = (nrows == 4) ? (A_f16 + (size_t) rows[3] * a_stride) : a2_ptr;
+            float fa0_0 = 0.0f, fa1_0 = 0.0f;
+            float fa0_1 = 0.0f, fa1_1 = 0.0f;
+            float fa0_2 = 0.0f, fa1_2 = 0.0f;
+            float fa0_3 = 0.0f, fa1_3 = 0.0f;
+            stream_4tiles<K, HALF>(bp, slice_stride, ks0, ks1, lane, stage,
+                [&] (float f0, float f1, float f2, float f3,
+                     float f4, float f5, float f6, float f7, int k_off, int run_r)
+                {
+                    #define ACC_ROW(PTR_, F0_, F1_) \
+                        do { \
+                            const half2* ah2_ = (const half2*) ((PTR_) + k_off); \
+                            half2 p01_ = ah2_[run_r]; \
+                            half2 p89_ = ah2_[run_r + 4]; \
+                            float a0_ = __low2float(p01_), a1_ = __high2float(p01_); \
+                            float a2_ = __low2float(p89_), a3_ = __high2float(p89_); \
+                            F0_ = fmaf(a0_, f0, F0_); F0_ = fmaf(a1_, f1, F0_); \
+                            F0_ = fmaf(a2_, f2, F0_); F0_ = fmaf(a3_, f3, F0_); \
+                            F1_ = fmaf(a0_, f4, F1_); F1_ = fmaf(a1_, f5, F1_); \
+                            F1_ = fmaf(a2_, f6, F1_); F1_ = fmaf(a3_, f7, F1_); \
+                        } while (0)
+                    ACC_ROW(a0_ptr, fa0_0, fa1_0);
+                    ACC_ROW(a1_ptr, fa0_1, fa1_1);
+                    ACC_ROW(a2_ptr, fa0_2, fa1_2);
+                    if (nrows == 4) ACC_ROW(a3_ptr, fa0_3, fa1_3);
+                    #undef ACC_ROW
+                });
+            float sa0 = warp_sum_a_f16(a0_ptr, ks0, ks1, lane);
+            float sa1 = warp_sum_a_f16(a1_ptr, ks0, ks1, lane);
+            float sa2 = warp_sum_a_f16(a2_ptr, ks0, ks1, lane);
+            float* red0 = sh_red + (wk * RCAP + 0) * TCOLS;
+            red0[col0 + 0] = fmaf(K_INV, fa0_0, K_RESID * sa0);
+            red0[col0 + 8] = fmaf(K_INV, fa1_0, K_RESID * sa0);
+            float* red1 = sh_red + (wk * RCAP + 1) * TCOLS;
+            red1[col0 + 0] = fmaf(K_INV, fa0_1, K_RESID * sa1);
+            red1[col0 + 8] = fmaf(K_INV, fa1_1, K_RESID * sa1);
+            float* red2 = sh_red + (wk * RCAP + 2) * TCOLS;
+            red2[col0 + 0] = fmaf(K_INV, fa0_2, K_RESID * sa2);
+            red2[col0 + 8] = fmaf(K_INV, fa1_2, K_RESID * sa2);
+            if (nrows == 4)
+            {
+                float sa3 = warp_sum_a_f16(a3_ptr, ks0, ks1, lane);
+                float* red3 = sh_red + (wk * RCAP + 3) * TCOLS;
+                red3[col0 + 0] = fmaf(K_INV, fa0_3, K_RESID * sa3);
+                red3[col0 + 8] = fmaf(K_INV, fa1_3, K_RESID * sa3);
+            }
         }
         else
         {
@@ -935,9 +988,10 @@ void exl3_moe_coop_dp4a_b_kernel(const MoeCoopParams p)
     }
 }
 
-static bool pick_dp4a_wide(int base_128, int device, int wide_override)
+static bool pick_dp4a_wide(int base_128, bool bsz1, int device, int wide_override)
 {
     if (wide_override >= 0) return wide_override != 0;
+    if (!bsz1) return false;
     int cc = DevCtx::instance().get_cc(device);
     int sms = DevCtx::instance().get_num_sms(device);
     return (cc < CC_ADA) && (base_128 >= 2 * sms);
@@ -953,7 +1007,7 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_a(float K_gu, int cb, int Hi, int I,
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
 
-    const bool wide = pick_dp4a_wide(slots * 2 * (I / 128), device, wide_override);
+    const bool wide = pick_dp4a_wide(slots * 2 * (I / 128), bsz1, device, wide_override);
     const int tcols = wide ? 128 : 64;
 
     #define DISPATCH_A(K_, H_) \
@@ -1004,7 +1058,7 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_b(float K_d, int cb, int I, int Ho, 
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
 
-    const bool wide = pick_dp4a_wide(slots * (Ho / 128), device, wide_override);
+    const bool wide = pick_dp4a_wide(slots * (Ho / 128), bsz1, device, wide_override);
     const int tcols = wide ? 128 : 64;
 
     #define DISPATCH_B(K_, H_) \

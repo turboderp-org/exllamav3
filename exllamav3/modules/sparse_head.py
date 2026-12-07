@@ -78,6 +78,7 @@ class SparseHead:
         probe_interval: int = 128,
         profile_path: str | None = None,
         embedding = None,
+        int8: bool | None = None,
     ):
         """
         :param linear:
@@ -133,11 +134,17 @@ class SparseHead:
         self.emb_dim = self.embedding.hidden_size if self.embedding is not None else 0
         self.n_alloc = 0
         self.weight = None
+        self.weight_i8 = None
+        self.weight_scale = None
         self.bias = None
         self.emb_rows = None
         self._scratch = None
         self._fused_available = hasattr(ext, "sparse_head_argmax") and self.device.type == "cuda"
         self.fused = self._fused_available
+        env_i8 = os.environ.get("EXL3_SPARSE_HEAD_INT8", "1") != "0"
+        self.int8 = (env_i8 if int8 is None else bool(int8)) and self._fused_available
+        self._i8_group_size = 128 if (self.k % 128 == 0) else self.k
+        self._i8_num_groups = self.k // self._i8_group_size
         self.n_active = 0
         self._ensure_alloc(min(_ALLOC_STEP, self.capacity))
 
@@ -196,6 +203,14 @@ class SparseHead:
         if self.weight is not None:
             weight[:, :self.n_alloc] = self.weight
         self.weight = weight
+        if self.int8:
+            weight_i8 = torch.zeros((self.k, n_alloc), dtype = torch.int8, device = self.device)
+            weight_scale = torch.zeros((self._i8_num_groups, n_alloc), dtype = torch.half, device = self.device)
+            if self.weight_i8 is not None:
+                weight_i8[:, :self.n_alloc] = self.weight_i8
+                weight_scale[:, :self.n_alloc] = self.weight_scale
+            self.weight_i8 = weight_i8
+            self.weight_scale = weight_scale
         if self.full_bias is not None:
             bias = torch.zeros((n_alloc,), dtype = torch.float, device = self.device)
             if self.bias is not None:
@@ -214,26 +229,33 @@ class SparseHead:
 
     def _pick_path(self):
         """
-        Fused kernel or torch path for this buffer width, by timing both on the device: the fused GEMV wins
-        while the buffer streams from L2, the tensor-core GEMM once it does not, and where that line falls
-        depends on the GPU. Re-run whenever the buffer grows
+        Fused kernel or torch path for this buffer width, by timing both on the device under cold-L2
+        conditions with a full active buffer. Re-run whenever the buffer grows
         """
         self.fused = self._fused_available
         if not self.fused or not torch.cuda.is_available():
             return
         x = torch.randn((1, self.k), dtype = torch.half, device = self.device)
+        flush_elems = min(32 * 1024 * 1024, max(4 * 1024 * 1024, self.k * self.n_alloc))
+        flush = torch.empty((flush_elems,), dtype = torch.int32, device = self.device)
         n_active = self.n_active
-        self.n_active = max(n_active, 1)
+        self.n_active = self.n_alloc
         try:
-            def timed(fn, iters = 10):
-                for _ in range(3):
+            def timed(fn, iters = 8):
+                for _ in range(2):
                     fn()
                 torch.cuda.synchronize(self.device)
-                t0 = time.perf_counter()
+                total_ms = 0.0
                 for _ in range(iters):
+                    flush.zero_()
+                    e0 = torch.cuda.Event(enable_timing = True)
+                    e1 = torch.cuda.Event(enable_timing = True)
+                    e0.record()
                     fn()
-                torch.cuda.synchronize(self.device)
-                return time.perf_counter() - t0
+                    e1.record()
+                    torch.cuda.synchronize(self.device)
+                    total_ms += e0.elapsed_time(e1)
+                return total_ms
             self.fused = True
             t_fused = timed(lambda: self.argmax(x))
             self.fused = False
@@ -241,6 +263,7 @@ class SparseHead:
             self.fused = t_fused <= t_torch
         finally:
             self.n_active = n_active
+            del flush
 
 
     # Observation and maintenance
@@ -381,6 +404,12 @@ class SparseHead:
         w = torch.empty((self.k, ids.numel()), dtype = torch.half, device = self.device)
         self.linear.inner.reconstruct_columns(ids, w)
         self.weight[:, slots] = w
+        if self.weight_i8 is not None:
+            wf = w.float().view(self._i8_num_groups, self._i8_group_size, -1)
+            sc = wf.abs().amax(dim = 1).clamp(min = 1e-8) / 127.0
+            wq = (wf / sc.unsqueeze(1)).round().clamp(-127, 127).to(torch.int8).view(self.k, -1)
+            self.weight_i8[:, slots] = wq
+            self.weight_scale[:, slots] = sc.half()
         if self.bias is not None:
             self.bias[slots] = self.full_bias[ids].float()
         if self.emb_rows is not None:
@@ -526,10 +555,12 @@ class SparseHead:
             conf = torch.empty((m,), dtype = torch.float, device = self.device)
             emb = torch.empty((m, self.emb_dim), dtype = torch.half, device = self.device) if want_emb else None
             lin = self.linear
+            use_i8 = self.int8 and self.weight_i8 is not None
             ext.sparse_head_argmax(
-                x, self.weight, self.bias, self.n_active, self.cols, ids, conf, self._scratch,
+                x, self.weight_i8 if use_i8 else self.weight, self.bias, self.n_active, self.cols, ids, conf, self._scratch,
                 self.emb_rows if want_emb else None, emb,
                 pre_scale = lin.pre_scale, softcap = lin.softcap, post_scale = lin.post_scale,
+                w_scale = self.weight_scale if use_i8 else None,
             )
         else:
             conf, idx = torch.max(self._logits(x), dim = -1)
@@ -552,7 +583,13 @@ class SparseHead:
         if not (self.fused and rows <= 2 and self.n_active > 0):
             return None
         lin = self.linear
-        return (self.weight, self.bias, self.n_active, self.cols, self._scratch, lin.pre_scale, lin.softcap, lin.post_scale)
+        use_i8 = self.int8 and self.weight_i8 is not None
+        return (
+            self.weight_i8 if use_i8 else self.weight,
+            self.bias, self.n_active, self.cols, self._scratch,
+            lin.pre_scale, lin.softcap, lin.post_scale,
+            self.weight_scale if use_i8 else None,
+        )
 
 
     def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:

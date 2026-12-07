@@ -27,6 +27,9 @@ dsv4_batch_eager = os.environ.get("EXL3_DSV4_BATCH_EAGER", "1") != "0"
 # Capture the batched step as one CUDA graph per (cache layer, B, S) after two warmup
 # runs; EXL3_DSV4_BATCH_GRAPH=0 keeps the eager batched chain
 dsv4_batch_graph = os.environ.get("EXL3_DSV4_BATCH_GRAPH", "1") != "0"
+# Prefill internal sub-chunk size (tokens) for cached causal DSV4/DSA attention, bounding
+# q / out / compressor / indexer query scratch on large chunks; 0 disables
+_dsv4_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..constants import PAGE_SIZE
 
 # Reference: transformers models/deepseek_v4 (paper §2)
@@ -1368,13 +1371,14 @@ class DSV4Attention(Module):
         if cache is None or self.device is None or self.indexer_mode != "full":
             return
         rows = params["batch_shape"][1]
+        q_rows = min(rows, _dsv4_sub_chunk) if _dsv4_sub_chunk > 0 else rows
         ec = cache.layers[self.kv_source, params.get("layer_instance") or 0].capacity
         if ec <= self.index_topk:
             return   # cache too small to ever reach the top-k regime
-        slab = min(rows, self.SCORE_SLAB + 16)
+        slab = min(q_rows, self.SCORE_SLAB + 16)
         n = slab * max(128, 1 << (ec - 1).bit_length())
         # Attention and indexer queries, live while it is scored
-        n += rows * (self.num_q_heads * self.head_dim + self.index_n_heads * self.index_head_dim)
+        n += q_rows * (self.num_q_heads * self.head_dim + self.index_n_heads * self.index_head_dim)
         bs = self.candidate_block_size
         if self.candidate_mode == "source" and ec > self.candidate_topk_blocks * bs:
             # Block maxima of a slab, live twice while the tail block is appended, and the candidate mask
@@ -1789,8 +1793,132 @@ class DSV4Attention(Module):
                     # y is a shared static, overwritten by the next slot's replay; batch
                     # rows are assembled only after all slots have run
                     return y.clone() if copy_static else y
+
+        # Subdivide long cached causal prefill chunks into bounded blocks, maintaining local
+        # ring cursors (pos0, window_beg) across sub-chunks so rs is never mutated mid-layer
+        # and every layer produces the exact same cumulative rs.wshift.
+        sub = _dsv4_sub_chunk
+        if (
+            pre is None and not return_o and
+            sub > 0 and seq > sub and seq > 1 and
+            not params.get("nc_chunk", False) and
+            not any(k in params for k in ("capture", "capture_sens", "quant_preserve"))
+        ):
+            device = x.device
+            slot = rs.slot
+            orig_pos = rs.position
+            orig_wbeg = rs.window_beg
+            cur_pos = orig_pos
+            cur_wbeg = orig_wbeg
+
+            m = self.compress_rate if self.kv_source is not None else 1
+            ec_total = (orig_pos + seq) // m if self.kv_source is not None else 0
+            full_topk_regime = self.indexer_mode is not None and ec_total > self.index_topk
+            bs = self.candidate_block_size
+            sh_parent = params.setdefault("dsv4_shared", {}).setdefault(slot, {}) if full_topk_regime else None
+
+            full_topk = None
+            k_full = 0
+            full_cand = None
+            parent_topk = None
+            parent_klen = 0
+            parent_cand = None
+            if full_topk_regime:
+                if self.indexer_mode == "full":
+                    k_full = min(self.index_topk, ec_total)
+                    k_pad = -(-k_full // 32) * 32
+                    full_topk = torch.full((seq, k_pad), -1, dtype = torch.int32, device = device)
+                    if self.candidate_mode == "source" and ec_total > self.candidate_topk_blocks * bs:
+                        full_cand = torch.ones((seq, ec_total // bs + 1), dtype = torch.bool, device = device)
+                    if self.candidate_mode == "use" and "cand" in sh_parent:
+                        parent_cand = to_device(sh_parent["cand"], device)
+                else:
+                    parent_topk, parent_klen = sh_parent["topk"]
+
+            out = None
+            for t0 in range(0, seq, sub):
+                t1 = min(t0 + sub, seq)
+                dt = t1 - t0
+                x_sub = x[:, t0:t1]
+                if not x_sub.is_contiguous():
+                    x_sub = x_sub.contiguous()
+                ec_sub = (cur_pos + dt) // m if self.kv_source is not None else 0
+                sh_sub = None
+                if full_topk_regime:
+                    sh_sub = {}
+                    if self.indexer_mode == "shared":
+                        if ec_sub > self.index_topk:
+                            sh_sub["topk"] = (parent_topk[t0:t1].contiguous(), parent_klen)
+                    elif parent_cand is not None and ec_sub > self.candidate_topk_blocks * bs:
+                        sh_sub["cand"] = parent_cand[t0:t1, : ec_sub // bs + 1].contiguous()
+
+                y_sub, sub_wshift = self._forward_cached_one_chunk(
+                    x_sub, params, rs, rsl, out_dtype,
+                    pre = None, return_o = False, kl = kl, bt_row = bt_row,
+                    pos0 = cur_pos, ring_beg = cur_wbeg, shared_override = sh_sub,
+                )
+                if out is None:
+                    out = torch.empty((1, seq, y_sub.shape[-1]), dtype = y_sub.dtype, device = y_sub.device)
+                out[:, t0:t1].copy_(y_sub)
+                del y_sub
+
+                if full_topk_regime and self.indexer_mode == "full":
+                    if "topk" in sh_sub:
+                        idx_sub = sh_sub["topk"][0]
+                        full_topk[t0:t1, : idx_sub.shape[1]].copy_(idx_sub)
+                    else:
+                        # Early sub-chunk ran in dense-pool mode while the full chunk is sparse;
+                        # synthesize the exact causal visible prefix for any shared-indexer reader
+                        vis = (cur_pos + 1 + torch.arange(dt, device = device)) // m
+                        cols = torch.arange(full_topk.shape[1], dtype = torch.int32, device = device)
+                        full_topk[t0:t1] = torch.where(
+                            cols.unsqueeze(0) < vis.clamp(max = ec_sub).unsqueeze(1),
+                            cols.unsqueeze(0), full_topk.new_full((), -1),
+                        )
+                    if full_cand is not None:
+                        if "cand" in sh_sub:
+                            c_sub = sh_sub["cand"]
+                            full_cand[t0:t1, : c_sub.shape[1]].copy_(c_sub)
+                        else:
+                            full_cand[t0:t1, : ec_sub // bs + 1].fill_(False)
+
+                cur_pos += dt
+                cur_wbeg += sub_wshift
+
+            rs.wshift = cur_wbeg - orig_wbeg
+            if full_topk_regime and self.indexer_mode == "full":
+                sh_parent["topk"] = (full_topk, k_full)
+                if full_cand is not None:
+                    sh_parent["cand"] = full_cand
+            return out
+
+        y, wshift = self._forward_cached_one_chunk(
+            x, params, rs, rsl, out_dtype,
+            pre = pre, return_o = return_o, kl = kl, bt_row = bt_row,
+            pos0 = rs.position, ring_beg = rs.window_beg, shared_override = None,
+        )
+        if wshift is not None:
+            rs.wshift = wshift
+        return y
+
+
+    def _forward_cached_one_chunk(
+        self,
+        x,
+        params,
+        rs,
+        rsl,
+        out_dtype,
+        pre = None,
+        return_o = False,
+        kl = None,
+        bt_row = None,
+        pos0: int = 0,
+        ring_beg: int = 0,
+        shared_override: dict | None = None,
+    ):
+        _, seq, _ = x.shape
         device = x.device
-        pos0 = rs.position
         slot = rs.slot
 
         if not self.x_fan_ready:
@@ -1872,10 +2000,9 @@ class DSV4Attention(Module):
         # positions, so no temp/index tensors are built. The ring itself is updated AFTER
         # attention: the shift/rebase branches move rows the kernel reads in place
         w = self.sliding_window
-        n_prev = min(w - 1, pos0 - rs.window_beg, pos0)
+        n_prev = min(w - 1, pos0 - ring_beg, pos0)
         win_floor = pos0 - n_prev
         ring = rsl.ring[slot]
-        ring_beg = rs.window_beg
 
         indices = None
         k_len = 0
@@ -1948,7 +2075,7 @@ class DSV4Attention(Module):
         # mode. Indexer scoring chain is skipped (key pool is still maintained for later).
         # Index sources publish their selection per slot for the layers sharing it (V4.1)
         if topk_regime:
-            sh = params.setdefault("dsv4_shared", {}).setdefault(slot, {})
+            sh = shared_override if shared_override is not None else params.setdefault("dsv4_shared", {}).setdefault(slot, {})
             if self.indexer_mode == "full":
                 sh["topk"] = self._indexer_topk(
                     x, params, q_res, kl.pool_idx.view(-1, kl.D_i), ec, pos0, q_idx_pre,
@@ -1987,15 +2114,16 @@ class DSV4Attention(Module):
         # fits; SWA-style page shift for small appends near the ring end; a window rebase
         # for chunks that overflow the ring outright. All layers compute the same wshift
         # for the same forward, so setting it is idempotent
-        offset = pos0 - rs.window_beg
+        offset = pos0 - ring_beg
         pos_end = pos0 + seq
+        wshift = 0
         if offset + seq <= rsl.ring_rows:
             ring[offset : offset + seq].copy_(kv[0])
         elif seq < PAGE_SIZE:
             need = offset + seq - rsl.ring_rows
             shift = -(-need // PAGE_SIZE) * PAGE_SIZE
             ring[:rsl.ring_rows - shift].copy_(ring[shift:].clone())
-            rs.wshift = shift
+            wshift = shift
             ring[offset - shift : offset - shift + seq].copy_(kv[0])
         else:
             new_beg = max(pos_end - (w - 1), 0) // PAGE_SIZE * PAGE_SIZE
@@ -2007,9 +2135,9 @@ class DSV4Attention(Module):
                 src0 = pos0 - n_from_ring - ring_beg
                 ring[:n_from_ring].copy_(ring[src0 : src0 + n_from_ring].clone())
             ring[n_from_ring : n_keep].copy_(kv[0, seq - n_from_kv:])
-            rs.wshift = new_beg - rs.window_beg
+            wshift = new_beg - ring_beg
 
         if return_o:
-            return out
-        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
+            return out, wshift
+        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype), wshift
 

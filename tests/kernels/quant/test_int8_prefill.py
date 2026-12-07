@@ -8,7 +8,7 @@ from exllamav3.modules.quant.exl3 import LinearEXL3
 
 pytestmark = pytest.mark.skipif(
     not getattr(ext, "HAS_INT8_PREFILL", False),
-    reason="INT8 prefill kernels are CUDA-only",
+    reason="INT8 prefill kernels not built in this extension",
 )
 
 
@@ -168,6 +168,7 @@ def test_had_r_128_dequant_int32(out_dtype, use_post):
     (17, 256, 384, torch.half, True),
     (133, 512, 512, torch.half, False),
     (256, 1024, 512, torch.float32, True),
+    (256, 512, 4096, torch.half, True),
     (300, 384, 256, torch.float32, False),
 ])
 def test_igemm_had_dequant_matches_reference(m, k, n, out_dtype, use_svh):

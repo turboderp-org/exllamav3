@@ -90,7 +90,7 @@ class CPUPageCache:
             for layer in cache.layers.values():
                 if getattr(layer, "is_sysmem", False):
                     self._sysmem_layers.append(layer)
-                for t in layer.get_tensors():
+                for t in layer.get_archive_tensors():
                     if t is None:
                         continue
                     assert t.device.type in ("cuda", "cpu"), \
@@ -119,7 +119,13 @@ class CPUPageCache:
 
         self.pagetable = None
         self.disk_tier = None
-        self._devices = sorted({t.device for t, _, _, _ in self.segments if t.device.type == "cuda"}, key = str)
+        # Sysmem QSA layers archive host-side K/V, but their dirty hot pages flush D2H on the layer's own
+        # device: include it, so the syncs after flush_page_to_cpu cover it even when every archived
+        # tensor of that device is a host tensor
+        devs = {t.device for t, _, _, _ in self.segments if t.device.type == "cuda"}
+        devs |= {torch.device(layer.device) for layer in self._sysmem_layers
+                 if getattr(layer, "device", None) is not None and torch.device(layer.device).type == "cuda"}
+        self._devices = sorted(devs, key = str)
 
         # phash -> {slot, prev_hash, access_serial, tokens, pending (Event of a promotion in flight, else
         # None), failed (a promotion that found no readable file)}

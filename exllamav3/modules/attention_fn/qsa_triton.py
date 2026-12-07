@@ -37,7 +37,7 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
-from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig
+from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig, device_capability
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
@@ -204,6 +204,7 @@ def _qsa_sparse_split_kernel(
     QCK: tl.constexpr = 0,   # packed quantized K pages (bits), 0 = fp16
     QCV: tl.constexpr = 0,   # packed quantized V pages (bits), 0 = fp16
     FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
+    SEQ: tl.constexpr = 1,   # query rows per job (block_table has one row per job)
     k_cpu_cache = None,
     v_cpu_cache = None,
     k_cpu_scales = None,
@@ -269,7 +270,7 @@ def _qsa_sparse_split_kernel(
             valid_n = idx >= 0
             idx_c = tl.where(valid_n, idx, 0)
             if PAGED:
-                phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
+                phys = tl.load(block_table + (batch // SEQ) * num_pages_per_seq + idx_c // page_size,
                                mask = valid_n, other = 0)
                 if HAS_CPU_CACHE:
                     is_hot = phys >= 0
@@ -807,6 +808,9 @@ def qsa_sparse_attend_union(
     split_d = hd >= 256
     if ROCM:
         bn_cands = [(64, 4, 1), (32, 4, 1)]
+    elif split_d and device_capability(dev) == (12, 1):
+        # GB10: the narrow kv tile at 4 warps is the fastest at every context length
+        bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
     elif split_d:
         bn_cands = [(128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
     else:

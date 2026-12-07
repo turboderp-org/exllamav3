@@ -244,6 +244,7 @@ def mp_model_forward(
         "recurrent_slots_scan_in",
         "inv_freq",
         "input_ids",     # hash-MoE routing (DeepSeek-V4 bootstrap layers)
+        "prev_ids",      # ids before the chunk (caps "prev_ids")
     ]:
         p = params.get(tensor_param)
         if p is not None:
@@ -284,10 +285,12 @@ def mp_model_forward(
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
         if prefill and idx == last_kv_module_idx:
             backend.end_cpu_reduce_jobs()
+            params.pop("_gr_export_next", None)
             del params["prefill"]
             return None
 
     backend.end_cpu_reduce_jobs()
+    params.pop("_gr_export_next", None)
     return x
 
 
@@ -555,7 +558,7 @@ def mp_cpu_cache_tensors(local_context: dict, cache_ids: list[int]):
     cache_tensors = []
     for cache_id in cache_ids:
         for module in local_context["kv_modules"]:
-            cache_tensors += [t for t in module.tp_cache_lookup[cache_id].get_tensors() if t is not None]
+            cache_tensors += [t for t in module.tp_cache_lookup[cache_id].get_archive_tensors() if t is not None]
     return cache_tensors
 
 
@@ -622,7 +625,7 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
             heads = module.num_kv_heads
             first = getattr(module, "tp_kv_first", 0)
             total = getattr(module, "tp_kv_total", heads)
-            for idx, t in enumerate([t for t in layer.get_tensors() if t is not None]):
+            for idx, t in enumerate([t for t in layer.get_archive_tensors() if t is not None]):
                 nbytes = t[0].numel() * t.element_size()
                 rows = PAGE_SIZE if t.dim() >= 2 and t.shape[1] == PAGE_SIZE else 1
                 lrb = nbytes // rows

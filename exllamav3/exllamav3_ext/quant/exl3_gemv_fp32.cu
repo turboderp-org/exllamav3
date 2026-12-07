@@ -310,6 +310,108 @@ __device__ __forceinline__ void gemv_pair_accum
     ib1 += __shfl_xor_sync(0xffffffffu, ib1, 1); ib1 += __shfl_xor_sync(0xffffffffu, ib1, 2);
 }
 
+// Multi-row (M in {2, 3, 4}) variant of mul1_tile_step / gemv_pair_accum for K in {5, 6, 7, 8}:
+// decodes each 8-weight tile ONCE and accumulates M rows in fp32 registers.
+template <int bits, int M>
+__device__ __forceinline__ void mul1_tile_step_m
+(
+    const uint32_t* __restrict__ blk,
+    const LaneExtConst<bits>& lc,
+    const float2 (&a01)[M],
+    const float2 (&a89)[M],
+    float (&acc0)[M],
+    float (&acc1)[M]
+)
+{
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    ext8_fast<bits>(blk, lc, w0, w1, w2, w3, w4, w5, w6, w7);
+    const float f0 = mul1_w_fp32(w0);
+    const float f1 = mul1_w_fp32(w1);
+    const float f2 = mul1_w_fp32(w2);
+    const float f3 = mul1_w_fp32(w3);
+    const float f4 = mul1_w_fp32(w4);
+    const float f5 = mul1_w_fp32(w5);
+    const float f6 = mul1_w_fp32(w6);
+    const float f7 = mul1_w_fp32(w7);
+    #pragma unroll
+    for (int m = 0; m < M; ++m)
+    {
+        acc0[m] = fmaf(a01[m].x, f0, acc0[m]);
+        acc0[m] = fmaf(a01[m].y, f1, acc0[m]);
+        acc0[m] = fmaf(a89[m].x, f2, acc0[m]);
+        acc0[m] = fmaf(a89[m].y, f3, acc0[m]);
+        acc1[m] = fmaf(a01[m].x, f4, acc1[m]);
+        acc1[m] = fmaf(a01[m].y, f5, acc1[m]);
+        acc1[m] = fmaf(a89[m].x, f6, acc1[m]);
+        acc1[m] = fmaf(a89[m].y, f7, acc1[m]);
+    }
+}
+
+template <int bits, int M>
+__device__ __forceinline__ void gemv_pair_accum_m
+(
+    const uint32_t* __restrict__ bp,
+    size_t row_stride,
+    const float* __restrict__ sh_ah,
+    int row_stride_ah,
+    uint32_t* __restrict__ sb,
+    int nrows,
+    int lane,
+    float (&ia0)[M], float (&ia1)[M], float (&ib0)[M], float (&ib1)[M]
+)
+{
+    constexpr int TWORDS = 8 * bits;
+    constexpr int PAIRWORDS = 2 * TWORDS;
+    constexpr int CHUNKS = PAIRWORDS / 4;
+
+    const LaneExtConst<bits> lc = make_lane_const<bits>(lane);
+    const int c2 = 2 * (lane & 3);
+
+    auto stage = [&] (int kb)
+    {
+        if (kb < nrows && lane < CHUNKS)
+            cp_async(sb + (kb % D_PIPE) * PAIRWORDS + lane * 4, bp + (size_t) kb * row_stride + lane * 4);
+        cp_async_fence();
+    };
+    #pragma unroll
+    for (int r = 0; r < D_PIPE - 1; ++r) stage(r);
+
+    #pragma unroll
+    for (int m = 0; m < M; ++m)
+    {
+        ia0[m] = 0.0f; ia1[m] = 0.0f; ib0[m] = 0.0f; ib1[m] = 0.0f;
+    }
+
+    for (int kb = 0; kb < nrows; ++kb)
+    {
+        cp_async_wait<D_PIPE - 2>();
+        __syncwarp();
+        stage(kb + D_PIPE - 1);
+
+        float2 a01[M], a89[M];
+        const int kb_off = (kb << 4) + c2;
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            const float* arow = sh_ah + m * row_stride_ah + kb_off;
+            a01[m] = *(const float2*) arow;
+            a89[m] = *(const float2*) (arow + 8);
+        }
+        const uint32_t* blkA = sb + (kb % D_PIPE) * PAIRWORDS;
+        mul1_tile_step_m<bits, M>(blkA, lc, a01, a89, ia0, ia1);
+        mul1_tile_step_m<bits, M>(blkA + TWORDS, lc, a01, a89, ib0, ib1);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M; ++m)
+    {
+        ia0[m] += __shfl_xor_sync(0xffffffffu, ia0[m], 1); ia0[m] += __shfl_xor_sync(0xffffffffu, ia0[m], 2);
+        ia1[m] += __shfl_xor_sync(0xffffffffu, ia1[m], 1); ia1[m] += __shfl_xor_sync(0xffffffffu, ia1[m], 2);
+        ib0[m] += __shfl_xor_sync(0xffffffffu, ib0[m], 1); ib0[m] += __shfl_xor_sync(0xffffffffu, ib0[m], 2);
+        ib1[m] += __shfl_xor_sync(0xffffffffu, ib1[m], 1); ib1[m] += __shfl_xor_sync(0xffffffffu, ib1[m], 2);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // K in {1, 2, 3, 4}: 4-tile-per-warp register-streaming accumulation (zero SMEM weight staging,
 // 100% compile-time immediate shifts, 1 __shfl_sync per 32 weights, zero shuffle reductions).
@@ -626,6 +728,64 @@ __device__ __forceinline__ float stage_input_had
     return total_sum;
 }
 
+template <int M>
+__device__ __forceinline__ void stage_input_had_m
+(
+    const half* __restrict__ A,
+    const half* __restrict__ suh,
+    float* __restrict__ sh_ah,
+    float* __restrict__ sh_wsum,
+    int size_k,
+    int kc0,
+    int nchunks,
+    int row_stride_ah,
+    int warp,
+    int lane,
+    float (&sum_a)[M]
+)
+{
+    float local_sum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) local_sum[m] = 0.0f;
+
+    for (int ch = warp; ch < nchunks; ch += 4)
+    {
+        const int base = (kc0 + ch) * 128 + (lane << 2);
+        const uint2 sv = *(const uint2*) (suh + base);
+        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        const float sf0 = __low2float(s0), sf1 = __high2float(s0);
+        const float sf2 = __low2float(s1), sf3 = __high2float(s1);
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            const uint2 av = *(const uint2*) (A + (size_t) m * size_k + base);
+            const half2 a0 = *reinterpret_cast<const half2*>(&av.x);
+            const half2 a1 = *reinterpret_cast<const half2*>(&av.y);
+            float v0 = __low2float(a0) * sf0;
+            float v1 = __high2float(a0) * sf1;
+            float v2 = __low2float(a1) * sf2;
+            float v3 = __high2float(a1) * sf3;
+            had128_reg(v0, v1, v2, v3, lane);
+            local_sum[m] += v0 + v1 + v2 + v3;
+            *(float4*) (sh_ah + m * row_stride_ah + (ch << 7) + (lane << 2)) = make_float4(v0, v1, v2, v3);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M; ++m)
+    {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            local_sum[m] += __shfl_xor_sync(0xffffffffu, local_sum[m], o);
+        if (lane == 0) sh_wsum[m * 4 + warp] = local_sum[m];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int m = 0; m < M; ++m)
+        sum_a[m] = sh_wsum[m * 4 + 0] + sh_wsum[m * 4 + 1] + sh_wsum[m * 4 + 2] + sh_wsum[m * 4 + 3];
+    __syncthreads();
+}
+
 template <bool c_fp32>
 __device__ __forceinline__ void store_had128_out
 (
@@ -807,8 +967,138 @@ void exl3_gemv_fp32_kernel
     }
 }
 
+// Multi-row (M in {2, 3, 4}) single-matrix GEMV kernel (mul1, K in {5..8}).
+// First 6 params match GP_gemm_* patching slots (0..5); A_had is an unused patch host.
+template <int bits, int M, bool c_fp32>
+__global__ __launch_bounds__(THREADS)
+void exl3_gemv_fp32_kernel_m
+(
+    const half* __restrict__ A,         // 0: GP_gemm_A
+    const uint16_t* __restrict__ B,     // 1: GP_gemm_B_trellis
+    void* __restrict__ C,               // 2: GP_gemm_C
+    const half* __restrict__ suh,       // 3: GP_gemm_B_suh
+    half* __restrict__ A_had,           // 4: GP_gemm_A_had (unused patch host)
+    const half* __restrict__ svh,       // 5: GP_gemm_B_svh
+    int* __restrict__ ws,
+    int size_k,
+    int size_n,
+    int ksplit
+)
+{
+    (void) A_had;
+    constexpr int TWORDS = 8 * bits;
+    constexpr int PAIRWORDS = 2 * TWORDS;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb128_total = size_n >> 7;
+    const int kchunks_total = size_k >> 7;
+
+    const int slice = blockIdx.x / nb128_total;
+    const int nb128 = blockIdx.x % nb128_total;
+
+    const int kc0 = (kchunks_total * slice) / ksplit;
+    const int kc1 = (kchunks_total * (slice + 1)) / ksplit;
+    const int nchunks = kc1 - kc0;
+    if (nchunks <= 0) return;
+
+    const int kb0 = kc0 << 3;
+    const int nrows = nchunks << 3;
+    const int max_kc = (kchunks_total + ksplit - 1) / ksplit;
+    const int row_stride_ah = max_kc * 128;
+
+    extern __shared__ uint32_t smem[];
+    float* sh_ah = (float*) smem;
+    uint32_t* sh_extra = smem + M * row_stride_ah;
+
+    float sum_a[M];
+    stage_input_had_m<M>(A, suh, sh_ah, (float*) sh_extra, size_k, kc0, nchunks, row_stride_ah, warp, lane, sum_a);
+    float aff[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) aff[m] = K_RESID * sum_a[m];
+
+    const size_t row_stride = (size_t) (size_n >> 4) * TWORDS;
+    const int nbp = nb128 * 4 + warp;
+    const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) nbp * PAIRWORDS;
+    uint32_t* sb = sh_extra + warp * (D_PIPE * PAIRWORDS);
+
+    float ia0[M], ia1[M], ib0[M], ib1[M];
+    gemv_pair_accum_m<bits, M>(bp, row_stride, sh_ah, row_stride_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
+
+    if (ksplit == 1)
+    {
+        __syncthreads();
+        if ((lane & 3) == 0)
+        {
+            const int cA = warp * 32 + (lane >> 2);
+            #pragma unroll
+            for (int m = 0; m < M; ++m)
+            {
+                float* dst = sh_ah + m * 128;
+                dst[cA]      = fmaf(K_INV, ia0[m], aff[m]);
+                dst[cA + 8]  = fmaf(K_INV, ia1[m], aff[m]);
+                dst[cA + 16] = fmaf(K_INV, ib0[m], aff[m]);
+                dst[cA + 24] = fmaf(K_INV, ib1[m], aff[m]);
+            }
+        }
+        __syncthreads();
+        if (warp < M)
+        {
+            void* C_row = c_fp32
+                ? (void*) (((float*) C) + (size_t) warp * size_n)
+                : (void*) (((half*) C) + (size_t) warp * size_n);
+            store_had128_out<c_fp32>(sh_ah + warp * 128, svh, C_row, nb128 * 128 + lane * 4, lane);
+        }
+        return;
+    }
+
+    int* counters = ws;
+    float* partials = (float*) (ws + COUNTERS_CAP);
+    if ((lane & 3) == 0)
+    {
+        const int nA = (nbp * 2) * 16 + (lane >> 2);
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            float* p = partials + ((size_t) slice * M + m) * size_n;
+            p[nA]      = fmaf(K_INV, ia0[m], aff[m]);
+            p[nA + 8]  = fmaf(K_INV, ia1[m], aff[m]);
+            p[nA + 16] = fmaf(K_INV, ib0[m], aff[m]);
+            p[nA + 24] = fmaf(K_INV, ib1[m], aff[m]);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[nb128], 1) == ksplit - 1) ? 1 : 0;
+    __syncthreads();
+    const int is_last = ((int*) sh_ah)[0];
+    __syncthreads();
+    if (is_last)
+    {
+        const int col = nb128 * 128 + tid;
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            float s = 0.0f;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + ((size_t) sl * M + m) * size_n + col);
+            sh_ah[m * 128 + tid] = s;
+        }
+        __syncthreads();
+        if (warp < M)
+        {
+            void* C_row = c_fp32
+                ? (void*) (((float*) C) + (size_t) warp * size_n)
+                : (void*) (((half*) C) + (size_t) warp * size_n);
+            store_had128_out<c_fp32>(sh_ah + warp * 128, svh, C_row, nb128 * 128 + lane * 4, lane);
+        }
+        if (tid == 0) counters[nb128] = 0;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
-// Multi-matrix / sliced GEMV kernel (m == 1, bszm_in == 1, mul1, K in {1..8}).
+// Multi-matrix / sliced GEMV kernel (m == 1, mul1, K in {1..8}).
 // First 4 params match GP_mgemm_* patching slots (0..3); C/indices/weights are patch hosts when unused.
 
 template <int bits, bool c_fp32>
@@ -830,7 +1120,8 @@ void exl3_mgemm_fp32_kernel
     int size_k,
     int size_n,
     int bszm_out,
-    int ksplit
+    int ksplit,
+    int bszm_in
 )
 {
     (void) indices;
@@ -864,6 +1155,12 @@ void exl3_mgemm_fp32_kernel
 
     const int src_idx = had_src_list ? had_src_list[mat_idx] : mat_idx;
     const int n_stride = n_stride_list ? n_stride_list[mat_idx] : slice_n;
+    const half* A_mat = A;
+    if (bszm_in > 1)
+    {
+        const int in_idx = had_src_list ? had_src_list[bszm_out + src_idx] : mat_idx;
+        A_mat = A + (size_t) in_idx * size_k;
+    }
     const uint16_t* B = (const uint16_t*) B_list[mat_idx];
     const half* suh = (const half*) suh_list[src_idx];
     const half* svh = (const half*) svh_list[mat_idx];
@@ -876,7 +1173,7 @@ void exl3_mgemm_fp32_kernel
     float* sh_ah = (float*) smem;
     uint32_t* sh_extra = smem + max_kc * 128;
 
-    const float sum_a = stage_input_had(A, suh, sh_ah, (float*) sh_extra, kc0, nchunks, 0, warp, lane);
+    const float sum_a = stage_input_had(A_mat, suh, sh_ah, (float*) sh_extra, kc0, nchunks, 0, warp, lane);
     const float aff = K_RESID * sum_a;
     const size_t row_stride = (size_t) (n_stride >> 4) * TWORDS;
 
@@ -978,6 +1275,167 @@ void exl3_mgemm_fp32_kernel
                 if (lane == 0) counters[g_nb128] = 0;
             }
         }
+    }
+}
+
+// Multi-row (M in {2, 3, 4}) multi-matrix / sliced GEMV kernel (mul1, K in {5..8}).
+// First 4 params match GP_mgemm_* patching slots (0..3); C/indices/weights are patch hosts when unused.
+template <int bits, int M, bool c_fp32>
+__global__ __launch_bounds__(THREADS)
+void exl3_mgemm_fp32_kernel_m
+(
+    const half* __restrict__ A,               // 0: GP_mgemm_A
+    void* __restrict__ C,                     // 1: GP_mgemm_C
+    const int64_t* __restrict__ indices,      // 2: GP_mgemm_indices (unused patch host)
+    const half* __restrict__ weights,         // 3: GP_mgemm_weights (unused patch host)
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ suh_list,
+    const uintptr_t* __restrict__ svh_list,
+    const int* __restrict__ size_n_list,
+    void** __restrict__ C_list,
+    const int* __restrict__ n_stride_list,
+    const int* __restrict__ had_src_list,
+    int* __restrict__ ws,
+    int size_k,
+    int size_n,
+    int bszm_out,
+    int ksplit,
+    int bszm_in
+)
+{
+    (void) indices;
+    (void) weights;
+    constexpr int TWORDS = 8 * bits;
+    constexpr int PAIRWORDS = 2 * TWORDS;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int chunks_per_slice = size_n >> 7;
+    const int total_nb128 = bszm_out * chunks_per_slice;
+    const int kchunks_total = size_k >> 7;
+
+    const int k_slice = blockIdx.x / total_nb128;
+    const int g_nb128 = blockIdx.x % total_nb128;
+    const int mat_idx = g_nb128 / chunks_per_slice;
+    const int local_nb128 = g_nb128 - mat_idx * chunks_per_slice;
+
+    const int slice_n = size_n_list ? size_n_list[mat_idx] : size_n;
+    if (local_nb128 >= (slice_n >> 7)) return;
+
+    const int kc0 = (kchunks_total * k_slice) / ksplit;
+    const int kc1 = (kchunks_total * (k_slice + 1)) / ksplit;
+    const int nchunks = kc1 - kc0;
+    if (nchunks <= 0) return;
+
+    const int kb0 = kc0 << 3;
+    const int nrows = nchunks << 3;
+    const int max_kc = (kchunks_total + ksplit - 1) / ksplit;
+    const int row_stride_ah = max_kc * 128;
+
+    const int src_idx = had_src_list ? had_src_list[mat_idx] : mat_idx;
+    const int n_stride = n_stride_list ? n_stride_list[mat_idx] : slice_n;
+    const half* A_mat = A;
+    if (bszm_in > 1)
+    {
+        const int in_idx = had_src_list ? had_src_list[bszm_out + src_idx] : mat_idx;
+        A_mat = A + (size_t) in_idx * M * size_k;
+    }
+    const uint16_t* B = (const uint16_t*) B_list[mat_idx];
+    const half* suh = (const half*) suh_list[src_idx];
+    const half* svh = (const half*) svh_list[mat_idx];
+    void* C_out;
+    if (C_list) C_out = C_list[mat_idx];
+    else if constexpr (c_fp32) C_out = (void*) (((float*) C) + (size_t) mat_idx * M * size_n);
+    else                       C_out = (void*) (((half*) C) + (size_t) mat_idx * M * size_n);
+
+    extern __shared__ uint32_t smem[];
+    float* sh_ah = (float*) smem;
+    uint32_t* sh_extra = smem + M * row_stride_ah;
+
+    float sum_a[M];
+    stage_input_had_m<M>(A_mat, suh, sh_ah, (float*) sh_extra, size_k, kc0, nchunks, row_stride_ah, warp, lane, sum_a);
+    float aff[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) aff[m] = K_RESID * sum_a[m];
+
+    const size_t row_stride = (size_t) (n_stride >> 4) * TWORDS;
+    const int local_nbp = local_nb128 * 4 + warp;
+    const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) local_nbp * PAIRWORDS;
+    uint32_t* sb = sh_extra + warp * (D_PIPE * PAIRWORDS);
+
+    float ia0[M], ia1[M], ib0[M], ib1[M];
+    gemv_pair_accum_m<bits, M>(bp, row_stride, sh_ah, row_stride_ah, sb, nrows, lane, ia0, ia1, ib0, ib1);
+
+    if (ksplit == 1)
+    {
+        __syncthreads();
+        if ((lane & 3) == 0)
+        {
+            const int cA = warp * 32 + (lane >> 2);
+            #pragma unroll
+            for (int m = 0; m < M; ++m)
+            {
+                float* dst = sh_ah + m * 128;
+                dst[cA]      = fmaf(K_INV, ia0[m], aff[m]);
+                dst[cA + 8]  = fmaf(K_INV, ia1[m], aff[m]);
+                dst[cA + 16] = fmaf(K_INV, ib0[m], aff[m]);
+                dst[cA + 24] = fmaf(K_INV, ib1[m], aff[m]);
+            }
+        }
+        __syncthreads();
+        if (warp < M)
+        {
+            void* C_row = c_fp32
+                ? (void*) (((float*) C_out) + (size_t) warp * n_stride)
+                : (void*) (((half*) C_out) + (size_t) warp * n_stride);
+            store_had128_out<c_fp32>(sh_ah + warp * 128, svh, C_row, local_nb128 * 128 + lane * 4, lane);
+        }
+        return;
+    }
+
+    int* counters = ws;
+    float* partials = (float*) (ws + COUNTERS_CAP);
+    const size_t total_n = (size_t) total_nb128 * 128;
+    if ((lane & 3) == 0)
+    {
+        const int g_col = g_nb128 * 128 + warp * 32 + (lane >> 2);
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            float* p = partials + ((size_t) k_slice * M + m) * total_n;
+            p[g_col]      = fmaf(K_INV, ia0[m], aff[m]);
+            p[g_col + 8]  = fmaf(K_INV, ia1[m], aff[m]);
+            p[g_col + 16] = fmaf(K_INV, ib0[m], aff[m]);
+            p[g_col + 24] = fmaf(K_INV, ib1[m], aff[m]);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) ((int*) sh_ah)[0] = (atomicAdd(&counters[g_nb128], 1) == ksplit - 1) ? 1 : 0;
+    __syncthreads();
+    const int is_last = ((int*) sh_ah)[0];
+    __syncthreads();
+    if (is_last)
+    {
+        const int g_col = g_nb128 * 128 + tid;
+        #pragma unroll
+        for (int m = 0; m < M; ++m)
+        {
+            float s = 0.0f;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(partials + ((size_t) sl * M + m) * total_n + g_col);
+            sh_ah[m * 128 + tid] = s;
+        }
+        __syncthreads();
+        if (warp < M)
+        {
+            void* C_row = c_fp32
+                ? (void*) (((float*) C_out) + (size_t) warp * n_stride)
+                : (void*) (((half*) C_out) + (size_t) warp * n_stride);
+            store_had128_out<c_fp32>(sh_ah + warp * 128, svh, C_row, local_nb128 * 128 + lane * 4, lane);
+        }
+        if (tid == 0) counters[g_nb128] = 0;
     }
 }
 
@@ -1337,36 +1795,110 @@ void exl3_moe_coop_fp32_b_kernel(const MoeCoopParams p, int* __restrict__ ws, in
 // ---------------------------------------------------------------------------------------------------------
 // Kernel dispatch tables, per-device workspace and carveout cache
 
-static void* select_gemv_fp32_kernel(int K, bool c_fp32)
+static void* select_gemv_fp32_kernel(int K, int M, bool c_fp32)
 {
-    switch (K)
+    if (M == 1)
     {
-        case 1: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<1, true> : (void*) exl3_gemv_fp32_kernel<1, false>;
-        case 2: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<2, true> : (void*) exl3_gemv_fp32_kernel<2, false>;
-        case 3: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<3, true> : (void*) exl3_gemv_fp32_kernel<3, false>;
-        case 4: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<4, true> : (void*) exl3_gemv_fp32_kernel<4, false>;
-        case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<5, true> : (void*) exl3_gemv_fp32_kernel<5, false>;
-        case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<6, true> : (void*) exl3_gemv_fp32_kernel<6, false>;
-        case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<7, true> : (void*) exl3_gemv_fp32_kernel<7, false>;
-        case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<8, true> : (void*) exl3_gemv_fp32_kernel<8, false>;
-        default: return nullptr;
+        switch (K)
+        {
+            case 1: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<1, true> : (void*) exl3_gemv_fp32_kernel<1, false>;
+            case 2: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<2, true> : (void*) exl3_gemv_fp32_kernel<2, false>;
+            case 3: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<3, true> : (void*) exl3_gemv_fp32_kernel<3, false>;
+            case 4: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<4, true> : (void*) exl3_gemv_fp32_kernel<4, false>;
+            case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<5, true> : (void*) exl3_gemv_fp32_kernel<5, false>;
+            case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<6, true> : (void*) exl3_gemv_fp32_kernel<6, false>;
+            case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<7, true> : (void*) exl3_gemv_fp32_kernel<7, false>;
+            case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel<8, true> : (void*) exl3_gemv_fp32_kernel<8, false>;
+            default: return nullptr;
+        }
     }
+    if (M == 2)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<5, 2, true> : (void*) exl3_gemv_fp32_kernel_m<5, 2, false>;
+            case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<6, 2, true> : (void*) exl3_gemv_fp32_kernel_m<6, 2, false>;
+            case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<7, 2, true> : (void*) exl3_gemv_fp32_kernel_m<7, 2, false>;
+            case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<8, 2, true> : (void*) exl3_gemv_fp32_kernel_m<8, 2, false>;
+            default: return nullptr;
+        }
+    }
+    if (M == 3)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<5, 3, true> : (void*) exl3_gemv_fp32_kernel_m<5, 3, false>;
+            case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<6, 3, true> : (void*) exl3_gemv_fp32_kernel_m<6, 3, false>;
+            case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<7, 3, true> : (void*) exl3_gemv_fp32_kernel_m<7, 3, false>;
+            case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<8, 3, true> : (void*) exl3_gemv_fp32_kernel_m<8, 3, false>;
+            default: return nullptr;
+        }
+    }
+    if (M == 4)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<5, 4, true> : (void*) exl3_gemv_fp32_kernel_m<5, 4, false>;
+            case 6: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<6, 4, true> : (void*) exl3_gemv_fp32_kernel_m<6, 4, false>;
+            case 7: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<7, 4, true> : (void*) exl3_gemv_fp32_kernel_m<7, 4, false>;
+            case 8: return c_fp32 ? (void*) exl3_gemv_fp32_kernel_m<8, 4, true> : (void*) exl3_gemv_fp32_kernel_m<8, 4, false>;
+            default: return nullptr;
+        }
+    }
+    return nullptr;
 }
 
-static void* select_mgemm_fp32_kernel(int K, bool c_fp32)
+static void* select_mgemm_fp32_kernel(int K, int M, bool c_fp32)
 {
-    switch (K)
+    if (M == 1)
     {
-        case 1: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<1, true> : (void*) exl3_mgemm_fp32_kernel<1, false>;
-        case 2: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<2, true> : (void*) exl3_mgemm_fp32_kernel<2, false>;
-        case 3: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<3, true> : (void*) exl3_mgemm_fp32_kernel<3, false>;
-        case 4: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<4, true> : (void*) exl3_mgemm_fp32_kernel<4, false>;
-        case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<5, true> : (void*) exl3_mgemm_fp32_kernel<5, false>;
-        case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<6, true> : (void*) exl3_mgemm_fp32_kernel<6, false>;
-        case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<7, true> : (void*) exl3_mgemm_fp32_kernel<7, false>;
-        case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<8, true> : (void*) exl3_mgemm_fp32_kernel<8, false>;
-        default: return nullptr;
+        switch (K)
+        {
+            case 1: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<1, true> : (void*) exl3_mgemm_fp32_kernel<1, false>;
+            case 2: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<2, true> : (void*) exl3_mgemm_fp32_kernel<2, false>;
+            case 3: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<3, true> : (void*) exl3_mgemm_fp32_kernel<3, false>;
+            case 4: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<4, true> : (void*) exl3_mgemm_fp32_kernel<4, false>;
+            case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<5, true> : (void*) exl3_mgemm_fp32_kernel<5, false>;
+            case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<6, true> : (void*) exl3_mgemm_fp32_kernel<6, false>;
+            case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<7, true> : (void*) exl3_mgemm_fp32_kernel<7, false>;
+            case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel<8, true> : (void*) exl3_mgemm_fp32_kernel<8, false>;
+            default: return nullptr;
+        }
     }
+    if (M == 2)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<5, 2, true> : (void*) exl3_mgemm_fp32_kernel_m<5, 2, false>;
+            case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<6, 2, true> : (void*) exl3_mgemm_fp32_kernel_m<6, 2, false>;
+            case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<7, 2, true> : (void*) exl3_mgemm_fp32_kernel_m<7, 2, false>;
+            case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<8, 2, true> : (void*) exl3_mgemm_fp32_kernel_m<8, 2, false>;
+            default: return nullptr;
+        }
+    }
+    if (M == 3)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<5, 3, true> : (void*) exl3_mgemm_fp32_kernel_m<5, 3, false>;
+            case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<6, 3, true> : (void*) exl3_mgemm_fp32_kernel_m<6, 3, false>;
+            case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<7, 3, true> : (void*) exl3_mgemm_fp32_kernel_m<7, 3, false>;
+            case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<8, 3, true> : (void*) exl3_mgemm_fp32_kernel_m<8, 3, false>;
+            default: return nullptr;
+        }
+    }
+    if (M == 4)
+    {
+        switch (K)
+        {
+            case 5: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<5, 4, true> : (void*) exl3_mgemm_fp32_kernel_m<5, 4, false>;
+            case 6: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<6, 4, true> : (void*) exl3_mgemm_fp32_kernel_m<6, 4, false>;
+            case 7: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<7, 4, true> : (void*) exl3_mgemm_fp32_kernel_m<7, 4, false>;
+            case 8: return c_fp32 ? (void*) exl3_mgemm_fp32_kernel_m<8, 4, true> : (void*) exl3_mgemm_fp32_kernel_m<8, 4, false>;
+            default: return nullptr;
+        }
+    }
+    return nullptr;
 }
 
 static void* select_moe_a_fp32_kernel(int K)
@@ -1429,19 +1961,20 @@ static int get_occ_blocks(int device, void* fn, size_t smem)
     return occ;
 }
 
-static size_t gemv_fp32_smem(int max_kc, int K)
+static size_t gemv_fp32_smem(int max_kc, int K, int M = 1)
 {
     const size_t sh_extra_bytes = (K <= 4)
         ? (size_t) 256 * sizeof(float)
         : (size_t) 4 * D_PIPE * (2 * 8 * K) * sizeof(uint32_t);
-    return (size_t) max_kc * 128 * sizeof(float) + sh_extra_bytes;
+    return (size_t) M * max_kc * 128 * sizeof(float) + sh_extra_bytes;
 }
 
 // Pick balanced ksplit: aim for target_blocks across nb128 chunks while keeping per-slice
 // chunk counts balanced (avoiding 1-vs-2 chunk imbalance) and respecting smem & workspace bounds.
-static int pick_ksplit_chunks(int kchunks, int nb128, int target_blocks, size_t max_ks_ws)
+static int pick_ksplit_chunks(int kchunks, int nb128, int target_blocks, size_t max_ks_ws, int M = 1)
 {
-    const int min_ks = CEIL_DIVIDE(kchunks, MAX_KC_PER_SLICE);
+    const int max_kc_lim = MAX_KC_PER_SLICE / M;
+    const int min_ks = CEIL_DIVIDE(kchunks, max_kc_lim);
     int max_ks = std::min(kchunks, (int) std::min(max_ks_ws, (size_t) 32));
     if (max_ks < min_ks) return 0;
 
@@ -1458,29 +1991,31 @@ static int pick_ksplit_chunks(int kchunks, int nb128, int target_blocks, size_t 
 // Wave-aware ksplit refinement for single-matrix and multi-matrix GEMV: uses exact
 // cudaOccupancyMaxActiveBlocksPerMultiprocessor to avoid partial SMEM tail waves
 // (e.g. 448 blocks on 328-slot Ampere or 896 blocks on 850-slot RTX 5090).
-static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K, int num_sms, size_t max_ks_ws)
+static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K, int num_sms, size_t max_ks_ws, int M = 1)
 {
-    const int min_ks = CEIL_DIVIDE(kchunks, MAX_KC_PER_SLICE);
+    const int max_kc_lim = MAX_KC_PER_SLICE / M;
+    const int pref_kc_lim = std::max(1, PREF_KC_PER_SLICE / M);
+    const int min_ks = CEIL_DIVIDE(kchunks, max_kc_lim);
     const int max_ks = std::min(kchunks, (int) std::min(max_ks_ws, (size_t) 32));
     if (max_ks < min_ks) return 0;
 
-    const int ks0 = pick_ksplit_chunks(kchunks, nb128, 3 * num_sms, max_ks_ws);
+    const int ks0 = pick_ksplit_chunks(kchunks, nb128, 3 * num_sms, max_ks_ws, M);
     if (ks0 <= 0) return 0;
 
     const int max_kc0 = CEIL_DIVIDE(kchunks, ks0);
-    const int cap0 = get_occ_blocks(device, fn, gemv_fp32_smem(max_kc0, K)) * num_sms;
+    const int cap0 = get_occ_blocks(device, fn, gemv_fp32_smem(max_kc0, K, M)) * num_sms;
     const int grid0 = nb128 * ks0;
 
-    // If ks0 already fits in 1 full wave, optionally increase to PREF_KC_PER_SLICE ONLY if it STILL
+    // If ks0 already fits in 1 full wave, optionally increase to pref_kc_lim ONLY if it STILL
     // fits in 1 single wave (boosts occupancy/MLP for K <= 5 on Ada/Blackwell without creating a tail wave).
     if (grid0 <= cap0)
     {
-        if (max_kc0 > PREF_KC_PER_SLICE)
+        if (max_kc0 > pref_kc_lim)
         {
-            const int pref_want = std::min(CEIL_DIVIDE(kchunks, PREF_KC_PER_SLICE), max_ks);
+            const int pref_want = std::min(CEIL_DIVIDE(kchunks, pref_kc_lim), max_ks);
             const int pref_kc = CEIL_DIVIDE(kchunks, pref_want);
             const int pref_ks = std::max(min_ks, std::min(CEIL_DIVIDE(kchunks, pref_kc), max_ks));
-            const int cap_p = get_occ_blocks(device, fn, gemv_fp32_smem(pref_kc, K)) * num_sms;
+            const int cap_p = get_occ_blocks(device, fn, gemv_fp32_smem(pref_kc, K, M)) * num_sms;
             if (pref_ks > ks0 && nb128 * pref_ks <= cap_p)
                 return pref_ks;
         }
@@ -1494,7 +2029,7 @@ static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K,
     float best_score = ((float) grid0 / (float) (best_waves * cap0))
                      * ((float) kchunks / (float) (ks0 * max_kc0));
 
-    const int hi_ks = std::min(max_ks, std::max(ks0 * 3, CEIL_DIVIDE(kchunks, PREF_KC_PER_SLICE)));
+    const int hi_ks = std::min(max_ks, std::max(ks0 * 3, CEIL_DIVIDE(kchunks, pref_kc_lim)));
     int last_ks = ks0;
     for (int cand = ks0 + 1; cand <= hi_ks; ++cand)
     {
@@ -1503,7 +2038,7 @@ static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K,
         if (ks <= last_ks || ks > max_ks) continue;
         last_ks = ks;
 
-        const int cap = get_occ_blocks(device, fn, gemv_fp32_smem(mc, K)) * num_sms;
+        const int cap = get_occ_blocks(device, fn, gemv_fp32_smem(mc, K, M)) * num_sms;
         const int grid = nb128 * ks;
         const int waves = CEIL_DIVIDE(grid, cap);
         const float eff = (float) grid / (float) (waves * cap);
@@ -1544,7 +2079,8 @@ bool exl3_gemv_fp32_try_launch
 )
 {
     using namespace exl3_gemv_fp32_ns;
-    if (size_m != 1 || cb != 2 || half_k || K < 1 || K > 8) return false;
+    if (size_m < 1 || size_m > 4 || cb != 2 || half_k || K < 1 || K > 8) return false;
+    if (size_m > 1 && K < 5) return false;
     if (!suh_ptr || !svh_ptr) return false;
     if ((size_k % 128) != 0 || (size_n % 128) != 0) return false;
     if (!exl3_gemv_fp32_enabled()) return false;
@@ -1554,17 +2090,17 @@ bool exl3_gemv_fp32_try_launch
     const int kchunks = size_k >> 7;
     if (nb128 <= 0 || kchunks <= 0 || nb128 > COUNTERS_CAP) return false;
 
-    void* fn = select_gemv_fp32_kernel(K, c_fp32);
+    void* fn = select_gemv_fp32_kernel(K, size_m, c_fp32);
     if (!fn) return false;
     set_carveout(device, fn);
 
     const int num_sms = DevCtx::instance().get_num_sms(device);
-    const size_t max_ks_ws = PARTIALS_CAP / (size_t) size_n;
-    const int ksplit = pick_ksplit_wave(device, fn, kchunks, nb128, K, num_sms, max_ks_ws);
+    const size_t max_ks_ws = PARTIALS_CAP / ((size_t) size_m * size_n);
+    const int ksplit = pick_ksplit_wave(device, fn, kchunks, nb128, K, num_sms, max_ks_ws, size_m);
     if (ksplit <= 0) return false;
 
     const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
-    const size_t smem = gemv_fp32_smem(max_kc, K);
+    const size_t smem = gemv_fp32_smem(max_kc, K, size_m);
 
     int* ws = get_ws(device);
     int grid = nb128 * ksplit;
@@ -1624,9 +2160,10 @@ bool exl3_mgemm_fp32_try_launch
 )
 {
     using namespace exl3_gemv_fp32_ns;
-    if (size_m != 1 || bszm_in != 1 || bszm_out <= 0) return false;
+    if (size_m < 1 || size_m > 4 || bszm_in <= 0 || bszm_out <= 0) return false;
     if (indices_ptr || weights_ptr) return false;
     if (cb != 2 || half_k || K < 1 || K > 8) return false;
+    if (size_m > 1 && K < 5) return false;
     if ((size_k % 128) != 0 || (size_n % 128) != 0) return false;
     if (!exl3_gemv_fp32_enabled()) return false;
     if (DevCtx::instance().get_cc(device) < CC_AMPERE) return false;
@@ -1636,18 +2173,18 @@ bool exl3_mgemm_fp32_try_launch
     const int kchunks = size_k >> 7;
     if (total_nb128 <= 0 || kchunks <= 0 || total_nb128 > COUNTERS_CAP) return false;
 
-    void* fn = select_mgemm_fp32_kernel(K, c_fp32);
+    void* fn = select_mgemm_fp32_kernel(K, size_m, c_fp32);
     if (!fn) return false;
     set_carveout(device, fn);
 
     const int num_sms = DevCtx::instance().get_num_sms(device);
     const size_t total_n = (size_t) total_nb128 * 128;
-    const size_t max_ks_ws = PARTIALS_CAP / total_n;
-    const int ksplit = pick_ksplit_wave(device, fn, kchunks, total_nb128, K, num_sms, max_ks_ws);
+    const size_t max_ks_ws = PARTIALS_CAP / ((size_t) size_m * total_n);
+    const int ksplit = pick_ksplit_wave(device, fn, kchunks, total_nb128, K, num_sms, max_ks_ws, size_m);
     if (ksplit <= 0) return false;
 
     const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
-    const size_t smem = gemv_fp32_smem(max_kc, K);
+    const size_t smem = gemv_fp32_smem(max_kc, K, size_m);
 
     int* ws = get_ws(device);
     int grid = total_nb128 * ksplit;
@@ -1668,7 +2205,8 @@ bool exl3_mgemm_fp32_try_launch
         (void*) &size_k,
         (void*) &size_n,
         (void*) &bszm_out,
-        (void*) &ksplit
+        (void*) &ksplit,
+        (void*) &bszm_in
     };
     cuda_check(cudaLaunchKernel(fn, dim3(grid), dim3(THREADS), args, smem, stream));
 
