@@ -262,6 +262,7 @@ void moe_gemm_pipe_i8
 
     int bf_k = k0;
     int bf_n = n0;
+    int bf_j = 0;
     uint32_t rb[DB][FN][R];
 
     auto fetch_b = [&] (uint32_t (&dst)[FN][R])
@@ -274,7 +275,13 @@ void moe_gemm_pipe_i8
             #pragma unroll
             for (int i = 0; i < R; ++i)
                 dst[n][i] = exl3_ld_g(base + n * BLK_BYTES, b_loff[i]);
-        if (++bf_k == tiles_k) { bf_k = 0; bf_n++; }
+        // Advance, but never past the last tile: the ring's tail prefetches re-read it
+        // (unconditional loads keep the compiler's vmcnt bookkeeping exact)
+        if (bf_j < slice_len - 1)
+        {
+            if (++bf_k == tiles_k) { bf_k = 0; bf_n++; }
+        }
+        bf_j++;
     };
 
     // ---- A chunk state: row r starts at byte offset r * (2 * size_k) ---------

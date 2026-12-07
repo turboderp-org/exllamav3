@@ -9,10 +9,17 @@ import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.util.backend import gfx_arch
 from testlib.exl3 import rand_experts
 from testlib.moe import contiguous_layout, expert_mlp_ref, expert_ptr_tables, experts_to, moe_buffers, routing_layout
 
 H, I, K, E, TOPK, T, CAP = 256, 256, 4, 8, 2, 64, 128
+
+
+@pytest.fixture(autouse = True)
+def _pin_fp16_moe(monkeypatch):
+    # Keep the RDNA4-default INT8 MoE path off for the fp16 accuracy and bit-identity tests below.
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8", "0")
 
 
 def routed_ref(ex, y, sel, w):
@@ -267,3 +274,49 @@ def test_empty_gather(device, tokens, topk):
         ext.exl3_moe_gather(out.half(), scratch, flat, flat, tables, tables, tables,
                             torch.empty(tokens * topk, dtype = torch.half, device = device))
     _device_still_works(device)
+
+
+@pytest.mark.rocm_only
+@pytest.mark.parametrize("K_i8", [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0])
+@pytest.mark.parametrize("dims", [(128, 128), (256, 128), (512, 256)])
+def test_fused_int8_rocm(device, monkeypatch, K_i8, dims):
+    """RDNA3/4 pipelined INT8 WMMA MoE mainloop (EXL3_ROCM_MOE_INT8=1) across all supported rates and tile widths"""
+    if not gfx_arch(device).startswith(("gfx11", "gfx12")):
+        pytest.skip("INT8 WMMA MoE requires gfx11/gfx12")
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8", "1")
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8_MIN_ROWS", "1")
+
+    Hd, Id = dims
+    counts = [1, 16, 17, 32, 33, 48, 49, 64, 100]
+    E2 = len(counts)
+    gen = torch.Generator().manual_seed(17)
+    ex = experts_to(rand_experts(E2, Hd, Id, K_i8, gen), device)
+    tabs = expert_ptr_tables(ex, device)
+    A = sum(counts)
+    y = (torch.randn((A, Hd), generator = gen) * 0.05).half().to(device)
+    ws = (torch.rand((A,), generator = gen) * 0.5 + 0.5).half().to(device)
+    tok, ec, starts = contiguous_layout(counts, device)
+    bufs = moe_buffers(Hd, Id, CAP, device)
+
+    def run(det):
+        out = torch.zeros((A, Hd), dtype = torch.float, device = device)
+        scratch = torch.full((A, Hd), float("nan"), dtype = torch.float, device = device) if det else None
+        base = starts.clone() if det else None
+        ext.exl3_moe(y, out, ec, tok, ws, *bufs, 0, K_i8, K_i8, K_i8,
+                     *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, 0.0, 0.0, -1,
+                     scratch, base, 1, CAP, 64, None)
+        torch.cuda.synchronize()
+        return scratch if det else out
+
+    d1, d2, a = run(True), run(True), run(False)
+    assert torch.equal(d1, d2), "INT8 deterministic path is not bit-reproducible"
+    ref = torch.empty((A, Hd), dtype = torch.float, device = device)
+    for e in range(E2):
+        s = int(starts[e])
+        rows = slice(s, s + counts[e])
+        ref[rows] = expert_mlp_ref(ex, e, y[rows], K_i8, K_i8) * ws[rows].float().unsqueeze(1)
+    scale = ref.abs().max().item()
+    assert (d1 - a).abs().max().item() <= 1e-5 * scale, "INT8 det vs atomic"
+    rel_rms = (d1 - ref).pow(2).mean().sqrt().item() / ref.pow(2).mean().sqrt().item()
+    assert rel_rms <= 0.025, f"INT8 rel_rms={rel_rms:.5f}"
+    assert (d1 - ref).abs().max().item() <= 0.04 * scale, "INT8 max error vs fp16 reference"
