@@ -493,5 +493,17 @@ def test_load_exl3_projections(device, tmp_path, deferred):
         post, mixed = m._mix(x)
         assert rel(mixed, ref_mixed.view(16, D)) < 3e-3
         assert rel(post, ref_post.view(16, H)) < 1e-3
+
+        # String device specs (e.g. model.load("cuda:0") or TP CPU staging load("cpu"))
+        if not deferred:
+            m_cpu = GatedResidual(
+                config = config, key = key, hc_mult = H, hidden_size = D,
+                rms_norm_eps = 1e-6, use_combine = True,
+            )
+            m_cpu.load("cpu", keep_source_weights = True)
+            assert m_cpu.down_h.device.type == "cpu"
+            assert rel(m_cpu.down_h.to(device), ref_down) < 3e-3
+            assert rel(m_cpu.up_h.to(device), ref_up) < 3e-3
+            m_cpu.unload()
     finally:
         config.stc.close()

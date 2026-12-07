@@ -494,7 +494,7 @@ class GatedResidual(Module):
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
 
     @staticmethod
-    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device) -> torch.Tensor:
+    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device | str) -> torch.Tensor:
         stc = config.stc
         w_key = f"{key_prefix}.weight"
         if stc.has_tensor(w_key) or not stc.has_tensor_group(key_prefix, [["sv", "svh"], ["su", "suh"], "trellis"]):
@@ -502,17 +502,20 @@ class GatedResidual(Module):
 
         # Fallback for checkpoints with EXL3-quantized hyper-connection projections
         from .linear import Linear
+        dev = torch.device(device)
         trellis_key = f"{key_prefix}.trellis"
         shape = stc.find_stc(trellis_key).get_tensor_meta(trellis_key)[trellis_key]["shape"]
         in_f, out_f = shape[0] * 16, shape[1] * 16
-        recon_dev = device if device.type != "cpu" else (
-            torch.device("cuda") if torch.cuda.is_available() else device
+        recon_dev = dev if dev.type != "cpu" else (
+            torch.device("cuda") if torch.cuda.is_available() else dev
         )
         with stc.eager_load():
             lin = Linear(config, key_prefix, in_f, out_f, qmap = None, pad_to = 16)
             lin.load(recon_dev)
-            w = lin.inner.get_weight_tensor().T.to(device = device, dtype = torch.half).contiguous()
-            lin.unload()
+            try:
+                w = lin.inner.get_weight_tensor().T.to(device = dev, dtype = torch.half).contiguous()
+            finally:
+                lin.unload()
         return w
 
     @override
