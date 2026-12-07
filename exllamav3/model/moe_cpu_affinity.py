@@ -39,10 +39,21 @@ def plan_host_cpus(order: list[int], n_physical: int, threads: int, host_cores: 
         return None
     primaries = order[:n_physical]
     siblings = order[n_physical:]
+    env_lps = os.environ.get("EXL3_MOE_HOST_LPS", "").strip()
+    if env_lps:
+        parsed = [int(x) for x in env_lps.split(",") if x.strip()]
+        if parsed:
+            return parsed
     if threads < n_physical:
         chosen = range(threads, n_physical)[-host_cores:]
         # x86 SMT is 2-way and the pool appends siblings in core order: core k's sibling is
-        # siblings[k] (absent for cores without SMT, e.g. hybrid E-cores enumerated last)
+        # siblings[k] (absent for cores without SMT, e.g. hybrid E-cores enumerated last).
+        # On hybrid CPUs (e.g. Intel P+E), trailing physical cores are slow E-cores; pinning
+        # the latency-critical host thread exclusively to E-cores triples hook latency, so
+        # prefer P-core SMT siblings whenever `chosen` contains no P-cores.
+        has_pcore = any(k < len(siblings) for k in chosen)
+        if not has_pcore and siblings:
+            return list(siblings)
         return [primaries[k] for k in chosen] + [siblings[k] for k in chosen if k < len(siblings)]
     return order[threads:] or None
 
