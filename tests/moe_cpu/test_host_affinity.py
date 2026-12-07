@@ -181,6 +181,8 @@ def fresh_host_affinity(monkeypatch):
     monkeypatch.setattr(mch, "process_cpus", lambda: list(range(8)))
     monkeypatch.setattr(mch, "_HOST_AFFINITY_THREADS", None)
     monkeypatch.setattr(mch, "_HOST_ORIG_CPUS", None)
+    monkeypatch.setattr(mch, "_HOST_ORIG_TORCH_THREADS", None)
+    monkeypatch.setattr(mch, "_HOST_AFFINITY_LIVE", 0)
     monkeypatch.setattr(mch.ext, "exl3_moe_cpu_core_order", lambda: (ORDER_SMT, 4))
     yield calls
     mch.torch.set_num_threads(orig_threads)
@@ -259,3 +261,93 @@ def test_spawn_hands_pre_pin_mask_to_worker(monkeypatch):
     host._spawn()
     assert captured["target"] is mch._moe_cpu_child_main
     assert captured["args"][6] == [0, 1, 2, 3]
+
+
+def _counted_host():
+    host = object.__new__(mch.MoeCpuHost)
+    host.proc = None
+    host.started = True
+    host.shm = None
+    host.conn = None
+    host.specs = []
+    host.by_key = {}
+    host.aux = {}
+    host.acked = 0
+    host.live_layers = 0
+    host.seq = 0
+    host.wseq = 0
+    host.next_slot = 0
+    host.next_wslot = 0
+    host.slot_last_seq = [0] * mch.MOE_MAX_SLOTS
+    host.wslot_prev_seq = [0] * mch.MOE_MAX_WSLOTS
+    host.arena_views = []
+    host.layer_blocks = []
+    host.layer_auxloc = []
+    host._promo = {}
+    host.arena_maps = []
+    host._arena_pending = None
+    host._affinity_counted = True
+    return host
+
+
+def test_restore_host_affinity_and_torch_threads(fresh_host_affinity, capsys):
+    mch.torch.set_num_threads(4)
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is True
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is True   # second host shares placement
+    assert mch._HOST_AFFINITY_LIVE == 2
+    assert mch.torch.get_num_threads() == 2
+
+    mch._restore_host_affinity()   # first host out: placement stays active
+    assert fresh_host_affinity == [[6, 7]]
+    assert mch._HOST_AFFINITY_LIVE == 1
+    assert mch.torch.get_num_threads() == 2
+
+    mch._restore_host_affinity()   # last host out: mask & torch threads restored
+    assert fresh_host_affinity == [[6, 7], list(range(8))]
+    assert mch._HOST_ORIG_CPUS is None
+    assert mch._HOST_ORIG_TORCH_THREADS is None
+    assert mch._HOST_AFFINITY_THREADS is None
+    assert mch._HOST_AFFINITY_LIVE == 0
+    assert mch.torch.get_num_threads() == 4
+    assert "restored original mask (LPs [0, 1, 2, 3, 4, 5, 6, 7])" in capsys.readouterr().out
+
+    # Subsequent reload replans from scratch
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is True
+    assert fresh_host_affinity == [[6, 7], list(range(8)), [6, 7]]
+    assert mch._HOST_AFFINITY_LIVE == 1
+
+
+def test_restore_host_affinity_edge_cases(fresh_host_affinity, monkeypatch):
+    # Restore without apply is a no-op
+    mch._restore_host_affinity()
+    assert fresh_host_affinity == []
+    assert mch._HOST_AFFINITY_LIVE == 0
+
+    # Disabled / failed apply does not count and later host does not join an inactive placement
+    assert mch._apply_host_affinity(threads = 3, host_cores = 0) is False
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is False
+    assert mch._HOST_AFFINITY_LIVE == 0
+
+    monkeypatch.setattr(mch, "_HOST_AFFINITY_THREADS", None)
+    monkeypatch.setattr(mch, "apply_process_affinity", lambda cpus: "denied")
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is False
+    assert mch._HOST_ORIG_CPUS is None
+    assert mch._HOST_AFFINITY_LIVE == 0
+
+
+def test_shutdown_host_affinity_refcount(fresh_host_affinity):
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is True
+    uncounted = _counted_host()
+    uncounted._affinity_counted = False
+    uncounted.shutdown()
+    assert mch._HOST_AFFINITY_LIVE == 1
+    assert fresh_host_affinity == [[6, 7]]
+
+    counted = _counted_host()
+    counted.shutdown()
+    assert fresh_host_affinity == [[6, 7], list(range(8))]
+    assert mch._HOST_ORIG_CPUS is None
+    assert counted._affinity_counted is False
+    counted.shutdown()   # double shutdown (e.g. atexit) must not double-count
+    assert fresh_host_affinity == [[6, 7], list(range(8))]
+    assert mch._HOST_AFFINITY_LIVE == 0
