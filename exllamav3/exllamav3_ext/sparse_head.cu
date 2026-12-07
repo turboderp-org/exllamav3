@@ -27,6 +27,13 @@
 #define SH_MAX_ROWS 4
 #define SH_MAX_KSPLIT 16
 
+// GNU attribute syntax on a lambda declarator is rejected when nvcc's host compiler is MSVC
+#if defined(_MSC_VER)
+    #define SH_LAMBDA_INLINE
+#else
+    #define SH_LAMBDA_INLINE __attribute__((always_inline))
+#endif
+
 template <int M, bool KS1>
 __device__ __forceinline__ void sh_epilogue
 (
@@ -171,7 +178,7 @@ __global__ void sparse_head_partial_fp16_kernel
     const uint4* wp = reinterpret_cast<const uint4*>(w + (size_t)kbase * n_alloc + col_tile + col_off);
     const size_t wstride = (size_t)n_alloc >> 3;
 
-    auto accum_u4 = [&] (const uint4& wv, int row_i) __attribute__((always_inline))
+    auto accum_u4 = [&] (const uint4& wv, int row_i) SH_LAMBDA_INLINE
     {
         const half2 h0 = *reinterpret_cast<const half2*>(&wv.x);
         const half2 h1 = *reinterpret_cast<const half2*>(&wv.y);
@@ -287,7 +294,7 @@ __global__ void sparse_head_partial_i8_kernel
             #pragma unroll
             for (int c = 0; c < 8; ++c) gacc[r][c] = 0.0f;
 
-        auto accum_u2 = [&] (const uint2& wv, int row_i) __attribute__((always_inline))
+        auto accum_u2 = [&] (const uint2& wv, int row_i) SH_LAMBDA_INLINE
         {
             const uint32_t ux = wv.x, uy = wv.y;
             const float w0 = static_cast<float>(static_cast<int8_t>(ux));
