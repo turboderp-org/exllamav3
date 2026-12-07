@@ -955,7 +955,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         recon_dims = (recon.dims_g, recon.dims_u, recon.dims_d, recon.interm_fp32) if recon is not None else None
         return self._prefill_bound(rows, assignments, self.intermediate_size_padded, recon_dims)
 
-    def _prefill_bound(self, rows: int, assignments: int, interm: int, recon_dims: tuple | None) -> tuple[int, int]:
+    def _prefill_bound(self, rows: int, assignments: int, interm: int, recon_dims: tuple | None,
+                       fused_rows: int | None = None) -> tuple[int, int]:
         """Shape-only core of prefill_worst_case_parts: `interm` is the (padded) intermediate width
         of the local experts and recon_dims the batched tier's (dims_g, dims_u, dims_d, interm_fp32),
         or None if the layer has no batched tier"""
@@ -964,10 +965,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if FUSED_DET:
             slot_cap = int(assignments * PAD_MAX) + 1
             if _moe_sub_chunk > 0:
-                fused_cap = min(assignments, (self.num_local_experts or self.num_experts) * FUSED_ROWS_WIDE)
+                f_rows = self.fused_rows if fused_rows is None else fused_rows
+                fused_cap = min(assignments, (self.num_local_experts or self.num_experts) * f_rows)
                 slot_cap = min(slot_cap, max(RECON_ROWS, fused_cap) + 1)
             fixed += slot_cap * h * 4
         r = min(rows, assignments)
+        if _moe_sub_chunk > 0:
+            r = min(r, _moe_sub_chunk)
         isz = (self.interm_dtype or torch.float).itemsize
         per_expert = r * (2 * interm * isz + 2 * h * 2 + h * 4)
         if self.interm_dtype != torch.half:
@@ -1636,17 +1640,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 out_state_.mul_(w_s)
                                 final_hidden_states.index_add_(0, tx_s, out_state_)
                     else:
-                        current_state = y.index_select(0, top_x)
-
-                        # Torch path
-                        def mlp(exp_i, xc):
+                        # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
+                        def mlp(exp_i, xc, tx_cur):
                             u = self.ups[exp_i].forward(xc, params)
                             if self.gated:
                                 g = self.gates[exp_i].forward(xc, params)
                                 if sens_weights is not None:
                                     exp_g = exp_i if self.num_local_experts == self.num_experts \
                                         else exp_i + self.routing_first
-                                    sw = sens_weights[top_x, exp_g]
+                                    sw = sens_weights[tx_cur, exp_g]
                                     routed = sw.nonzero().flatten()
                                     if routed.numel():
                                         capture_out_sensitivity(
@@ -1664,16 +1666,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 # Down Hessian also accumulated weighted by this expert's routing weight per row
                                 exp_g = exp_i if self.num_local_experts == self.num_experts \
                                     else exp_i + self.routing_first
-                                params["capture_row_w"] = aff_w[top_x, exp_g]
+                                params["capture_row_w"] = aff_w[tx_cur, exp_g]
                                 try:
                                     return self.downs[exp_i].forward(a, params)
                                 finally:
                                     params.pop("capture_row_w", None)
                             return self.downs[exp_i].forward(a, params)
 
-                        current_state = mlp(expert_idx, current_state)
-                        current_state.mul_(w)
-                        final_hidden_states.index_add_(0, top_x, current_state)
+                        step = dq_sub if (dq_sub > 0 and count > dq_sub) else count
+                        for r0 in range(0, count, step):
+                            r1 = min(r0 + step, count)
+                            tx_s = top_x[r0:r1]
+                            w_s = w[r0:r1]
+                            current_state = y.index_select(0, tx_s)
+                            current_state = mlp(expert_idx, current_state, tx_s)
+                            current_state.mul_(w_s)
+                            final_hidden_states.index_add_(0, tx_s, current_state)
+                            del current_state
                     start = end
 
                 # Release GPU-expert temporaries before cpu_split_combine / shared_experts run
@@ -1892,7 +1901,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             (h, interm) if self.gated else None, (h, interm), (interm, h),
             self.interm_dtype == torch.float
         ) if batched else None
-        return sum(self._prefill_bound(tokens, a, interm, recon_dims))
+        f_rows = max(TEMP_ROWS_FUSED, FUSED_ROWS_WIDE) if MOE_MTILE else TEMP_ROWS_FUSED
+        return sum(self._prefill_bound(tokens, a, interm, recon_dims, fused_rows = f_rows))
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         storage = 0

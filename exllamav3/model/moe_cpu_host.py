@@ -2325,8 +2325,12 @@ class MoeCpuHost:
             if self._stream_fused_t(spec, aux, h):
                 self._stream_fused_bufs(bufs, spec, device)
             recon = self._stream_recon_layer(bufs, layer_idx, spec, aux, device)
+        dq_sub = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
         r = min(rows, A)
-        per_expert = r * (hi * 2 + n * 2 * (2 if gated else 1) + h * 4)
+        if dq_sub > 0:
+            r = min(r, dq_sub)
+        isz = 4 if spec.get("interm_fp32") else 2
+        per_expert = r * (hi * 2 + n * isz * (2 if gated else 1) + (n * 2 if isz == 4 else 0) + h * 4)
         batched = recon.worst_case_bytes(A, slot_mode = False) if recon is not None else 0
         return fixed, max(per_expert, batched)
 
