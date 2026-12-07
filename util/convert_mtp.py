@@ -20,7 +20,8 @@ file from this script alongside the model's other .safetensors files.
 
 def quantize_linears_single(bitrate, hq, device, linears, config):
     for linear in linears:
-        k = bitrate if not hq or bitrate > 8 else min(bitrate + linear.select_hq_bits, 8)
+        # hq is the promotion multiplier, as in convert.py: 0 off, 1 for plain -hq, N for -hq N
+        k = bitrate if not hq or bitrate > 8 else min(bitrate + hq * linear.select_hq_bits, 8)
         if k == 16:
             print(
                 f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
@@ -91,7 +92,7 @@ def main(args):
 
         module_bytes_before = dsize(q_tensors)
         print(f" -- Loading unquantized module: {module.key}")
-        module.load(torch.device("cpu" if module.caps.get("prefer_cpu") else args.device))
+        module.load(torch.device("cpu" if module.caps.get("prefer_cpu") else args.device), keep_source_weights = True)
         for m in module:
             if m.used_alt_key:
                 print(f"     - Cloned {m.key} from {m.alt_key}")
@@ -139,8 +140,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(allow_abbrev = False)
     parser.add_argument("-m", "--model_dir", type = str, help = "Input model directory", required = True)
     parser.add_argument("-mb", "--mtp_bits", type = int, help = "MTP model bitrate, default: 4", default = 4)
-    parser.add_argument("-hq", "--hq", action = "store_true", help = "Increase bitrate of select layers (attention, shared experts), matching the integrated conversion's --hq")
+    parser.add_argument("-hq", "--hq", type = int, nargs = "?", const = 1, default = 0, help = "Increase bitrate of select layers (attention, shared experts), matching the integrated conversion's --hq: each promoted layer rises by its select_hq_bits above --mtp_bits; -hq 2 doubles the promotion (-hq N: N times)")
     parser.add_argument("-o", "--out_file", type = str, help = "Output .safetensors file to contain quantized MTP tensors")
     parser.add_argument("-d", "--device", type = int, help = "Device index to use for quantization, default: 0", default = 0)
     _args = parser.parse_args()
+    if _args.hq < 0:
+        parser.error(f"--hq must be a positive promotion multiplier, got {_args.hq}")
     main(_args)
