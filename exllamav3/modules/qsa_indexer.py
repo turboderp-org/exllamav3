@@ -874,6 +874,7 @@ class QSAIndexer(Module):
         cache_seqlens_cpu: torch.Tensor,
     ) -> torch.Tensor:
         from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
         bsz, seq = q.shape[:2]
         is_quant = getattr(layer, "gpu_qk", None) is not None
         page_size = layer.gpu_qk.shape[1] if is_quant else layer.gpu_k.shape[1]
