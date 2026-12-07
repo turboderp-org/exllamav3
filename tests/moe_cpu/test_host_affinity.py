@@ -136,6 +136,7 @@ def fresh_host_affinity(monkeypatch):
     monkeypatch.setattr(mch, "process_cpus", lambda: list(range(8)))
     monkeypatch.setattr(mch, "_HOST_AFFINITY_THREADS", None)
     monkeypatch.setattr(mch, "_HOST_ORIG_CPUS", None)
+    monkeypatch.setattr(mch, "_HOST_AFFINITY_LIVE", 0)
     monkeypatch.setattr(mch.ext, "exl3_moe_cpu_core_order", lambda: (ORDER_SMT, 4))
     return calls
 
