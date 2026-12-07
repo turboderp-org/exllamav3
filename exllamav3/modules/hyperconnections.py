@@ -493,6 +493,28 @@ class GatedResidual(Module):
         self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
 
+    @staticmethod
+    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device) -> torch.Tensor:
+        stc = config.stc
+        w_key = f"{key_prefix}.weight"
+        if stc.has_tensor(w_key) or not stc.has_tensor_group(key_prefix, [["sv", "svh"], ["su", "suh"], "trellis"]):
+            return stc.get_tensor(w_key, device, no_defer = True, arena = False)
+
+        # Fallback for checkpoints with EXL3-quantized hyper-connection projections
+        from .linear import Linear
+        trellis_key = f"{key_prefix}.trellis"
+        shape = stc.find_stc(trellis_key).get_tensor_meta(trellis_key)[trellis_key]["shape"]
+        in_f, out_f = shape[0] * 16, shape[1] * 16
+        recon_dev = device if device.type != "cpu" else (
+            torch.device("cuda") if torch.cuda.is_available() else device
+        )
+        with stc.eager_load():
+            lin = Linear(config, key_prefix, in_f, out_f, qmap = None, pad_to = 16)
+            lin.load(recon_dev)
+            w = lin.inner.get_weight_tensor().T.to(device = device, dtype = torch.half).contiguous()
+            lin.unload()
+        return w
+
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
         """keep_source_weights: keep the fp16 projection tables after the kernel-layout copies
@@ -503,8 +525,8 @@ class GatedResidual(Module):
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
         # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        down = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_down", device)
+        up = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_up", device)
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
