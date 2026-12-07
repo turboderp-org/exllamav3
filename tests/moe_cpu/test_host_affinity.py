@@ -14,8 +14,8 @@ import pytest
 
 import exllamav3.model.moe_cpu_host as mch
 from exllamav3.ext import exllamav3_ext as ext
-from exllamav3.model.moe_cpu_affinity import (apply_process_affinity, default_worker_threads, plan_host_cpus,
-                                              process_cpus)
+from exllamav3.model.moe_cpu_affinity import (apply_process_affinity, default_worker_threads, parse_host_lps,
+                                              plan_host_cpus, process_cpus)
 
 pytestmark = pytest.mark.nogpu
 
@@ -83,19 +83,44 @@ def test_plan_rejects_multi_group_windows_encoding():
 ORDER_HYBRID = [0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7]
 
 
-def test_plan_hybrid_prefers_pcore_siblings_over_ecores():
-    # Workers take cores 0..5 (all 4 P-cores + 2 E-cores); trailing cores 6..7 are E-cores only
+def test_plan_hybrid_prefers_pcores_over_ecores():
+    # Workers take cores 0..5 (all 4 P-cores + 2 E-cores): fall back to P-core SMT siblings
     assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5, 7]
-    # When workers leave at least one P-core free (threads = 3, host_cores = 2 -> cores 6..7 are
-    # still E-cores; core 3 is free if host_cores covers it, otherwise siblings keep host off E-cores)
-    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 3, host_cores = 5) == [6, 8, 9, 10, 11, 7]
+    # Workers leave P-core 3 free: take that idle P-core (primary + sibling), not trailing E-cores
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 3, host_cores = 1) == [6, 7]
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 3, host_cores = 5) == [6, 7]
+    # Workers leave P-cores 2 and 3 free: take both idle P-cores
+    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 2, host_cores = 2) == [4, 6, 5, 7]
 
 
-def test_plan_respects_env_lps_override(monkeypatch):
+def test_parse_host_lps():
+    assert parse_host_lps("1, 3, 5") == [1, 3, 5]
+    assert parse_host_lps(" , ") is None
+    with pytest.raises(ValueError):
+        parse_host_lps("1, bad")
+    with pytest.raises(ValueError):
+        parse_host_lps("-1, 2")
+
+
+def test_host_affinity_env_lps_override(fresh_host_affinity, monkeypatch):
     monkeypatch.setenv("EXL3_MOE_HOST_LPS", "1, 3, 5")
-    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5]
+    # Explicit LP override applies even when host_cores = 0
+    mch._apply_host_affinity(threads = 3, host_cores = 0)
+    assert fresh_host_affinity == [[1, 3, 5]]
+
+
+def test_host_affinity_env_lps_empty_falls_back(fresh_host_affinity, monkeypatch):
     monkeypatch.setenv("EXL3_MOE_HOST_LPS", " , ")
-    assert plan_host_cpus(ORDER_HYBRID, 8, threads = 6, host_cores = 2) == [1, 3, 5, 7]
+    mch._apply_host_affinity(threads = 3, host_cores = 1)
+    assert fresh_host_affinity == [[6, 7]]
+
+
+def test_host_affinity_env_lps_invalid_never_raises(fresh_host_affinity, monkeypatch, capsys):
+    monkeypatch.setenv("EXL3_MOE_HOST_LPS", "1, nope")
+    mch._apply_host_affinity(threads = 3, host_cores = 1)
+    assert fresh_host_affinity == []
+    assert mch._HOST_ORIG_CPUS is None
+    assert "invalid EXL3_MOE_HOST_LPS" in capsys.readouterr().out
 
 
 def _current_process_cpus() -> set[int]:

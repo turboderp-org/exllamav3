@@ -11,7 +11,8 @@ from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
 from ..util.memory import check_host_memory, windows_memory_status
-from .moe_cpu_affinity import plan_host_cpus, default_worker_threads, apply_process_affinity, process_cpus
+from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
+                              apply_process_affinity, process_cpus)
 from .model_tp_cuda import (
     cuda_host_register,
     cuda_host_unregister,
@@ -217,13 +218,23 @@ def _apply_host_affinity(threads: int, host_cores: int):
                   f"kept for a {threads}-thread worker")
         return
     _HOST_AFFINITY_THREADS = threads
-    order, n_phys = ext.exl3_moe_cpu_core_order()
-    cpus = plan_host_cpus(order, n_phys, threads, host_cores)
+    env_lps = os.environ.get("EXL3_MOE_HOST_LPS", "").strip()
+    if env_lps:
+        try:
+            cpus = parse_host_lps(env_lps)
+        except ValueError as e:
+            print(f" !! CPU MoE host affinity: invalid EXL3_MOE_HOST_LPS ({e}); host threads left unpinned")
+            return
+    else:
+        cpus = None
     if cpus is None:
-        if host_cores > 0 and n_phys:
-            print(" -- CPU MoE host affinity: no LP free of workers in one processor group; "
-                  "host threads left unpinned")
-        return
+        order, n_phys = ext.exl3_moe_cpu_core_order()
+        cpus = plan_host_cpus(order, n_phys, threads, host_cores)
+        if cpus is None:
+            if host_cores > 0 and n_phys:
+                print(" -- CPU MoE host affinity: no LP free of workers in one processor group; "
+                      "host threads left unpinned")
+            return
     try:
         orig = process_cpus()
     except OSError as e:

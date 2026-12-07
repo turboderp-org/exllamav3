@@ -974,7 +974,10 @@ damage, so it becomes the straggler at every per-phase barrier. The default work
 this many cores free, and once the worker has started the host process is confined to them (both
 SMT siblings), whether or not the workers are pinned. If an explicit thread count
 covers every core, the host is confined to the SMT siblings no worker uses instead, so it never
-shares a logical processor with a worker. Measured on a 12-core Ryzen 9 7900X with an RTX 4090
+shares a logical processor with a worker. On hybrid CPUs whose trailing physical cores have no
+SMT (e.g. Intel 12th–14th gen P+E processors), free P-cores are preferred over E-cores, falling
+back to P-core SMT siblings when workers occupy every P-core so the latency-critical host thread
+is not confined to slow E-cores. Measured on a 12-core Ryzen 9 7900X with an RTX 4090
 (Qwen3.8-Flash-Next, 408 of 512 experts per layer on the CPU): decode 11–32 tok/s with the host
 unpinned, 30–36 tok/s with a reserved core. The placement is planned once per process, from the
 first worker started; workers spawned later (draft model, reload) restore the original mask before
@@ -982,6 +985,13 @@ pinning. `0` disables the reservation and the pinning. Windows applies the mask 
 (single processor group only; boxes with more than 64 logical processors are left unpinned with a
 notice); Linux pins every current thread, and later threads inherit it. Never fails a load: OS
 errors print a notice and leave the host unpinned.
+
+### `EXL3_MOE_HOST_LPS` (default: unset)
+
+Comma-separated list of logical processor indices (e.g. `1,3,5`) to pin the host process to when
+CPU MoE offload starts, overriding the automatic placement from `EXL3_MOE_HOST_CORES` (including
+when `EXL3_MOE_HOST_CORES=0` or on non-SMT hybrid CPUs). Invalid values print a notice and leave
+the host unpinned. On Windows, indices must fall within a single 64-LP processor group (`0..63`).
 
 ### `EXL3_MOE_HANDOFF_PROF` (default: unset)
 
