@@ -31,6 +31,22 @@ MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads 
 INLINE_MAX_ROWS = 16        # rows of a table that gets read-ahead hints, below which a gather reads in line
 
 
+def _wait_gathers(handles):
+    """Wait on every handle, then raise the first error. A native gather writes into its output through a raw
+    pointer until its handle is waited, so a failed wait must not leave the other shards' gathers running."""
+    error = None
+    for handle in handles:
+        if not handle:
+            continue
+        try:
+            ext.ngram_gather_wait_cpu(handle)
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
+
+
 class _PinSet:
     """Pinned staging buffers for one resolve + gather: unique row ids, the inverse map, the
     per-row head index and the stored rows. `held` while a queued prefetch or a running lookup
@@ -260,9 +276,7 @@ class RowTable:
             return
         self._decode_pending = None
         try:
-            for h in entry["handles"]:
-                if h:
-                    ext.ngram_gather_wait_cpu(h)
+            _wait_gathers(entry["handles"])
             commit = entry.get("commit")
             if commit is not None:
                 commit(copy_out = False)
@@ -448,8 +462,7 @@ class RowTable:
         the list, which must be sorted for a table of several shards) to their tensor/handle."""
         handles, commit = self._gather_rows_async(uids, out)
         if handles:
-            for h in handles:
-                ext.ngram_gather_wait_cpu(h)
+            _wait_gathers(handles)
             if commit is not None:
                 commit(copy_out = True)
             if self.on_disk and uids.numel() <= 64:
@@ -557,9 +570,7 @@ class RowTable:
                 pin = self._acquire_pin(n)
         try:
             if dec_entry is not None:
-                for h in dec_entry["handles"]:
-                    if h:
-                        ext.ngram_gather_wait_cpu(h)
+                _wait_gathers(dec_entry["handles"])
                 commit = dec_entry.get("commit")
                 if commit is not None:
                     commit(copy_out = True)
