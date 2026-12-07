@@ -1880,9 +1880,11 @@ void cuda_causal_conv1d_update_gr
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(!graph || slots.has_value(), "cuda_causal_conv1d_update: graph capture requires slots");
 
-    // Two element type families: bf16 throughout (the GDN / Mamba2 mixers), or an fp16 state with fp32
-    // weights and fp16 / fp32 activations (CausalConv)
+    // Two element type families: bf16 throughout (the GDN / Mamba2 mixers, with optional token-major
+    // fp32 input to read qkv directly without an intermediate cast/transpose), or an fp16 state with
+    // fp32 weights and fp16 / fp32 activations (CausalConv)
     const bool fp = conv_state.scalar_type() == at::kHalf;
+    const bool bf16_tm_f32 = !fp && token_major && x.scalar_type() == at::kFloat;
 
     TORCH_CHECK(x.dim() == 3, "x must be (bsz, dim, seqlen), or (bsz, seqlen, dim) with token_major");
     int bsz = x.size(0);
@@ -1916,9 +1918,9 @@ void cuda_causal_conv1d_update_gr
     }
     else
     {
-        TORCH_CHECK(!token_major && !dyn.has_value(),
-                    "cuda_causal_conv1d_update: the bf16 form is channel-major, without dynamic taps");
-        TORCH_CHECK_DTYPE(x, kBFloat16);
+        TORCH_CHECK(!dyn.has_value() && (!token_major || bf16_tm_f32),
+                    "cuda_causal_conv1d_update: the bf16 form is channel-major bf16 or token-major fp32, without dynamic taps");
+        if (!bf16_tm_f32) TORCH_CHECK_DTYPE(x, kBFloat16);
         TORCH_CHECK_DTYPE(conv_state, kBFloat16);
         TORCH_CHECK_DTYPE(weight, kBFloat16);
         TORCH_CHECK_DTYPE_OPT(bias, kBFloat16);
@@ -1997,6 +1999,19 @@ void cuda_causal_conv1d_update_gr
         else              { LAUNCH_CONV_FP(false, false, TA, TB, DYN) }                   \
     }
 
+    // Token-major fp32 input into bf16 conv state/weight/out (direct qkv read for BC_GatedDeltaNetSplit)
+    #define LAUNCH_CONV_TM_F32(ACT, HIST, INCR)                                           \
+    {                                                                                     \
+        auto kernel = &conv1d_update_kernel<ACT, HIST, INCR, float, bfloat16, bfloat16, bfloat16, true, false>; \
+        kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS(float, bfloat16, bfloat16, bfloat16));    \
+        if (graph)                                                                        \
+        {                                                                                 \
+            graph->record_param((void*) kernel, GP_conv1d_state, 1);                      \
+            graph->record_param((void*) kernel, GP_conv1d_slots, 2);                      \
+            graph->record_param((void*) kernel, GP_end, 0);                               \
+        }                                                                                 \
+    }
+
     // Settled step of a long sequence into a separate output: one block per run of tokens
     const char* x_lo = (const char*) x.data_ptr();
     const char* o_lo = (const char*) out.data_ptr();
@@ -2025,6 +2040,21 @@ void cuda_causal_conv1d_update_gr
         else if (out.scalar_type() == at::kFloat)   LAUNCH_CONV_FP_MODE(half, float, false)
         else                                        LAUNCH_CONV_FP_MODE(half, half, false)
     }
+    else if (bf16_tm_f32)
+    {
+        if (activation)
+        {
+            if (incremental)  { LAUNCH_CONV_TM_F32(true, true, true) }
+            else if (history) { LAUNCH_CONV_TM_F32(true, true, false) }
+            else              { LAUNCH_CONV_TM_F32(true, false, false) }
+        }
+        else
+        {
+            if (incremental)  { LAUNCH_CONV_TM_F32(false, true, true) }
+            else if (history) { LAUNCH_CONV_TM_F32(false, true, false) }
+            else              { LAUNCH_CONV_TM_F32(false, false, false) }
+        }
+    }
     else if (activation)
     {
         if (incremental)  LAUNCH_CONV(conv1d_update_kernel<true, true, true>)
@@ -2037,6 +2067,7 @@ void cuda_causal_conv1d_update_gr
         else if (history) LAUNCH_CONV(conv1d_update_kernel<false, true>)
         else              LAUNCH_CONV(conv1d_update_kernel<false, false>)
     }
+    #undef LAUNCH_CONV_TM_F32
     #undef LAUNCH_CONV_FP_MODE
     #undef LAUNCH_CONV_FP
     #undef LAUNCH_CONV
@@ -2434,6 +2465,245 @@ void gdn_ba_gemv_gr
         graph->record_param((void*) &gdn_ba_gemv_kernel, GP_end, 0);
     }
 
+    cuda_check(cudaPeekAtLastError());
+}
+
+// Fused b/a GEMV + gate op: rows 0..H-1 write beta = bf16(sigmoid(b) * beta_scale),
+// rows H..2*H-1 write g = -softplus(a + dt_bias) * exp(a_log). Param 0 is x (GP_gdn_ba_x).
+
+template <typename a_log_T>
+__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
+void gdn_ba_gate_gemv_kernel
+(
+    const half* __restrict__ x,                 // [rows, k]
+    const half* __restrict__ w_t,               // [2*H, k]
+    const half* __restrict__ bias,              // [2*H] or null
+    const bfloat16* __restrict__ dt_bias,       // [H]
+    const a_log_T* __restrict__ a_log,          // [H]
+    bfloat16* __restrict__ out_beta,            // [rows, H]
+    float* __restrict__ out_g,                  // [rows, H]
+    const int k,
+    const int H,
+    const float beta_scale
+)
+{
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int col = blockIdx.x * BA_GEMV_WARPS + warp;
+    if (col >= 2 * H) return;
+    int r = blockIdx.y;
+
+    const half2* x2 = (const half2*) (x + (size_t) r * k);
+    const half2* w2 = (const half2*) (w_t + (size_t) col * k);
+
+    float sum = 0.0f;
+    for (int j = lane; j < k / 2; j += 32)
+    {
+        float2 xf = __half22float2(x2[j]);
+        float2 wf = __half22float2(w2[j]);
+        sum = fmaf(xf.x, wf.x, sum);
+        sum = fmaf(xf.y, wf.y, sum);
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    if (lane == 0)
+    {
+        if (bias) sum += __half2float(bias[col]);
+        if (col < H)
+        {
+            out_beta[(size_t) r * H + col] = trunc_bf16(_sigmoid_fast_exp(sum) * beta_scale);
+        }
+        else
+        {
+            int h = col - H;
+            float dtb = as_float(dt_bias[h]);
+            out_g[(size_t) r * H + h] = -softplus(sum + dtb) * __expf(as_float(a_log[h]));
+        }
+    }
+}
+
+template <int rows, typename a_log_T>
+__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
+void gdn_ba_gate_gemv_rows_kernel
+(
+    const half* __restrict__ x,                 // [rows, k]
+    const half* __restrict__ w_t,               // [2*H, k]
+    const half* __restrict__ bias,              // [2*H] or null
+    const bfloat16* __restrict__ dt_bias,       // [H]
+    const a_log_T* __restrict__ a_log,          // [H]
+    bfloat16* __restrict__ out_beta,            // [rows, H]
+    float* __restrict__ out_g,                  // [rows, H]
+    const int k,
+    const int H,
+    const float beta_scale
+)
+{
+    __shared__ float partial[BA_GEMV_WARPS][rows];
+    const int col = blockIdx.x;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int k8 = k / 8;
+    const uint4* w8 = (const uint4*) (w_t + (size_t) col * k);
+    const uint4* x8 = (const uint4*) x;
+
+    float acc[rows];
+    #pragma unroll
+    for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
+
+    for (int j = threadIdx.x; j < k8; j += BA_GEMV_WARPS * 32)
+    {
+        const uint4 w = w8[j];
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) acc[r] = ba_dot8(x8[(size_t) r * k8 + j], w, acc[r]);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < rows; ++r)
+    {
+        float v = acc[r];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) partial[warp][r] = v;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < rows)
+    {
+        const int r = threadIdx.x;
+        float v = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
+        if (bias) v += __half2float(bias[col]);
+        if (col < H)
+        {
+            out_beta[(size_t) r * H + col] = trunc_bf16(_sigmoid_fast_exp(v) * beta_scale);
+        }
+        else
+        {
+            const int h = col - H;
+            const float dtb = as_float(dt_bias[h]);
+            out_g[(size_t) r * H + h] = -softplus(v + dtb) * __expf(as_float(a_log[h]));
+        }
+    }
+}
+
+template <int r, typename a_log_T>
+static bool ba_gate_gemv_rows_try
+(
+    const half* x, const half* w_t, const half* bias,
+    const bfloat16* dt_bias, const a_log_T* a_log,
+    bfloat16* out_beta, float* out_g,
+    int rows, int k, int H, float beta_scale,
+    cudaStream_t stream, Graph* graph
+)
+{
+    if constexpr (r > BA_GEMV_ROWS_MAX)
+        return false;
+    else
+    {
+        if (rows != r)
+            return ba_gate_gemv_rows_try<r + 1, a_log_T>(x, w_t, bias, dt_bias, a_log, out_beta, out_g,
+                                                         rows, k, H, beta_scale, stream, graph);
+        gdn_ba_gate_gemv_rows_kernel<r, a_log_T><<<2 * H, BA_GEMV_WARPS * 32, 0, stream>>>
+            (x, w_t, bias, dt_bias, a_log, out_beta, out_g, k, H, beta_scale);
+        if (graph)
+        {
+            graph->record_param((void*) &gdn_ba_gate_gemv_rows_kernel<r, a_log_T>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gate_gemv_rows_kernel<r, a_log_T>, GP_end, 0);
+        }
+        return true;
+    }
+}
+
+void gdn_ba_gate_gemv_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& w_t,
+    const c10::optional<at::Tensor>& bias,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    const float beta_scale,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(w_t, kHalf);
+    TORCH_CHECK_DTYPE_OPT(bias, kHalf);
+    TORCH_CHECK_DTYPE(dt_bias, kBFloat16);
+    TORCH_CHECK_DTYPE(beta, kBFloat16);
+    TORCH_CHECK_DTYPE(g, kFloat);
+
+    int k = (int) x.size(-1);
+    int n = (int) w_t.size(0);
+    int H = (int) beta.size(-1);
+    int rows = 1;
+    for (int i = 0; i < x.dim() - 1; ++i) rows *= (int) x.size(i);
+    TORCH_CHECK(w_t.dim() == 2 && w_t.size(1) == k && n == 2 * H, "gdn_ba_gate_gemv: w_t must be [2*H, k]");
+    TORCH_CHECK(beta.numel() == (int64_t) rows * H && g.numel() == (int64_t) rows * H, "gdn_ba_gate_gemv: beta/g shape");
+    TORCH_CHECK(dt_bias.numel() == H && a_log.numel() == H, "gdn_ba_gate_gemv: dt_bias/a_log must be [H]");
+    TORCH_CHECK(k % 2 == 0, "gdn_ba_gate_gemv: k must be even");
+    TORCH_CHECK(x.is_contiguous() && w_t.is_contiguous() && dt_bias.is_contiguous() && a_log.is_contiguous() &&
+                beta.is_contiguous() && g.is_contiguous(), "gdn_ba_gate_gemv: tensors must be contiguous");
+    TORCH_CHECK((((uintptr_t) x.data_ptr() | (uintptr_t) w_t.data_ptr()) & 3) == 0,
+                "gdn_ba_gate_gemv: x and w_t must be 4-byte aligned (half2 loads)");
+    TORCH_CHECK(!bias.has_value() || bias.value().numel() == n, "gdn_ba_gate_gemv: bias must be [2*H]");
+
+    if (rows == 0 || H == 0) return;
+
+    const half* x_ptr = (const half*) x.data_ptr();
+    const half* w_ptr = (const half*) w_t.data_ptr();
+    const half* bias_ptr = (const half*) OPTPTR(bias);
+    const bfloat16* dtb_ptr = (const bfloat16*) dt_bias.data_ptr();
+    bfloat16* beta_ptr = (bfloat16*) beta.data_ptr();
+    float* g_ptr = (float*) g.data_ptr();
+
+    const bool a_log_fp32 = a_log.dtype() == at::kFloat;
+    const bool a_log_bf16 = a_log.dtype() == at::kBFloat16;
+    TORCH_CHECK(a_log_fp32 || a_log_bf16, "gdn_ba_gate_gemv: unsupported a_log dtype");
+
+    const bool vec16 = k % 8 == 0 && (((uintptr_t) x_ptr | (uintptr_t) w_ptr) & 15) == 0;
+    if (vec16 && rows <= BA_GEMV_ROWS_MAX)
+    {
+        bool ok = a_log_fp32
+            ? ba_gate_gemv_rows_try<1, float>(x_ptr, w_ptr, bias_ptr, dtb_ptr, (const float*) a_log.data_ptr(),
+                                              beta_ptr, g_ptr, rows, k, H, beta_scale, stream, graph)
+            : ba_gate_gemv_rows_try<1, bfloat16>(x_ptr, w_ptr, bias_ptr, dtb_ptr, (const bfloat16*) a_log.data_ptr(),
+                                                 beta_ptr, g_ptr, rows, k, H, beta_scale, stream, graph);
+        if (ok)
+        {
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
+    }
+
+    dim3 blocks(CEIL_DIVIDE(n, BA_GEMV_WARPS), rows);
+    if (a_log_fp32)
+    {
+        gdn_ba_gate_gemv_kernel<float><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const float*) a_log.data_ptr(), beta_ptr, g_ptr, k, H, beta_scale);
+        if (graph)
+        {
+            graph->record_param((void*) &gdn_ba_gate_gemv_kernel<float>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gate_gemv_kernel<float>, GP_end, 0);
+        }
+    }
+    else
+    {
+        gdn_ba_gate_gemv_kernel<bfloat16><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
+            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const bfloat16*) a_log.data_ptr(), beta_ptr, g_ptr, k, H, beta_scale);
+        if (graph)
+        {
+            graph->record_param((void*) &gdn_ba_gate_gemv_kernel<bfloat16>, GP_gdn_ba_x, 0);
+            graph->record_param((void*) &gdn_ba_gate_gemv_kernel<bfloat16>, GP_end, 0);
+        }
+    }
     cuda_check(cudaPeekAtLastError());
 }
 

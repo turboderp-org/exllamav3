@@ -214,6 +214,22 @@ void gdn_ba_gemv_gr
     Graph* graph
 );
 
+// Fused fp16 b/a GEMV + gate op: computes beta = bf16(sigmoid(b) * beta_scale) and
+// g = -softplus(a + dt_bias) * exp(a_log) directly from x and the packed [2*H, k] ba weight,
+// eliminating the intermediate ba buffer and gated_delta_net_fused_op_3 launch.
+void gdn_ba_gate_gemv_gr
+(
+    const at::Tensor& x,                    // [.., k] half
+    const at::Tensor& w_t,                  // [2*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [2*H] half
+    const at::Tensor& dt_bias,              // [H] bfloat16
+    const at::Tensor& a_log,                // [H] float or bfloat16
+    at::Tensor& beta,                       // out [.., H] bfloat16
+    at::Tensor& g,                          // out [.., H] float
+    const float beta_scale,
+    Graph* graph
+);
+
 // Float-input fp16-weight GEMV for the KDA low-rank second stages (graph statics, no patching)
 void gdn_lowrank_gemv_f_gr
 (

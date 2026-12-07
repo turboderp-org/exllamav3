@@ -270,6 +270,19 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             lower_bound, beta_scale,
             graph
         );
+
+        cuda_causal_conv1d_update_gr
+        (
+            s.mixed_qkv,
+            conv_state,
+            slots,
+            conv1d_weight,
+            conv1d_bias,
+            s.conv_out,
+            true,
+            history,
+            graph
+        );
     }
     else
     {
@@ -280,30 +293,26 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 add_gr(s.z_flat, z_proj->bias.value(), s.z_flat, graph);
         }
 
-        gdn_ba_gemv_gr(x, ba_weight_t, ba_bias, s.ba, graph);
+        // Fused b/a GEMV + gate op produces s.beta and s.g directly, and conv1d reads s.qkv
+        // directly (token-major fp32), eliminating s.mixed_qkv and gated_delta_net_fused_op_3_gr
+        gdn_ba_gate_gemv_gr(x, ba_weight_t, ba_bias, dt_bias, a_log, s.beta, s.g, beta_scale, graph);
 
-        gated_delta_net_fused_op_3_gr
+        cuda_causal_conv1d_update_gr
         (
-            s.qkv, s.ba,
-            dt_bias, a_log,
-            s.mixed_qkv, s.beta, s.g,
-            beta_scale,
-            graph
+            s.qkv,
+            conv_state,
+            slots,
+            conv1d_weight,
+            conv1d_bias,
+            s.conv_out,
+            true,
+            history,
+            graph,
+            false,
+            c10::nullopt,
+            true    // token_major: read s.qkv [bsz, seqlen, F] fp32 directly
         );
     }
-
-    cuda_causal_conv1d_update_gr
-    (
-        s.mixed_qkv,
-        conv_state,
-        slots,
-        conv1d_weight,
-        conv1d_bias,
-        s.conv_out,
-        true,
-        history,
-        graph
-    );
 
     cuda_recurrent_gated_delta_rule_gr
     (
