@@ -159,6 +159,10 @@ struct BC_Attention
     int qsa_cr = 0;              // compress ratio P (tokens per block)
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
+    c10::optional<at::Tensor> qsa_k_cpu;
+    c10::optional<at::Tensor> qsa_v_cpu;
+    c10::optional<at::Tensor> qsa_sk_cpu;
+    c10::optional<at::Tensor> qsa_sv_cpu;
 
     // Head clips (set_head_clip)
     bool clip = false;
@@ -318,7 +322,11 @@ struct BC_Attention
         int topk,
         int compress_ratio,
         at::Tensor raw_plane,
-        at::Tensor pool_plane
+        at::Tensor pool_plane,
+        c10::optional<at::Tensor> k_cpu = c10::nullopt,
+        c10::optional<at::Tensor> v_cpu = c10::nullopt,
+        c10::optional<at::Tensor> sk_cpu = c10::nullopt,
+        c10::optional<at::Tensor> sv_cpu = c10::nullopt
     );
 
     void set_head_clip
@@ -443,7 +451,8 @@ struct BC_Attention
         const c10::optional<at::Tensor>& xv,
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
-        const c10::optional<at::Tensor>& clip_positions
+        const c10::optional<at::Tensor>& clip_positions,
+        const c10::optional<at::Tensor>& kv_block_table = c10::nullopt
     );
 
     void run_gr
@@ -466,6 +475,7 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
+        const c10::optional<at::Tensor>& kv_block_table,
         Graph* graph
     );
 

@@ -525,6 +525,7 @@ class QSAIndexer(Module):
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
         seqlens: torch.Tensor | None = None,
+        raw_block_table: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
@@ -549,6 +550,13 @@ class QSAIndexer(Module):
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
         bt = bt.contiguous()
         npr = bt.shape[1]
+        if raw_block_table is None:
+            rbt = bt
+            rnpr = npr
+        else:
+            rbt = raw_block_table if raw_block_table.dtype == torch.int32 else raw_block_table.int()
+            rbt = rbt.contiguous()
+            rnpr = rbt.shape[1]
         page_size = layer.raw_k.shape[1]
 
         qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
@@ -563,14 +571,14 @@ class QSAIndexer(Module):
             )
             rope.apply(q, None, 0, seqlens, None, True)
             _mla_plane_update_kernel[(R,)](
-                kraw, layer.raw_k, bt, seqlens, npr, seqlen,
+                kraw, layer.raw_k, rbt, seqlens, rnpr, seqlen,
                 page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
             )
             # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
             # value keeps one compile across chunk lengths
             _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
                 layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
-                rope.inv_freq, bt, seqlens, npr, seqlen,
+                rope.inv_freq, rbt, bt, seqlens, rnpr, npr, seqlen,
                 page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
                 attn_factor = float(rope.attn_factor),
                 eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
@@ -774,5 +782,164 @@ class QSAIndexer(Module):
             k_arg, v_arg, indices, attn.sm_scale,
             block_table = bt_rows, page_size = page_size,
             qc = qc, n_kv_heads = attn.num_kv_heads,
+        )
+        return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)
+
+
+    def dense_attend_sysmem(
+        self,
+        layer,
+        attn,
+        q: torch.Tensor,
+        bt_cpu: torch.Tensor,
+        cache_seqlens_cpu: torch.Tensor,
+        causal: bool = True,
+    ) -> torch.Tensor:
+        import torch.nn.functional as F
+        from exllamav3.ext import exllamav3_ext as ext
+        bsz, seq = q.shape[:2]
+        is_quant = getattr(layer, "gpu_qk", None) is not None
+        page_size = layer.gpu_qk.shape[1] if is_quant else layer.gpu_k.shape[1]
+        o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+        for b in range(bsz):
+            past = int(cache_seqlens_cpu[b].item())
+            total = past + seq
+            n_pages = (total + page_size - 1) // page_size
+            phys_pages = bt_cpu[b, :n_pages].tolist()
+            gpu_slots = layer.ensure_gpu_pages(phys_pages, load_from_cpu = True)
+            if is_quant:
+                s0 = gpu_slots[0]
+                if all(sv == s0 + i for i, sv in enumerate(gpu_slots)):
+                    qk_sub = layer.gpu_qk[s0 : s0 + n_pages]
+                    sk_sub = layer.gpu_sk[s0 : s0 + n_pages]
+                    qv_sub = layer.gpu_qv[s0 : s0 + n_pages]
+                    sv_sub = layer.gpu_sv[s0 : s0 + n_pages]
+                else:
+                    slot_t = torch.tensor(gpu_slots, dtype = torch.long, device = q.device)
+                    qk_sub = layer.gpu_qk.index_select(0, slot_t)
+                    sk_sub = layer.gpu_sk.index_select(0, slot_t)
+                    qv_sub = layer.gpu_qv.index_select(0, slot_t)
+                    sv_sub = layer.gpu_sv.index_select(0, slot_t)
+                k_deq = torch.empty((n_pages, page_size, attn.num_kv_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                v_deq = torch.empty((n_pages, page_size, attn.num_kv_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                cs_t = torch.tensor([total], dtype = torch.int32, device = q.device)
+                bt_t = torch.arange(n_pages, dtype = torch.int32, device = q.device).unsqueeze(0)
+                ext.dequant_cache_paged(
+                    qk_sub, sk_sub, k_deq,
+                    qv_sub, sv_sub, v_deq,
+                    cs_t, bt_t, page_size, -1, layer.compand_a,
+                )
+                k_gpu = k_deq.view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+                v_gpu = v_deq.view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+            elif len(gpu_slots) == 1:
+                s0 = gpu_slots[0]
+                k_gpu = layer.gpu_k[s0, :total].transpose(0, 1).unsqueeze(0)
+                v_gpu = layer.gpu_v[s0, :total].transpose(0, 1).unsqueeze(0)
+            else:
+                s0 = gpu_slots[0]
+                contiguous = all(sv == s0 + i for i, sv in enumerate(gpu_slots))
+                if contiguous:
+                    k_gpu = layer.gpu_k[s0 : s0 + n_pages].view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+                    v_gpu = layer.gpu_v[s0 : s0 + n_pages].view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+                else:
+                    ck = ("dense", layer._map_version, tuple(gpu_slots))
+                    if layer._cached_bt_key == ck:
+                        slot_t = layer._cached_bt_val
+                    else:
+                        slot_t = torch.tensor(gpu_slots, dtype = torch.long, device = q.device)
+                        layer._cached_bt_key = ck
+                        layer._cached_bt_val = slot_t
+                    k_gpu = layer.gpu_k.index_select(0, slot_t).view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+                    v_gpu = layer.gpu_v.index_select(0, slot_t).view(-1, attn.num_kv_heads, attn.head_dim)[:total].transpose(0, 1).unsqueeze(0)
+            q_b = q[b : b + 1].transpose(1, 2)
+            if causal and seq > 1:
+                if past == 0:
+                    out_b = F.scaled_dot_product_attention(q_b, k_gpu, v_gpu, is_causal = True, scale = attn.sm_scale, enable_gqa = True)
+                else:
+                    q_pos = torch.arange(past, past + seq, device = q.device)[:, None]
+                    k_pos = torch.arange(total, device = q.device)[None, :]
+                    mask = k_pos <= q_pos
+                    out_b = F.scaled_dot_product_attention(q_b, k_gpu, v_gpu, attn_mask = mask, scale = attn.sm_scale, enable_gqa = True)
+            else:
+                out_b = F.scaled_dot_product_attention(q_b, k_gpu, v_gpu, is_causal = False, scale = attn.sm_scale, enable_gqa = True)
+            o[b] = out_b.squeeze(0).transpose(0, 1)
+        return o
+
+    def _sparse_attend_sysmem(
+        self,
+        layer,
+        attn,
+        q: torch.Tensor,
+        q_idx: torch.Tensor,
+        block_table: torch.Tensor,
+        bt_cpu: torch.Tensor,
+        cache_seqlens_cpu: torch.Tensor,
+    ) -> torch.Tensor:
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
+        bsz, seq = q.shape[:2]
+        is_quant = getattr(layer, "gpu_qk", None) is not None
+        page_size = layer.gpu_qk.shape[1] if is_quant else layer.gpu_k.shape[1]
+
+        # Build (bsz, max_pages) GPU block table: hot -> slot >= 0, cold -> (-1 - phys) < 0.
+        # Zero CPU D2H index sync, zero torch.unique, zero hot-pool thrashing!
+        kv_bt_gpu = layer.build_kv_bt_sysmem(bt_cpu, cache_seqlens_cpu, seq)
+
+        # Fast path: FP16 union-grouped sparse prefill with UVA cold-page fallback
+        if not is_quant and seq > 1:
+            cr = self.compress_ratio
+            if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
+                                      attn.num_kv_heads, attn.head_dim, cr, page_size)
+                   for b in range(bsz)):
+                try:
+                    kp = -(-self.block_topk // 32) * 32
+                    pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                    o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                    k_hot = layer.gpu_k.view(-1, attn.num_kv_heads, attn.head_dim)
+                    v_hot = layer.gpu_v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    k_cpu = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
+                    v_cpu = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    pool_flat = layer.pooled.view(-1, self.head_dim)
+                    epp = layer.pooled.shape[1]
+                    bt = block_table.int()
+                    for b in range(bsz):
+                        pos0 = int(cache_seqlens_cpu[b])
+                        bt_b = bt[b].contiguous()
+                        kv_bt_b = kv_bt_gpu[b].contiguous()
+                        self._select_rows(
+                            q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
+                            pool_idx, block_table = bt_b, epp = epp, expand = False,
+                        )
+                        qsa_sparse_attend_union(
+                            q[b].contiguous(), k_hot, v_hot, pool_idx, pos0,
+                            self.block_topk, cr, attn.sm_scale,
+                            block_table = kv_bt_b, page_size = page_size, out = o[b],
+                            cpu_kv = (k_cpu, v_cpu),
+                        )
+                    return o
+                except NoFittingConfig:
+                    pass
+
+        # General GPU-only sparse path (supports both FP16 & Quantized KV, any seqlen & batch size)
+        indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
+        bt_rows = kv_bt_gpu.unsqueeze(1).expand(bsz, seq, -1).reshape(bsz * seq, -1).contiguous()
+        if is_quant:
+            k_arg, v_arg = layer.gpu_qk, layer.gpu_qv
+            qc = (layer.gpu_sk, layer.gpu_sv, layer.k_bits, layer.v_bits)
+            cpu_kv = (layer.qk, layer.qv, layer.sk, layer.sv)
+        else:
+            k_arg = layer.gpu_k.view(-1, attn.num_kv_heads, attn.head_dim)
+            v_arg = layer.gpu_v.view(-1, attn.num_kv_heads, attn.head_dim)
+            qc = None
+            cpu_kv = (
+                layer.k.view(-1, attn.num_kv_heads, attn.head_dim),
+                layer.v.view(-1, attn.num_kv_heads, attn.head_dim),
+            )
+        o = qsa_sparse_attend_rows(
+            q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
+            k_arg, v_arg, indices, attn.sm_scale,
+            block_table = bt_rows, page_size = page_size,
+            qc = qc, n_kv_heads = attn.num_kv_heads,
+            cpu_kv = cpu_kv,
         )
         return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)

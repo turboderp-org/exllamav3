@@ -1057,10 +1057,32 @@ class PageTable:
             if c.model.loaded_tp:
                 c.model.tp_rotate_cache_pages(id(c), all_rotations_cpu)
             else:
+                sysmem_layers = [l for l in getattr(c, 'layers', {}).values() if getattr(l, 'is_sysmem', False)]
+                if sysmem_layers:
+                    any_flushed = False
+                    for l in sysmem_layers:
+                        if l.flush_all_dirty_to_cpu(non_blocking = True):
+                            any_flushed = True
+                    if any_flushed:
+                        torch.cuda.synchronize()
+                    for l in sysmem_layers:
+                        l.invalidate_all_hot_pages(clear_tail = False)
+                        l.rotate_raw_k_tails(all_rotations)
                 for cache in c.get_all_tensors():
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
-                    all_rotations = get_all_rotations(cache.device)
-                    ext.cache_rotate(cache, all_rotations, buffer)
+                    if cache.device.type == 'cpu':
+                        for ri in range(0, len(all_rotations), 2):
+                            r_dst = all_rotations[ri]
+                            r_src = all_rotations[ri + 1]
+                            if r_dst == -1:
+                                buffer.copy_(cache[r_src])
+                            elif r_src == -1:
+                                cache[r_dst].copy_(buffer)
+                            else:
+                                cache[r_dst].copy_(cache[r_src])
+                    else:
+                        all_rotations_dev = get_all_rotations(cache.device)
+                        ext.cache_rotate(cache, all_rotations_dev, buffer)
 
         # Write new page indices
         for page in self.all_pages:

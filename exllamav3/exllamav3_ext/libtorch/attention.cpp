@@ -206,7 +206,11 @@ void BC_Attention::set_qsa
     int _topk,
     int _compress_ratio,
     at::Tensor _raw_plane,
-    at::Tensor _pool_plane
+    at::Tensor _pool_plane,
+    c10::optional<at::Tensor> _k_cpu,
+    c10::optional<at::Tensor> _v_cpu,
+    c10::optional<at::Tensor> _sk_cpu,
+    c10::optional<at::Tensor> _sv_cpu
 )
 {
     TORCH_CHECK(_qk_proj, "BC_Attention: QSA requires a quantized index_qk projection");
@@ -221,6 +225,10 @@ void BC_Attention::set_qsa
     qsa_cr = _compress_ratio;
     qsa_raw_plane = std::move(_raw_plane);
     qsa_pool_plane = std::move(_pool_plane);
+    qsa_k_cpu = std::move(_k_cpu);
+    qsa_v_cpu = std::move(_v_cpu);
+    qsa_sk_cpu = std::move(_sk_cpu);
+    qsa_sv_cpu = std::move(_sv_cpu);
 }
 
 void BC_Attention::set_head_clip
@@ -595,6 +603,7 @@ void BC_Attention::run_gr
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
     const c10::optional<at::Tensor>& clip_positions,
+    const c10::optional<at::Tensor>& kv_block_table,
     Graph* graph
 )
 {
@@ -828,12 +837,14 @@ void BC_Attention::run_gr
                      rel_threshold, rel_log_alpha, rel_log_floor, graph);
     }
 
+    const at::Tensor& kv_bt = kv_block_table.has_value() ? kv_block_table.value() : block_table;
+
     // Cache append (before attention: the split kernel counts the new tokens as part of the
     // sequence and reads them back from the cache)
     if (quant_cache)
     {
         quant_cache_paged_gr(s.k4, cache_k, cache_k_scales.value(), s.v4, cache_v, cache_v_scales.value(),
-                             cache_seqlens, block_table, page_size, q_len, 0.0f, true, graph);
+                             cache_seqlens, kv_bt, page_size, q_len, 0.0f, true, graph);
     }
     else
     {
@@ -843,9 +854,9 @@ void BC_Attention::run_gr
             (void*) s.v4.data_ptr(),
             (void*) cache_k.data_ptr(),
             (void*) cache_v.data_ptr(),
-            (void*) block_table.data_ptr(),
+            (void*) kv_bt.data_ptr(),
             (void*) cache_seqlens.data_ptr(),
-            (void*) (intptr_t) (int) block_table.size(1),
+            (void*) (intptr_t) (int) kv_bt.size(1),
         };
         s.k_update->launch(s.upd_grid.x, s.upd_grid.y, s.upd_grid.z, args, stream);
         if (graph)
@@ -881,9 +892,9 @@ void BC_Attention::run_gr
             {
                 (void*) s.qsa_kraw.data_ptr(),
                 (void*) qsa_raw_plane.data_ptr(),
-                (void*) block_table.data_ptr(),
+                (void*) kv_bt.data_ptr(),
                 (void*) cache_seqlens.data_ptr(),
-                (void*) (intptr_t) (int) block_table.size(1),
+                (void*) (intptr_t) (int) kv_bt.size(1),
                 (void*) (intptr_t) q_len,
             };
             s.k_qsa_raw_append->launch(R, 1, 1, args, stream);
@@ -902,8 +913,10 @@ void BC_Attention::run_gr
                 (void*) qsa_pool_plane.data_ptr(),
                 (void*) qsa_k_norm_w.data_ptr(),
                 inv_freq ? (void*) inv_freq.value().data_ptr() : (void*) s.qsa_kraw.data_ptr(),
+                (void*) kv_bt.data_ptr(),
                 (void*) block_table.data_ptr(),
                 (void*) cache_seqlens.data_ptr(),
+                (void*) (intptr_t) (int) kv_bt.size(1),
                 (void*) (intptr_t) (int) block_table.size(1),
                 (void*) (intptr_t) q_len,
             };
@@ -912,8 +925,10 @@ void BC_Attention::run_gr
             if (graph)
             {
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_block_table, 4);
-                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_seqlens, 5);
-                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 6, 4);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_block_table, 5);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_seqlens, 6);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 7, 4);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 8, 4);
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_end, 0);
             }
         }
@@ -1018,7 +1033,7 @@ void BC_Attention::run_gr
                 (void*) s.q.data_ptr(),
                 (void*) cache_k.data_ptr(),
                 (void*) cache_v.data_ptr(),
-                (void*) block_table.data_ptr(),
+                (void*) kv_bt.data_ptr(),
                 (void*) s.qsa_indices.data_ptr(),
                 (void*) s.partial_o.data_ptr(),
                 (void*) s.partial_ml.data_ptr(),
@@ -1030,6 +1045,10 @@ void BC_Attention::run_gr
                 (void*) (quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr()),
                 (void*) (quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr()),
                 (void*) h32.data_ptr(),
+                (void*) (qsa_k_cpu.has_value() ? qsa_k_cpu.value().data_ptr() : s.q.data_ptr()),
+                (void*) (qsa_v_cpu.has_value() ? qsa_v_cpu.value().data_ptr() : s.q.data_ptr()),
+                (void*) (qsa_sk_cpu.has_value() ? qsa_sk_cpu.value().data_ptr() : s.q.data_ptr()),
+                (void*) (qsa_sv_cpu.has_value() ? qsa_sv_cpu.value().data_ptr() : s.q.data_ptr()),
             };
             s.k_qsa_split->launch(s.qsa_programs, s.qsa_splits, 1, args, stream);
             if (graph)
@@ -1061,14 +1080,14 @@ void BC_Attention::run_gr
     void* scales_k = quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr();
     void* scales_v = quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr();
     int num_splits, split_len;
-    split_config((int) block_table.size(1), page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
+    split_config((int) kv_bt.size(1), page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
     {
         std::vector<void*> args =
         {
             (void*) s.q.data_ptr(),
             (void*) cache_k.data_ptr(),
             (void*) cache_v.data_ptr(),
-            (void*) block_table.data_ptr(),
+            (void*) kv_bt.data_ptr(),
             (void*) cache_seqlens.data_ptr(),
             (void*) s.o.data_ptr(),
             (void*) s.partial_o.data_ptr(),
@@ -1077,7 +1096,7 @@ void BC_Attention::run_gr
             scales_v,
             (void*) h32.data_ptr(),
             (void*) (intptr_t) split_len,
-            (void*) (intptr_t) (int) block_table.size(1),
+            (void*) (intptr_t) (int) kv_bt.size(1),
             (void*) (intptr_t) num_splits,
             (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
         };
@@ -1170,7 +1189,8 @@ void BC_Attention::run
     const c10::optional<at::Tensor>& xv,
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
-    const c10::optional<at::Tensor>& clip_positions
+    const c10::optional<at::Tensor>& clip_positions,
+    const c10::optional<at::Tensor>& kv_block_table
 )
 {
     py::gil_scoped_release release;
@@ -1194,7 +1214,7 @@ void BC_Attention::run
     if (s.runs == 0 || s.graph->disabled)
     {
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, nullptr);
+               xk, xv, conv_state, conv_slots, clip_positions, kv_block_table, nullptr);
         s.runs = 1;
         return;
     }
@@ -1203,7 +1223,7 @@ void BC_Attention::run
     {
         GraphCapture capture(*s.graph);
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, s.graph.get());
+               xk, xv, conv_state, conv_slots, clip_positions, kv_block_table, s.graph.get());
         capture.finish();
         s.runs = 2;
     }
@@ -1315,29 +1335,33 @@ void BC_Attention::run
 
     // Cache append and attention: the block-table geometry and split configuration are runtime
     // kernel arguments, patched per call like the pointers, so context growth never recaptures
+    const at::Tensor& kv_bt = kv_block_table.has_value() ? kv_block_table.value() : block_table;
     int bt_width = (int) block_table.size(1);
+    int kv_bt_width = (int) kv_bt.size(1);
     if (quant_cache)
     {
         params.emplace_back(GP_qcache_seqlens, (void*) cache_seqlens.data_ptr());
-        params.emplace_back(GP_qcache_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_qcache_blocks_per_seq, (void*) (uintptr_t) bt_width);
+        params.emplace_back(GP_qcache_block_table, (void*) kv_bt.data_ptr());
+        params.emplace_back(GP_qcache_blocks_per_seq, (void*) (uintptr_t) kv_bt_width);
     }
     else
     {
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) kv_bt_width);
     }
 
-    // QSA plane stages: qk projection, raw append, pool update
+    // QSA plane stages: qk projection, raw append (kv_bt), pool update (kv_bt + block_table)
     if (qsa)
     {
         params.emplace_back(GP_gemm_A, xptr);
+        params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());
+        params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) kv_bt_width);
+        params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) kv_bt_width);
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
 
@@ -1374,8 +1398,9 @@ void BC_Attention::run
         {
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);        // gather
+            // gather reads K/V pages through kv_bt (the sysmem hot-slot table when present)
+            params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());          // gather
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) kv_bt_width);     // gather
         }
         else
         {
@@ -1385,17 +1410,17 @@ void BC_Attention::run
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
             params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
+            params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());          // gather
         }
     }
     else
     {
         int num_splits, split_len;
-        split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        split_config(kv_bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
+        params.emplace_back(GP_attn_block_table, (void*) kv_bt.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
-        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) kv_bt_width);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);   // combine kernel
     }
