@@ -1663,6 +1663,37 @@ void moe_split_issue
 // from the pinned slot (replacing the H2D memcpy, the width trim and the separate add), or
 // do nothing at all -- no PCIe reads -- when the issue kernel recorded an empty job. Loads
 // go through volatile so no stale line can be served for a slot's previous tenant
+__global__ void moe_split_collect_add_vec4_kernel
+(
+    float4* __restrict__ final_out,      // (rows, h_/4) device, contiguous
+    const float4* __restrict__ h_out,    // slot out, mapped host (rows, ho/4)
+    const int32_t* __restrict__ dev_count,
+    const int total4,                    // rows * (h_ / 4)
+    const int h4,
+    const int ho4,
+    const int slot_idx
+)
+{
+    if (dev_count[slot_idx] == 0) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total4) return;
+    const int row = i / h4;
+    const int c = i - row * h4;
+    const float4* src = h_out + (size_t) row * ho4 + c;
+    float4 v;
+#if defined(__CUDA_ARCH__)
+    asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(src));
+#else
+    const volatile float* vf = reinterpret_cast<const volatile float*>(src);
+    v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
+#endif
+    float4 dst = final_out[i];
+    dst.x += v.x; dst.y += v.y; dst.z += v.z; dst.w += v.w;
+    final_out[i] = dst;
+}
+
 __global__ void moe_split_collect_add_kernel
 (
     float* __restrict__ final_out,       // (rows, h_) device, contiguous
@@ -1701,15 +1732,34 @@ void moe_split_collect_add
     int h_ = (int) final_out.size(1);
     int total = rows * h_;
     if (total == 0) return;
-    int threads = total < 1024 ? total : 1024;
-    int blocks = (total + threads - 1) / threads;
-    moe_split_collect_add_kernel<<<blocks, threads, 0, stream>>>
-    (
-        (float*) final_out.data_ptr(),
-        reinterpret_cast<const float*>(h_out_ptr),
-        (const int32_t*) dev_count.data_ptr(),
-        total, h_, (int) ho, (int) slot_idx
-    );
+    void* out_p = final_out.data_ptr();
+    const bool can_vec4 = ((h_ & 3) == 0) && ((ho & 3) == 0) &&
+                          (((reinterpret_cast<uintptr_t>(out_p) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0);
+    if (can_vec4)
+    {
+        int total4 = total >> 2;
+        int threads = total4 < 512 ? total4 : 512;
+        int blocks = (total4 + threads - 1) / threads;
+        moe_split_collect_add_vec4_kernel<<<blocks, threads, 0, stream>>>
+        (
+            reinterpret_cast<float4*>(out_p),
+            reinterpret_cast<const float4*>(h_out_ptr),
+            (const int32_t*) dev_count.data_ptr(),
+            total4, h_ >> 2, (int) (ho >> 2), (int) slot_idx
+        );
+    }
+    else
+    {
+        int threads = total < 1024 ? total : 1024;
+        int blocks = (total + threads - 1) / threads;
+        moe_split_collect_add_kernel<<<blocks, threads, 0, stream>>>
+        (
+            (float*) out_p,
+            reinterpret_cast<const float*>(h_out_ptr),
+            (const int32_t*) dev_count.data_ptr(),
+            total, h_, (int) ho, (int) slot_idx
+        );
+    }
     cuda_check(cudaPeekAtLastError());
 }
 
