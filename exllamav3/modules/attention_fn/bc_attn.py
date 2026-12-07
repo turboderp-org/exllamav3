@@ -454,12 +454,18 @@ class BCAttn:
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = self.v_head_dim,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
-        if self.per_query:
-            # A full output gate is applied by this kernel (BC_Attention skips its elementwise launch on the
-            # same condition). gate is gate_a[1] at byte offset R * qh * hd * 2
+        if self.per_query or self.gate_mode in (2, 3):
+            # A full output gate (gate_mode 2/3) is fused directly into the combine epilogue
+            # (BC_Attention skips its separate mul_sigmoid launch). gate is gate_a[1] (mode 2)
+            # or gate_b (mode 3), 16-byte aligned whenever (qh * hd) % 8 == 0
+            combine_kernel = _paged_attn_decode_combine_kernel_pq
             gate_t = "*fp16:16" if (qh * hd) % 8 == 0 else "*fp16"
             sig_c = sig_c | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
-            consts_c = consts_c | dict(HAS_SINKS = True, SINK_ROWS = True, HAS_GATE = self.gate_mode == 2)
+            consts_c = consts_c | dict(
+                HAS_SINKS = True if self.per_query else (self.sinks is not None),
+                SINK_ROWS = self.per_query,
+                HAS_GATE = self.gate_mode in (2, 3),
+            )
         k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1, pointer_range_32 = ROCM)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
@@ -486,7 +492,7 @@ class BCAttn:
             # Full gate: one (2, R, n) buffer; q is its first slice so the fused q+g mgemm can
             # write both halves in one pass
             gate_a = g_tensor_cache.get(dev, (2, R, qh * hd), torch.half, "bca_qg")
-            if self.per_query and (qh * hd) % 8 == 0:
+            if (qh * hd) % 8 == 0:
                 assert gate_a[1].data_ptr() % 16 == 0, "BC_Attention: gate slice must be 16-byte aligned"
             q = gate_a[0].view(bsz, q_len, qh, hd)
         else:
@@ -586,7 +592,7 @@ class BCAttn:
             _qsa_pool_update_kernel,
             _qsa_sparse_split_kernel,
         )
-        from .triton_paged import _paged_attn_decode_combine_kernel, combine_subtiles
+        from .triton_paged import _paged_attn_decode_combine_kernel, _paged_attn_decode_combine_kernel_pq, combine_subtiles
 
         dev = self.device
         idx = self.qsa_idx
@@ -690,20 +696,28 @@ class BCAttn:
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
-            k_sp_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel,
-                {"partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
-                 "num_splits": "i32", "sinks": "*fp32"}
-                | {n: "constexpr" for n in (
-                    "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
-                    "BLOCK_ROWS", "ROWS_SUB", "D_SUB")},
-                # q_len 1: the sparse gather treats every query row as a batch (programs =
-                # R * kv_heads * h_blocks), so the combine's output row is the batch index
-                # alone -- compiling the true q_len here would scatter row r to row r * q_len
-                dict(QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
-                     n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
-                     BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub),
-                4, 1, pointer_range_32 = ROCM)
+            sp_sig_c = {
+                "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
+                "num_splits": "i32", "sinks": "*fp32",
+            } | {n: "constexpr" for n in (
+                "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
+                "BLOCK_ROWS", "ROWS_SUB", "D_SUB")}
+            # q_len 1: the sparse gather treats every query row as a batch (programs =
+            # R * kv_heads * h_blocks), so the combine's output row is the batch index
+            # alone -- compiling the true q_len here would scatter row r to row r * q_len
+            sp_consts_c = dict(
+                QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
+                n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+                head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
+                BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub,
+            )
+            sp_combine_kernel = _paged_attn_decode_combine_kernel
+            if self.gate_mode in (2, 3):
+                sp_combine_kernel = _paged_attn_decode_combine_kernel_pq
+                gate_t = "*fp16:16" if (self.num_q_heads * self.head_dim) % 8 == 0 else "*fp16"
+                sp_sig_c = sp_sig_c | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
+                sp_consts_c = sp_consts_c | dict(SINK_ROWS = False, HAS_GATE = True)
+            k_sp_combine = _compile_kernel(dev, sp_combine_kernel, sp_sig_c, sp_consts_c, 4, 1, pointer_range_32 = ROCM)
             k_sp_combine.grid_y = (block_h // sp_rows_sub) * (self.head_dim // sp_d_sub)
 
         self.bc.configure_slot_qsa(

@@ -1050,6 +1050,9 @@ void BC_Attention::run_gr
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) s.q.data_ptr(),  // sinks: dead arg, HAS_SINKS = false
             };
+            // Full output gate (gate_mode 2/3) is fused directly into k_qsa_combine
+            if (gate_mode == 2 || gate_mode == 3)
+                args.push_back((void*) s.g2.data_ptr());
             s.k_qsa_combine->launch(s.qsa_programs, s.k_qsa_combine->grid_y, 1, args, stream);
         }
     }
@@ -1112,9 +1115,9 @@ void BC_Attention::run_gr
             // compiled with HAS_SINKS), dead arg otherwise
             per_query ? (void*) s.qsinks.data_ptr() : sinks ? (void*) sinks.value().data_ptr() : (void*) s.q.data_ptr(),
         };
-        // The per-query combine takes the gate logits and applies a full gate itself (compiled so by bc_attn.py)
-        if (per_query)
-            args.push_back(gate_mode == 2 ? (void*) s.g2.data_ptr() : (void*) s.q.data_ptr());
+        // Full output gate (gate_mode 2/3) and per-query combine take the gate logits directly
+        if (per_query || gate_mode == 2 || gate_mode == 3)
+            args.push_back((gate_mode == 2 || gate_mode == 3) ? (void*) s.g2.data_ptr() : (void*) s.q.data_ptr());
         s.k_combine->launch(s.programs, s.k_combine->grid_y, 1, args, stream);
         if (graph)
         {
@@ -1125,7 +1128,7 @@ void BC_Attention::run_gr
 
     }   // regime == 0
 
-    // Output gate
+    // Output gate (full gates 2/3 are fused into k_combine / k_qsa_combine above)
     if (gate_mode == 1)
     {
         // Headwise: one gate value per head, broadcast across head_dim
@@ -1135,8 +1138,6 @@ void BC_Attention::run_gr
         else
             mul_sigmoid_broadcast__gr(s.o4, g3, graph);
     }
-    else if ((gate_mode == 2 && !per_query) || gate_mode == 3)
-        mul_sigmoid__gr(s.o2, s.g2, graph);
 
     // Output projection. With a padded hidden dim the GEMM writes the padded static (N of the
     // quantized o_proj), bias included, and the exact-width columns are copied out to y
