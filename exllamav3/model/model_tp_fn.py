@@ -285,10 +285,12 @@ def mp_model_forward(
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
         if prefill and idx == last_kv_module_idx:
             backend.end_cpu_reduce_jobs()
+            params.pop("_gr_export_next", None)
             del params["prefill"]
             return None
 
     backend.end_cpu_reduce_jobs()
+    params.pop("_gr_export_next", None)
     return x
 
 

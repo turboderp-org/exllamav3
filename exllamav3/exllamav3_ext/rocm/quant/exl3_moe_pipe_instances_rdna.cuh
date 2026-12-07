@@ -25,10 +25,24 @@ EXL3_MOE_DECLARE_PIPE_GETTERS(8);
 #define EXL3_MOE_DECLARE_PIPE_GETTERS_H(K) \
     fp_exl3_moe_kernel exl3_moe_kernel_h##K##_n128_cb2_pipe(); \
     fp_exl3_moe_kernel exl3_moe_kernel_h##K##_n256_cb2_pipe(); \
+    fp_exl3_moe_kernel exl3_moe_kernel_h##K##_n128_cb2_pipe_i8(); \
+    fp_exl3_moe_kernel exl3_moe_kernel_h##K##_n256_cb2_pipe_i8();
 
 EXL3_MOE_DECLARE_PIPE_GETTERS_H(1);
 EXL3_MOE_DECLARE_PIPE_GETTERS_H(2);
 EXL3_MOE_DECLARE_PIPE_GETTERS_H(3);
 
+// INT8 WMMA pipelined mainloop getters (mul1 only, K = 1..5)
+#define EXL3_MOE_DECLARE_PIPE_I8_GETTERS(K) \
+    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb2_pipe_i8(); \
+    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n256_cb2_pipe_i8();
+
+EXL3_MOE_DECLARE_PIPE_I8_GETTERS(1);
+EXL3_MOE_DECLARE_PIPE_I8_GETTERS(2);
+EXL3_MOE_DECLARE_PIPE_I8_GETTERS(3);
+EXL3_MOE_DECLARE_PIPE_I8_GETTERS(4);
+EXL3_MOE_DECLARE_PIPE_I8_GETTERS(5);
+
+#undef EXL3_MOE_DECLARE_PIPE_I8_GETTERS
 #undef EXL3_MOE_DECLARE_PIPE_GETTERS_H
 #undef EXL3_MOE_DECLARE_PIPE_GETTERS

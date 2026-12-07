@@ -1053,6 +1053,63 @@ void routing_gemm_f32_kernel
 }
 
 
+#if defined(USE_ROCM)
+// RDNA few-row (speculative decode) form of the fp32 router projection (CUDA takes routing_gemv_rows_kernel
+// at every row count): the GEMV's grid (one warp per expert, RGEMV_WARPS per block) over all
+// R <= RGEMV_ROWS_MAX rows at once, so every (row, expert) sum is the GEMV's per-lane FMA chain and shuffle
+// tree, bit-identical to routing_gemv_f32_kernel and routing_gemm_f32_kernel. routing_gemm_f32_kernel's
+// 16-expert warps leave a 256-expert router at 16 blocks; this one launches E / RGEMV_WARPS
+#define RGEMV_ROWS_MAX 8
+
+template <int RT>
+__global__ __launch_bounds__(RGEMV_WARPS * 32)
+void routing_gemv_rows_f32_kernel
+(
+    const half* __restrict__ x,         // (RT, k)
+    const half* __restrict__ gate_t,    // (E, k)
+    float* __restrict__ scores,         // (RT, E)
+    const int k,
+    const int E
+)
+{
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int row = blockIdx.x * RGEMV_WARPS + warp;
+    if (row >= E) return;
+
+    const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
+    const half2* x2 = (const half2*) x;
+    const int k2 = k / 2;
+
+    float sum[RT];
+    #pragma unroll
+    for (int i = 0; i < RT; ++i) sum[i] = 0.0f;
+
+    for (int j = lane; j < k2; j += 32)
+    {
+        float2 wf = __half22float2(w2[j]);
+        #pragma unroll
+        for (int i = 0; i < RT; ++i)
+        {
+            float2 xf = __half22float2(x2[i * k2 + j]);
+            sum[i] = fmaf(xf.x, wf.x, sum[i]);
+            sum[i] = fmaf(xf.y, wf.y, sum[i]);
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < RT; ++i)
+    {
+        float v = sum[i];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, offset);
+        if (lane == 0)
+            scores[(size_t) i * E + row] = v;
+    }
+}
+#endif
+
+
 // fp32 router projection for any row count (see the kernels above): hidden (R, k) or (k) half,
 // gate_t (E, k) half, scores (R, E) or (E) float
 static void routing_proj_f32
@@ -1096,6 +1153,23 @@ static void routing_proj_f32
             (float*) scores.data_ptr(),
             k, E
         );
+    }
+    else if (R <= RGEMV_ROWS_MAX)
+    {
+        #define RGR_ARGS (const half*) hidden.data_ptr(), (const half*) gate_t.data_ptr(), (float*) scores.data_ptr(), k, E
+        dim3 grid(CEIL_DIVIDE(E, RGEMV_WARPS));
+        dim3 block(RGEMV_WARPS * 32);
+        switch (R)
+        {
+            case 2: routing_gemv_rows_f32_kernel<2><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            case 3: routing_gemv_rows_f32_kernel<3><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            case 4: routing_gemv_rows_f32_kernel<4><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            case 5: routing_gemv_rows_f32_kernel<5><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            case 6: routing_gemv_rows_f32_kernel<6><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            case 7: routing_gemv_rows_f32_kernel<7><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+            default: routing_gemv_rows_f32_kernel<8><<<grid, block, 0, stream>>>(RGR_ARGS); break;
+        }
+        #undef RGR_ARGS
     }
     else
     {

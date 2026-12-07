@@ -17,7 +17,7 @@ from exllamav3.modules.block_sparse_mlp_routing import routing_std, routing_std_
 from tests.testlib.routing import make_cfg, clear_rows, same_sel
 
 SHAPES = [(2560, 512, 10), (2048, 128, 8), (1040, 200, 6), (256, 30, 30)]
-ROWS = [1, 2, 3, 5, 14, 65, 300]
+ROWS = [1, 2, 3, 4, 5, 8, 9, 14, 65, 300]
 
 
 def _f32_cfg(hdim, E, K, device, seed, bias = None):

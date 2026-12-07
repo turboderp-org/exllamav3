@@ -19,11 +19,21 @@
 // WMMA fragment types (native 16x16x16)
 // =============================================================================
 
+// Native RDNA4 (gfx12) WMMA uses 8-element A/B operands per lane (K = 8*(lane/16)..+7)
+// and contiguous accumulator columns (col = i + 8*(lane/16)), avoiding gfx11-conversion shuffles.
+#if defined(__GFX12__) && !defined(EXL3_WMMA_EMULATED)
+    #define RDNA_WMMA_GFX12 1
+#else
+    #define RDNA_WMMA_GFX12 0
+#endif
+
+typedef _Float16 half8_t  __attribute__((ext_vector_type(8)));
 typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
 typedef float    float8_t __attribute__((ext_vector_type(8)));
 
-// int8 WMMA operand/accumulator vectors. A and B pack 16 int8 into 4 dwords;
-// the accumulator is 8 int32. The names do not collide with the HIP headers'.
+// int8 WMMA operand/accumulator vectors. gfx11/emu pack 16 int8 into 4 dwords;
+// gfx12 packs 8 int8 into 2 dwords; the accumulator is 8 int32 on both.
+typedef int      int32x2_t __attribute__((ext_vector_type(2)));
 typedef int      int32x4_t __attribute__((ext_vector_type(4)));
 typedef int      int32x8_t __attribute__((ext_vector_type(8)));
 
@@ -35,6 +45,15 @@ typedef __bf16   bf16x16_t __attribute__((ext_vector_type(16)));
 
 struct WmmaFragA
 {
+#if RDNA_WMMA_GFX12
+    half8_t data;
+    __device__ __forceinline__ void clear()
+    {
+        #pragma unroll
+        for (int i = 0; i < 8; i++)
+            ((_Float16*)&data)[i] = (_Float16)0.0f;
+    }
+#else
     half16_t data;
     __device__ __forceinline__ void clear()
     {
@@ -42,10 +61,20 @@ struct WmmaFragA
         for (int i = 0; i < 16; i++)
             ((_Float16*)&data)[i] = (_Float16)0.0f;
     }
+#endif
 };
 
 struct WmmaFragB
 {
+#if RDNA_WMMA_GFX12
+    half8_t data;
+    __device__ __forceinline__ void clear()
+    {
+        #pragma unroll
+        for (int i = 0; i < 8; i++)
+            ((_Float16*)&data)[i] = (_Float16)0.0f;
+    }
+#else
     half16_t data;
     __device__ __forceinline__ void clear()
     {
@@ -53,6 +82,7 @@ struct WmmaFragB
         for (int i = 0; i < 16; i++)
             ((_Float16*)&data)[i] = (_Float16)0.0f;
     }
+#endif
 };
 
 struct WmmaFragC
@@ -144,8 +174,13 @@ struct WmmaFragB_bf16
 
 // int8 fragments. Kept at global scope alongside WmmaFragA/B/C so all fragment
 // types live in one place and only the operations are namespaced.
+#if RDNA_WMMA_GFX12
+struct WmmaFragA_i8 { int32x2_t data; };
+struct WmmaFragB_i8 { int32x2_t data; };
+#else
 struct WmmaFragA_i8 { int32x4_t data; };
 struct WmmaFragB_i8 { int32x4_t data; };
+#endif
 
 struct WmmaFragC_i32
 {
@@ -183,19 +218,21 @@ struct WmmaFragC_i32
 namespace rdna_wmma
 {
 
+// Output column within a 16x16 C fragment owned by lane `lane` at element `i` (0..7).
+//   gfx11 / emu: col = 2*i + (lane >> 4)  (even cols in low half-wave, odd in high)
+//   gfx12:       col = i + 8*(lane >> 4)  (cols 0..7 in low half-wave, 8..15 in high)
+__device__ __forceinline__ int frag_c_col(int lane, int i)
+{
+#if RDNA_WMMA_GFX12
+    return i + ((lane & 16) >> 1);
+#else
+    return (i << 1) + (lane >> 4);
+#endif
+}
+
 // Load A fragment from a row-major matrix.
-// Lane L loads row (L % 16), WMMA_K=16 columns from the pointer. The caller
-// bakes the sub-K column offset into A, so this is always 16 consecutive halves
-// -- one GLOBAL_LOAD_DWORDX8 rather than 16 scalar loads.
-// Alignment: this dereferences a 32-byte vector type, so it is worth being
-// precise about why that is safe rather than assuming it.
-//   - The dynamic LDS base (`extern __shared__`) is 32-byte aligned, and
-//     row*stride offsets are multiples of WMMA_K (16 halves = 32 bytes), so
-//     aligned accesses are the normal case.
-//   - Misaligning A by 16, 8, 4 or 2 bytes does not fault: the backend splits
-//     the access rather than requiring natural alignment.
-// So the failure mode if a future caller breaks alignment is a slower split
-// access, not a fault.
+// gfx11/emu: lane L loads row (L % 16), all 16 halves (32B).
+// gfx12:     lane L loads row (L % 16), 8 halves at K = 8*(L >> 4)..+7 (16B).
 __device__ __forceinline__ void load_matrix_a
 (
     WmmaFragA& frag,
@@ -204,9 +241,14 @@ __device__ __forceinline__ void load_matrix_a
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
+    int row = lane & 15;
+#if RDNA_WMMA_GFX12
+    int k0 = (lane & 16) >> 1;
+    frag.data = *((const half8_t*)(A + row * stride + k0));
+#else
     // half == _Float16 on AMD; single vector load replaces 16 scalar loads
     frag.data = *((const half16_t*)(A + row * stride));
+#endif
 }
 
 // Load B fragment from a row-major matrix.
@@ -219,17 +261,22 @@ __device__ __forceinline__ void load_matrix_b
 )
 {
     int lane = threadIdx.x & 31;
-    int col = lane % 16;
-    // Direct cast: half == _Float16 on AMD, avoids an f16->f32->f16 round trip.
-    // Keep the source const-qualified -- the previous form cast it away, which
-    // a C-style cast permits silently and which would let a future edit write
-    // through a pointer the caller handed over as read-only.
+    int col = lane & 15;
     const _Float16* src = reinterpret_cast<const _Float16*>(B);
+#if RDNA_WMMA_GFX12
+    int k0 = (lane & 16) >> 1;
+    #pragma unroll
+    for (int k = 0; k < 8; k++)
+    {
+        ((_Float16*)&frag.data)[k] = src[(k0 + k) * stride + col];
+    }
+#else
     #pragma unroll
     for (int k = 0; k < 16; k++)
     {
         ((_Float16*)&frag.data)[k] = src[k * stride + col];
     }
+#endif
 }
 
 // Matrix multiply-accumulate. Operand order is (B, A, C) -- see the note above.
@@ -240,49 +287,10 @@ __device__ __forceinline__ void mma_sync
     const WmmaFragB& b
 )
 {
-#if defined(__GFX12__)
-    // RDNA4 (any gfx12 target, the gfx12-generic family one included): the gfx11 encoding does not exist, so use the gfx12 form. This
-    // wrapper is reached by the dense quantized GEMM (exl3_gemm_inner_rdna.cuh,
-    // every EXL3 matmul past the GEMV row limit) as well as the fused-MoE comp
-    // units.
-    //
-    // gfx12 v_wmma_f32_16x16x16_f16 takes 8 halves per lane: lane L holds its
-    // row/column (L % 16) for K = 8*(L/16) .. +7. The gfx11 fragments carry all
-    // 16 K values in every lane, so each operand is a per-lane half select. The
-    // accumulator differs only in which columns a lane pair (L, L^16) holds:
-    // gfx11 col = 2*i + h, gfx12 col = i + 8*h (h = L / 16). Four xor-16 swaps
-    // convert in and four convert back, so WmmaFragC's layout and every
-    // load/store helper stay unchanged. Not optimal: a native gfx12 fragment
-    // layout would drop the swaps.
-    //
-    // Layout validated on gfx1201 against an fp64 reference.
-    //
-    // Other wrappers in this header keep the bare gfx11 builtin on purpose:
-    // if a future instantiation drags them into a gfx12 build, a LOUD compile
-    // failure is the correct behavior.
-    typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
-    const bool h = (threadIdx.x & 16) != 0;
-    const half8_t a8 = h ? a.data.hi : a.data.lo;
-    const half8_t b8 = h ? b.data.hi : b.data.lo;
-
-    float8_t g;
-    #pragma unroll
-    for (int t = 0; t < 4; t++)
-    {
-        float r = __shfl_xor(h ? c.data[t] : c.data[4 + t], 16);
-        g[2 * t]     = h ? r : c.data[t];
-        g[2 * t + 1] = h ? c.data[4 + t] : r;
-    }
-
-    g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b8, a8, g);
-
-    #pragma unroll
-    for (int t = 0; t < 4; t++)
-    {
-        float r = __shfl_xor(h ? g[2 * t] : g[2 * t + 1], 16);
-        c.data[t]     = h ? r : g[2 * t];
-        c.data[4 + t] = h ? g[2 * t + 1] : r;
-    }
+#if RDNA_WMMA_GFX12
+    // Native RDNA4 (gfx12) WMMA: operands are 8 halves/lane and accumulator uses
+    // native gfx12 column layout (col = i + 8*(lane >> 4)), zero conversion shuffles.
+    c.data = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b.data, a.data, c.data);
 #elif defined(EXL3_WMMA_EMULATED)
     c.data = rdna_wmma_emu::mma_f32_f16(b.data, a.data, c.data);
 #else
@@ -299,15 +307,13 @@ __device__ __forceinline__ void load_accumulate_c
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     const float* row_ptr = C + row * stride;
     #pragma unroll
     for (int i = 0; i < 8; i++)
     {
-        int col = i * 2 + col_base;
-        frag[i] += row_ptr[col];
+        frag[i] += row_ptr[frag_c_col(lane, i)];
     }
 }
 
@@ -320,15 +326,13 @@ __device__ __forceinline__ void load_accumulate_c_half
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     const half* row_ptr = C + row * stride;
     #pragma unroll
     for (int i = 0; i < 8; i++)
     {
-        int col = i * 2 + col_base;
-        frag[i] += __half2float(row_ptr[col]);
+        frag[i] += __half2float(row_ptr[frag_c_col(lane, i)]);
     }
 }
 
@@ -342,8 +346,7 @@ __device__ __forceinline__ void load_accumulate_c_checked
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     if (row < valid_rows)
     {
@@ -351,8 +354,7 @@ __device__ __forceinline__ void load_accumulate_c_checked
         #pragma unroll
         for (int i = 0; i < 8; i++)
         {
-            int col = i * 2 + col_base;
-            frag[i] += row_ptr[col];
+            frag[i] += row_ptr[frag_c_col(lane, i)];
         }
     }
 }
@@ -367,8 +369,7 @@ __device__ __forceinline__ void load_accumulate_c_half_checked
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     if (row < valid_rows)
     {
@@ -376,8 +377,7 @@ __device__ __forceinline__ void load_accumulate_c_half_checked
         #pragma unroll
         for (int i = 0; i < 8; i++)
         {
-            int col = i * 2 + col_base;
-            frag[i] += __half2float(row_ptr[col]);
+            frag[i] += __half2float(row_ptr[frag_c_col(lane, i)]);
         }
     }
 }
@@ -393,8 +393,7 @@ __device__ __forceinline__ void store_matrix_c_checked
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     if (row < valid_rows)
     {
@@ -402,7 +401,7 @@ __device__ __forceinline__ void store_matrix_c_checked
         #pragma unroll
         for (int i = 0; i < 8; i++)
         {
-            int col = i * 2 + col_base;
+            int col = frag_c_col(lane, i);
             if (col < valid_cols) row_ptr[col] = frag[i];
         }
     }
@@ -419,8 +418,7 @@ __device__ __forceinline__ void store_matrix_c_half_checked
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     if (row < valid_rows)
     {
@@ -428,7 +426,7 @@ __device__ __forceinline__ void store_matrix_c_half_checked
         #pragma unroll
         for (int i = 0; i < 8; i++)
         {
-            int col = i * 2 + col_base;
+            int col = frag_c_col(lane, i);
             if (col < valid_cols) row_ptr[col] = __float2half(frag[i]);
         }
     }
@@ -443,15 +441,13 @@ __device__ __forceinline__ void store_matrix_c
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     float* row_ptr = C + row * stride;
     #pragma unroll
     for (int i = 0; i < 8; i++)
     {
-        int col = i * 2 + col_base;
-        row_ptr[col] = frag[i];
+        row_ptr[frag_c_col(lane, i)] = frag[i];
     }
 }
 
@@ -464,15 +460,13 @@ __device__ __forceinline__ void store_matrix_c_half
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     half* row_ptr = C + row * stride;
     #pragma unroll
     for (int i = 0; i < 8; i++)
     {
-        int col = i * 2 + col_base;
-        row_ptr[col] = __float2half(frag[i]);
+        row_ptr[frag_c_col(lane, i)] = __float2half(frag[i]);
     }
 }
 
@@ -552,7 +546,9 @@ __device__ __forceinline__ void mma_sync_f16
     const WmmaFragB& b
 )
 {
-#if defined(EXL3_WMMA_EMULATED)
+#if RDNA_WMMA_GFX12
+    static_assert(opsel && !opsel, "mma_sync_f16 (opsel-interleaved half16) is gfx11-only");
+#elif defined(EXL3_WMMA_EMULATED)
     c.data = rdna_wmma_emu::mma_f16_f16<opsel>(b.data, a.data, c.data);
 #else
     c.data = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(b.data, a.data, c.data, opsel);
@@ -630,7 +626,7 @@ __device__ __forceinline__ void store_matrix_c_f16_checked
 // The flags select sign interpretation of the *stored bytes*; the loaders copy
 // bytes verbatim, so signedness is a property of the multiply, not the load.
 
-// Lane L loads row (L % 16): 16 consecutive bytes, one 16-byte load.
+// Lane L loads row (L % 16): 16 consecutive bytes (gfx11/emu) or 8 bytes at K = 8*(L >> 4)..+7 (gfx12).
 __device__ __forceinline__ void load_matrix_a_i8
 (
     WmmaFragA_i8& frag,
@@ -639,7 +635,12 @@ __device__ __forceinline__ void load_matrix_a_i8
 )
 {
     int lane = threadIdx.x & 31;
-    frag.data = *((const int32x4_t*)(A + (lane % 16) * stride));
+#if RDNA_WMMA_GFX12
+    int k0 = (lane & 16) >> 1;
+    frag.data = *((const int32x2_t*)(A + (lane & 15) * stride + k0));
+#else
+    frag.data = *((const int32x4_t*)(A + (lane & 15) * stride));
+#endif
 }
 
 // B is [K, N]; lane L takes column (L % 16), so the reads are strided.
@@ -651,9 +652,15 @@ __device__ __forceinline__ void load_matrix_b_i8
 )
 {
     int lane = threadIdx.x & 31;
-    int col = lane % 16;
+    int col = lane & 15;
+#if RDNA_WMMA_GFX12
+    int k0 = (lane & 16) >> 1;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) ((int8_t*)&frag.data)[k] = B[(k0 + k) * stride + col];
+#else
     #pragma unroll
     for (int k = 0; k < 16; k++) ((int8_t*)&frag.data)[k] = B[k * stride + col];
+#endif
 }
 
 // C += A x B. signed_a / signed_b describe A and B respectively; the swap onto
@@ -666,7 +673,14 @@ __device__ __forceinline__ void mma_sync_i8
     const WmmaFragB_i8& b
 )
 {
-#if defined(EXL3_WMMA_EMULATED)
+#if RDNA_WMMA_GFX12
+    c.data = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12
+    (
+        signed_b, b.data,
+        signed_a, a.data,
+        c.data, clamp
+    );
+#elif defined(EXL3_WMMA_EMULATED)
     c.data = rdna_wmma_emu::mma_i32_i8<signed_b, signed_a, clamp>(b.data, a.data, c.data);
 #else
     c.data = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32
@@ -686,12 +700,11 @@ __device__ __forceinline__ void store_matrix_c_i32
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     int* row_ptr = C + row * stride;
     #pragma unroll
-    for (int i = 0; i < 8; i++) row_ptr[i * 2 + col_base] = frag[i];
+    for (int i = 0; i < 8; i++) row_ptr[frag_c_col(lane, i)] = frag[i];
 }
 
 __device__ __forceinline__ void store_matrix_c_i32_checked
@@ -704,8 +717,7 @@ __device__ __forceinline__ void store_matrix_c_i32_checked
 )
 {
     int lane = threadIdx.x & 31;
-    int row = lane % 16;
-    int col_base = (lane >= 16) ? 1 : 0;
+    int row = lane & 15;
 
     if (row < valid_rows)
     {
@@ -713,7 +725,7 @@ __device__ __forceinline__ void store_matrix_c_i32_checked
         #pragma unroll
         for (int i = 0; i < 8; i++)
         {
-            int col = i * 2 + col_base;
+            int col = frag_c_col(lane, i);
             if (col < valid_cols) row_ptr[col] = frag[i];
         }
     }

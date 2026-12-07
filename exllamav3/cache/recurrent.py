@@ -44,7 +44,10 @@ class HostPool:
                 self.reused += 1
                 return lst.pop()
             self.allocated += 1
-        return torch.empty(shape, dtype = dtype)
+        # Zero-filled, not empty: a device-to-host copy into host pages nothing has touched yet runs through the
+        # driver's pageable path one fault at a time, which on unified-memory parts (GB10) stalls a job's first
+        # checkpoint; touching the pages on the CPU first costs next to nothing
+        return torch.zeros(shape, dtype = dtype)
 
     def give(self, obj):
         """Return every tensor inside a stashed structure (dict / list / tuple of tensors) to the pool"""

@@ -35,7 +35,6 @@ void had_r_128_batch
     const float scale
 );
 
-#if !defined(USE_ROCM)
 // Fused input 128-point Hadamard (with optional pre_scale suh) + per-row amax + symmetric int8 quant.
 void had_r_128_quant_int8
 (
@@ -70,4 +69,3 @@ void had_r_128_dequant_int32
     const c10::optional<at::Tensor>& post_scale,
     const float w_scale
 );
-#endif

@@ -404,8 +404,6 @@ void had_r_128_batch
     cuda_check(cudaPeekAtLastError());
 }
 
-#if !defined(USE_ROCM)
-
 template <bool pre_scale>
 __global__ __launch_bounds__(256)
 void had_r_128_quant_int8_smem_kernel
@@ -855,14 +853,15 @@ void act_mul_had_r_128_quant_int8
     const half* pre_ptr = has_pre ? (const half*) OPTPTR(pre_scale) : nullptr;
     size_t smem = (size_t) cols * sizeof(half);
 
-    // Single-pass SMEM up to 48 KB (cols <= 24576), extended to 96 KB (cols <= 49152) where supported
+    // Single-pass SMEM up to 48 KB (cols <= 24576), extended to 96 KB (cols <= 49152) where supported.
+    // Reserve 64 B for static shared memory (s_amax[8] + s_inv_scale) so RDNA's 64 KB LDS cap is never exceeded.
     int max_smem = 49152;
     if (smem > 49152 && smem <= 98304)
     {
         int dev = g.get_device();
         int optin = 0;
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        if (optin >= (int) smem) max_smem = optin;
+        if (optin >= (int) smem + 64) max_smem = optin - 64;
     }
 
     auto dispatch_smem = [&](auto fn)
@@ -1038,5 +1037,3 @@ void had_r_128_dequant_int32
     else TORCH_CHECK(false, "had_r_128_dequant_int32: unsupported output dtype");
     cuda_check(cudaPeekAtLastError());
 }
-
-#endif

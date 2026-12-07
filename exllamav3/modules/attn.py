@@ -20,6 +20,9 @@ from .short_conv import assign_conv_tails, TailLayerState
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
 # the cooperative GEMM)
 _qkv_slice_enable = QKV_SLICE
+# Prefill internal sub-chunk size (tokens across batch) for cached causal attention, bounding
+# Q/K/V/G/O peak scratch on large chunks while doing identical causal attention FLOPs; 0 disables
+_attn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 def _sim_kvq_inplace(t: torch.Tensor, bits: int | None, compand_a: float):
@@ -1149,6 +1152,8 @@ class Attention(Module):
                 # (q block, head); the round-up is to 128, the largest BLOCK_M the prefill tile
                 # ladder picks
                 chunk = params["batch_shape"][1]
+                if _attn_sub_chunk > 0:
+                    chunk = min(chunk, _attn_sub_chunk)
                 hd_pad = 1 << (self.head_dim - 1).bit_length()
                 acc = torch.empty((((chunk + 127) // 128) * 128, self.num_q_heads, hd_pad),
                                   dtype = torch.float32, device = self.device)
@@ -1225,9 +1230,117 @@ class Attention(Module):
             if o is not None:
                 return o
 
+        # Subdivide long cached causal prefill chunks into bounded row blocks, advancing
+        # cache_seqlens / positions across blocks so Q/K/V/G/O (and QSA indexer) scratch stays
+        # flat above the sub-chunk size with identical causal attention FLOPs and KV traffic.
+        sub = _attn_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            causal and non_causal_spans is None and
+            self.k_conv is None and self.v_conv is None and
+            self.rel_bias is None and
+            not params.get("recurrent_history", False) and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            cs_host = params.get("cache_seqlens")
+            base_max_kv_len = int(cs_host.max()) if (
+                isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel()
+            ) else None
+            sub_seq = max(1, sub // bsz)
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                dt = t1 - t0
+                if isinstance(x, tuple):
+                    x_sub = tuple(t[:, t0:t1].contiguous() for t in x)
+                else:
+                    x_sub = x[:, t0:t1]
+                    if not x_sub.is_contiguous():
+                        x_sub = x_sub.contiguous()
+                cs_sub = cache_seqlens if t0 == 0 else (cache_seqlens + t0)
+                pos_sub = position + t0
+                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
+                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
+                if self.qsa_indexer is not None:
+                    qsa_cs_cpu_sub = qsa_seqlens_cpu if t0 == 0 else (qsa_seqlens_cpu + t0)
+                    qsa_max = int(qsa_cs_cpu_sub.max().item())
+                    qsa_sparse_sub = qsa_max + dt > self.qsa_indexer.sparse_threshold()
+                    qsa_q_idx_sub = self.qsa_indexer.update_planes(
+                        qsa_layer, x_sub, self.rope, block_table, qsa_cs_cpu_sub, params, seqlens = cs_sub,
+                    )
+                    mkv_sub = None if qsa_sparse_sub else qsa_max
+                    staging_sub = None if qsa_sparse_sub else -(-(self.qsa_indexer.sparse_threshold() + dt) // PAGE_SIZE)
+                else:
+                    qsa_cs_cpu_sub = None
+                    qsa_sparse_sub = False
+                    qsa_q_idx_sub = None
+                    mkv_sub = None if base_max_kv_len is None else (base_max_kv_len + t0)
+                    staging_sub = None
+                o_sub = self._decode_flash_attn_chunk(
+                    x_sub, bsz, dt, params, cache, block_table, cs_sub,
+                    pos_sub, poss_sub, pids_sub, inv_freq,
+                    True, None, simulate_kv_quant,
+                    qsa_sparse_sub, qsa_q_idx_sub, qsa_layer, qsa_cs_cpu_sub, mkv_sub, staging_sub,
+                )
+                del qsa_q_idx_sub
+                if out is None:
+                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
+                out[:, t0:t1].copy_(o_sub)
+                del o_sub
+            return out
+
         if self.qsa_indexer is not None:
             qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
 
+        max_kv_len = None
+        staging_pages = None
+        if not qsa_sparse:
+            # QSA dense regime: the past is bounded by the sparse threshold, which lets the
+            # quantized-cache prefill dequantize the window instead of the job's pages and size
+            # its fixed staging scratch to that bound instead of the pool
+            max_kv_len = int(qsa_seqlens_cpu.max().item()) if qsa_seqlens_cpu is not None else None
+            if self.qsa_indexer is not None:
+                staging_pages = -(-(self.qsa_indexer.sparse_threshold() + seqlen) // PAGE_SIZE)
+            # Otherwise take the bound from the host copy of cache_seqlens when the caller has one
+            # (the generator and batch_shape mode build it on the CPU, so no sync): the kernels' fallback
+            # bound is the block table's width plus the chunk, which counts the chunk twice once the
+            # table covers it and starves decode splits when the block table is wider than the live context
+            if max_kv_len is None:
+                cs_host = params.get("cache_seqlens")
+                if isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel():
+                    max_kv_len = int(cs_host.max())
+
+        return self._decode_flash_attn_chunk(
+            x, bsz, seqlen, params, cache, block_table, cache_seqlens,
+            position, positions, position_ids, inv_freq,
+            causal, non_causal_spans, simulate_kv_quant,
+            qsa_sparse, qsa_q_idx, qsa_layer, qsa_seqlens_cpu, max_kv_len, staging_pages,
+        )
+
+
+    def _decode_flash_attn_chunk(
+        self,
+        x: torch.Tensor,
+        bsz: int,
+        seqlen: int,
+        params: dict,
+        cache,
+        block_table,
+        cache_seqlens,
+        position,
+        positions,
+        position_ids,
+        inv_freq,
+        causal: bool,
+        non_causal_spans,
+        simulate_kv_quant,
+        qsa_sparse: bool,
+        qsa_q_idx,
+        qsa_layer,
+        qsa_seqlens_cpu,
+        max_kv_len: int | None,
+        staging_pages: int | None,
+    ):
         q, k, v, g = self.project_qkv(x, params)
         rel_bias, sinks = self.query_extras(x, params)
 
@@ -1263,21 +1376,6 @@ class Attention(Module):
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
         else:
-            # QSA dense regime: the past is bounded by the sparse threshold, which lets the
-            # quantized-cache prefill dequantize the window instead of the job's pages and size
-            # its fixed staging scratch to that bound instead of the pool
-            max_kv_len = int(qsa_seqlens_cpu.max().item()) if qsa_seqlens_cpu is not None else None
-            staging_pages = None
-            if self.qsa_indexer is not None:
-                staging_pages = -(-(self.qsa_indexer.sparse_threshold() + seqlen) // PAGE_SIZE)
-            # Otherwise take the bound from the host copy of cache_seqlens when the caller has one
-            # (the generator and batch_shape mode build it on the CPU, so no sync): the kernels' fallback
-            # bound is the block table's width plus the chunk, which counts the chunk twice once the
-            # table covers it and starves decode splits when the block table is wider than the live context
-            if max_kv_len is None:
-                cs_host = params.get("cache_seqlens")
-                if isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel():
-                    max_kv_len = int(cs_host.max())
             o = attn_dispatch(
                 q = q,
                 k = k,

@@ -346,6 +346,47 @@ inline void store_release_flag(uint32_t* p, const MoeJob& job)
 
 inline size_t align64(size_t x) { return (x + 63) & ~size_t(63); }
 
+// Windows rounds Sleep / sleep_for up to the timer quantum: 15.6 ms by default, and on Windows 10
+// 2004+ a process that never called timeBeginPeriod keeps that quantum even while other processes
+// raise the global rate. A "100 us" nap of the job poller could then cost a whole decode step at
+// the first layer after any idle gap. A high-resolution waitable timer (Windows 10 1803+) sleeps
+// for the requested time instead; sleep_for stays the fallback
+inline void moe_nap_us(int64_t us)
+{
+#ifdef _WIN32
+    struct WaitableTimerGuard
+    {
+        HANDLE h;
+        WaitableTimerGuard()
+            : h(CreateWaitableTimerExW(
+                  nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS)) {}
+        ~WaitableTimerGuard() { if (h) CloseHandle(h); }
+    };
+    thread_local WaitableTimerGuard timer;
+    if (timer.h)
+    {
+        LARGE_INTEGER due;
+        due.QuadPart = -us * 10;    // relative, 100 ns units
+        if (SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE))
+        {
+            WaitForSingleObject(timer.h, INFINITE);
+            return;
+        }
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+}
+
+// Spin budget before the first nap, in time rather than PAUSE iterations: PAUSE costs ~140 cycles on
+// recent big cores but a few cycles on small ones (Alder Lake E-cores), so a fixed 65536-iteration
+// budget ranged from ~0.2 ms to ~2 ms depending on where the thread landed
+inline std::chrono::microseconds moe_spin_budget(const char* env, int64_t def_us)
+{
+    const char* e = getenv(env);
+    const int64_t v = e ? atoll(e) : def_us;
+    return std::chrono::microseconds(v > 0 ? v : 0);
+}
+
 } // namespace
 
 void exl3_moe_cpu_worker_run
@@ -406,9 +447,9 @@ void exl3_moe_cpu_worker_run
                     // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
                     if (s_idle == 65536) s_idle_since = std::chrono::steady_clock::now();
                     const auto idle_for = std::chrono::steady_clock::now() - s_idle_since;
-                    if (idle_for < std::chrono::milliseconds(100)) std::this_thread::sleep_for(std::chrono::microseconds(100));
-                    else if (idle_for < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    if (idle_for < std::chrono::milliseconds(100)) moe_nap_us(100);
+                    else if (idle_for < std::chrono::seconds(2)) moe_nap_us(1000);
+                    else moe_nap_us(10000);
                     s_idle = 65536 + 1;
                 }
                 continue;
@@ -464,6 +505,10 @@ void exl3_moe_cpu_worker_run
     uint32_t last_wake = 0;
     int idle = 0;
     std::chrono::steady_clock::time_point idle_since{};
+    // In-pass spin budget: covers the gap between decode steps (sampling, host bookkeeping) and runs of
+    // layers that post no CPU job, so the first CPU layer of the next step finds the poller awake
+    const auto poll_spin = moe_spin_budget("EXL3_MOE_POLL_SPIN_US", 4000);
+    std::chrono::steady_clock::time_point spin_start{};
     while (true)
     {
         if (load_acquire_u32(quit)) break;
@@ -480,7 +525,20 @@ void exl3_moe_cpu_worker_run
         {
             // Spin hard in-pass (jobs arrive within microseconds of the GPU reaching the layer),
             // back off to two-tier naps (100us for first ~50ms, then 10ms between prompts)
-            if (++idle < 65536) { cpu_pause_(); continue; }
+            if (++idle < 65536)
+            {
+                if (idle == 1) spin_start = std::chrono::steady_clock::now();
+                cpu_pause_();
+                continue;
+            }
+            if (idle == 65536 && std::chrono::steady_clock::now() - spin_start < poll_spin)
+            {
+                // Pool workers keep their own time-based spin budget (EXL3_MOE_POOL_SPIN_US),
+                // so no redundant per-check pool prime is needed here
+                idle = 65536 - 4096;
+                cpu_pause_();
+                continue;
+            }
             // The host expects the next pass within milliseconds (the MTP draft/verify handoff), sooner than a nap's
             // wake-up: keep the pool primed and polling instead
             if (load_acquire_u32(hot) && std::chrono::steady_clock::now() - last_job < MOE_HOT_SPIN_LIMIT)
@@ -494,9 +552,9 @@ void exl3_moe_cpu_worker_run
                 // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
                 if (idle == 65536) idle_since = std::chrono::steady_clock::now();
                 const auto idle_for = std::chrono::steady_clock::now() - idle_since;
-                if (idle_for < std::chrono::milliseconds(100)) std::this_thread::sleep_for(std::chrono::microseconds(100));
-                else if (idle_for < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (idle_for < std::chrono::milliseconds(100)) moe_nap_us(100);
+                else if (idle_for < std::chrono::seconds(2)) moe_nap_us(1000);
+                else moe_nap_us(10000);
                 idle = 65536 + 1;
             }
             continue;

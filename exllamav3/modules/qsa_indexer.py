@@ -524,6 +524,7 @@ class QSAIndexer(Module):
         block_table: torch.Tensor,
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
+        seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
@@ -541,7 +542,8 @@ class QSAIndexer(Module):
         dev = x.device
         cr, H, dk = self.compress_ratio, self.n_heads, self.head_dim
         R = bsz * seqlen
-        seqlens = get_for_device(params, "cache_seqlens", dev, None)
+        if seqlens is None:
+            seqlens = get_for_device(params, "cache_seqlens", dev, None)
         if seqlens is None or seqlens.dtype != torch.int32:
             seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
