@@ -175,6 +175,23 @@ struct BC_BlockSparseMLP
         float _act_limit2 = 0.0f
     );
 
+    cudaEvent_t launch_shared_expert
+    (
+        const at::Tensor& y,
+        int num_tokens,
+        c10::optional<at::Tensor>& sh_o,
+        bool allow_aux_stream
+    );
+
+    void run_bszN_impl
+    (
+        const at::Tensor& y,
+        at::Tensor& selected_experts,
+        at::Tensor& routing_weights,
+        const c10::optional<at::Tensor>& sh_o,
+        cudaEvent_t sh_ready_ev
+    );
+
     void run_bszN
     (
         const at::Tensor& y,

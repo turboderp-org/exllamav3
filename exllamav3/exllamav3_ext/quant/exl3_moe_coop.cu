@@ -144,13 +144,15 @@ static void moe_coop_smem_optin(void* kernel, int smem)
     done[kernel] = smem;
 }
 
-void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int cb, int device, cudaStream_t stream)
+void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int cb, int device, cudaStream_t stream,
+                          cudaEvent_t sh_ready_ev)
 {
     MoeCoopParams p = p_in;
     { static int dbg = std::getenv("EXL3_MOE_COOP_DBG") ? atoi(std::getenv("EXL3_MOE_COOP_DBG")) : 0; p.dbg = dbg; }
     const int slots = p.bsz * p.topk;
     if (!slots)
     {
+        if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
         if (p.bsz && p.H_out)
         {
             exl3_moe_coop_empty_kernel<<<dim3(p.bsz, CEIL_DIVIDE(p.H_out, 128)), 32, 0, stream>>>(p);
@@ -159,7 +161,7 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         return;
     }
 #if !defined(USE_ROCM)
-    if (slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
+    if (!sh_ready_ev && slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
         exl3_moe_coop_fp32_try_launch(p, K_gu, K_d, cb, device, stream))
     {
         return;
@@ -231,6 +233,8 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
     }
     cuda_check(cudaLaunchKernel(fn_a, dim3(grid_a), dim3(threads_a), args, smem_a, stream));
+    // Shared expert runs concurrently on an aux stream when EXL3_MOE_SHARED_STREAM=1; only fn_b reads p.sh_out
+    if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
     cuda_check(cudaLaunchKernel(fn_b, dim3(grid_b), dim3(threads_b), args, smem_b, stream));
     cuda_check(cudaPeekAtLastError());
 }
@@ -360,7 +364,8 @@ void exl3_moe_coop_run
 (
     MoeCoopParams p, float K_gu, float K_d, int cb,
     const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
-    const c10::optional<at::Tensor>& sh_out
+    const c10::optional<at::Tensor>& sh_out,
+    cudaEvent_t sh_ready_ev
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -388,7 +393,7 @@ void exl3_moe_coop_run
     }
     else
         p.sh_gate_w = nullptr;
-    exl3_moe_coop_launch(p, K_gu, K_d, cb, device, stream);
+    exl3_moe_coop_launch(p, K_gu, K_d, cb, device, stream, sh_ready_ev);
 }
 
 void exl3_moe_coop
