@@ -103,6 +103,22 @@ void fill_trellis_worker(void* vctx, int worker, int num_workers)
         c.dst[i] = xorshift64(st);
 }
 
+struct CopyCtx
+{
+    uint64_t* dst;
+    const uint64_t* src;
+    size_t n_u64;
+};
+
+void copy_trellis_worker(void* vctx, int worker, int num_workers)
+{
+    auto& c = *static_cast<CopyCtx*>(vctx);
+    const size_t a = c.n_u64 * static_cast<size_t>(worker) / static_cast<size_t>(num_workers);
+    const size_t b = c.n_u64 * static_cast<size_t>(worker + 1) / static_cast<size_t>(num_workers);
+    if (b > a)
+        std::memcpy(c.dst + a, c.src + a, (b - a) * sizeof(uint64_t));
+}
+
 struct RepackJob
 {
     uint16_t* dst;
@@ -139,7 +155,7 @@ struct LayoutKey
 struct BenchLayerHolder
 {
     LayoutKey key;
-    std::vector<uint16_t> trellis_buf;
+    std::unique_ptr<uint16_t[]> trellis_buf;
     MoeCpuLayer layer;
 };
 
@@ -271,14 +287,16 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
         svh_i[i] = static_cast<at::Half>(s * 1.0f);
     }
 
-    // Native trellis buffer initialized in parallel
+    // Native trellis buffer initialized in parallel (default-initialized allocation avoids
+    // single-threaded zero-fill that would let helper pool threads go idle before warmup)
     CallerAffinityGuard affinity_guard;
     const size_t total_u16 = static_cast<size_t>(E) * expert_u16;
-    std::vector<uint16_t> native_buf(total_u16);
+    const size_t total_u64 = (total_u16 * sizeof(uint16_t)) / 8;
+    std::unique_ptr<uint16_t[]> native_buf(new uint16_t[total_u16]);
     {
         std::lock_guard<std::mutex> pool_lock(g_pool_mutex);
         g_pool.ensure(nt);
-        FillCtx fctx { reinterpret_cast<uint64_t*>(native_buf.data()), (total_u16 * sizeof(uint16_t)) / 8 };
+        FillCtx fctx { reinterpret_cast<uint64_t*>(native_buf.get()), total_u64 };
         g_pool.run(&fill_trellis_worker, &fctx);
     }
 
@@ -310,26 +328,40 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
         const uint16_t* base_ptr = nullptr;
         if (h.key.group == 0)
         {
-            // Reuse native_buf directly when native layout is needed
-            h.trellis_buf = native_buf;
-            base_ptr = h.trellis_buf.data();
+            if (layouts.size() == 1)
+            {
+                // Single native layout: take ownership without copying
+                h.trellis_buf = std::move(native_buf);
+            }
+            else
+            {
+                h.trellis_buf.reset(new uint16_t[total_u16]);
+                std::lock_guard<std::mutex> pool_lock(g_pool_mutex);
+                CopyCtx cctx {
+                    reinterpret_cast<uint64_t*>(h.trellis_buf.get()),
+                    reinterpret_cast<const uint64_t*>(native_buf.get()),
+                    total_u64
+                };
+                g_pool.run(&copy_trellis_worker, &cctx);
+            }
+            base_ptr = h.trellis_buf.get();
         }
         else
         {
-            h.trellis_buf.resize(total_u16);
+            h.trellis_buf.reset(new uint16_t[total_u16]);
             std::vector<RepackJob> jobs;
             jobs.reserve(static_cast<size_t>(E) * 3);
             for (int e = 0; e < E; ++e)
             {
                 const size_t eoff = static_cast<size_t>(e) * expert_u16;
-                jobs.push_back({ h.trellis_buf.data() + eoff,                 native_buf.data() + eoff,                 H / 16, I / 16 });
-                jobs.push_back({ h.trellis_buf.data() + eoff + mat_u16,       native_buf.data() + eoff + mat_u16,       H / 16, I / 16 });
-                jobs.push_back({ h.trellis_buf.data() + eoff + 2 * mat_u16,   native_buf.data() + eoff + 2 * mat_u16,   I / 16, H / 16 });
+                jobs.push_back({ h.trellis_buf.get() + eoff,                 native_buf.get() + eoff,                 H / 16, I / 16 });
+                jobs.push_back({ h.trellis_buf.get() + eoff + mat_u16,       native_buf.get() + eoff + mat_u16,       H / 16, I / 16 });
+                jobs.push_back({ h.trellis_buf.get() + eoff + 2 * mat_u16,   native_buf.get() + eoff + 2 * mat_u16,   I / 16, H / 16 });
             }
             std::lock_guard<std::mutex> pool_lock(g_pool_mutex);
             RepackCtx rctx { jobs.data(), static_cast<int>(jobs.size()), bits, hb, h.key.group, h.key.planar != 0 };
             g_pool.run(&repack_worker, &rctx);
-            base_ptr = h.trellis_buf.data();
+            base_ptr = h.trellis_buf.get();
         }
 
         h.layer.num_experts = E;
@@ -351,7 +383,7 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
         }
     }
     // Release native buffer early once all packed variants are built
-    { std::vector<uint16_t>().swap(native_buf); }
+    native_buf.reset();
 
     // Inputs: 4 rows of smooth pseudo-random activations; routing cycles disjoint groups of TOPK experts
     std::vector<at::Half> x_buf(static_cast<size_t>(MAX_M) * H);
@@ -394,35 +426,73 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
     IsaRestoreGuard guard(g_isa);
     int cursor = 0;
 
-    // Warmup pass: stabilizes pool threads, page faults, turbo clocks, and AVX-512 frequency license
+    // Warmup passes: stabilizes pool threads, page faults, turbo clocks, and AVX-512 frequency
+    // license. Repeat quick passes up to ~30 ms so fast CPUs finish frequency ramp-up before
+    // timing, while slow CPUs only pay a single pass. Track the fastest pass so a transient
+    // spike during the final warmup pass cannot deflate target_reps.
+    constexpr double WARMUP_MIN_MS = 30.0;
+    const auto warmup_t0 = std::chrono::steady_clock::now();
     double min_unit_ms = 1e9;
-    for (size_t ci = 0; ci < candidates.size(); ++ci)
+    for (int pass = 0; pass < 32; ++pass)
     {
-        g_isa = candidates[ci];
-        const auto t0 = std::chrono::steady_clock::now();
-        run_unit(ci, cursor);
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (ms < min_unit_ms) min_unit_ms = ms;
+        double pass_min_ms = 1e9;
+        for (size_t ci = 0; ci < candidates.size(); ++ci)
+        {
+            g_isa = candidates[ci];
+            const auto t0 = std::chrono::steady_clock::now();
+            run_unit(ci, cursor);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (ms < pass_min_ms) pass_min_ms = ms;
+        }
+        if (pass_min_ms < min_unit_ms) min_unit_ms = pass_min_ms;
+        const double warmup_elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - warmup_t0).count();
+        if (warmup_elapsed_ms >= WARMUP_MIN_MS) break;
     }
 
-    // Adaptive repetition count: budget ~140 ms per sweep across all candidate tiers (~280 ms
-    // total for 2 interleaved sweeps regardless of whether 2 or 7 tiers are supported), with
-    // >= 3 samples per sweep (6+ total per tier) for robust median filtering and a hard 90 ms
-    // per-tier sweep cap so even slow CPUs stay comfortably sub-1s.
-    const double per_tier_ms = std::clamp(140.0 / static_cast<double>(candidates.size()), 20.0, 35.0);
-    const int target_reps = std::clamp(static_cast<int>(per_tier_ms / std::max(min_unit_ms, 0.05)), 3, 32);
-    constexpr double MAX_SWEEP_MS = 90.0;
+    // Adaptive repetition count across 8 interleaved sweeps (alternating forward/reverse with
+    // cyclic starting offsets so no tier runs back-to-back across sweep boundaries):
+    //   - Budgets ~420 ms total measurement across all candidate tiers so each tier is sampled
+    //     at 8 distinct time windows, preventing transient background bursts from polluting
+    //     half of any tier's samples while giving enough samples for a stable Q2 mean.
+    //   - Hard per-tier sweep cap keeps slow CPUs comfortably bounded.
+    constexpr int NUM_SWEEPS = 8;
+    const double per_tier_total_ms = std::clamp(420.0 / static_cast<double>(candidates.size()), 60.0, 120.0);
+    const double per_tier_sweep_ms = per_tier_total_ms / static_cast<double>(NUM_SWEEPS);
+    const int target_reps = std::clamp(
+        static_cast<int>(std::ceil(per_tier_sweep_ms / std::max(min_unit_ms, 0.05))),
+        3,
+        64
+    );
+    const bool settle_unit = (min_unit_ms <= 2.5);
+    constexpr double MAX_SWEEP_MS = 30.0;
 
     std::vector<std::vector<double>> unit_samples(candidates.size());
+    for (auto& sv : unit_samples)
+        sv.reserve(static_cast<size_t>(NUM_SWEEPS) * target_reps);
 
-    // Two interleaved sweeps (forward + reverse order) to cancel turbo/thermal drift; per-unit
-    // median rejects single OS scheduler/preemption hiccups on busy multi-core systems.
-    for (int sweep = 0; sweep < 2; ++sweep)
+    const size_t n_c = candidates.size();
+    size_t last_ci = n_c;
+    for (int sweep = 0; sweep < NUM_SWEEPS; ++sweep)
     {
-        for (size_t k_idx = 0; k_idx < candidates.size(); ++k_idx)
+        const bool rev = (sweep & 1) != 0;
+        size_t offset = (static_cast<size_t>(sweep) * (n_c / 2 + 1)) % n_c;
+        const size_t first_ci = rev ? ((n_c - 1 + offset) % n_c) : offset;
+        if (first_ci == last_ci)
+            offset = (offset + 1) % n_c;
+
+        for (size_t k_idx = 0; k_idx < n_c; ++k_idx)
         {
-            const size_t ci = (sweep == 0) ? k_idx : (candidates.size() - 1 - k_idx);
+            const size_t ci = rev
+                ? ((n_c - 1 - k_idx + offset) % n_c)
+                : ((k_idx + offset) % n_c);
+            last_ci = ci;
             g_isa = candidates[ci];
+            // Untimed transition unit absorbs layout cache switch and AVX-512 <-> AVX2 clock
+            // license transitions before recording samples for this tier.
+            if (settle_unit)
+                run_unit(ci, cursor);
             const auto sweep_t0 = std::chrono::steady_clock::now();
             int ran = 0;
             for (int r = 0; r < target_reps; ++r)
@@ -435,7 +505,7 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
                 ++ran;
                 const double elapsed_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sweep_t0).count();
-                if (ran >= 3 && elapsed_ms >= MAX_SWEEP_MS) break;
+                if (ran >= 2 && elapsed_ms >= MAX_SWEEP_MS) break;
             }
         }
     }
@@ -452,9 +522,20 @@ std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu
         auto& sv = unit_samples[ci];
         std::sort(sv.begin(), sv.end());
         const size_t n_s = sv.size();
-        const double med_sec = (n_s == 0) ? 0.0
-            : (n_s & 1) ? sv[n_s / 2] : 0.5 * (sv[n_s / 2 - 1] + sv[n_s / 2]);
-        const double gbps = (med_sec > 0.0) ? (unit_bytes / med_sec / 1e9) : 0.0;
+        double rep_sec = 0.0;
+        if (n_s > 0)
+        {
+            // Mean of the second quartile [25%, 50%) of sorted per-unit durations: discards the
+            // fastest 25% (warm-cache / brief boost outliers) and the slowest 50% (OS preemption,
+            // scheduler hiccups, and background process interference).
+            const size_t q1 = n_s / 4;
+            const size_t q2 = std::max(q1 + 1, (n_s + 1) / 2);
+            double sum_sec = 0.0;
+            for (size_t i = q1; i < q2; ++i)
+                sum_sec += sv[i];
+            rep_sec = sum_sec / static_cast<double>(q2 - q1);
+        }
+        const double gbps = (rep_sec > 0.0) ? (unit_bytes / rep_sec / 1e9) : 0.0;
         scores.push_back({ candidates[ci], gbps });
     }
     std::sort(scores.begin(), scores.end(), [](const Score& a, const Score& b) { return a.gbps > b.gbps; });
