@@ -14,11 +14,9 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 |---|---|---|---|
 | `EXL3_QKV_SLICE` | `1` | `0` | the RDNA multi-matrix GEMV has no sliced form |
 | `EXL3_INT8_GEMV` | `2` | `0` | the RDNA fdot2 GEMVs are faster at these shapes |
-| `EXL3_INT8_PREFILL` | `1` | `0` | CUDA-only `mma.m16n8k32` INT8 prefill path (`sm_80+`) |
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
-| `EXL3_HC_FOLD` | `0` | `1` | the per-launch cost dominates the mHC decode kernels on RDNA |
 
 ## Attention
 
@@ -85,14 +83,15 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
 expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
 rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
 
-### `EXL3_HC_FOLD` (default: `0` on CUDA, `1` on ROCm)
+### `EXL3_HC_FOLD` (default: `1`)
 
 Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
-(up to 32 rows): a site's residual update (`hc_apply`) is deferred and run inside the next site's
-mix kernel, and the RMSNorm that follows a mix runs inside the mix's finalize kernel, two launches
-fewer per site. The folded kernels repeat the unfused kernels' arithmetic in the same order, so
-the outputs are bit-identical either way (`tests/test_hc_fold.py`). On by default on ROCm, where
-the per-launch cost is a large part of these small kernels; `1` enables it on CUDA as well.
+(up to 8 rows on CUDA, 32 on ROCm): a site's residual update (`hc_apply`) is deferred and run inside
+the next site's mix kernel, and the RMSNorm that follows a mix runs inside the mix's finalize
+kernel, two launches fewer per site. The folded kernels repeat the unfused kernels' arithmetic in
+the same order, so the outputs are bit-identical either way (`tests/test_hc_fold.py`). The row cap
+is higher on ROCm, where the per-launch cost is a larger part of these small kernels. Set to `0` to
+run the unfused launches.
 
 ### `EXL3_GR_MIX_TILED` (default: `1`)
 
@@ -366,23 +365,26 @@ per-expert MoE dequant path (small row counts per expert), the rotated-basis pip
 (input Hadamard → GEMM → output Hadamard) is kept. Set to `1` to force the rotated-basis
 pipeline everywhere, for A/B testing.
 
-### `EXL3_INT8_PREFILL` (default: `1` on CUDA `sm_80+`, `0` on ROCm; CUDA only)
+### `EXL3_INT8_PREFILL` (default: `1`; CUDA `sm_80+` and ROCm RDNA3/RDNA4)
 
 INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
 `EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
 path is taken (chunk rows > 144 or forced reconstruct). Weights are reconstructed directly to
 symmetric `int8` with a fixed per-tensor scale derived from the `mul1` codebook, activations are
 Hadamard-rotated and per-row quantized to `int8` (fused directly into `silu_mul`/`gelu_mul`/
-`relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores. Layers
-above `EXL3_INT8_PREFILL_MAX_K` (e.g. `lm_head` at 6–8 bpw), legacy `mcg`/`3inst` tensors, and
-`sm_75` (Turing) devices automatically fall back to the fp16 reconstruct path.
+`relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores (INT8
+WMMA on RDNA3/RDNA4). Layers above `EXL3_INT8_PREFILL_MAX_K` (e.g. `lm_head` at 6–8 bpw), legacy
+`mcg`/`3inst` tensors, `sm_75` (Turing) devices and ROCm targets other than gfx11/gfx12
+automatically fall back to the fp16 reconstruct path. On ROCm the fused MoE kernel's INT8 mainloop
+has its own switch, `EXL3_ROCM_MOE_INT8`.
 
 - `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
-- `1` (default on CUDA `sm_80+`): custom `mma.sync.aligned.m16n8k32` INT8 GEMM (`igemm_had_dequant`)
-  with the 128-point output Hadamard, dequantization scales, and `svh` sign vector fused into the
-  shared-memory epilogue. Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3×
-  long-chunk prefill speedup across Ampere, Ada, and Blackwell with negligible quality delta
-  (`KL ~ 0.001–0.002`, `|ΔPPL| < 0.3%`).
+- `1` (default): custom INT8 GEMM (`igemm_had_dequant`; `mma.sync.aligned.m16n8k32` on CUDA,
+  `v_wmma_i32_16x16x16_iu8` on RDNA3/RDNA4 in `rocm/igemm_had_rocm.cu`) with the 128-point output
+  Hadamard, dequantization scales, and `svh` sign vector fused into the shared-memory epilogue.
+  Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3× long-chunk prefill
+  speedup across Ampere, Ada, and Blackwell with negligible quality delta (`KL ~ 0.001–0.002`,
+  `|ΔPPL| < 0.3%`).
 - `2`: `cublasLtMatmul` (`int8 × int8 → int32`) followed by a standalone Hadamard dequantization
   kernel (`had_r_128_dequant_int32`), requiring an `int32` scratch buffer; kept for A/B comparison.
 
@@ -413,6 +415,21 @@ LDS holds for these kernels, and the barrier then deadlocks with the GPU at 100%
 clamps grids to one block per WGP, which is what the API returns anyway for the regular shapes on
 gfx1100 and gfx1201. Set higher to allow more blocks per WGP, or `0` to trust the API. The fused
 MoE kernel has its own bound (`EXL3_ROCM_MOE_BPS=1` forces one block per WGP there).
+
+### `EXL3_ROCM_MOE_INT8` (ROCm; default: `1` on RDNA4 (gfx12), `0` on RDNA3 (gfx11))
+
+INT8 WMMA mainloop for the pipelined fused MoE kernel (`EXL3_ROCM_MOE_PIPE`), for `mul1` experts at
+integer rates up to 5 bpw and half-integer rates up to 3.5 bpw. Activations are quantized to per-row
+`int8` and the trellis decodes straight to `int8` weights inside the kernel, and the matmul runs on
+`v_wmma_i32_16x16x16_iu8`. On RDNA4 INT8 WMMA runs at twice the FP16 rate; on RDNA3 it runs at the
+FP16 rate, so the path saves only operand bandwidth there and is off by default. `1` forces it on
+for any gfx11/gfx12 target (other targets are unaffected), `0` keeps the FP16 mainloop for all rows.
+Dense layers and single-expert MoE calls follow `EXL3_INT8_PREFILL` instead.
+
+### `EXL3_ROCM_MOE_INT8_MIN_ROWS` (ROCm; default: `49`)
+
+Fewest rows an expert batch needs before it takes the `EXL3_ROCM_MOE_INT8` mainloop; smaller
+batches stay on the FP16 mainloop.
 
 ### `EXL3_DEBUG_AUTOTUNE` (default: unset)
 
