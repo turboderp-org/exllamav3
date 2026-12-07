@@ -171,6 +171,140 @@ def _qsa_pool_update_kernel(
         tl.store(prow + offs_p, y_ps, mask = ps_ok)
 
 
+@triton.jit(do_not_specialize = ["num_pages_per_row"])
+def _qsa_prep_kernel(
+    qk,                  # (bsz * Q_LEN, (H_i + 1) * D) fp16 fused index_qk_proj output
+    q_norm_w,            # (D,) fp16
+    k_norm_w,            # (D,) fp16
+    q_out,               # (bsz * Q_LEN, H_i, D) fp16 normed + partial-NEOX roped (unused when HAS_Q == 0)
+    raw_plane,           # flat (pages * page_size, D) fp16 raw indexer keys
+    pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
+    inv_freq,            # (ROPE_R // 2,) fp32
+    block_table,         # (bsz, num_pages_per_row) i32
+    cache_seqlens,       # (bsz,) i32, pre-append counts
+    num_pages_per_row,
+    page_size: tl.constexpr,
+    P: tl.constexpr,
+    H_i: tl.constexpr,
+    D: tl.constexpr,
+    ROPE_R: tl.constexpr,
+    attn_factor: tl.constexpr,
+    q_eps: tl.constexpr,
+    k_eps: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    HAS_Q: tl.constexpr,
+):
+    """Consolidated QSA indexer prep: replaces _qsa_stage_kernel + _mla_plane_update_kernel +
+    _qsa_pool_update_kernel + query rope_gr with ONE launch.
+    Grid: (bsz, Q_PROGS + Q_LEN + MAXPOOLS) where Q_PROGS = Q_LEN * H_i if HAS_Q else 0.
+    Three disjoint CTA roles (zero cross-CTA sync, race-free for any bsz and Q_LEN):
+      1) [0, Q_PROGS): query heads -> RMSNorm (+1) + partial NEOX RoPE at cache_seqlens[b] + s -> q_out
+      2) [Q_PROGS, Q_PROGS + Q_LEN): raw_k direct paged scatter -> raw_plane
+      3) [Q_PROGS + Q_LEN, ...): pool block update reading pre-existing tokens (t < pos0) from
+         raw_plane and current-step tokens (t >= pos0) directly from read-only qk -> pool_plane."""
+    b = tl.program_id(0)
+    p = tl.program_id(1)
+    Q_PROGS: tl.constexpr = (Q_LEN * H_i) if HAS_Q else 0
+
+    HALF: tl.constexpr = ROPE_R // 2
+    PASS: tl.constexpr = D - ROPE_R
+    PS_W: tl.constexpr = PASS if (PASS & (PASS - 1)) == 0 else D
+    offs_h = tl.arange(0, HALF)
+    if PASS > 0:
+        offs_p = D - PS_W + tl.arange(0, PS_W)
+        ps_ok = offs_p >= ROPE_R
+
+    pos0 = tl.load(cache_seqlens + b)
+
+    if HAS_Q and p < Q_PROGS:
+        s = p // H_i
+        h = p % H_i
+        src = qk + ((b * Q_LEN + s) * (H_i + 1) + h) * D
+        x_lo = tl.load(src + offs_h).to(tl.float32)
+        x_hi = tl.load(src + HALF + offs_h).to(tl.float32)
+        ssq = tl.sum(x_lo * x_lo, axis = 0) + tl.sum(x_hi * x_hi, axis = 0)
+        if PASS > 0:
+            x_ps = tl.load(src + offs_p, mask = ps_ok, other = 0.0).to(tl.float32)
+            ssq += tl.sum(x_ps * x_ps, axis = 0)
+        rstd = tl.rsqrt(ssq / D + q_eps)
+        y_lo = (x_lo * rstd * (tl.load(q_norm_w + offs_h).to(tl.float32) + 1.0)).to(tl.float16).to(tl.float32)
+        y_hi = (x_hi * rstd * (tl.load(q_norm_w + HALF + offs_h).to(tl.float32) + 1.0)).to(tl.float16).to(tl.float32)
+
+        pos_f = (pos0 + s).to(tl.float32)
+        fr = tl.load(inv_freq + offs_h) * pos_f
+        cosv = tl.cos(fr) * attn_factor
+        sinv = tl.sin(fr) * attn_factor
+        r_lo = (y_lo * cosv - y_hi * sinv).to(tl.float16)
+        r_hi = (y_hi * cosv + y_lo * sinv).to(tl.float16)
+
+        dst = q_out + ((b * Q_LEN + s) * H_i + h) * D
+        tl.store(dst + offs_h, r_lo)
+        tl.store(dst + HALF + offs_h, r_hi)
+        if PASS > 0:
+            y_ps = (x_ps * rstd * (tl.load(q_norm_w + offs_p, mask = ps_ok, other = 0.0).to(tl.float32) + 1.0)).to(tl.float16)
+            tl.store(dst + offs_p, y_ps, mask = ps_ok)
+    elif p < Q_PROGS + Q_LEN:
+        s = p - Q_PROGS
+        pos = pos0 + s
+        bt = block_table + b * num_pages_per_row
+        phys = tl.load(bt + pos // page_size)
+        src = qk + ((b * Q_LEN + s) * (H_i + 1) + H_i) * D
+        dst = raw_plane + (phys.to(tl.int64) * page_size + pos % page_size) * D
+        offs_d = tl.arange(0, D)
+        tl.store(dst + offs_d, tl.load(src + offs_d))
+    else:
+        pi = p - Q_PROGS - Q_LEN
+        t_end = pos0 + Q_LEN
+        pool = pos0 // P + pi
+        if pool * P >= t_end:
+            return
+        bt = block_table + b * num_pages_per_row
+        phys0 = tl.load(bt + (pool * P) // page_size)
+        row0 = phys0.to(tl.int64) * page_size + (pool * P) % page_size
+
+        acc_lo = tl.zeros((HALF,), tl.float32)
+        acc_hi = tl.zeros((HALF,), tl.float32)
+        if PASS > 0:
+            acc_ps = tl.zeros((PS_W,), tl.float32)
+        cnt = 0.0
+        for j in range(P):
+            t = pool * P + j
+            if t < t_end:
+                if t < pos0:
+                    src = raw_plane + (row0 + j) * D
+                else:
+                    src = qk + ((b * Q_LEN + (t - pos0)) * (H_i + 1) + H_i) * D
+                acc_lo += tl.load(src + offs_h).to(tl.float32)
+                acc_hi += tl.load(src + HALF + offs_h).to(tl.float32)
+                if PASS > 0:
+                    acc_ps += tl.load(src + offs_p, mask = ps_ok, other = 0.0).to(tl.float32)
+                cnt += 1.0
+
+        m_lo = (acc_lo / cnt).to(tl.float16).to(tl.float32)
+        m_hi = (acc_hi / cnt).to(tl.float16).to(tl.float32)
+        ssq = tl.sum(m_lo * m_lo, axis = 0) + tl.sum(m_hi * m_hi, axis = 0)
+        if PASS > 0:
+            m_ps = (acc_ps / cnt).to(tl.float16).to(tl.float32)
+            ssq += tl.sum(m_ps * m_ps, axis = 0)
+        rstd = tl.rsqrt(ssq / D + k_eps)
+        y_lo = (m_lo * rstd * (tl.load(k_norm_w + offs_h).to(tl.float32) + 1.0)).to(tl.float16)
+        y_hi = (m_hi * rstd * (tl.load(k_norm_w + HALF + offs_h).to(tl.float32) + 1.0)).to(tl.float16)
+
+        pos_f = (pool * P).to(tl.float32)
+        fr = tl.load(inv_freq + offs_h) * pos_f
+        cosv = (tl.cos(fr) * attn_factor).to(tl.float16)
+        sinv = (tl.sin(fr) * attn_factor).to(tl.float16)
+        r_lo = y_lo * cosv - y_hi * sinv
+        r_hi = y_hi * cosv + y_lo * sinv
+
+        prow = pool_plane + (phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)) * D
+        tl.store(prow + offs_h, r_lo)
+        tl.store(prow + HALF + offs_h, r_hi)
+        if PASS > 0:
+            y_ps = (m_ps * rstd * (tl.load(k_norm_w + offs_p, mask = ps_ok, other = 0.0).to(tl.float32) + 1.0)).to(tl.float16)
+            tl.store(prow + offs_p, y_ps, mask = ps_ok)
+
+
 @triton.jit(do_not_specialize = ["k_len", "num_pages_per_seq", "num_splits", "split_len"])
 def _qsa_sparse_split_kernel(
     q,                   # (bsz, 1, n_q_heads, head_dim) fp16, normed + roped

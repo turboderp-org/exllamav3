@@ -561,12 +561,27 @@ class Attention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
-            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            # The graph path's bundle takes the relative-state projection (target 4) or QSA indexer
+            # qk projection (target 5) along as narrower slices sharing the same input x
             self.multi_qkv_bc = self.multi_qkv
             rel = getattr(self.rel_bias, "proj", None)
+            qsa_proj = getattr(self.qsa_indexer, "index_qk_proj", None)
             if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
                 try:
                     self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
+            elif (
+                os.environ.get("EXL3_QSA_QKV_BUNDLE", "1") != "0" and
+                self.multi_qkv is not None and
+                qsa_proj is not None and qsa_proj.quant_type == "exl3" and
+                qsa_proj.inner.bias is None and qsa_proj.in_features == self.q_proj.in_features
+            ):
+                try:
+                    mq_qsa = SlicedMultiLinear(self.device, linears, extra = [qsa_proj])
+                    extra_tid = len(linears)
+                    mq_qsa.meta[0] = torch.where(mq_qsa.meta[0] == extra_tid, 5, mq_qsa.meta[0])
+                    self.multi_qkv_bc = mq_qsa
                 except (ValueError, AssertionError):
                     pass
         if self.multi_qkv is not None:

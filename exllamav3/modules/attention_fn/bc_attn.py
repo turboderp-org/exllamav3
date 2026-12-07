@@ -200,7 +200,9 @@ class BCAttn:
         mqg = module.multi_qg
         mqkv = getattr(module, "multi_qkv_bc", None) or getattr(module, "multi_qkv", None)
         w = max(self.hidden_padded, self.num_q_heads * self.head_dim)
-        xh = g_tensor_cache.get(self.device, (2 * MAX_R * w,), torch.half, "bca_xh")
+        n_src = max(2, mqkv.num_src if mqkv is not None else 2)
+        xh_elems = max(2 * MAX_R * w, n_src * MAX_R * self.hidden_padded)
+        xh = g_tensor_cache.get(self.device, (xh_elems,), torch.half, "bca_xh")
 
         self.o_dtype = module.o_proj.inner.default_out_dtype
         self.use_k_as_v = getattr(module, "use_k_as_v", False)
@@ -590,6 +592,7 @@ class BCAttn:
         from .qsa_triton import (
             _qsa_stage_kernel,
             _qsa_pool_update_kernel,
+            _qsa_prep_kernel,
             _qsa_sparse_split_kernel,
         )
         from .triton_paged import _paged_attn_decode_combine_kernel, _paged_attn_decode_combine_kernel_pq, combine_subtiles
@@ -613,27 +616,49 @@ class BCAttn:
         kraw = sbuf("bca_qsa_kraw", R, Di)
 
         pr32 = self._pointer_range_32()
-        k_stage = _compile_kernel(dev, _qsa_stage_kernel,
-            {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
-            | {n: "constexpr" for n in ("eps", "H_i", "D")},
-            dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
+        fuse_prep = (
+            os.environ.get("EXL3_QSA_FUSE_PREP", "1") != "0" and
+            int(rope.rope_settings.rope_style) == 2
+        )
+        if fuse_prep:
+            k_stage = _compile_kernel(dev, _qsa_prep_kernel,
+                {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "k_norm_w": "*fp16:16",
+                 "q_out": "*fp16:16", "raw_plane": "*fp16:16", "pool_plane": "*fp16:16",
+                 "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                 "num_pages_per_row": "i32"}
+                | {n: "constexpr" for n in (
+                    "page_size", "P", "H_i", "D", "ROPE_R", "attn_factor",
+                    "q_eps", "k_eps", "Q_LEN", "HAS_Q")},
+                dict(page_size = PAGE_SIZE, P = cr, H_i = Hi, D = Di, ROPE_R = rotate_dims,
+                     attn_factor = float(rope.attn_factor),
+                     q_eps = float(idx.q_layernorm.rms_norm_eps),
+                     k_eps = float(idx.k_layernorm.rms_norm_eps),
+                     Q_LEN = q_len, HAS_Q = (regime == 1)),
+                2, 1, pointer_range_32 = pr32)
+            k_raw_append = None
+            k_pool_update = None
+        else:
+            k_stage = _compile_kernel(dev, _qsa_stage_kernel,
+                {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
+                | {n: "constexpr" for n in ("eps", "H_i", "D")},
+                dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
 
-        k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
-            {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
-             "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
-            | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
-            dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
+            k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
+                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+                 "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
+                | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
+                dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
 
-        k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
-            {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
-             "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
-             "num_pages_per_row": "i32", "append_len": "i32"}
-            | {n: "constexpr" for n in (
-                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
-            dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
-                 attn_factor = float(rope.attn_factor),
-                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
-            pointer_range_32 = pr32)
+            k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
+                {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
+                 "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                 "num_pages_per_row": "i32", "append_len": "i32"}
+                | {n: "constexpr" for n in (
+                    "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
+                dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
+                     attn_factor = float(rope.attn_factor),
+                     eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
+                pointer_range_32 = pr32)
 
         wts = scores = pool_idx = indices = dsa_arr = None
         k_fewq = k_expand = k_sp_split = k_sp_combine = None
@@ -759,7 +784,7 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                if not causal:
+                if not causal or position_ids is not None:
                     return None
                 regime = 1
                 if bsz == 1:
