@@ -823,7 +823,14 @@ class GatedResidual(Module):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
         post, mixed = self._mix(streams, params = params)
-        return post.view(b, s, self.hc_mult), None, mixed.view(b, s, self.hidden_size)
+        mixed = mixed.view(b, s, self.hidden_size)
+        if params is not None and params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
+        return post.view(b, s, self.hc_mult), None, mixed
 
     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
         """HyperConnection.mix_norm interface: the norm is never folded here (normed False)"""
@@ -923,6 +930,12 @@ class GatedResidual(Module):
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
         mixed = mixed.view(b, s, self.hidden_size)
+        if params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
         dt = out_dtype or self.out_dtype
         return mixed if dt is None else mixed.to(dt)
 

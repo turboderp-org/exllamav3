@@ -5,7 +5,7 @@ from ..util.tensor import to2
 from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
-from .hyperconnections import HyperConnection, hc_flush
+from .hyperconnections import HyperConnection, GatedResidual, hc_flush
 from ..util import profile_opt
 
 class TransformerBlock(Module):
@@ -242,10 +242,23 @@ class TransformerBlock(Module):
             else:
                 x += y
 
+        tail_hc = self.mlp_hc or self.attn_hc
+        if (
+            export_state
+            and isinstance(tail_hc, GatedResidual)
+            and tail_hc.next_site is not None
+            and not params.get("prefill")
+        ):
+            # GatedResidual models (Qwen4) carry a multi-stream residual stack and collapse it
+            # into a single hidden state at the next site's mix; defer capture to that successor
+            # so drafters (DFlash2) receive the collapsed 1-stream state rather than stream mean
+            params["_gr_export_next"] = tail_hc.next_site
+            export_state = False
+
         if export_state:
             hc_flush(params)
             s = params.get("export_states")
-            if not s:
+            if s is None:
                 s = params["export_states"] = []
             # With hyperconnections the residual is a stream stack; export the stream mean as
             # the collapsed hidden state (streams start as broadcast copies of the embedding),
