@@ -176,6 +176,16 @@ __device__ __forceinline__ unsigned int __dp4a(unsigned int a, unsigned int b, u
 // extensions (gfx1010) has no such instruction; the compiler's invocability test selects the FMA form there.
 // EXL3_FORCE_SCALAR_DOT (and EXL3_FORCE_WMMA_EMULATION, rdna_wmma_emu.cuh) build the fallbacks on a part
 // that has the instructions, to test them
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+__device__ __forceinline__ float exl3_fdot2(__hip_bfloat162 a, __hip_bfloat162 b, float c)
+{
+    return fmaf(__bfloat162float(a.x), __bfloat162float(b.x),
+           fmaf(__bfloat162float(a.y), __bfloat162float(b.y), c));
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ float exl3_fdot2(T a, T b, float c)
 {
