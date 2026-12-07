@@ -641,14 +641,16 @@ class Tokenizer:
         if not decode_special_tokens:
 
             max_token = self.raw_vocab_size
-            seq = [t for t in seq if (t != self.pad_token_id and t < max_token and t != self.eos_token_id)]
+            seq = [t for t in seq if t != self.pad_token_id and t != self.eos_token_id and
+                   (t < max_token or t in self.unspecial_id_to_piece)]
             if self.eos_token_id in seq: seq = seq[:seq.index(self.eos_token_id)]
             return self.decode_unspecial(seq)
 
         else:
 
             max_token = self.raw_vocab_size
-            seq = [t for t in seq if (t != self.pad_token_id and t < max_token)]
+            seq = [t for t in seq if t != self.pad_token_id and
+                   (t < max_token or t in self.extended_id_to_piece)]
             text = ""
             start = 0
             end = 0
