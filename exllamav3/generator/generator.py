@@ -2543,6 +2543,7 @@ class Generator:
 
         prompts = prompt if isinstance(prompt, list) else [prompt]
         batch_size = len(prompts)
+        jobs = []
         for idx, p in enumerate(prompts):
             if isinstance(p, str):
                 input_ids = self.tokenizer.encode(
@@ -2586,8 +2587,18 @@ class Generator:
 
             if seed is not None: seed += 1
 
-            serial = self.enqueue(job)
-            order[serial] = idx
+            jobs.append(job)
+
+        try:
+            for idx, job in enumerate(jobs):
+                serial = self.enqueue(job)
+                order[serial] = idx
+        except Exception:
+            for job in reversed(jobs):
+                if job in self.pending_jobs:
+                    self.cancel(job)
+            raise
+        del jobs
 
         # Collect outputs until all jobs finish
         completions = [""] * batch_size
