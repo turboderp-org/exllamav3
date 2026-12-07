@@ -37,6 +37,25 @@ void silu_oai_mul
     const float act_limit
 );
 
+void softcap_swiglu_mul_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u,
+    Graph* graph
+);
+
+void softcap_swiglu_mul
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u
+);
+
 void gelu_mul_gr
 (
     const at::Tensor& x,

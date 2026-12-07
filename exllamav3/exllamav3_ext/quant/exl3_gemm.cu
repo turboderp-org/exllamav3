@@ -12,12 +12,14 @@ namespace cg = cooperative_groups;
 #include "exl3_devctx.cuh"
 #include "exl3_gemv.cuh"
 #include "exl3_gemv_int8.cuh"
+#if !defined(USE_ROCM)
+    #include "exl3_gemv_fp32.cuh"
+#endif
 #include "coop_autotune.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_mgemv_rdna.cuh"
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
-#include <set>
 #include <vector>
 
 int exl3_gemm_tilesize_k_g[] = {EXL3_GEMM_TILESIZE_K};
@@ -38,8 +40,6 @@ limitations:
 - k % 16 == 0
 - n % 128 == 0
 */
-
-std::set<void*> kernel_attr_set[MAX_DEVICES] = {};
 
 uint64_t roundup_pow2(uint64_t x)
 {
@@ -75,8 +75,8 @@ uint64_t gemm_autotune_hash
         h *= 1099511628211ull;
     };
     mix((uint64_t) (half_k ? 1 : 0));
-    // Past 16 rows, buckets follow the multi-row tile heights so each is tuned separately
-    mix((uint64_t) (size_m <= 16 ? roundup_pow2(size_m) : MIN(CEIL_DIVIDE(size_m, 16) * 16, 64)));
+    // Past 16 rows, buckets follow the multi-row tile heights (up to 128) so each is tuned separately
+    mix((uint64_t) (size_m <= 16 ? roundup_pow2(size_m) : MIN(CEIL_DIVIDE(size_m, 16) * 16, 128)));
     mix((uint64_t) size_k);
     mix((uint64_t) size_n);
     mix((uint64_t) K);
@@ -217,15 +217,38 @@ int exl3_gemm_gr
     }
 #endif
 
+#if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
+        exl3_gemv_fp32_first(device, K, size_k, size_n) &&
+        exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                  size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                  device, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 0;
+    }
+#endif
+
     // Experimental fused int8-activation GEMV path (EXL3_INT8_GEMV=1) for mul1 tensors. Rows are
     // processed as successive GEMV launches, so this is only sensible for small m (the reconstruct
     // threshold keeps m <= 144 in practice). Not graph-capturable yet; graphed callers fall through
     // to the regular kernel.
-    if (mul1 && exl3_gemv_int8_enabled())
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && mul1 && exl3_gemv_int8_enabled())
     {
         if (exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
             return 0;
     }
+
+#if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+        exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                  size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                  device, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 0;
+    }
+#endif
 
     int block_dim;
     int shape_idx;
@@ -385,12 +408,7 @@ int exl3_gemm_gr
     if (!kernel) return 0;
 
     // Launch
-    if (kernel_attr_set[device].find((void*) kernel) == kernel_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
-        kernel_attr_set[device].insert((void*) kernel);
-        cuda_check(cudaPeekAtLastError());
-    }
+    CoopKernelAutotuner::raise_smem_limit((void*) kernel, smem_max);
     EXL3_COOP_LAUNCH
     (
         (void*) kernel,
@@ -504,7 +522,8 @@ int exl3_mgemm_gr
     const c10::optional<at::Tensor>& c_ptrs,
     const c10::optional<at::Tensor>& n_stride_list,
     const c10::optional<at::Tensor>& had_src_list,
-    int num_had_src
+    int num_had_src,
+    int n_div
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(A.device());
@@ -555,19 +574,23 @@ int exl3_mgemm_gr
     // scheduled as independent z-groups so unequal matrices (e.g. Q vs K/V) can't leave groups
     // idle. B/svh/c_ptrs entries are pre-offset to the slice's first column, size_n_list holds
     // the slice width, n_stride_list the source's full width (the row stride of B and C), and
-    // had_src_list maps each slice to its source: suh and the A_had slabs are per source
+    // had_src_list maps each slice to its source: suh and the A_had slabs are per source. The sources
+    // may read different inputs: A then holds several, and had_src_list goes on past the slices with
+    // the input of each source (not range-checked here: the list lives on the device)
     const int* n_stride_list_ptr = nullptr;
     const int* had_src_list_ptr = nullptr;
     if (had_src_list)
     {
         TORCH_CHECK(size_n_list && c_ptrs && n_stride_list,
                     "exl3_mgemm: sliced mode requires size_n_list, c_ptrs and n_stride_list");
-        TORCH_CHECK(bszm_in == 1 && !indices && !weights && num_tokens == 1 && min_index < 0,
-                    "exl3_mgemm: sliced mode is single-input, unfiltered and single-token");
+        TORCH_CHECK(!indices && !weights && num_tokens == 1 && min_index < 0,
+                    "exl3_mgemm: sliced mode is unfiltered and single-token");
         TORCH_CHECK_DTYPE(had_src_list.value(), kInt);
         TORCH_CHECK_DTYPE(n_stride_list.value(), kInt);
         TORCH_CHECK(had_src_list.value().size(0) >= bszm_out && n_stride_list.value().size(0) >= bszm_out,
                     "exl3_mgemm: had_src_list / n_stride_list must have one entry per slice");
+        TORCH_CHECK(bszm_in == 1 || had_src_list.value().size(0) >= bszm_out + num_had_src,
+                    "exl3_mgemm: sliced mode with several inputs needs the input of each source after the slices");
         TORCH_CHECK(num_had_src > 0 && suh.size(0) >= num_had_src,
                     "exl3_mgemm: sliced mode needs one suh entry per source");
         n_stride_list_ptr = (const int*) n_stride_list.value().data_ptr();
@@ -577,6 +600,11 @@ int exl3_mgemm_gr
     {
         TORCH_CHECK(!n_stride_list, "exl3_mgemm: n_stride_list requires had_src_list");
     }
+
+    // Per-matrix widths below the max: the kernel's column tile has to divide every one of them, which the
+    // caller vouches for with n_div, a width that divides them all (the widths live on the device)
+    TORCH_CHECK(n_div <= 0 || (size_n_list && n_div % 128 == 0), "exl3_mgemm: n_div goes with size_n_list, in 128-column blocks");
+    auto tile_divides = [&] (int shape) { return n_div <= 0 || n_div % exl3_gemm_tilesize_n_g[shape] == 0; };
 
     // The kernel writes one hadamard-transformed input slab PER MATRIX (A_had + j * m * k), or
     // per source in sliced mode; an undersized scratch is silent OOB corruption (found the hard way)
@@ -596,11 +624,17 @@ int exl3_mgemm_gr
         if (bszm_out > num_indices) bszm_out = num_indices;
     }
 
+    // Range filtering stages the filtered indices and weights in fixed device arrays of MAX_INDICES entries
+    // (exl3_gemm_kernel.cuh), written with no bound check
+    TORCH_CHECK(min_index < 0 || MAX(bszm_in, bszm_out) <= MAX_INDICES,
+                "exl3_mgemm: expert-range filtering supports at most ", MAX_INDICES, " slots");
+
     // Slot j reads A[j] unless A is broadcast, and (without output pointers) writes C[j]. With no matrices
     // no slot runs. The weighted reduction then sums each token's slots into C[t]
     if (B.size(0))
     {
-        TORCH_CHECK(bszm_in == 1 || bszm_in >= bszm_out, "exl3_mgemm: A must hold one input, or one per slot");
+        TORCH_CHECK(bszm_in == 1 || bszm_in >= bszm_out || had_src_list,
+                    "exl3_mgemm: A must hold one input, or one per slot");
         TORCH_CHECK(c_list_ptr || bszm_out >= bszm_in, "exl3_mgemm: C must hold one output per slot");
     }
 
@@ -702,6 +736,19 @@ int exl3_mgemm_gr
     }
 #endif
 
+#if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && min_index < 0 && num_tokens == 1 &&
+        exl3_mgemm_fp32_try_launch(A_ptr, B_ptr_ptr, C_ptr, suh_ptr_ptr, svh_ptr_ptr,
+                                   indices_ptr, weights_ptr, size_n_list_ptr, c_list_ptr,
+                                   n_stride_list_ptr, had_src_list_ptr,
+                                   size_m, size_k, size_n, bszm_in, bszm_out,
+                                   K, half_k, cb, c_fp32, device, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 0;
+    }
+#endif
+
     int shape_idx;
     int block_dim;
     fp_exl3_mgemm_kernel kernel;
@@ -753,6 +800,7 @@ int exl3_mgemm_gr
             size_m, size_k, size_n, K, c_fp32, device, cc, total_sms, cb, bszm_in, bszm_out, half_k
         );
         if (had_src_list) autotune_key ^= 0x9e3779b97f4a7c15ull;   // sliced launches tune separately
+        if (n_div > 0) autotune_key ^= 0xc2b2ae3d27d4eb4full * (uint64_t) n_div;   // as do restricted tile sets
 
         CoopAutotuneLaunch tuned;
         if (CoopKernelAutotuner::launch_locked(autotune_key, kernelArgs, smem_max, stream, &tuned))
@@ -767,6 +815,7 @@ int exl3_mgemm_gr
             for (int candidate_shape_idx = 1; candidate_shape_idx <= EXL3_GEMM_NUM_SHAPES; ++candidate_shape_idx)
             {
                 if (!exl3_gemm_shape_compat(candidate_shape_idx, size_m, size_k, size_n, K, half_k)) continue;
+                if (!tile_divides(candidate_shape_idx)) continue;
 
                 fp_exl3_mgemm_kernel candidate_kernel = get_mgemm_kernel_ptr(K, candidate_shape_idx, c_fp32, cb, half_k);
                 if (!candidate_kernel) continue;
@@ -798,10 +847,29 @@ int exl3_mgemm_gr
         }
     }
 
+    // The static choice goes by the max width: when its tile does not divide the narrower ones, the first
+    // shape that fits takes its place
+    int static_shape_idx = force_shape_idx;
+    if (force_shape_idx <= 0 && n_div > 0)
+    {
+        select_exl3_mgemm_kernel
+        (
+            cc, size_m, size_k, size_n, K, c_fp32,
+            force_shape_idx, nullptr, &static_shape_idx,
+            nullptr, cb, bszm_in, bszm_out, half_k
+        );
+        for (int i = 1; i <= EXL3_GEMM_NUM_SHAPES && !tile_divides(static_shape_idx); ++i)
+            if (tile_divides(i) && exl3_gemm_shape_compat(i, size_m, size_k, size_n, K, half_k)
+                && get_mgemm_kernel_ptr(K, i, c_fp32, cb, half_k))
+                static_shape_idx = i;
+    }
+    TORCH_CHECK(static_shape_idx <= 0 || tile_divides(static_shape_idx),
+                "exl3_mgemm: no kernel shape whose column tile divides n_div = ", n_div);
+
     kernel = select_exl3_mgemm_kernel
     (
         cc, size_m, size_k, size_n, K, c_fp32,
-        force_shape_idx, &block_dim, &shape_idx,
+        static_shape_idx, &block_dim, &shape_idx,
         &num_sms, cb, bszm_in, bszm_out, half_k
     );
     int tilesize_k = exl3_gemm_tilesize_k_g[shape_idx];
@@ -818,11 +886,7 @@ int exl3_mgemm_gr
     dim3 block_grid(num_sms, 1, concurrency);
 
     // Launch
-    if (kernel_attr_set[device].find((void*) kernel) == kernel_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
-        kernel_attr_set[device].insert((void*) kernel);
-    }
+    CoopKernelAutotuner::raise_smem_limit((void*) kernel, smem_max);
 
     EXL3_COOP_LAUNCH
     (
@@ -861,7 +925,8 @@ int exl3_mgemm
     const c10::optional<at::Tensor>& c_ptrs,
     const c10::optional<at::Tensor>& n_stride_list,
     const c10::optional<at::Tensor>& had_src_list,
-    int num_had_src
+    int num_had_src,
+    int n_div
 )
 {
     return exl3_mgemm_gr
@@ -887,6 +952,7 @@ int exl3_mgemm
         c_ptrs,
         n_stride_list,
         had_src_list,
-        num_had_src
+        num_had_src,
+        n_div
     );
 }

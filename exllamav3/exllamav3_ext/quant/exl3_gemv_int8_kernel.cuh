@@ -91,17 +91,23 @@ __device__ __forceinline__ void ext8w_half
     const int e7 = ((t0 >> 1) + 4) * bits2 + 128 * bits2;
     const int e3 = e7 - 2 * bits2;
     {
-        int hi = (e7 - 1) / 32, lo = (e7 - gspan) / 32, s = (hi + 1) * 32 - e7;
+        int hi = (e7 - 1) >> 5, lo = (e7 - gspan) >> 5, s = (-e7) & 31;
         uint32_t a = ptr[wrap_idx<KA, true>(lo)], b = ptr[wrap_idx<KA, true>(hi)];
-        w7 = fshift(b, a, s); w6 = w7 >> (KA + 1); w5 = w6 >> KA; w4 = w5 >> (KA + 1);
+        uint32_t t = __funnelshift_r(b, a, s);
+        w7 = t & 0xffffu;
+        w6 = bfe16_const<KA + 1>(t);
+        w5 = bfe16_const<2 * KA + 1>(t);
+        w4 = bfe16_const<3 * KA + 2>(t);
     }
     {
-        int hi = (e3 - 1) / 32, lo = (e3 - gspan) / 32, s = (hi + 1) * 32 - e3;
+        int hi = (e3 - 1) >> 5, lo = (e3 - gspan) >> 5, s = (-e3) & 31;
         uint32_t a = ptr[wrap_idx<KA, true>(lo)], b = ptr[wrap_idx<KA, true>(hi)];
-        w3 = fshift(b, a, s); w2 = w3 >> (KA + 1); w1 = w2 >> KA; w0 = w1 >> (KA + 1);
+        uint32_t t = __funnelshift_r(b, a, s);
+        w3 = t & 0xffffu;
+        w2 = bfe16_const<KA + 1>(t);
+        w1 = bfe16_const<2 * KA + 1>(t);
+        w0 = bfe16_const<3 * KA + 2>(t);
     }
-    w7 &= 0xffff; w6 &= 0xffff; w5 &= 0xffff; w4 &= 0xffff;
-    w3 &= 0xffff; w2 &= 0xffff; w1 &= 0xffff; w0 &= 0xffff;
 }
 
 template <int bits>
@@ -109,13 +115,13 @@ __device__ __forceinline__ void ext4w(const uint32_t* ptr, int t0, uint32_t& w0,
 {
     int b0 = (t0 + 257) * bits - 16;
     int b2 = b0 + 3 * bits + 16;
-    int i0 = b0 / 32;
-    int i2 = (b2 - 1) / 32;
-    int s2 = (i2 + 1) * 32 - b2;
+    int i0 = b0 >> 5;
+    int i2 = (b2 - 1) >> 5;
+    int s2 = (-b2) & 31;
     uint32_t a = ptr[wrap_idx<bits>(i0)];
     uint32_t b = ptr[wrap_idx<bits>(i2)];
-    w3 = fshift(b, a, s2) & 0xffff;
-    w2 = fshift(b, a, s2 + bits) & 0xffff;
+    w3 = __funnelshift_r(b, a, s2)   & 0xffff;
+    w2 = fshift(b, a, s2 + bits)     & 0xffff;
     w1 = fshift(b, a, s2 + bits * 2) & 0xffff;
     w0 = fshift(b, a, s2 + bits * 3) & 0xffff;
 }
@@ -125,13 +131,13 @@ __device__ __forceinline__ void ext2w(const uint32_t* ptr, int t0, uint32_t& w0,
 {
     int b0 = (t0 + 257) * bits - 16;
     int b2 = b0 + bits + 16;
-    int i0 = b0 / 32;
-    int i2 = (b2 - 1) / 32;
-    int s2 = (i2 + 1) * 32 - b2;
+    int i0 = b0 >> 5;
+    int i2 = (b2 - 1) >> 5;
+    int s2 = (-b2) & 31;
     uint32_t a = ptr[wrap_idx<bits>(i0)];
     uint32_t b = ptr[wrap_idx<bits>(i2)];
-    w1 = fshift(b, a, s2) & 0xffff;
-    w0 = fshift(b, a, s2 + bits) & 0xffff;
+    w1 = __funnelshift_r(b, a, s2) & 0xffff;
+    w0 = fshift(b, a, s2 + bits)   & 0xffff;
 }
 
 template <int bits, bool HALF = false>
@@ -152,7 +158,7 @@ __device__ __forceinline__ void ext8w
         uint32_t i0 = (i1 + 7) & 7;
         uint32_t a = ptr[i0];
         uint32_t b = ptr[i1];
-        b = fshift(b, a, ((~t0) & 24));
+        b = __funnelshift_r(b, a, (~t0) & 24);
         w7 = b & 0xffff;
         BFE16_IMM(w6, b, 1);
         BFE16_IMM(w5, b, 2);
@@ -168,7 +174,7 @@ __device__ __forceinline__ void ext8w
         uint32_t i0 = (i1 + 15) & 15;
         uint32_t a = ptr[i0];
         uint32_t b = ptr[i1];
-        b = fshift(b, a, ((~t0) & 8) << 1);
+        b = __funnelshift_r(b, a, ((~t0) & 8) << 1);
         w7 = b & 0xffff;
         BFE16_IMM(w6, b, 2);
         BFE16_IMM(w5, b, 4);
@@ -183,12 +189,12 @@ __device__ __forceinline__ void ext8w
         int b1 = (t0 + 257) * bits;
         int b0 = b1 - 16;
         int b2 = b1 + bits * 7;
-        int i0 = b0 / 32;
-        int i2 = (b2 - 1) / 32;
-        int s2 = (i2 + 1) * 32 - b2;
+        int i0 = b0 >> 5;
+        int i2 = (b2 - 1) >> 5;
+        int s2 = (-b2) & 31;
         uint32_t a = ptr[wrap_idx<bits>(i0)];
         uint32_t b = ptr[wrap_idx<bits>(i2)];
-        w7 = fshift(b, a, s2);
+        w7 = __funnelshift_r(b, a, s2);
         w6 = w7 >> bits;
         w5 = w6 >> bits;
         w4 = w5 >> bits;
@@ -218,12 +224,48 @@ __device__ __forceinline__ void ext8w
     }
     else if constexpr (bits == 7)
     {
-        ext2w<bits>(ptr, t0,     w0, w1);
-        ext2w<bits>(ptr, t0 + 2, w2, w3);
-        ext2w<bits>(ptr, t0 + 4, w4, w5);
-        ext2w<bits>(ptr, t0 + 6, w6, w7);
+        const int lane = t0 >> 3;
+        const int i0 = (56 * lane + 1783) >> 5;
+        const int idx0 = i0 >= 56 ? i0 - 56 : i0;
+        const int idx1 = idx0 == 55 ? 0 : idx0 + 1;
+        const int idx2 = idx1 == 55 ? 0 : idx1 + 1;
+        const uint32_t u0 = ptr[idx0];
+        const uint32_t u1 = ptr[idx1];
+        const uint32_t u2 = ptr[idx2];
+        const int sh = ((lane + 1) & 3) << 3;
+        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+        const uint32_t mid = __funnelshift_r(u1, u0, sh);
+        const uint32_t hi  = u0 >> sh;
+        uint32_t m0;
+        FSHF_IMM(m0, lo, mid, 21);
+        w7 = lo & 0xffffu;
+        BFE16_IMM(w6, lo, 7);
+        BFE16_IMM(w5, lo, 14);
+        w4 = m0 & 0xffffu;
+        BFE16_IMM(w3, m0, 7);
+        BFE16_IMM(w2, m0, 14);
+        BFE16_IMM(w1, mid, 10);
+        FSHF_IMM(w0, mid, hi, 17);
+        w0 &= 0xffffu;
     }
-    else  // 5, 6, 8
+    else if constexpr (bits == 8)
+    {
+        const int lane = t0 >> 3;
+        const uint32_t u0 = ptr[(2 * lane + 63) & 63];
+        const uint32_t u1 = ptr[(2 * lane) & 63];
+        const uint32_t u2 = ptr[(2 * lane + 1) & 63];
+        w7 = u2 & 0xffffu;
+        BFE16_IMM(w6, u2, 8);
+        BFE16_IMM(w5, u2, 16);
+        FSHF_IMM(w4, u2, u1, 24);
+        w4 &= 0xffffu;
+        w3 = u1 & 0xffffu;
+        BFE16_IMM(w2, u1, 8);
+        BFE16_IMM(w1, u1, 16);
+        FSHF_IMM(w0, u1, u0, 24);
+        w0 &= 0xffffu;
+    }
+    else  // 5, 6
     {
         ext4w<bits>(ptr, t0,     w0, w1, w2, w3);
         ext4w<bits>(ptr, t0 + 4, w4, w5, w6, w7);
@@ -245,6 +287,63 @@ __device__ __forceinline__ void extract8_4bits_words(uint32_t a, uint32_t b,
     w2 = s & 0xffff;
     BFE16_IMM(w1, s, 4);
     BFE16_IMM(w0, s, 8);
+}
+
+// Compile-time immediate 8-window extractors for the 4-tile-per-warp register-streaming units (K = 1, 2, 3)
+template <int SHIFT>
+__device__ __forceinline__ void ext8_k1_imm_words(uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7)
+{
+    uint32_t v;
+    if constexpr (SHIFT == 0) v = b;
+    else v = __funnelshift_r(b, a, SHIFT);
+    w7 = v & 0xffffu;
+    BFE16_IMM(w6, v, 1);
+    BFE16_IMM(w5, v, 2);
+    BFE16_IMM(w4, v, 3);
+    BFE16_IMM(w3, v, 4);
+    BFE16_IMM(w2, v, 5);
+    BFE16_IMM(w1, v, 6);
+    BFE16_IMM(w0, v, 7);
+}
+
+template <int SHIFT16>
+__device__ __forceinline__ void ext8_k2_imm_words(uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7)
+{
+    uint32_t v;
+    if constexpr (SHIFT16) FSHF_IMM(v, b, a, 16);
+    else v = b;
+    w7 = v & 0xffffu;
+    BFE16_IMM(w6, v, 2);
+    BFE16_IMM(w5, v, 4);
+    BFE16_IMM(w4, v, 6);
+    BFE16_IMM(w3, v, 8);
+    BFE16_IMM(w2, v, 10);
+    BFE16_IMM(w1, v, 12);
+    BFE16_IMM(w0, v, 14);
+}
+
+template <int S2>
+__device__ __forceinline__ void ext8_k3_imm_words(uint32_t a, uint32_t b,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
+    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7)
+{
+    uint32_t t_hi, t_lo;
+    if constexpr (S2 == 0) t_hi = b;
+    else t_hi = __funnelshift_r(b, a, S2);
+    if constexpr (S2 + 12 >= 32) t_lo = a >> (S2 + 12 - 32);
+    else t_lo = __funnelshift_r(b, a, S2 + 12);
+    w7 = t_hi & 0xffffu;
+    BFE16_IMM(w6, t_hi, 3);
+    BFE16_IMM(w5, t_hi, 6);
+    BFE16_IMM(w4, t_hi, 9);
+    w3 = t_lo & 0xffffu;
+    BFE16_IMM(w2, t_lo, 3);
+    BFE16_IMM(w1, t_lo, 6);
+    BFE16_IMM(w0, t_lo, 9);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -741,11 +840,225 @@ __device__ __forceinline__ void gemv_int8_unit_smem
     gemv_int8_pair_tail<M, residual, atomic>(accs, acc_stride, nbp, lane, size_n, ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
 }
 
-// K values routed to the smem-staged unit (measured on 3090: K=3 -13%; narrow wins for 2/6/8 which
-// are at the ALU floor / DRAM-bound, wide covers 4)
+// 4-tile-per-warp register-streaming wide unit (K = 1, 2, 3):
+// 4 warps (wn = 0..3) cover 4 x 64 = 256 columns, each owning 4 adjacent 16x16 tiles (32*K u32s =
+// 128*K bytes, K full cache lines, zero idle lanes, zero SMEM weight staging). Within each warp,
+// lane l owns tile (l >> 3) and exclusive column pair (n0 = l & 7, n1 = (l & 7) + 8), processing
+// all 4 runs (all 16 k-rows) with 100% compile-time immediate shifts, 1 __shfl_sync per 32 weights,
+// uniform-broadcast SMEM activation loads, and 2-row software-pipelined global loads. The two k-half
+// warps (wk = 0, 1) split nrows in half; atomic mode (coop) adds directly while exclusive mode (sq)
+// combines wk=0 and wk=1 once at the end through sh_red (reusing sh_tmp, 256*M ints, zero extra SMEM).
+struct gemv_u32x3 { uint32_t x, y, z; };
+
+template <int bits, int M, bool residual, bool atomic = true>
+__device__ __forceinline__ void gemv_int8_unit_wide_4t
+(
+    const uint16_t* __restrict__ B,
+    int* __restrict__ accs,
+    size_t acc_stride,
+    const uint32_t* __restrict__ sh_as,
+    int slice_stride,
+    int* __restrict__ sh_red,          // 256 * M ints (used only when !atomic; reuses sh_tmp)
+    int nb256,
+    int kb0,
+    int nrows,
+    int size_n
+)
+{
+    static_assert(bits == 1 || bits == 2 || bits == 3, "gemv_int8_unit_wide_4t supports K = 1, 2, 3");
+    constexpr int TWORDS = 8 * bits;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wn = warp & 3;
+    const int wk = warp >> 2;
+
+    const int mid = (nrows + 1) >> 1;
+    const int kb_start = wk ? mid : 0;
+    const int kb_end   = wk ? nrows : mid;
+    const int n_iter   = kb_end - kb_start;
+
+    const int row_stride = (size_n >> 4) * TWORDS;
+    const uint32_t* bp = ((const uint32_t*) B)
+                       + (size_t) (kb0 + kb_start) * row_stride
+                       + (size_t) (nb256 * 16 + wn * 4) * TWORDS
+                       + bits * lane;
+    const int shfl_src = (lane & 24) | ((lane + 7) & 7);
+
+    int iacc0[M] = {}, iacc1[M] = {}, jacc0[M] = {}, jacc1[M] = {};
+
+    auto do_run = [&] (uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                       uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7,
+                       int kb, int run_r)
+    {
+        w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
+        w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
+        const int k2 = run_r << 1;
+        #pragma unroll
+        for (int r = 0; r < M; ++r)
+        {
+            const uint32_t* as = sh_as + r * slice_stride + (kb << 4);
+            uint2 as01 = *(const uint2*) (as + k2);
+            uint2 as89 = *(const uint2*) (as + k2 + 8);
+            iacc0[r] = dp4a_us(w0, as01.x, iacc0[r]);
+            iacc0[r] = dp4a_us(w1, as01.y, iacc0[r]);
+            iacc0[r] = dp4a_us(w2, as89.x, iacc0[r]);
+            iacc0[r] = dp4a_us(w3, as89.y, iacc0[r]);
+            iacc1[r] = dp4a_us(w4, as01.x, iacc1[r]);
+            iacc1[r] = dp4a_us(w5, as01.y, iacc1[r]);
+            iacc1[r] = dp4a_us(w6, as89.x, iacc1[r]);
+            iacc1[r] = dp4a_us(w7, as89.y, iacc1[r]);
+            if constexpr (residual)
+            {
+                const uint32_t* as2 = sh_as + (M + r) * slice_stride + (kb << 4);
+                uint2 bs01 = *(const uint2*) (as2 + k2);
+                uint2 bs89 = *(const uint2*) (as2 + k2 + 8);
+                jacc0[r] = dp4a_us(w0, bs01.x, jacc0[r]);
+                jacc0[r] = dp4a_us(w1, bs01.y, jacc0[r]);
+                jacc0[r] = dp4a_us(w2, bs89.x, jacc0[r]);
+                jacc0[r] = dp4a_us(w3, bs89.y, jacc0[r]);
+                jacc1[r] = dp4a_us(w4, bs01.x, jacc1[r]);
+                jacc1[r] = dp4a_us(w5, bs01.y, jacc1[r]);
+                jacc1[r] = dp4a_us(w6, bs89.x, jacc1[r]);
+                jacc1[r] = dp4a_us(w7, bs89.y, jacc1[r]);
+            }
+        }
+    };
+
+    if (n_iter > 0)
+    {
+        if constexpr (bits == 1)
+        {
+            uint32_t r0 = *bp;
+            uint32_t r1 = (n_iter > 1) ? *(bp + row_stride) : 0u;
+            for (int i = 0; i < n_iter; ++i)
+            {
+                uint32_t r2 = (i + 2 < n_iter) ? *(bp + (size_t) (i + 2) * row_stride) : 0u;
+                uint32_t prev = __shfl_sync(0xffffffff, r0, shfl_src);
+                uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+                const int kb = kb_start + i;
+                ext8_k1_imm_words<24>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 0);
+                ext8_k1_imm_words<16>(prev, r0, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 1);
+                ext8_k1_imm_words<8> (prev, r0, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 2);
+                ext8_k1_imm_words<0> (prev, r0, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 3);
+                r0 = r1;
+                r1 = r2;
+            }
+        }
+        else if constexpr (bits == 2)
+        {
+            uint2 r0 = *(const uint2*) bp;
+            uint2 r1 = (n_iter > 1) ? *(const uint2*) (bp + row_stride) : make_uint2(0u, 0u);
+            for (int i = 0; i < n_iter; ++i)
+            {
+                uint2 r2 = (i + 2 < n_iter) ? *(const uint2*) (bp + (size_t) (i + 2) * row_stride) : make_uint2(0u, 0u);
+                uint32_t prev = __shfl_sync(0xffffffff, r0.y, shfl_src);
+                uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+                const int kb = kb_start + i;
+                ext8_k2_imm_words<1>(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 0);
+                ext8_k2_imm_words<0>(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 1);
+                ext8_k2_imm_words<1>(r0.x, r0.y, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 2);
+                ext8_k2_imm_words<0>(r0.x, r0.y, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 3);
+                r0 = r1;
+                r1 = r2;
+            }
+        }
+        else  // bits == 3
+        {
+            auto load3 = [] (const uint32_t* p) -> gemv_u32x3 { return { p[0], p[1], p[2] }; };
+            gemv_u32x3 r0 = load3(bp);
+            gemv_u32x3 r1 = (n_iter > 1) ? load3(bp + row_stride) : gemv_u32x3{0u, 0u, 0u};
+            for (int i = 0; i < n_iter; ++i)
+            {
+                gemv_u32x3 r2 = (i + 2 < n_iter) ? load3(bp + (size_t) (i + 2) * row_stride) : gemv_u32x3{0u, 0u, 0u};
+                uint32_t prev = __shfl_sync(0xffffffff, r0.z, shfl_src);
+                uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+                const int kb = kb_start + i;
+                ext8_k3_imm_words<8> (prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 0);
+                ext8_k3_imm_words<16>(r0.x, r0.y, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 1);
+                ext8_k3_imm_words<24>(r0.y, r0.z, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 2);
+                ext8_k3_imm_words<0> (r0.y, r0.z, w0, w1, w2, w3, w4, w5, w6, w7); do_run(w0, w1, w2, w3, w4, w5, w6, w7, kb, 3);
+                r0 = r1;
+                r1 = r2;
+            }
+        }
+    }
+
+    const int lcol0 = wn * 64 + (lane >> 3) * 16 + (lane & 7);
+    const int n0 = nb256 * 256 + lcol0;
+
+    if constexpr (atomic)
+    {
+        if (n_iter > 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < M; ++r)
+            {
+                int* acc = accs + r * acc_stride;
+                atomicAdd(acc + n0, iacc0[r]);
+                atomicAdd(acc + n0 + 8, iacc1[r]);
+                if constexpr (residual)
+                {
+                    atomicAdd(acc + size_n + n0, jacc0[r]);
+                    atomicAdd(acc + size_n + n0 + 8, jacc1[r]);
+                }
+            }
+        }
+    }
+    else
+    {
+        // Combine wk=0 and wk=1 through sh_red (256 * M ints, reusing sh_tmp)
+        if (wk == 1)
+        {
+            #pragma unroll
+            for (int r = 0; r < M; ++r)
+            {
+                sh_red[r * 256 + lcol0]     = iacc0[r];
+                sh_red[r * 256 + lcol0 + 8] = iacc1[r];
+            }
+        }
+        __syncthreads();
+        if (wk == 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < M; ++r)
+            {
+                int* acc = accs + r * acc_stride;
+                acc[n0]     = iacc0[r] + sh_red[r * 256 + lcol0];
+                acc[n0 + 8] = iacc1[r] + sh_red[r * 256 + lcol0 + 8];
+            }
+        }
+        if constexpr (residual)
+        {
+            __syncthreads();
+            if (wk == 1)
+            {
+                #pragma unroll
+                for (int r = 0; r < M; ++r)
+                {
+                    sh_red[r * 256 + lcol0]     = jacc0[r];
+                    sh_red[r * 256 + lcol0 + 8] = jacc1[r];
+                }
+            }
+            __syncthreads();
+            if (wk == 0)
+            {
+                #pragma unroll
+                for (int r = 0; r < M; ++r)
+                {
+                    int* acc = accs + r * acc_stride;
+                    acc[size_n + n0]     = jacc0[r] + sh_red[r * 256 + lcol0];
+                    acc[size_n + n0 + 8] = jacc1[r] + sh_red[r * 256 + lcol0 + 8];
+                }
+            }
+        }
+    }
+}
+
+// K values routed to the smem-staged unit (K = 1, 2, 3 use the 4-tile register-streaming wide unit,
+// K = 4 uses the 2-tile wide unit; K = 5, 7 and half-integer rates use cp.async smem staging)
 __host__ __device__ constexpr bool gemv_int8_stage_smem(int bits, bool half = false)
 {
-    return half || bits == 3 || bits == 5 || bits == 7;   // half-integer rates: staged (unmeasured, the generic choice)
+    return half || bits == 5 || bits == 7;
 }
 
 // Stage bytes per block for the staged unit: 8 warps x GEMV_STAGE_D pair rows
@@ -1027,7 +1340,8 @@ void exl3_gemv_int8_sq_kernel
     // to 32 rows, since very short slices inflate ksplit and the epilogue's serial per-slice combine
     int rows_total = size_k >> 4;
     int nb256_total = size_n / 256;
-    int r = CEIL_DIVIDE(rows_total * nb256_total, (int) gridDim.x);
+    int kmax = MAX(1, (int) gridDim.x / nb256_total);
+    int r = CEIL_DIVIDE(rows_total, kmax);
     int rows_per = (MAX(r, MIN(2 * r, 32)) + 7) & ~7;
     rows_per = MAX(rows_per, SQ_MINROWS);
     rows_per = MIN(rows_per, gemv_int8_sq_rows_max(M, residual));
@@ -1066,6 +1380,8 @@ void exl3_gemv_int8_sq_kernel
         int* pacc = partials + (size_t) slice * M * pstride;
         if constexpr (bits == 4 && !HALF)
             gemv_int8_unit_wide<M, residual, false>(B, pacc, pstride, sh_as, slice_stride, nb256, kb0, nrows, size_n);
+        else if constexpr (bits >= 1 && bits <= 3 && !HALF)
+            gemv_int8_unit_wide_4t<bits, M, residual, false>(B, pacc, pstride, sh_as, slice_stride, (int*) sh_tmp, nb256, kb0, nrows, size_n);
         else if constexpr (gemv_int8_stage_smem(bits, HALF))
             gemv_int8_unit_smem<bits, M, residual, false, HALF>(B, pacc, pstride, sh_as, slice_stride, sh_b, nb256, kb0, nrows, size_n);
         else
@@ -1082,6 +1398,7 @@ void exl3_gemv_int8_sq_kernel
             gemv_int8_epilogue_group_sq<M, c_fp32, residual>(partials, qsums, pstride, ksplit, size_m,
                                                              C, svh, sh_tmp, nb256, size_n);
             if (t == 0) counters[nb256] = 0;
+            __syncthreads();
         }
     }
 }
@@ -1253,6 +1570,8 @@ void exl3_gemv_int8_coop_kernel
             }
             if constexpr (bits == 4 && !HALF)
                 gemv_int8_unit_wide<1, residual>(B, accs, 0, sh_as, rows_per * 16, nb256, kb0, nrows, size_n);
+            else if constexpr (bits >= 1 && bits <= 3 && !HALF)
+                gemv_int8_unit_wide_4t<bits, 1, residual, true>(B, accs, 0, sh_as, rows_per * 16, nullptr, nb256, kb0, nrows, size_n);
             else if constexpr (gemv_int8_stage_smem(bits, HALF))
                 gemv_int8_unit_smem<bits, 1, residual, true, HALF>(B, accs, 0, sh_as, rows_per * 16, sh_b, nb256, kb0, nrows, size_n);
             else

@@ -42,9 +42,17 @@ dsa_debug_bounds = os.environ.get("EXL3_DSA_DEBUG_BOUNDS", "0") != "0"
 import triton
 import triton.language as tl
 
-from .triton_paged import _rot_h32, _qc_load_v, _get_h32
+from .triton_paged import _rot_h32, _qc_load_v, _get_h32, _get_identity_bt
 from .smem import pick_config, shared_bytes, halving_ladder
 from . import dsa_mqa
+
+_sm_counts = {}
+
+def _get_sms(dev: torch.device) -> int:
+    idx = dev.index
+    if idx not in _sm_counts:
+        _sm_counts[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
+    return _sm_counts[idx]
 
 @triton.jit(do_not_specialize = [
     "k_len", "win_len", "pool_len", "num_pages_per_row", "q_pos0", "R",
@@ -136,15 +144,11 @@ def _dsa_attn_kernel(
         if D_r > 0:
             qr = tl.load(q_base + D_c + offs_r[None, :], mask = valid_h[:, None], other = 0.0)
 
-    if QC > 0:
-        # Packed pool values live in the H32-rotated domain (orthonormal, block-diagonal
-        # per 32 values): rotate q once so every score dot is exact, rotate the fp16
-        # window tiles into the same domain, and rotate the accumulated output back in
-        # the epilogue (one-shot kernel) or the combine (split kernels)
-        qc = _rot_h32(qc, h32, BLOCK_H, D_c_pad)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale_log2e = scale * LOG2E
 
     if HAS_SINKS:
-        sink = tl.load(sinks + offs_h, mask = valid_h, other = -float("inf"))
+        sink = tl.load(sinks + offs_h, mask = valid_h, other = -float("inf")) * LOG2E
         m_state = sink
         l = tl.full((BLOCK_H,), 1.0, tl.float32)
     else:
@@ -153,52 +157,87 @@ def _dsa_attn_kernel(
     acc_c = tl.zeros((BLOCK_H, D_c_pad), tl.float32)
     acc_r = tl.zeros((BLOCK_H, D_r if D_r > 0 else 1), tl.float32)
 
-    # Phase 1: sliding-window rows, addressed by absolute position: query row sees
-    # positions [q_abs - win_len + 1, q_abs] clipped to win_floor; rows at abs >= q_pos0
-    # come from this chunk's kv rows, older rows from the ring at abs - ring_beg
+    # Phase 1: sliding-window rows, split into separate contiguous kv_chunk and ring loops
+    # so each tile does a single coalesced load (no dual-source sum) and can pipeline cleanly.
+    # For QC > 0, Phase 1 runs in the unrotated fp16 domain; qc and acc_c are H32-rotated
+    # once before Phase 2 instead of rotating every window tile.
     if HAS_WINDOW:
         q_abs = q_pos0 + row
         if NC_BLOCK or NC_CHUNK:
             top = q_pos0 + R - 1
         else:
             top = q_abs
-        for n0 in tl.range(0, win_len, BLOCK_W, num_stages = 1):
-            offs_j = n0 + tl.arange(0, BLOCK_W)
-            abs_pos = top - offs_j
-            in_range = (offs_j < win_len) & (abs_pos >= win_floor)
-            if NC_CHUNK:
-                # chunk rows: all visible; history rows: this row's own window
-                in_range = in_range & ((abs_pos >= q_pos0) | (abs_pos > q_abs - NC_HIST))
-            mc = in_range & (abs_pos >= q_pos0)
-            mr = in_range & (abs_pos < q_pos0)
-            idx_c = tl.where(mc, abs_pos - q_pos0, 0)
-            idx_r = tl.where(mr, abs_pos - ring_beg, 0)
-            vc = tl.load(kv_chunk + idx_c[:, None] * D + offs_c[None, :],
-                         mask = mc[:, None] & valid_c[None, :], other = 0.0) \
-               + tl.load(ring + idx_r[:, None] * D + offs_c[None, :],
-                         mask = mr[:, None] & valid_c[None, :], other = 0.0)
-            if QC > 0:
-                vc = _rot_h32(vc, h32, BLOCK_W, D_c_pad)
+        win_lo = tl.maximum(win_floor, top - win_len + 1)
+
+        # 1a. This chunk's rows (abs_pos in [max(win_lo, q_pos0), top])
+        c_lo = tl.maximum(win_lo, q_pos0) - q_pos0
+        c_hi = top - q_pos0 + 1
+        for n0 in tl.range(c_lo, c_hi, BLOCK_W, num_stages = 1):
+            offs_w = n0 + tl.arange(0, BLOCK_W)
+            in_range = offs_w < c_hi
+            vc = tl.load(kv_chunk + offs_w[:, None].to(tl.int64) * D + offs_c[None, :],
+                         mask = in_range[:, None] & valid_c[None, :], other = 0.0)
             scores = tl.dot(qc, tl.trans(vc))
             if D_r > 0:
-                vr = tl.load(kv_chunk + idx_c[:, None] * D + D_c + offs_r[None, :],
-                             mask = mc[:, None], other = 0.0) \
-                   + tl.load(ring + idx_r[:, None] * D + D_c + offs_r[None, :],
-                             mask = mr[:, None], other = 0.0)
+                vr = tl.load(kv_chunk + offs_w[:, None].to(tl.int64) * D + D_c + offs_r[None, :],
+                             mask = in_range[:, None], other = 0.0)
                 scores = tl.dot(qr, tl.trans(vr), acc = scores)
-            scores = scores * scale
+            scores = scores * qk_scale_log2e
             scores = tl.where(in_range[None, :], scores, -float("inf"))
             m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
             m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-            p = tl.exp(scores - m_exp[:, None])
-            p = tl.where(in_range[None, :], p, 0.0)
-            alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp(m_state - m_exp))
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
             l = l * alpha + tl.sum(p, axis = 1)
             pv = p.to(vc.dtype)
-            acc_c = acc_c * alpha[:, None] + tl.dot(pv, vc)
+            acc_c *= alpha[:, None]
+            acc_c = tl.dot(pv, vc, acc_c)
             if (not OUT_LATENT) and D_r > 0:
-                acc_r = acc_r * alpha[:, None] + tl.dot(pv, vr)
+                acc_r *= alpha[:, None]
+                acc_r = tl.dot(pv, vr, acc_r)
             m_state = m_new
+
+        # 1b. Ring history rows (abs_pos in [r_lo_abs, min(top + 1, q_pos0)))
+        if NC_CHUNK:
+            r_lo_abs = tl.maximum(win_lo, q_abs - NC_HIST + 1)
+        else:
+            r_lo_abs = win_lo
+        r_hi_abs = tl.minimum(top + 1, q_pos0)
+        r_lo = r_lo_abs - ring_beg
+        r_hi = r_hi_abs - ring_beg
+        for n0 in tl.range(r_lo, r_hi, BLOCK_W, num_stages = 1):
+            offs_w = n0 + tl.arange(0, BLOCK_W)
+            in_range = offs_w < r_hi
+            vc = tl.load(ring + offs_w[:, None].to(tl.int64) * D + offs_c[None, :],
+                         mask = in_range[:, None] & valid_c[None, :], other = 0.0)
+            scores = tl.dot(qc, tl.trans(vc))
+            if D_r > 0:
+                vr = tl.load(ring + offs_w[:, None].to(tl.int64) * D + D_c + offs_r[None, :],
+                             mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(qr, tl.trans(vr), acc = scores)
+            scores = scores * qk_scale_log2e
+            scores = tl.where(in_range[None, :], scores, -float("inf"))
+            m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+            pv = p.to(vc.dtype)
+            acc_c *= alpha[:, None]
+            acc_c = tl.dot(pv, vc, acc_c)
+            if (not OUT_LATENT) and D_r > 0:
+                acc_r *= alpha[:, None]
+                acc_r = tl.dot(pv, vr, acc_r)
+            m_state = m_new
+
+    if QC > 0:
+        # Packed pool values live in the H32-rotated domain (orthonormal, block-diagonal
+        # per 32 values): rotate qc once and rotate Phase 1's accumulated output once
+        # (normalized before fp16 rotation to avoid overflow/underflow) into the H32 domain.
+        qc = _rot_h32(qc, h32, BLOCK_H, D_c_pad)
+        if HAS_WINDOW:
+            inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+            acc_c = _rot_h32(acc_c * inv_l[:, None], h32, BLOCK_H, D_c_pad).to(tl.float32) * l[:, None]
 
     # Phase 2: pool entries -- gathered by index list, or dense with causal bound
     if DENSE_POOL:
@@ -209,17 +248,25 @@ def _dsa_attn_kernel(
     for n0 in range(0, n_end, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         if DENSE_POOL:
-            idx = tl.where(offs_n < n_end, offs_n, -1)
+            in_range = offs_n < n_end
+            idx_s = tl.where(in_range, offs_n, 0)
         else:
             idx = tl.load(indices + row * K_pad + offs_n, mask = offs_n < n_end, other = -1)
-        in_range = idx >= 0
-        idx_s = tl.where(in_range, idx, 0)
-        page = idx_s // page_size
-        phys = tl.load(block_table + row * num_pages_per_row + page, mask = in_range, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_attn: entry idx >= pool_len")
-            tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_attn: pool page OOB")
-        tok = phys * page_size + idx_s % page_size
+            in_range = idx >= 0
+            idx_s = tl.where(in_range, idx, 0)
+        if DENSE_POOL and (page_size % BLOCK_N == 0):
+            phys = tl.load(block_table + row * num_pages_per_row + n0 // page_size)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_attn: entry idx >= pool_len")
+                tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_attn: pool page OOB")
+            tok = phys.to(tl.int64) * page_size + (n0 % page_size) + tl.arange(0, BLOCK_N)
+        else:
+            page = idx_s // page_size
+            phys = tl.load(block_table + row * num_pages_per_row + page, mask = in_range, other = 0)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_attn: entry idx >= pool_len")
+                tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_attn: pool page OOB")
+            tok = phys.to(tl.int64) * page_size + idx_s % page_size
         if QC > 0:
             vc = _qc_load_v(pool_c, pool_s, tok, 0, offs_c, in_range, QC, 1, D_c, D_c_pad)
         else:
@@ -230,18 +277,19 @@ def _dsa_attn_kernel(
             vr = tl.load(pool_r + tok[:, None] * D_r + offs_r[None, :],
                          mask = in_range[:, None], other = 0.0)
             scores = tl.dot(qr, tl.trans(vr), acc = scores)
-        scores = scores * scale
+        scores = scores * qk_scale_log2e
         scores = tl.where(in_range[None, :], scores, -float("inf"))
         m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(in_range[None, :], p, 0.0)
-        alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp(m_state - m_exp))
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
         pv = p.to(vc.dtype)
-        acc_c = acc_c * alpha[:, None] + tl.dot(pv, vc)
+        acc_c *= alpha[:, None]
+        acc_c = tl.dot(pv, vc, acc_c)
         if (not OUT_LATENT) and D_r > 0:
-            acc_r = acc_r * alpha[:, None] + tl.dot(pv, vr)
+            acc_r *= alpha[:, None]
+            acc_r = tl.dot(pv, vr, acc_r)
         m_state = m_new
 
     denom = tl.where(l == 0.0, 1.0, l)
@@ -366,7 +414,25 @@ def _dsa_attn_split_kernel(
         cbase = 0
         bt_row = row
 
-    offs_h = (pid % h_blocks) * BLOCK_H + tl.arange(0, BLOCK_H)
+    # This row's virtual key range for this split (aligned to BLOCK_N)
+    if DENSE_POOL:
+        n_pool = tl.minimum((q_pos0 + loc + 1) // compress_rate, pool_len)
+    else:
+        n_pool = k_len
+    n_win = win_len if HAS_WINDOW else 0
+    n_tot = n_win + n_pool
+    chunk = tl.cdiv(tl.cdiv(n_tot, n_splits), BLOCK_N) * BLOCK_N
+    j0 = split * chunk
+    j1 = tl.minimum(j0 + chunk, n_tot)
+
+    hloc = tl.arange(0, BLOCK_H)
+    if j0 >= j1:
+        base = ((pid * n_splits + split) * BLOCK_H + hloc) * 2
+        tl.store(ws_ml + base, tl.full((BLOCK_H,), -float("inf"), tl.float32))
+        tl.store(ws_ml + base + 1, tl.zeros((BLOCK_H,), tl.float32))
+        return
+
+    offs_h = (pid % h_blocks) * BLOCK_H + hloc
     valid_h = offs_h < H
     offs_c = tl.arange(0, D_c_pad)
     valid_c = offs_c < D_c
@@ -385,24 +451,8 @@ def _dsa_attn_split_kernel(
         if D_r > 0:
             qr = tl.load(q_base + D_c + offs_r[None, :], mask = valid_h[:, None], other = 0.0)
 
-    if QC > 0:
-        # Packed pool values live in the H32-rotated domain (orthonormal, block-diagonal
-        # per 32 values): rotate q once so every score dot is exact, rotate the fp16
-        # window tiles into the same domain, and rotate the accumulated output back in
-        # the epilogue (one-shot kernel) or the combine (split kernels)
-        qc = _rot_h32(qc, h32, BLOCK_H, D_c_pad)
-
-    # This row's virtual key range for this split
-    if DENSE_POOL:
-        n_pool = tl.minimum((q_pos0 + loc + 1) // compress_rate, pool_len)
-    else:
-        n_pool = k_len
-    n_win = win_len if HAS_WINDOW else 0
-    n_tot = n_win + n_pool
-    chunk = (n_tot + n_splits - 1) // n_splits
-    j0 = split * chunk
-    j1 = tl.minimum(j0 + chunk, n_tot)
-
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale_log2e = scale * LOG2E
     m_state = tl.full((BLOCK_H,), -float("inf"), tl.float32)
     l = tl.zeros((BLOCK_H,), tl.float32)
     acc_c = tl.zeros((BLOCK_H, D_c_pad), tl.float32)
@@ -411,57 +461,108 @@ def _dsa_attn_split_kernel(
     if HAS_WINDOW:
         q_abs = q_pos0 + loc
         w1 = tl.minimum(j1, n_win)
-        for n0 in tl.range(j0, w1, BLOCK_W, num_stages = 1):
-            offs_j = n0 + tl.arange(0, BLOCK_W)
-            abs_pos = q_abs - offs_j
-            in_range = (offs_j < w1) & (abs_pos >= win_floor)
-            mc = in_range & (abs_pos >= q_pos0)
-            mr = in_range & (abs_pos < q_pos0)
-            idx_c = tl.where(mc, cbase + abs_pos - q_pos0, 0)
-            idx_r = tl.where(mr, abs_pos - ring_beg, 0)
-            vc = tl.load(kv_chunk + idx_c[:, None] * D + offs_c[None, :],
-                         mask = mc[:, None] & valid_c[None, :], other = 0.0) \
-               + tl.load(ring + idx_r[:, None] * D + offs_c[None, :],
-                         mask = mr[:, None] & valid_c[None, :], other = 0.0)
-            if QC > 0:
-                vc = _rot_h32(vc, h32, BLOCK_W, D_c_pad)
-            scores = tl.dot(qc, tl.trans(vc))
-            if D_r > 0:
-                vr = tl.load(kv_chunk + idx_c[:, None] * D + D_c + offs_r[None, :],
-                             mask = mc[:, None], other = 0.0) \
-                   + tl.load(ring + idx_r[:, None] * D + D_c + offs_r[None, :],
-                             mask = mr[:, None], other = 0.0)
-                scores = tl.dot(qr, tl.trans(vr), acc = scores)
-            scores = scores * scale
-            scores = tl.where(in_range[None, :], scores, -float("inf"))
-            m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
-            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-            p = tl.exp(scores - m_exp[:, None])
-            p = tl.where(in_range[None, :], p, 0.0)
-            alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp(m_state - m_exp))
-            l = l * alpha + tl.sum(p, axis = 1)
-            pv = p.to(vc.dtype)
-            acc_c = acc_c * alpha[:, None] + tl.dot(pv, vc)
-            if (not OUT_LATENT) and D_r > 0:
-                acc_r = acc_r * alpha[:, None] + tl.dot(pv, vr)
-            m_state = m_new
+        if j0 < w1:
+            hi_excl = q_abs - j0 + 1
+            lo_abs = tl.maximum(q_abs - w1 + 1, win_floor)
+
+            # 1a. This chunk's rows (abs_pos in [max(lo_abs, q_pos0), hi_excl))
+            c_lo = cbase + (tl.maximum(lo_abs, q_pos0) - q_pos0)
+            c_hi = cbase + (hi_excl - q_pos0)
+            for n0 in tl.range(c_lo, c_hi, BLOCK_W, num_stages = 1):
+                offs_w = n0 + tl.arange(0, BLOCK_W)
+                in_range = offs_w < c_hi
+                vc = tl.load(kv_chunk + offs_w[:, None].to(tl.int64) * D + offs_c[None, :],
+                             mask = in_range[:, None] & valid_c[None, :], other = 0.0)
+                scores = tl.dot(qc, tl.trans(vc))
+                if D_r > 0:
+                    vr = tl.load(kv_chunk + offs_w[:, None].to(tl.int64) * D + D_c + offs_r[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                    scores = tl.dot(qr, tl.trans(vr), acc = scores)
+                scores = scores * qk_scale_log2e
+                scores = tl.where(in_range[None, :], scores, -float("inf"))
+                m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
+                m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+                p = tl.exp2(scores - m_exp[:, None])
+                alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
+                l = l * alpha + tl.sum(p, axis = 1)
+                pv = p.to(vc.dtype)
+                acc_c *= alpha[:, None]
+                acc_c = tl.dot(pv, vc, acc_c)
+                if (not OUT_LATENT) and D_r > 0:
+                    acc_r *= alpha[:, None]
+                    acc_r = tl.dot(pv, vr, acc_r)
+                m_state = m_new
+
+            # 1b. Ring history rows (abs_pos in [lo_abs, min(hi_excl, q_pos0)))
+            r_lo = lo_abs - ring_beg
+            r_hi = tl.minimum(hi_excl, q_pos0) - ring_beg
+            for n0 in tl.range(r_lo, r_hi, BLOCK_W, num_stages = 1):
+                offs_w = n0 + tl.arange(0, BLOCK_W)
+                in_range = offs_w < r_hi
+                vc = tl.load(ring + offs_w[:, None].to(tl.int64) * D + offs_c[None, :],
+                             mask = in_range[:, None] & valid_c[None, :], other = 0.0)
+                scores = tl.dot(qc, tl.trans(vc))
+                if D_r > 0:
+                    vr = tl.load(ring + offs_w[:, None].to(tl.int64) * D + D_c + offs_r[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                    scores = tl.dot(qr, tl.trans(vr), acc = scores)
+                scores = scores * qk_scale_log2e
+                scores = tl.where(in_range[None, :], scores, -float("inf"))
+                m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
+                m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+                p = tl.exp2(scores - m_exp[:, None])
+                alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
+                l = l * alpha + tl.sum(p, axis = 1)
+                pv = p.to(vc.dtype)
+                acc_c *= alpha[:, None]
+                acc_c = tl.dot(pv, vc, acc_c)
+                if (not OUT_LATENT) and D_r > 0:
+                    acc_r *= alpha[:, None]
+                    acc_r = tl.dot(pv, vr, acc_r)
+                m_state = m_new
 
     p0 = tl.maximum(j0 - n_win, 0)
     p1 = j1 - n_win
+    if QC > 0:
+        if HAS_WINDOW:
+            if j0 < w1:
+                inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+                acc_c = _rot_h32(acc_c * inv_l[:, None], h32, BLOCK_H, D_c_pad).to(tl.float32) * l[:, None]
+            if p0 < p1:
+                qc = _rot_h32(qc, h32, BLOCK_H, D_c_pad)
+        else:
+            qc = _rot_h32(qc, h32, BLOCK_H, D_c_pad)
+
     for n0 in range(p0, p1, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         if DENSE_POOL:
-            idx = tl.where(offs_n < p1, offs_n, -1)
+            in_range = offs_n < p1
+            idx_s = tl.where(in_range, offs_n, 0)
         else:
             idx = tl.load(indices + row * K_pad + offs_n, mask = offs_n < p1, other = -1)
-        in_range = idx >= 0
-        idx_s = tl.where(in_range, idx, 0)
-        page = idx_s // page_size
-        phys = tl.load(block_table + bt_row * num_pages_per_row + page, mask = in_range, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_split: entry idx >= pool_len")
-            tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_split: pool page OOB")
-        tok = phys * page_size + idx_s % page_size
+            in_range = idx >= 0
+            idx_s = tl.where(in_range, idx, 0)
+        if DENSE_POOL and (page_size % BLOCK_N == 0):
+            if (n0 % page_size) + BLOCK_N <= page_size:
+                phys_s = tl.load(block_table + bt_row * num_pages_per_row + n0 // page_size)
+                if DEBUG_BOUNDS:
+                    tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_split: entry idx >= pool_len")
+                    tl.device_assert((phys_s >= 0) & (phys_s < DEBUG_PAGES), "dsa_split: pool page OOB")
+                tok = phys_s.to(tl.int64) * page_size + (n0 % page_size) + tl.arange(0, BLOCK_N)
+            else:
+                page = idx_s // page_size
+                phys_v = tl.load(block_table + bt_row * num_pages_per_row + page, mask = in_range, other = 0)
+                if DEBUG_BOUNDS:
+                    tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_split: entry idx >= pool_len")
+                    tl.device_assert(tl.where(in_range, (phys_v >= 0) & (phys_v < DEBUG_PAGES), True), "dsa_split: pool page OOB")
+                tok = phys_v.to(tl.int64) * page_size + idx_s % page_size
+        else:
+            page = idx_s // page_size
+            phys = tl.load(block_table + bt_row * num_pages_per_row + page, mask = in_range, other = 0)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_split: entry idx >= pool_len")
+                tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_split: pool page OOB")
+            tok = phys.to(tl.int64) * page_size + idx_s % page_size
         if QC > 0:
             vc = _qc_load_v(pool_c, pool_s, tok, 0, offs_c, in_range, QC, 1, D_c, D_c_pad)
         else:
@@ -472,22 +573,22 @@ def _dsa_attn_split_kernel(
             vr = tl.load(pool_r + tok[:, None] * D_r + offs_r[None, :],
                          mask = in_range[:, None], other = 0.0)
             scores = tl.dot(qr, tl.trans(vr), acc = scores)
-        scores = scores * scale
+        scores = scores * qk_scale_log2e
         scores = tl.where(in_range[None, :], scores, -float("inf"))
         m_new = tl.maximum(m_state, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(in_range[None, :], p, 0.0)
-        alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp(m_state - m_exp))
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m_state == -float("inf"), 0.0, tl.exp2(m_state - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
         pv = p.to(vc.dtype)
-        acc_c = acc_c * alpha[:, None] + tl.dot(pv, vc)
+        acc_c *= alpha[:, None]
+        acc_c = tl.dot(pv, vc, acc_c)
         if (not OUT_LATENT) and D_r > 0:
-            acc_r = acc_r * alpha[:, None] + tl.dot(pv, vr)
+            acc_r *= alpha[:, None]
+            acc_r = tl.dot(pv, vr, acc_r)
         m_state = m_new
 
     # Partials out (fp32)
-    hloc = tl.arange(0, BLOCK_H)
     base = ((pid * n_splits + split) * BLOCK_H + hloc) * 2
     tl.store(ws_ml + base, m_state)
     tl.store(ws_ml + base + 1, l)
@@ -523,10 +624,9 @@ def _dsa_attn_combine_kernel(
     OUT_LATENT: tl.constexpr = 0,  # ws rows are D_c wide; emit head-major (H, R, D_c)
     QC: tl.constexpr = 0,          # split partials came from a packed pool (rotated)
 ):
-    """Combine phase: merge the split partials (sink folded in as one more partial),
-    normalize, de-rotate (identity rotation, theta = 0, below the rope columns) and
-    store. One program per (row, head block, D tile); the m/l merge is recomputed per D
-    tile, which is trivial next to the acc traffic."""
+    """Combine phase: 2-pass log2-domain merge of the split partials (sink folded in as
+    one more partial), normalize, de-rotate (skipped for pure-latent D tiles) and store.
+    One program per (row, head block, D tile)."""
     pid = tl.program_id(0)
     dtile = tl.program_id(1)
     h_blocks: tl.constexpr = (H + BLOCK_H - 1) // BLOCK_H
@@ -538,53 +638,69 @@ def _dsa_attn_combine_kernel(
     offs_d = dtile * BLOCK_D + tl.arange(0, BLOCK_D)
     valid_d = offs_d < D
 
+    LOG2E: tl.constexpr = 1.4426950408889634
     if HAS_SINKS:
-        m_run = tl.load(sinks + offs_h, mask = valid_h, other = -float("inf"))
-        l_run = tl.full((BLOCK_H,), 1.0, tl.float32)
+        m_sink = tl.load(sinks + offs_h, mask = valid_h, other = -float("inf")) * LOG2E
+        m_max = m_sink
     else:
-        m_run = tl.full((BLOCK_H,), -float("inf"), tl.float32)
+        m_sink = tl.full((BLOCK_H,), -float("inf"), tl.float32)
+        m_max = m_sink
+
+    # Pass 1: global max across all splits (no ws_acc reads)
+    for s in range(n_splits):
+        base = (pid * n_splits + s) * BLOCK_H + hloc
+        m_s = tl.load(ws_ml + base * 2)
+        m_max = tl.maximum(m_max, m_s)
+
+    m_exp = tl.where(m_max == -float("inf"), 0.0, m_max)
+    if HAS_SINKS:
+        l_run = tl.where(m_sink == -float("inf"), 0.0, tl.exp2(m_sink - m_exp))
+    else:
         l_run = tl.zeros((BLOCK_H,), tl.float32)
     acc = tl.zeros((BLOCK_H, BLOCK_D), tl.float32)
 
+    # Pass 2: weighted accumulate, skipping empty splits
     for s in range(n_splits):
-        base = ((pid * n_splits + s) * BLOCK_H + hloc)
+        base = (pid * n_splits + s) * BLOCK_H + hloc
         m_s = tl.load(ws_ml + base * 2)
-        l_s = tl.load(ws_ml + base * 2 + 1)
-        a_s = tl.load(ws_acc + base[:, None] * D + offs_d[None, :], mask = valid_d[None, :], other = 0.0)
-        m_new = tl.maximum(m_run, m_s)
-        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        alpha = tl.where(m_run == -float("inf"), 0.0, tl.exp(m_run - m_exp))
-        beta = tl.where(m_s == -float("inf"), 0.0, tl.exp(m_s - m_exp))
-        l_run = l_run * alpha + l_s * beta
-        acc = acc * alpha[:, None] + a_s * beta[:, None]
-        m_run = m_new
+        if tl.max(m_s, axis = 0) > -float("inf"):
+            l_s = tl.load(ws_ml + base * 2 + 1)
+            w_s = tl.where(m_s == -float("inf"), 0.0, tl.exp2(m_s - m_exp))
+            a_s = tl.load(ws_acc + base[:, None] * D + offs_d[None, :],
+                          mask = (m_s > -float("inf"))[:, None] & valid_d[None, :], other = 0.0)
+            l_run += l_s * w_s
+            acc += a_s * w_s[:, None]
 
     denom = tl.where(l_run == 0.0, 1.0, l_run)
     o = acc / denom[:, None]
 
     if QC > 0:
         # Partials from a packed pool are in the rotated domain: one inverse rotation per
-        # 32-group of the latent columns (the rope columns are fp16 pages, never rotated;
-        # D_c is a multiple of 32, so no group straddles the boundary)
-        o_rot = _rot_h32(o, h32, BLOCK_H, BLOCK_D).to(tl.float32)
-        o = tl.where(offs_d[None, :] < D_c, o_rot, o)
+        # 32-group of the latent columns (rope columns are never rotated; D_c % 32 == 0).
+        if dtile * BLOCK_D < D_c:
+            o_rot = _rot_h32(o, h32, BLOCK_H, BLOCK_D).to(tl.float32)
+            if (dtile + 1) * BLOCK_D > D_c:
+                o = tl.where(offs_d[None, :] < D_c, o_rot, o)
+            else:
+                o = o_rot
 
     if DEROTATE:
-        # Uniform pair rotation: theta = 0 (identity) below the rope columns
-        offs_p = (dtile * BLOCK_D) // 2 + tl.arange(0, BLOCK_D // 2)
-        col_e = offs_p * 2
-        in_rope = col_e >= D_c
-        fr = tl.load(derot_inv_freq + tl.where(in_rope, (col_e - D_c) // 2, 0),
-                     mask = in_rope, other = 0.0)
-        if MULTIROW:
-            qp = tl.load(q_pos0 + row // SEQ) + row % SEQ
-        else:
-            qp = q_pos0 + row
-        theta = fr * qp
-        cos = tl.cos(theta)[None, :]
-        sin = tl.sin(theta)[None, :]
-        o_e, o_o = tl.split(tl.reshape(o, (BLOCK_H, BLOCK_D // 2, 2)))
-        o = tl.interleave(o_e * cos - o_o * sin, o_o * cos + o_e * sin)
+        # Pair rotation only needed for tiles intersecting the rope columns [D_c, D)
+        if (dtile + 1) * BLOCK_D > D_c:
+            offs_p = (dtile * BLOCK_D) // 2 + tl.arange(0, BLOCK_D // 2)
+            col_e = offs_p * 2
+            in_rope = col_e >= D_c
+            fr = tl.load(derot_inv_freq + tl.where(in_rope, (col_e - D_c) // 2, 0),
+                         mask = in_rope, other = 0.0)
+            if MULTIROW:
+                qp = tl.load(q_pos0 + row // SEQ) + row % SEQ
+            else:
+                qp = q_pos0 + row
+            theta = fr * qp
+            cos = tl.cos(theta)[None, :]
+            sin = tl.sin(theta)[None, :]
+            o_e, o_o = tl.split(tl.reshape(o, (BLOCK_H, BLOCK_D // 2, 2)))
+            o = tl.interleave(o_e * cos - o_o * sin, o_o * cos + o_e * sin)
 
     if OUT_LATENT:
         base_h = (offs_h * R + row) * D_c
@@ -595,13 +711,13 @@ def _dsa_attn_combine_kernel(
     tl.store(out + base_h[:, None] + offs_d[None, :], o.to(tl.float16),
              mask = valid_h[:, None] & valid_d[None, :])
 
-@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max"],
+@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "S_stride"],
             debug = dsa_debug_bounds)
 def _dsa_indexer_kernel(
     q_idx,               # (R, H_i, D_i) fp16, rope applied
     w,                   # (R, H_i) fp16 raw head weights (scales folded into `scale`)
     k_idx,               # (T, D_i) fp16 indexer keys, rope applied; paged when EPP > 0
-    scores,              # (R, S_stride) fp16 out
+    scores,              # (R, S_stride) fp16 or fp32 out (the accumulation is fp32 either way)
     T,                   # runtime: valid keys
     R,                   # runtime: valid query rows
     q_pos0,              # runtime: absolute position of query row 0
@@ -610,7 +726,7 @@ def _dsa_indexer_kernel(
     block_table,         # EPP > 0: (npr,) i32 page table of the (single) job
     H_i: tl.constexpr,
     D_i: tl.constexpr,
-    S_stride: tl.constexpr,
+    S_stride,
     compress_rate: tl.constexpr,
     scale: tl.constexpr,             # D_i ** -0.5 * H_i ** -0.5
     BLOCK_M: tl.constexpr,
@@ -627,19 +743,36 @@ def _dsa_indexer_kernel(
     pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, D_i)
     valid_m = offs_m < R
     valid_n = offs_n < T
 
+    # Causal tile early-exit: every valid row in this block has bound <= block_bound,
+    # so tiles strictly past block_bound are all -inf (skip key load and H_i head dots).
+    block_bound = tl.minimum((q_pos0 + tl.minimum((pid_m + 1) * BLOCK_M, R)) // compress_rate, bound_max)
+    if pid_n * BLOCK_N >= block_bound:
+        neg_inf = tl.full((BLOCK_M, BLOCK_N), -float("inf"), scores.dtype.element_ty)
+        tl.store(scores + offs_m[:, None].to(tl.int64) * S_stride + offs_n[None, :], neg_inf,
+                 mask = valid_m[:, None] & valid_n[None, :])
+        return
+
+    offs_d = tl.arange(0, D_i)
+
     if EPP > 0:
-        phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_indexer: pool page OOB")
-        k_rows = phys * EPP + offs_n % EPP
+        if EPP % BLOCK_N == 0:
+            phys = tl.load(block_table + (pid_n * BLOCK_N) // EPP)
+            if DEBUG_BOUNDS:
+                tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_indexer: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + (pid_n * BLOCK_N) % EPP + tl.arange(0, BLOCK_N)
+        else:
+            phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_indexer: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
     else:
-        k_rows = offs_n
-    kt = tl.load(k_idx + k_rows[None, :] * D_i + offs_d[:, None],
-                 mask = valid_n[None, :], other = 0.0)
+        k_rows = offs_n.to(tl.int64)
+    k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
+                mask = valid_n[:, None], other = 0.0)
+    kt = tl.trans(k)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for h in range(H_i):
@@ -652,17 +785,17 @@ def _dsa_indexer_kernel(
     acc = acc * scale
     bound = tl.minimum((q_pos0 + offs_m + 1) // compress_rate, bound_max)
     acc = tl.where(offs_n[None, :] < bound[:, None], acc, -float("inf"))
-    tl.store(scores + offs_m[:, None].to(tl.int64) * S_stride + offs_n[None, :], acc.to(tl.float16),
+    tl.store(scores + offs_m[:, None].to(tl.int64) * S_stride + offs_n[None, :], acc.to(scores.dtype.element_ty),
              mask = valid_m[:, None] & valid_n[None, :])
 
 
-@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "num_pages_per_row"],
+@triton.jit(do_not_specialize = ["T", "R", "q_pos0", "bound_max", "num_pages_per_row", "S_stride"],
             debug = dsa_debug_bounds)
 def _dsa_indexer_fewq_kernel(
     q_idx,               # (R, H_i, D_i) fp16, rope applied
     w,                   # (R, H_i) fp16 raw head weights
     k_idx,               # (T, D_i) fp16 indexer keys, rope applied; paged when EPP > 0
-    scores,              # (R, S_stride) fp16 out
+    scores,              # (R, S_stride) fp16 or fp32 out (the accumulation is fp32 either way)
     T,
     R,
     q_pos0,
@@ -672,7 +805,7 @@ def _dsa_indexer_fewq_kernel(
     H_i: tl.constexpr,
     H_pad: tl.constexpr,
     D_i: tl.constexpr,
-    S_stride: tl.constexpr,
+    S_stride,
     compress_rate: tl.constexpr,
     scale: tl.constexpr,             # D_i ** -0.5 * H_i ** -0.5
     BLOCK_N: tl.constexpr,
@@ -702,29 +835,43 @@ def _dsa_indexer_fewq_kernel(
     if pid_n * BLOCK_N >= T:
         return
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < T
+    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
+    # Tiles within [bound, T) are causally masked for this query row: fill -inf directly
+    # without loading q/k or running the head dot (scores may hold stale values from a
+    # longer prior context or uninitialized memory).
+    r_stride = r.to(tl.int64) * S_stride
+    if pid_n * BLOCK_N >= bound:
+        neg_inf = tl.full((BLOCK_N,), -float("inf"), scores.dtype.element_ty)
+        tl.store(scores + r_stride + offs_n, neg_inf, mask = valid_n)
+        return
     offs_d = tl.arange(0, D_i)
     offs_h = tl.arange(0, H_pad)
-    valid_n = offs_n < T
     valid_h = offs_h < H_i
 
     qh = tl.load(q_idx + (r * H_i + offs_h)[:, None] * D_i + offs_d[None, :],
                  mask = valid_h[:, None], other = 0.0)                     # (H_pad, D)
     if EPP > 0:
-        phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
-        if DEBUG_BOUNDS:
-            tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_fewq: pool page OOB")
-        k_rows = phys * EPP + offs_n % EPP
+        if EPP % BLOCK_N == 0:
+            phys = tl.load(block_table + (pid_n * BLOCK_N) // EPP)
+            if DEBUG_BOUNDS:
+                tl.device_assert((phys >= 0) & (phys < DEBUG_PAGES), "dsa_fewq: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + (pid_n * BLOCK_N) % EPP + tl.arange(0, BLOCK_N)
+        else:
+            phys = tl.load(block_table + offs_n // EPP, mask = valid_n, other = 0)
+            if DEBUG_BOUNDS:
+                tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_fewq: pool page OOB")
+            k_rows = phys.to(tl.int64) * EPP + offs_n % EPP
     else:
-        k_rows = offs_n
-    kt = tl.load(k_idx + k_rows[None, :] * D_i + offs_d[:, None],
-                 mask = valid_n[None, :], other = 0.0)                     # (D, N)
-    logits = tl.dot(qh, kt)                                                # (H_pad, N)
+        k_rows = offs_n.to(tl.int64)
+    k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
+                mask = valid_n[:, None], other = 0.0)                      # (N, D)
+    logits = tl.dot(qh, tl.trans(k))                                       # (H_pad, N)
     wh = tl.load(w + r * H_i + offs_h, mask = valid_h, other = 0.0)
     acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None].to(tl.float32), axis = 0) * scale
 
-    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
     acc = tl.where(offs_n < bound, acc, -float("inf"))
-    tl.store(scores + r * S_stride + offs_n, acc.to(tl.float16), mask = valid_n)
+    tl.store(scores + r_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
 
 
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
@@ -754,35 +901,49 @@ def _dsa_pool_update_kernel(
     if pool * P >= t_end:
         return
 
+    LOG2E: tl.constexpr = 1.4426950408889634
     offs_d = tl.arange(0, D)
     bt = block_table + b * num_pages_per_row
+    phys0 = tl.load(bt + (pool * P) // page_size)
+    row0 = phys0.to(tl.int64) * page_size + (pool * P) % page_size
 
     # Per-dim softmax over the present members (j: token pool*P + j < t_end)
-    m = tl.full((D,), -float("inf"), tl.float32)
-    for j in range(P):
-        tok = pool * P + j
-        if tok < t_end:
-            phys = tl.load(bt + tok // page_size)
-            row = phys * page_size + tok % page_size
-            gv = tl.load(plane + row * (2 * D) + D + offs_d).to(tl.float32) \
-               + tl.load(ape + j * D + offs_d).to(tl.float32)
-            m = tl.maximum(m, gv)
-    den = tl.zeros((D,), tl.float32)
-    acc = tl.zeros((D,), tl.float32)
-    for j in range(P):
-        tok = pool * P + j
-        if tok < t_end:
-            phys = tl.load(bt + tok // page_size)
-            row = phys * page_size + tok % page_size
-            gv = tl.load(plane + row * (2 * D) + D + offs_d).to(tl.float32) \
-               + tl.load(ape + j * D + offs_d).to(tl.float32)
-            e = tl.exp(gv - m)
-            den += e
-            acc += e * tl.load(plane + row * (2 * D) + offs_d).to(tl.float32)
-    pk = acc / den
+    if (P & (P - 1)) == 0:
+        offs_j = tl.arange(0, P)
+        valid_j = (pool * P + offs_j) < t_end
+        rows = row0 + offs_j
+        gv = tl.load(plane + rows[:, None] * (2 * D) + D + offs_d[None, :],
+                     mask = valid_j[:, None], other = 0.0).to(tl.float32) \
+           + tl.load(ape + offs_j[:, None] * D + offs_d[None, :],
+                     mask = valid_j[:, None], other = 0.0).to(tl.float32)
+        gv = tl.where(valid_j[:, None], gv, -float("inf"))
+        m = tl.max(gv, axis = 0)
+        e = tl.exp2((gv - m[None, :]) * LOG2E)
+        den = tl.sum(e, axis = 0)
+        kv = tl.load(plane + rows[:, None] * (2 * D) + offs_d[None, :],
+                     mask = valid_j[:, None], other = 0.0).to(tl.float32)
+        pk = tl.sum(e * kv, axis = 0) / den
+    else:
+        m = tl.full((D,), -float("inf"), tl.float32)
+        for j in range(P):
+            if pool * P + j < t_end:
+                row = row0 + j
+                gv = tl.load(plane + row * (2 * D) + D + offs_d).to(tl.float32) \
+                   + tl.load(ape + j * D + offs_d).to(tl.float32)
+                m = tl.maximum(m, gv)
+        den = tl.zeros((D,), tl.float32)
+        acc = tl.zeros((D,), tl.float32)
+        for j in range(P):
+            if pool * P + j < t_end:
+                row = row0 + j
+                gv = tl.load(plane + row * (2 * D) + D + offs_d).to(tl.float32) \
+                   + tl.load(ape + j * D + offs_d).to(tl.float32)
+                e = tl.exp2((gv - m) * LOG2E)
+                den += e
+                acc += e * tl.load(plane + row * (2 * D) + offs_d).to(tl.float32)
+        pk = acc / den
 
-    phys0 = tl.load(bt + (pool * P) // page_size)
-    prow = phys0 * (page_size // P) + pool % (page_size // P)
+    prow = phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)
     tl.store(pool_plane + prow * D + offs_d, pk.to(tl.float16))
 
 
@@ -841,30 +1002,82 @@ _dsa_qc_stage_min_r = int(os.environ.get("EXL3_DSA_QC_STAGE_MIN_R", "64"))
 _dsa_qc_stage_max_entries = int(os.environ.get("EXL3_DSA_QC_STAGE_MAX_ENTRIES", str(1 << 20)))
 
 
+@triton.jit
+def _dsa_stage_packed_pool_kernel(
+    pool_c,              # flat (pages * page_size, G * BITS) int32
+    pool_s,              # flat (pages * page_size, G) fp16
+    pool_r,              # flat (pages * page_size, D_r) fp16 (when D_r > 0)
+    block_table,         # (npw,) int32 page indices
+    h32,                 # (32, 32) fp16 H32 / sqrt(32)
+    out_c,               # (npw * page_size, D_c) fp16
+    out_r,               # (npw * page_size, D_r) fp16 (when D_r > 0)
+    page_size: tl.constexpr,
+    D_c: tl.constexpr,
+    D_c_pad: tl.constexpr,
+    D_r: tl.constexpr,
+    BITS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    """Fused gather + QC dequant + inverse H32 rotation (+ optional rope page copy) for
+    prefill staging: avoids intermediate contiguous pc/ps/pages copies."""
+    page_idx = tl.program_id(0)
+    tile_in_page = tl.program_id(1)
+    phys = tl.load(block_table + page_idx)
+    offs = tile_in_page * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs < page_size
+    tok = phys.to(tl.int64) * page_size + tl.where(valid_n, offs, 0) if MASKED else (phys.to(tl.int64) * page_size + offs)
+    offs_c = tl.arange(0, D_c_pad)
+    valid_c = offs_c < D_c
+    vc = _qc_load_v(pool_c, pool_s, tok, 0, offs_c, valid_n, BITS, 1, D_c, D_c_pad, MASKED = MASKED)
+    vc = _rot_h32(vc, h32, BLOCK_N, D_c_pad)
+    dst_row = page_idx.to(tl.int64) * page_size + offs
+    if MASKED:
+        tl.store(out_c + dst_row[:, None] * D_c + offs_c[None, :], vc, mask = valid_n[:, None] & valid_c[None, :])
+    else:
+        tl.store(out_c + dst_row[:, None] * D_c + offs_c[None, :], vc, mask = valid_c[None, :])
+    if D_r > 0:
+        offs_r = tl.arange(0, D_r)
+        if MASKED:
+            vr = tl.load(pool_r + tok[:, None] * D_r + offs_r[None, :], mask = valid_n[:, None], other = 0.0)
+            tl.store(out_r + dst_row[:, None] * D_r + offs_r[None, :], vr, mask = valid_n[:, None])
+        else:
+            vr = tl.load(pool_r + tok[:, None] * D_r + offs_r[None, :])
+            tl.store(out_r + dst_row[:, None] * D_r + offs_r[None, :], vr)
+
+
 def _stage_packed_pool(pool_c, qc, pool_r, block_table, page_size, pool_len, D_c, D_r):
     """Gather the pages holding entries [0, pool_len) of a packed pool and dequantize them into
-    a contiguous fp16 pool with an identity block table. Returns (pool_c, pool_r, block_table)
-    for the fp16 kernel path."""
-    from ...ext import exllamav3_ext as ext
+    a contiguous fp16 pool with an identity block table in a single fused kernel. Returns
+    (pool_c, pool_r, block_table) for the fp16 kernel path."""
     pool_s, bits = qc
     G = D_c // 32
     npw = -(-pool_len // page_size)
-    pages = block_table[0, :npw].long()
-    pool_pages = pool_c.reshape(-1, page_size, G * bits)
-    pc = pool_pages[pages]
-    ps = pool_s.reshape(-1, page_size, G)[pages]
     n_rows = npw * page_size
     # pow2: few distinct sizes, but never past the pool itself: the rounding alone would
     # double a 2049-page window to 4096 pages. MLAttention.autosplit_extra_measure stages a
     # window spanning the pool (pools within the staging limit), so its reserve follows the
     # same cap
-    pool_rows = pool_pages.shape[0] * page_size
+    pool_rows = pool_c.numel() // (G * bits)
     rows_alloc = min(max(page_size, 1 << (n_rows - 1).bit_length()), max(n_rows, pool_rows))
-    out = torch.empty((rows_alloc, D_c), dtype = torch.half, device = pool_c.device)
-    ext.dequant_cache_cont(pc.view(-1, G * bits), ps.view(-1, G), out[:n_rows], 0.0)
-    pr = pool_r.reshape(-1, page_size, D_r)[pages].contiguous() if D_r > 0 else pool_r
-    bt = torch.arange(npw, dtype = torch.int32, device = pool_c.device).unsqueeze(0)
-    return out[:n_rows].view(npw, page_size, D_c), pr, bt
+    dev = pool_c.device
+    out_c = torch.empty((rows_alloc, D_c), dtype = torch.half, device = dev)
+    out_r = torch.empty((n_rows, D_r), dtype = torch.half, device = dev) if D_r > 0 else pool_r
+    h32 = _get_h32(dev)
+    bn = 32 if page_size >= 32 else max(16, triton.next_power_of_2(page_size))
+    masked = (page_size % bn) != 0
+    with torch.cuda.device(dev):
+        _dsa_stage_packed_pool_kernel[(npw, triton.cdiv(page_size, bn))](
+            pool_c, pool_s,
+            pool_r.reshape(-1, D_r) if D_r > 0 else pool_r,
+            block_table[0], h32,
+            out_c, out_r,
+            page_size = page_size, D_c = D_c, D_c_pad = triton.next_power_of_2(D_c),
+            D_r = D_r, BITS = bits, BLOCK_N = bn, MASKED = masked,
+            num_warps = 4, num_stages = 2,
+        )
+    bt = _get_identity_bt(dev, npw).unsqueeze(0)
+    return out_c[:n_rows].view(npw, page_size, D_c), (out_r.view(npw, page_size, D_r) if D_r > 0 else pool_r), bt
 
 
 def dsa_attn(
@@ -925,7 +1138,7 @@ def dsa_attn(
     q_split = q_pe is not None
     if q_split:
         # Split absorbed queries exclude every feature that would touch the packed layout
-        assert not (win_len and kv_chunk is not None) and sinks is None and \
+        assert not (win_len and kv_chunk is not None) and \
             derot_inv_freq is None and groups == 1 and not group_major and \
             multirow is None and not nc_block and out_latent
         H, R, D_c = q.shape
@@ -1027,7 +1240,11 @@ def dsa_attn(
         if R <= 8:
             est = (win_len if has_window else 0) + \
                   (k_len if indices is not dummy_i else min(pool_len, (q_pos0 + R) // max(compress_rate, 1)))
-            n_splits = 16 if est > 256 else 8
+            hb_est = triton.cdiv(H, min(block_h, 16))
+            sms = _get_sms(q.device)
+            max_by_work = max(1, triton.cdiv(est, block_n))
+            target = max(1, (2 * sms) // max(R * hb_est, 1))
+            n_splits = min(target, max_by_work, 24)
         else:
             n_splits = 1
 
@@ -1181,8 +1398,9 @@ def dsa_indexer_scores(
     epp = 0,                 # pool entries per page (paged mode)
     scale = None,            # None: D_i ** -0.5 * H_i ** -0.5 (DSA); QSA passes dk ** -0.5
 ):
-    """Indexer scores (R, T) fp16 with -inf past each query's causal entry bound
-    min((q_pos0 + r + 1) // compress_rate, bound_max); feed to topk."""
+    """Indexer scores (R, T) with -inf past each query's causal entry bound
+    min((q_pos0 + r + 1) // compress_rate, bound_max); feed to topk. fp16 unless the caller
+    hands in an fp32 backing, which keeps the scores unrounded (ext.dsa_topk takes either)."""
     R, H_i, D_i = q_idx.shape
     if scale is None:
         scale = D_i ** -0.5 * H_i ** -0.5
@@ -1194,17 +1412,14 @@ def dsa_indexer_scores(
         bt = block_table.reshape(-1)
     dbg = 1 if (dsa_debug_bounds and epp) else 0
     dbg_pages = -(-k_idx.shape[0] // epp) if dbg else 0
-    # S_stride is a kernel constexpr (row stride of the score matrix), so every distinct value
-    # is a separate Triton compile. It must therefore NOT track the visible context: a caller
-    # that hands in a backing sets it (a fixed tile width, one compile per model); without a
-    # backing the per-call allocation is rounded to a power of two, bounding the compile count
-    # by log2 of the context. The kernels only write columns < T either way
+    # S_stride is a runtime (do_not_specialize) row stride of the score matrix, so varying
+    # context lengths reuse a single compiled kernel.
     T_pad = triton.cdiv(max(T, 1), block_n) * block_n
     if scores is None:
         # Deliberately a per-call allocation: the shape grows with the visible context, so it
         # is not tensor-cache material.
         # TODO: The buffer should disappear entirely once scoring and top-k are fused into a streaming kernel
-        S_stride = max(block_n, triton.next_power_of_2(T_pad))
+        S_stride = max(block_n, T_pad)
         scores = torch.empty((R, S_stride), dtype = torch.half, device = q_idx.device)
     else:
         S_stride = scores.shape[1]
@@ -1226,7 +1441,7 @@ def dsa_indexer_scores(
                 )
             # kv tile ladder (smem.py); the score stride stays the caller's, tiles only shrink
             block_n = pick_config(
-                q_idx.device, "dsa_indexer_fewq", (H_i, D_i, S_stride, compress_rate, epp, dbg, num_warps, num_stages, block_n),
+                q_idx.device, "dsa_indexer_fewq", (H_i, D_i, compress_rate, epp, dbg, num_warps, num_stages, block_n),
                 halving_ladder(block_n),
                 lambda bn: shared_bytes(_dsa_indexer_fewq_kernel, f_args, **f_consts(bn), num_warps = num_warps, num_stages = num_stages))
             grid = (R, triton.cdiv(max(T, 1), block_n))
@@ -1243,7 +1458,7 @@ def dsa_indexer_scores(
                 )
             ladder = [(block_m, block_n)] + [(bm, bn) for bn in halving_ladder(block_n) for bm in halving_ladder(block_m) if (bm, bn) != (block_m, block_n)]
             block_m, block_n = pick_config(
-                q_idx.device, "dsa_indexer", (H_i, D_i, S_stride, compress_rate, epp, dbg, num_warps, num_stages, ladder[0]),
+                q_idx.device, "dsa_indexer", (H_i, D_i, compress_rate, epp, dbg, num_warps, num_stages, ladder[0]),
                 ladder,
                 lambda cfg: shared_bytes(_dsa_indexer_kernel, t_args, **t_consts(cfg), num_warps = num_warps, num_stages = num_stages))
             grid = (triton.cdiv(R, block_m), triton.cdiv(max(T, 1), block_n))

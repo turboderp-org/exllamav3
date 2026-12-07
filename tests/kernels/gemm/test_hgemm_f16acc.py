@@ -142,3 +142,38 @@ def test_empty_f16acc(device, dtype, batch, M, N, K):
         ext.hgemm_f16acc(a[..., :0], torch.empty((batch, 0, 100), dtype = torch.half, device = device),
                          torch.empty((batch, M, 100), dtype = dtype, device = device))
     _device_still_works(device)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("counts", [[300], [5, 0, 129, 128, 1, 700], [64] * 9])
+@torch.inference_mode()
+def test_ragged_matches_per_entry(device, dtype, counts):
+    """ext.hgemm_ragged: entries of different row counts, their rows back to back, each against its own matrix,
+    in one launch. Every entry must come out as its own product does (the same kernel on its rows alone where
+    the device runs the fp16-accumulator kernel, else the cuBLAS product the fallback makes), and rows next to
+    an entry's must not leak into it"""
+    K, N = 128, 256
+    g = torch.Generator().manual_seed(len(counts) * 13 + sum(counts))
+    R, B = sum(counts), len(counts)
+    a = torch.randn((R, K), generator = g).half().to(device)
+    b = (torch.randn((B, K, N), generator = g) * 0.1).half().to(device)
+    c = torch.full((R, N), float("nan"), dtype = dtype, device = device)
+    ext.hgemm_ragged(a, b, c, counts)
+    forced = ext.hgemm_f16acc_status(torch.device(device).index or 0) == 1
+    row = 0
+    for e, n in enumerate(counts):
+        if n:
+            ref = torch.empty((n, N), dtype = dtype, device = device)
+            (ext.hgemm_f16acc if forced else ext.hgemm)(a[row : row + n].contiguous(), b[e].contiguous(), ref)
+            assert torch.equal(c[row : row + n], ref), f"entry {e}"
+        row += n
+
+
+@torch.inference_mode()
+def test_ragged_rejects_bad_counts(device):
+    a = torch.zeros((10, 64), dtype = torch.half, device = device)
+    b = torch.zeros((2, 64, 128), dtype = torch.half, device = device)
+    c = torch.zeros((10, 128), dtype = torch.half, device = device)
+    for counts in ([4, 5], [10], [11, -1]):
+        with pytest.raises(RuntimeError):
+            ext.hgemm_ragged(a, b, c, counts)

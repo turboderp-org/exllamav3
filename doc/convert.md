@@ -21,7 +21,7 @@ does.
 
 - **-vb / --vision_bits *int***: Number of bits per weight for the vision component, for models that have one. Must be an integer from 1 to 8, or 16 to copy the vision model unquantized. The default depends on the architecture: vision towers validated for low-bitrate quantization default to 6, everything else to 16. Vision layers are quantized without calibration.
 
-- **-ngb / --ngram_bits *int***: Bits per weight for hashed n-gram embedding tables (PLE models, e.g. Qwen3.8-Flash-Next). Must be an integer from 1 to 8, default is `--bits` rounded to the nearest integer. The table is quantized (without calibration) before the layer-by-layer conversion and written as a standalone `ngram_embedding.safetensors` in the output directory; calibration forwards then run against the quantized table. Table quantization is resumable together with the rest of the job.
+- **-ngb / --ngram_bits *int***: Bits per weight for hashed n-gram embedding tables (PLE models, e.g. Qwen3.8-Flash-Next, and the Engram tables of Hy4 flash). Must be an integer from 1 to 8, default is `--bits` rounded to the nearest integer. The tables are quantized (without calibration) before the layer-by-layer conversion and written to a standalone `ngram_embedding.safetensors` in the output directory, one after the other when the model has several; calibration forwards then run against the quantized tables. Table quantization is resumable together with the rest of the job.
 
 - **-eb / --embed_bits *int***: Bits per weight for the token embedding table. Must be an integer from 1 to 8, or 16 (the default) to store the table unquantized. Each embedding is split into 256-wide groups that are rotated and trellis-coded without calibration, and the following layers are calibrated against the quantized table. A quantized table is decoded on the GPU at inference, and can be held in system RAM or streamed from disk (`--embed_disk` in `model_init`-based scripts). The table of an existing EXL3 model can be quantized with `util/recompile.py --embed_bits`.
 
@@ -54,6 +54,8 @@ does.
 - **-h1 / --hessians_one_sided**: Keep the regular one-sided LDLQ for tensors that have `hout`, so that `--hessians` only serves `--out_scales yaqa`.
 
 - **-hreg / --hessians_reg *float***: Diagonal regularization of the output-side Hessian in two-sided LDLQ, relative to its mean diagonal. Larger values blend toward one-sided LDLQ. Default is 0.025.
+
+- **--no-scaled_hessian**: Share one Hessian factorization per input instead of factoring it per tensor with the tensor's input channel scales folded in. Per-tensor factorization is the default, so that LDLQ's error feedback weights each row by what its error costs at the output, and it takes more transient memory on MoE models. `-sh / --scaled_hessian` are accepted and do nothing.
 
 - **-cb / --codebook *str***: Trellis codebook: "mul1" (default), "mcg" or "3inst". The mul1 codebook is required by some optimized inference paths (int8 GEMV, CPU expert offload); there is no reason to pick another codebook except for testing.
 

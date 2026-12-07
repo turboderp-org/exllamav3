@@ -57,7 +57,9 @@ int exl3_mgemm_gr
     // source matrix index (suh and A_had are then per source), and the number of sources
     const c10::optional<at::Tensor>& n_stride_list = {},
     const c10::optional<at::Tensor>& had_src_list = {},
-    int num_had_src = 0
+    int num_had_src = 0,
+    // Per-matrix widths below the max: a width that divides all of them
+    int n_div = 0
 );
 
 int exl3_mgemm
@@ -82,5 +84,7 @@ int exl3_mgemm
     const c10::optional<at::Tensor>& c_ptrs = {},
     const c10::optional<at::Tensor>& n_stride_list = {},
     const c10::optional<at::Tensor>& had_src_list = {},
-    int num_had_src = 0
+    int num_had_src = 0,
+    // Per-matrix widths below the max: a width that divides all of them
+    int n_div = 0
 );

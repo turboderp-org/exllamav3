@@ -12,7 +12,8 @@ from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
+from .short_conv import assign_conv_tails, TailLayerState
 
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
 # EXL3_QKV_SLICE=0 falls back to the pairwise K/V and Q/G bundles
@@ -193,6 +194,11 @@ class Attention(Module):
         select_hq_bits: int = 0,
         qbits_key: str = "bits",
         qsa_indexer: Module | None = None,
+        k_conv: Module | None = None,
+        v_conv: Module | None = None,
+        rel_bias: Module | None = None,
+        sink_proj: Linear | None = None,
+        conv_tails: list | None = None,
     ):
         super().__init__(config, key, None)
 
@@ -232,6 +238,21 @@ class Attention(Module):
             "Attn: gate_softplus is only implemented for the headwise gate"
         self.key_sinks = key_sinks
         self.sinks = None
+        # Inkling2 family (see rel_bias.py, short_conv.CausalConv): convolutions on the key and value
+        # projections ahead of the head view, a bias on the logits of the nearest keys and a sink logit, both
+        # computed from the query input. The module then also takes separate query / key / value inputs as
+        # (bsz, seq, 3, hidden). conv_tails: every CausalConv of this layer, the block's included; their
+        # recurrent state lives in this module's tail bank (TailLayerState)
+        self.k_conv = k_conv
+        self.v_conv = v_conv
+        self.rel_bias = rel_bias
+        self.sink_proj = sink_proj
+        assert (k_conv is None) == (v_conv is None)
+        assert sink_proj is None or key_sinks is None, "Attn: learned and projected sinks are exclusive"
+        for m in (k_conv, v_conv, rel_bias, sink_proj):
+            self.register_submodule(m)
+        self.conv_tails = assign_conv_tails(conv_tails)
+        self.recurrent_layers = []
 
         # Runtime and TP bookkeeping; set before the zero-head early return below (forward(), unload()
         # and the TP import glue touch these on ranks that hold none of this layer's heads)
@@ -258,6 +279,7 @@ class Attention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -373,7 +395,7 @@ class Attention(Module):
                 self.norm_constant_bias = q_norm.constant_bias
                 assert self.norm_eps == k_norm.rms_norm_eps
             else:
-                self.norm_eps = q_norm.layernorm_eps
+                self.norm_eps = getattr(q_norm, "layernorm_eps", 1e-6)
                 self.norm_constant_bias = 0.0
         else:
             self.q_norm = None
@@ -419,6 +441,9 @@ class Attention(Module):
         self.caps.update({
             "kv_cache": True
         })
+        if self.conv_tails:
+            self.caps.update({"recurrent_cache": True})
+            self.layer_state_cls = TailLayerState
 
 
     @override
@@ -427,6 +452,8 @@ class Attention(Module):
         k = self.k_proj.optimizer_targets()
         v = self.v_proj.optimizer_targets() if self.v_proj is not None else []   # use_k_as_v: no V projection
         o = self.o_proj.optimizer_targets()
+        if self.rel_bias is not None:
+            q = q + self.rel_bias.optimizer_targets()
         return [[q, k + v, o]]
 
 
@@ -438,6 +465,8 @@ class Attention(Module):
         # Cache
         for cl in self.cache_layers:
             cl.alloc(device)
+        for rl in self.recurrent_layers:
+            rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -498,6 +527,7 @@ class Attention(Module):
         # slices (SlicedMultiLinear). Takes precedence over the pairwise bundles at decode. A gate
         # projection must ride along (full, quantized, same K) or there is no bundle
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         # Gate: none, interleaved in q_proj (the bundle writes the full q+g row, deinterleaved
         # after), or a full quantized g_proj riding along; a headwise (fp16) gate excludes it
         gate_ok = self.g_proj is None or (
@@ -528,6 +558,14 @@ class Attention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
+            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            self.multi_qkv_bc = self.multi_qkv
+            rel = getattr(self.rel_bias, "proj", None)
+            if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
+                try:
+                    self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
         if self.multi_qkv is not None:
             mq = self.multi_qkv
             n_q, n_kv = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
@@ -583,6 +621,8 @@ class Attention(Module):
 
         for cl in self.cache_layers:
             cl.free()
+        for rl in self.recurrent_layers:
+            rl.free()
 
         self.rope = None
         self.sinks = None
@@ -603,6 +643,7 @@ class Attention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -622,7 +663,10 @@ class Attention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
         else:
-            bsz, seqlen, _ = x.shape
+            if not isinstance(x, tuple) and x.dim() == 4:
+                # Separate query, key and value inputs, (bsz, seq, 3, hidden): one contiguous tensor each
+                x = tuple(t.contiguous() for t in x.unbind(2))
+            bsz, seqlen = (x[0] if isinstance(x, tuple) else x).shape[:2]
             attn_mode = params.get("attn_mode", "flash_attn_nc")
             match attn_mode:
                 case "flash_attn":
@@ -638,11 +682,22 @@ class Attention(Module):
 
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
+        if isinstance(x, tuple):
+            # Separate query, key and value inputs: plain projections, the bundles share one input
+            xq, xk, xv = x
+            bsz, q_len, _ = xq.shape
+            q = self.q_proj.forward(xq, params)
+            g = self.g_proj.forward(xq, params) if self.g_proj else None
+            k = self.k_proj.forward(xk, params)
+            v = self.v_proj.forward(xv, params)
+            return self.finish_qkv(q, k, v, g, bsz, q_len, params, (xk, xv))
+
         bsz, q_len, dim = x.shape
+        x_in = (x, x)
 
         if self.multi_qkv is not None and bsz * q_len <= 32:
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
-            return self.finish_qkv(q, k, v, g, bsz, q_len, params)
+            return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)
@@ -726,10 +781,14 @@ class Attention(Module):
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
 
-        return self.finish_qkv(q, k, v, g, bsz, q_len, params)
+        return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
 
-    def finish_qkv(self, q, k, v, g, bsz: int, q_len: int, params: dict) -> tuple:
+    def finish_qkv(self, q, k, v, g, bsz: int, q_len: int, params: dict, kv_inputs: tuple | None = None) -> tuple:
+        if self.k_conv is not None:
+            n = self.num_kv_heads * self.head_dim
+            k = self.k_conv.forward(k.view(bsz, q_len, n), params, out_dtype = torch.half, dyn_input = kv_inputs[0])
+            v = self.v_conv.forward(v.view(bsz, q_len, n), params, out_dtype = torch.half, dyn_input = kv_inputs[1])
         q = q.view(bsz, q_len, self.num_q_heads, self.head_dim)
         k = k.view(bsz, q_len, self.num_kv_heads, self.head_dim)
         v = v.view(bsz, q_len, self.num_kv_heads, self.head_dim)
@@ -738,6 +797,22 @@ class Attention(Module):
             v = self.v_norm.forward(v, params, out_dtype = torch.half)
 
         return q, k, v, g
+
+
+    def query_extras(self, x: torch.Tensor, params: dict) -> tuple:
+        """(rel_bias, sinks) for the attention call: the bias table and per-query sink logits projected from
+        the query input, or the learned per-head sinks"""
+        if self.rel_bias is None and self.sink_proj is None:
+            return None, self.sinks
+        xq = x[0] if isinstance(x, tuple) else x
+        if self.rel_bias is not None:
+            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
+        else:
+            rel = None
+        sinks = self.sinks
+        if self.sink_proj is not None:
+            sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
+        return rel, sinks
 
 
     def project_qkv_sliced(self, x: torch.Tensor, bsz: int, q_len: int) -> tuple:
@@ -895,6 +970,7 @@ class Attention(Module):
                 qsa_pooled = self.qsa_indexer.pool_keys(raw_k, self.rope, params)
 
         q, k, v, g = self.project_qkv(x, params)
+        rel_bias, sinks = self.query_extras(x, params)
 
         if self.q_norm:
             if self.tp_span_heads_norm:
@@ -939,7 +1015,8 @@ class Attention(Module):
                 window_right = self.window_right,
                 sink_key0 = self.sink_key0,
                 softcap = self.logit_softcapping,
-                sinks = self.sinks,
+                sinks = sinks,
+                rel_bias = rel_bias,
                 dispatch_cache = self.dispatch_cache,
             )
 
@@ -961,9 +1038,15 @@ class Attention(Module):
         """
         from ..cache import CacheLayer
 
-        if cache is None or x.dtype != torch.float16 or not x.is_contiguous():
+        # Separate query, key and value inputs: the first is the query input
+        xs = x if isinstance(x, tuple) else (x,)
+        if cache is None or any(t.dtype != torch.float16 or not t.is_contiguous() for t in xs):
             return None
         if params.get("sim_kvq") is not None:
+            return None
+        x, xk, xv = xs if len(xs) == 3 else (xs[0], None, None)
+        extras = _bc_step_extras(self, params, x.shape[0], x.shape[1])
+        if extras is None:
             return None
         positions = get_for_device(params, "positions", self.device, None)
         position_ids = get_for_device(params, "position_ids", self.device, None)
@@ -971,15 +1054,17 @@ class Attention(Module):
         position = params.get("position", 0)
 
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
-        key = id(layer)
+        # One graph instance per cache layer and input form
+        key = id(layer) if xk is None else (id(layer), split_form(x, xk, xv))
         bca = self.bc_attn.get(key)
         if bca is None:
-            bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
+            bca = self.bc_attn[key] = (build_bc_attn(self, layer, split_inputs = xk is not None) or False)
         if bca is False:
             return None
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
-            causal = params.get("causal", True), host_seqlens = host_seqlens
+            causal = params.get("causal", True), host_seqlens = host_seqlens,
+            xk = xk, xv = xv, **extras
         )
 
 
@@ -1133,7 +1218,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
+            _bc_slot_ok(bsz, seqlen)
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
                                   host_seqlens = qsa_seqlens_cpu)
@@ -1144,6 +1229,7 @@ class Attention(Module):
             qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
 
         q, k, v, g = self.project_qkv(x, params)
+        rel_bias, sinks = self.query_extras(x, params)
 
         if self.q_norm:
             if self.tp_span_heads_norm:
@@ -1184,11 +1270,11 @@ class Attention(Module):
             staging_pages = None
             if self.qsa_indexer is not None:
                 staging_pages = -(-(self.qsa_indexer.sparse_threshold() + seqlen) // PAGE_SIZE)
-            # Prefill-sized chunks otherwise take the bound from the host copy of cache_seqlens when
-            # the caller has one (the generator builds it on the CPU, so no sync): the kernels' fallback
+            # Otherwise take the bound from the host copy of cache_seqlens when the caller has one
+            # (the generator and batch_shape mode build it on the CPU, so no sync): the kernels' fallback
             # bound is the block table's width plus the chunk, which counts the chunk twice once the
-            # table covers it and can push a short context into the kv-split regime
-            if max_kv_len is None and seqlen > 16:
+            # table covers it and starves decode splits when the block table is wider than the live context
+            if max_kv_len is None:
                 cs_host = params.get("cache_seqlens")
                 if isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel():
                     max_kv_len = int(cs_host.max())
@@ -1207,7 +1293,8 @@ class Attention(Module):
                 window_right = self.window_right,
                 softcap = self.logit_softcapping,
                 non_causal_spans = non_causal_spans,
-                sinks = self.sinks,
+                sinks = sinks,
+                rel_bias = rel_bias,
                 dispatch_cache = self.dispatch_cache,
                 max_kv_len = max_kv_len,
                 staging_pages = staging_pages,

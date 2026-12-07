@@ -11,7 +11,7 @@ from exllamav3.ext import exllamav3_ext as ext
 from testlib.exl3 import CODEBOOKS, act_ref, rand_scale, rand_trellis
 from testlib.moe import exl3_linear_ref, ptr_table
 
-ACTS = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}
+ACTS = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}
 
 
 class Proj:
@@ -34,7 +34,7 @@ class Proj:
         return y
 
 
-def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0,
+def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0, limit2 = 0.0,
              H = 256, Hi = 256, I = 256, Ho = 256, H_out = 256, E = 6, topk = 3, bsz = 5,
              min_e = -1, max_e = -1, shared = None, gu_f32 = False, tol = 3e-3, empty_rows = False):
     gen = torch.Generator().manual_seed(seed)
@@ -67,7 +67,7 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
             el = e - first
             u = up.ref(xp[b:b + 1], el)
             g = gate.ref(xp[b:b + 1], el) if gated else u
-            a = act_ref(act, gated, g, u, limit).half()
+            a = act_ref(act, gated, g, u, limit, limit2).half()
             d = down.ref(a, el)
             ref[b] += w * d[0, :H_out]
     sh_out = sh_w = None
@@ -83,14 +83,14 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
     # Kernel. Scratch sized for 4x the slots (as the module does for MAX_BSZN rows) so the
     # launcher can use split-k partial rows
     slots = bsz * topk
-    smax = 4 * slots
+    smax = min(4 * slots, 256)
     gu_dt = torch.float if gu_f32 else torch.half
     gu_g = torch.empty((smax, 1, I), dtype = gu_dt, device = device)
     gu_u = torch.empty((smax, 1, I), dtype = gu_dt, device = device)
     act_out = torch.empty((smax, 1, I), dtype = torch.half, device = device)
     d_out = torch.empty((smax, 1, Ho), dtype = torch.float, device = device)
-    out = torch.full((8, H_out), float("nan"), dtype = torch.float, device = device)
-    ctr = torch.zeros((smax * (I // 128) + 8 * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
+    out = torch.full((max(8, bsz), H_out), float("nan"), dtype = torch.float, device = device)
+    ctr = torch.zeros((smax * (I // 128) + max(8, bsz) * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
     had_g = torch.empty((slots, Hi), dtype = torch.half, device = device); had_u = torch.empty_like(had_g)
     gtabs = gate.tabs if gated else up.tabs
     gK = gate.K if gated else up.K
@@ -102,7 +102,7 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
             *gtabs, *up.tabs, *down.tabs,
             gbias, up.bias_tab, down.bias_tab,
             gK, up.K, down.K, cb == 1, cb == 2,
-            ACTS[act], limit, gated,
+            ACTS[act], limit, limit2, gated,
             had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz],
             sh_out, sh_w,
         )
@@ -130,6 +130,12 @@ def test_mixed_k(device):
     run_case(device, 1, 3, 3, 5, 1)
     run_case(device, 2, 8, 8, 4, 2)
     run_case(device, 18, 2, 2, 7, 0)
+
+
+def test_softcap_activation(device):
+    # caps well inside the activations' range, so a clamp in place of the softcap, or the limits swapped, fails
+    run_case(device, 8, 4, 4, 4, 1, act = "swiglu_softcap", limit = 0.25, limit2 = 0.6)
+    run_case(device, 9, 3, 3, 5, 2, act = "swiglu_softcap", limit = 4.0, limit2 = 25.0, bsz = 1, topk = 8, E = 16)
 
 
 @pytest.mark.parametrize("act", ["silu", "gelu", "relu2", "swiglu_oai"])
@@ -231,7 +237,7 @@ def _empty_case(device, bsz, topk, shared = None, Hi = 256, H = 256):
             ref += sh_out
     ext.exl3_moe_coop(
         x, sel, rw, -1, -1, Hi, *gate.tabs, *up.tabs, *down.tabs, None, None, None, K, K, K, False, True,
-        0, 0.0, True, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz], sh_out, sh_w,
+        0, 0.0, 0.0, True, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out[:bsz], sh_out, sh_w,
     )
     torch.cuda.synchronize()
     return out, ref
@@ -259,3 +265,13 @@ def test_empty_rejections(device):
 def test_empty_input_width(device, bias):
     """x of width 0 (H = 0 < Hi): the zero-padded input makes gate/up empty sums, so only the biases remain"""
     run_case(device, 31, 4, 4, 4, 2, H = 0, bias = bias)
+
+
+def test_wide_batches(device):
+    # 32 rows: a full 256 slots, experts with more than ROWS rows (several runs each), biases, range masking
+    run_case(device, 41, 3, 3, 3, 2, E = 128, topk = 8, bsz = 32)
+    run_case(device, 42, 3, 3, 3, 2, E = 16, topk = 8, bsz = 32)
+    run_case(device, 43, 4, 4, 4, 1, E = 8, topk = 8, bsz = 32, bias = True)
+    run_case(device, 44, 2, 2, 5, 2, E = 12, topk = 4, bsz = 17, min_e = 3, max_e = 9)
+    run_case(device, 45, 3, 3, 3, 2, E = 40, topk = 8, bsz = 24, act = "swiglu_softcap", limit = 4.0, limit2 = 25.0)
+    run_case(device, 46, 3, 3, 3, 2, E = 16, topk = 8, bsz = 32, shared = "gated", H = 200, H_out = 200)

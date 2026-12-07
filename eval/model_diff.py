@@ -153,10 +153,16 @@ def main(args):
         states_a[b] = model_a.prepare_inputs(states_a[b], params_a[b])
         states_b[b] = model_b.prepare_inputs(states_b[b], params_b[b])
 
-    # Inference
-    for idx, (module_a, module_b) in enumerate(zip(model_a.modules, model_b.modules)):
+    # Inference. The walk follows the models' forward order: a model with a layer map (repeated layers, or
+    # an architecture that loops over a range of layers) visits a module once per layer instance
+    assert [(i, n) for _, n, i in model_a.fwd_modules] == [(i, n) for _, n, i in model_b.fwd_modules], \
+        "Models A and B do not run the same sequence of modules"
+    num_steps = len(model_a.fwd_modules)
+    visits = [i for _, _, i in model_a.fwd_modules]
 
-        logits_layer = module_a == model_a.modules[-1]
+    for idx, ((module_a, instance, module_idx), (module_b, _, _)) in enumerate(zip(model_a.fwd_modules, model_b.fwd_modules)):
+
+        logits_layer = idx == num_steps - 1
 
         # Load modules
         config_a.stc.begin_deferred_load()
@@ -195,6 +201,7 @@ def main(args):
 
             params_a[b].update({"sim_kvq": sim_kvq})
             params_a[b]["dev_cache"] = None
+            params_a[b]["layer_instance"] = instance
             # Modules may hand back a view of a shared g_tensor_cache workspace (e.g. the
             # hyperconnection head's collapsed state): both models on one device would alias the
             # same buffer and later transients would overwrite it, so the harness keeps its own copy
@@ -203,6 +210,7 @@ def main(args):
 
             params_b[b].update({})
             params_b[b]["dev_cache"] = None
+            params_b[b]["layer_instance"] = instance
             state_b = module_b.prepare_for_device(state_b, params_b[b])
             state_b = module_b.forward(state_b, params_b[b]).clone()
 
@@ -224,8 +232,16 @@ def main(args):
                 for j in range(rows):
                     # Hyperconnection models carry the residual as (seq, streams, hidden): compare
                     # the streams flattened to rows, the Frobenius norm needs 2D
-                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(float)
-                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(float)
+                    # The two models may run a module on different devices (a quantized embedding table
+                    # runs on the GPU, a plain one on the CPU)
+                    m_device = state_a.device if state_a.device == state_b.device else device
+                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(m_device, float)
+                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(m_device, float)
+                    # A stack of states may have slots nothing has written yet: rows that are zero in
+                    # both models carry no signal for the per-row measures
+                    live = (sa != 0).any(dim = -1) | (sb != 0).any(dim = -1)
+                    if not live.all():
+                        sa, sb = sa[live], sb[live]
                     cos_error_sum += cosine_error(sa, sb)
                     sqnr_sum += sqnr(sa, sb)
                     sa -= sb
@@ -292,8 +308,9 @@ def main(args):
             rfn_error = rfn_error_sum / args.rows
             cos_error = cos_error_sum / args.rows
             sqnr_ = sqnr_sum / args.rows
+            label = module_a.key if visits.count(module_idx) == 1 else f"{module_a.key} [{instance}]"
             print(
-                f" -- {module_a.key:40}"
+                f" -- {label:40}"
                 f"   rfn_err: {rfn_error:.6f}"
                 f"   max_diff/norm: {max_diff:.6f}"
                 f"   sqnr: {sqnr_:9.6f}"

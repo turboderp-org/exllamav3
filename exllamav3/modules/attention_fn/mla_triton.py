@@ -203,7 +203,7 @@ def _mla_idx_norm_kernel(
 
 
 
-@triton.jit(do_not_specialize = ["split_len", "num_pages_per_seq", "num_splits"])
+@triton.jit(do_not_specialize = ["split_len", "num_pages_per_seq", "num_splits", "bsz", "pre_appended_len"])
 def _mla_decode_split_kernel(
     q_lat,               # (H, bsz * q_len, D_c) absorbed queries, head-major
     q_pe,                # (H, bsz * q_len, D_r)
@@ -223,9 +223,9 @@ def _mla_decode_split_kernel(
     QC_TRANS: tl.constexpr,  # 0: expand both orientations; 1: expand V once, trans for K^T
     Q_PE_TM: tl.constexpr,   # q_pe layout: 0 = head-major (H, R, D_r), 1 = token-major
                              # (R, H, D_r) as staged by the BC graph (no permute stage)
-    bsz: tl.constexpr,
+    bsz,                 # runtime on JIT; constexpr on AOT (bc_mla)
     q_len: tl.constexpr,
-    pre_appended_len: tl.constexpr,
+    pre_appended_len,    # runtime on JIT; constexpr on AOT (bc_mla)
     n_q_heads: tl.constexpr,
     page_size: tl.constexpr,
     D_c: tl.constexpr,
@@ -248,6 +248,18 @@ def _mla_decode_split_kernel(
     batch = pid // h_blocks
 
     rows = tl.arange(0, BLOCK_ROWS)
+    total_k_len = tl.load(cache_seqlens + batch) + pre_appended_len
+    n_start = split * split_len
+    n_end = tl.minimum(n_start + split_len, total_k_len)
+
+    # Idle split: skip Q load, H32 rotation, and partial_o write; combine skips -inf splits
+    if not FINAL and n_start >= n_end:
+        if split < num_splits:
+            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_ROWS,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_ROWS,), tl.float32))
+        return
+
     row_q = rows % BLOCK_M
     row_h = h_block * BLOCK_H + (rows // BLOCK_M)
     valid_row = (row_q < q_len) & (row_h < n_q_heads)
@@ -272,59 +284,75 @@ def _mla_decode_split_kernel(
         # (H32 is orthogonal and block-diagonal per 32, so dot(Hq, Hk) == dot(q, k))
         q_c = _rot_h32(q_c, h32, BLOCK_ROWS, D_c)
 
-    total_k_len = tl.load(cache_seqlens + batch) + pre_appended_len
     q_abs = total_k_len - q_len + row_q
-
-    n_start = split * split_len
-    n_end = tl.minimum(n_start + split_len, total_k_len)
+    qk_scale_log2e = scale * 1.4426950408889634
+    offs_n_base = tl.arange(0, BLOCK_N)
+    block_table_b = block_table + batch * num_pages_per_seq
+    gpt = D_c // 32
 
     m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
     l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
     acc = tl.zeros((BLOCK_ROWS, D_c), tl.float32)
 
     for n0 in range(n_start, n_end, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
+        offs_n = n0 + offs_n_base
         in_range = offs_n < n_end
-        page = offs_n // page_size
-        page_off = offs_n - page * page_size
-        phys = tl.load(block_table + batch * num_pages_per_seq + page, mask = in_range, other = 0)
-        tok = phys * page_size + page_off
-
-        if QC > 0:
-            # V is K in the packed cache too: both orientations come from the same words.
-            # Either expand twice (QC_TRANS 0) or expand the V orientation once and transpose
-            # the dequantized fp16 tile for the score dot (QC_TRANS 1) -- the transpose is of
-            # a plain fp16 value, not of loader interleave output (the miscompiling shape)
-            if QC_TRANS:
-                v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
-                kt = tl.trans(v_tile)
+        if page_size % BLOCK_N == 0:
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            if QC > 0:
+                ckv_b = ckv_cache + base_row * (gpt * QC)
+                sc_b = ckv_scales + base_row * gpt
+                if QC_TRANS:
+                    v_tile = _qc_load_v(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    kt = tl.trans(v_tile)
+                else:
+                    kt = _qc_load_kt(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    v_tile = _qc_load_v(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
             else:
-                kt = _qc_load_kt(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
-                v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                v_tile = tl.load(ckv_cache + base_row * D_c + offs_n_base[:, None] * D_c + offs_c[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                kt = tl.trans(v_tile)
+            scores = tl.dot(q_c, kt)
+            if D_r > 0:
+                k_pe = tl.load(kpe_cache + base_row * D_r + offs_n_base[:, None] * D_r + offs_r[None, :],
+                               mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(q_r, tl.trans(k_pe), acc = scores)
         else:
-            # V is K: load the latent tile once, transpose it for the score dot
-            v_tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
-                             mask = in_range[:, None], other = 0.0)
-            kt = tl.trans(v_tile)
-        scores = tl.dot(q_c, kt)
-        if D_r > 0:
-            kt_pe = tl.load(kpe_cache + tok[None, :] * D_r + offs_r[:, None],
-                            mask = in_range[None, :], other = 0.0)
-            scores = tl.dot(q_r, kt_pe, acc = scores)
-        scores = scores * scale
+            page = offs_n // page_size
+            page_off = offs_n - page * page_size
+            phys = tl.load(block_table_b + page, mask = in_range, other = 0)
+            tok = phys * page_size + page_off
+            if QC > 0:
+                if QC_TRANS:
+                    v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    kt = tl.trans(v_tile)
+                else:
+                    kt = _qc_load_kt(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+            else:
+                v_tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                kt = tl.trans(v_tile)
+            scores = tl.dot(q_c, kt)
+            if D_r > 0:
+                k_pe = tl.load(kpe_cache + tok[:, None] * D_r + offs_r[None, :],
+                               mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(q_r, tl.trans(k_pe), acc = scores)
+        scores = scores * qk_scale_log2e
 
         valid = valid_row[:, None] & in_range[None, :]
-        if CAUSAL:
+        if CAUSAL and q_len > 1:
             valid = valid & (offs_n[None, :] <= q_abs[:, None])
         scores = tl.where(valid, scores, -float("inf"))
 
         m_new = tl.maximum(m, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
 
     if FINAL:
@@ -344,7 +372,7 @@ def _mla_decode_split_kernel(
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
-@triton.jit(do_not_specialize = ["num_splits"])
+@triton.jit(do_not_specialize = ["num_splits", "bsz"])
 def _mla_decode_combine_kernel(
     partial_o,
     partial_ml,
@@ -352,16 +380,20 @@ def _mla_decode_combine_kernel(
     h32,
     num_splits,
     QC: tl.constexpr,
-    bsz: tl.constexpr,
+    bsz,
     q_len: tl.constexpr,
     n_q_heads: tl.constexpr,
     D_c: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    BLOCK_D: tl.constexpr = 64,
 ):
-    """Flash-decoding phase 2: reduce the per-split partial accumulators."""
+    """Flash-decoding phase 2: reduce the per-split partial accumulators, tiled along D_c
+    so combine fans out across SMs with low register pressure (BLOCK_D is a multiple of 32
+    so the H32 inverse rotation stays strictly local to each tile)."""
     pid = tl.program_id(0)
+    pid_d = tl.program_id(1)
     h_blocks = tl.cdiv(n_q_heads, BLOCK_H)
     h_block = pid % h_blocks
     batch = pid // h_blocks
@@ -370,34 +402,44 @@ def _mla_decode_combine_kernel(
     row_q = rows % BLOCK_M
     row_h = h_block * BLOCK_H + (rows // BLOCK_M)
     valid_row = (row_q < q_len) & (row_h < n_q_heads)
-    offs_c = tl.arange(0, D_c)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
+    S_BLK: tl.constexpr = 16
+    offs_s = tl.arange(0, S_BLK)
     m_max = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
-    for s in range(num_splits):
-        ml_base = (pid * num_splits + s) * BLOCK_ROWS * 2
-        m_max = tl.maximum(m_max, tl.load(partial_ml + ml_base + rows * 2))
+    for s0 in range(0, num_splits, S_BLK):
+        sidx = s0 + offs_s
+        s_mask = sidx < num_splits
+        ml_idx = ((pid * num_splits + sidx)[:, None] * BLOCK_ROWS + rows[None, :]) * 2
+        m_s = tl.load(partial_ml + ml_idx, mask = s_mask[:, None], other = -float("inf"))
+        m_max = tl.maximum(m_max, tl.max(m_s, axis = 0))
 
     m_safe = tl.where(m_max == -float("inf"), 0.0, m_max)
     l_sum = tl.zeros((BLOCK_ROWS,), tl.float32)
-    acc = tl.zeros((BLOCK_ROWS, D_c), tl.float32)
-    for s in range(num_splits):
-        ml_base = (pid * num_splits + s) * BLOCK_ROWS * 2
-        m_s = tl.load(partial_ml + ml_base + rows * 2)
-        l_s = tl.load(partial_ml + ml_base + rows * 2 + 1)
-        w = tl.where(m_s == -float("inf"), 0.0, tl.exp(m_s - m_safe))
-        po_base = (pid * num_splits + s) * BLOCK_ROWS * D_c
-        acc += tl.load(partial_o + po_base + rows[:, None] * D_c + offs_c[None, :]) * w[:, None]
-        l_sum += l_s * w
+    acc = tl.zeros((BLOCK_ROWS, BLOCK_D), tl.float32)
+    for s0 in range(0, num_splits, S_BLK):
+        sidx = s0 + offs_s
+        s_mask = sidx < num_splits
+        ml_idx = ((pid * num_splits + sidx)[:, None] * BLOCK_ROWS + rows[None, :]) * 2
+        m_s = tl.load(partial_ml + ml_idx, mask = s_mask[:, None], other = -float("inf"))
+        l_s = tl.load(partial_ml + ml_idx + 1, mask = s_mask[:, None], other = 0.0)
+        active = s_mask[:, None] & (m_s != -float("inf"))
+        w = tl.where(active, tl.exp2(m_s - m_safe[None, :]), 0.0)
+        po_idx = (pid * num_splits + sidx)[:, None, None] * (BLOCK_ROWS * D_c) \
+            + rows[None, :, None] * D_c + offs_d[None, None, :]
+        o_s = tl.load(partial_o + po_idx, mask = active[:, :, None], other = 0.0)
+        acc += tl.sum(o_s * w[:, :, None], axis = 0)
+        l_sum += tl.sum(l_s * w, axis = 0)
 
     out_tile = acc / tl.where(l_sum[:, None] == 0.0, 1.0, l_sum[:, None])
     if QC > 0:
         # Split partials stay in the rotated domain; the single inverse rotation happens here
-        out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, D_c)
+        out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, BLOCK_D)
     q_row = row_h * (bsz * q_len) + batch * q_len + row_q
-    tl.store(out + q_row[:, None] * D_c + offs_c[None, :], out_tile, mask = valid_row[:, None])
+    tl.store(out + q_row[:, None] * D_c + offs_d[None, :], out_tile, mask = valid_row[:, None])
 
 
-@triton.jit(do_not_specialize = ["num_pages_per_seq", "q_len", "n_rows"])
+@triton.jit(do_not_specialize = ["num_pages_per_seq", "q_len", "n_rows", "pre_appended_len"])
 def _mla_prefill_kernel(
     q_lat,
     q_pe,
@@ -413,7 +455,7 @@ def _mla_prefill_kernel(
     n_rows,
     QC: tl.constexpr,
     QC_TRANS: tl.constexpr,
-    pre_appended_len: tl.constexpr,
+    pre_appended_len,
     n_q_heads: tl.constexpr,
     page_size: tl.constexpr,
     D_c: tl.constexpr,
@@ -425,7 +467,7 @@ def _mla_prefill_kernel(
 ):
     """Long-query MLA attention, still absorbed. One program per (q block, batch, head); the
     accumulator is D_c wide rather than a normal head dim, so BLOCK_M has to stay small."""
-    pid_m = tl.program_id(0)
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if CAUSAL else tl.program_id(0)
     bh = tl.program_id(1)
     batch = bh // n_q_heads
     head = bh - batch * n_q_heads
@@ -448,6 +490,10 @@ def _mla_prefill_kernel(
     past = tl.load(cache_seqlens + batch) + pre_appended_len - q_len
     total_k_len = past + q_len
     q_abs = past + offs_m
+    qk_scale_log2e = scale * 1.4426950408889634
+    offs_n_base = tl.arange(0, BLOCK_N)
+    block_table_b = block_table + batch * num_pages_per_seq
+    gpt = D_c // 32
 
     n_end = total_k_len
     if CAUSAL:
@@ -459,30 +505,51 @@ def _mla_prefill_kernel(
     acc = tl.zeros((BLOCK_M, D_c), tl.float32)
 
     for n0 in range(0, n_end, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
+        offs_n = n0 + offs_n_base
         in_range = offs_n < n_end
-        page = offs_n // page_size
-        page_off = offs_n - page * page_size
-        phys = tl.load(block_table + batch * num_pages_per_seq + page, mask = in_range, other = 0)
-        tok = phys * page_size + page_off
-
-        if QC > 0:
-            if QC_TRANS:
-                v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
-                kt = tl.trans(v_tile)
+        if page_size % BLOCK_N == 0:
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            if QC > 0:
+                ckv_b = ckv_cache + base_row * (gpt * QC)
+                sc_b = ckv_scales + base_row * gpt
+                if QC_TRANS:
+                    v_tile = _qc_load_v(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    kt = tl.trans(v_tile)
+                else:
+                    kt = _qc_load_kt(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    v_tile = _qc_load_v(ckv_b, sc_b, offs_n_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
             else:
-                kt = _qc_load_kt(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
-                v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                v_tile = tl.load(ckv_cache + base_row * D_c + offs_n_base[:, None] * D_c + offs_c[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                kt = tl.trans(v_tile)
+            scores = tl.dot(q_c, kt)
+            if D_r > 0:
+                k_pe = tl.load(kpe_cache + base_row * D_r + offs_n_base[:, None] * D_r + offs_r[None, :],
+                               mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(q_r, tl.trans(k_pe), acc = scores)
         else:
-            v_tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
-                             mask = in_range[:, None], other = 0.0)
-            kt = tl.trans(v_tile)
-        scores = tl.dot(q_c, kt)
-        if D_r > 0:
-            kt_pe = tl.load(kpe_cache + tok[None, :] * D_r + offs_r[:, None],
-                            mask = in_range[None, :], other = 0.0)
-            scores = tl.dot(q_r, kt_pe, acc = scores)
-        scores = scores * scale
+            page = offs_n // page_size
+            page_off = offs_n - page * page_size
+            phys = tl.load(block_table_b + page, mask = in_range, other = 0)
+            tok = phys * page_size + page_off
+            if QC > 0:
+                if QC_TRANS:
+                    v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    kt = tl.trans(v_tile)
+                else:
+                    kt = _qc_load_kt(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+                    v_tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+            else:
+                v_tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
+                                 mask = in_range[:, None], other = 0.0)
+                kt = tl.trans(v_tile)
+            scores = tl.dot(q_c, kt)
+            if D_r > 0:
+                k_pe = tl.load(kpe_cache + tok[:, None] * D_r + offs_r[None, :],
+                               mask = in_range[:, None], other = 0.0)
+                scores = tl.dot(q_r, tl.trans(k_pe), acc = scores)
+        scores = scores * qk_scale_log2e
 
         valid = valid_row[:, None] & in_range[None, :]
         if CAUSAL:
@@ -491,11 +558,11 @@ def _mla_prefill_kernel(
 
         m_new = tl.maximum(m, tl.max(scores, axis = 1))
         m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+        p = tl.exp2(scores - m_exp[:, None])
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         l = l * alpha + tl.sum(p, axis = 1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+        acc *= alpha[:, None]
+        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
 
     out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
@@ -528,29 +595,49 @@ def _mla_gather_tile_kernel(
     rotated domain) when the cache is quantized. Feeds the up-projection GEMMs of the
     MHA-form prefill path."""
     pid = tl.program_id(0)
-    r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    r_base = tl.arange(0, BLOCK_R)
+    r = pid * BLOCK_R + r_base
     in_range = r < tile_len
-    pos = tile_start + r
-    page = pos // page_size
-    off = pos - page * page_size
-    phys = tl.load(block_table + batch * num_pages_per_seq + page, mask = in_range, other = 0)
-    tok = phys * page_size + off
-
+    pos0 = tile_start + pid * BLOCK_R
     offs_c = tl.arange(0, D_c)
-    if QC > 0:
-        tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
-        # h32 is symmetric orthonormal, so the same multiply that rotates also unrotates
-        tile = _rot_h32(tile, h32, BLOCK_R, D_c)
-    else:
-        tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
-                       mask = in_range[:, None], other = 0.0)
-    tl.store(out_ckv + r[:, None] * D_c + offs_c[None, :], tile, mask = in_range[:, None])
+    block_table_b = block_table + batch * num_pages_per_seq
 
-    if D_r > 0:
-        offs_r2 = tl.arange(0, D_r)
-        kpe = tl.load(kpe_cache + tok[:, None] * D_r + offs_r2[None, :],
-                      mask = in_range[:, None], other = 0.0)
-        tl.store(out_kpe + r[:, None] * D_r + offs_r2[None, :], kpe, mask = in_range[:, None])
+    if page_size % BLOCK_R == 0 and (pos0 % BLOCK_R == 0):
+        phys_s = tl.load(block_table_b + pos0 // page_size)
+        base_row = phys_s.to(tl.int64) * page_size + (pos0 % page_size)
+        if QC > 0:
+            gpt = D_c // 32
+            tile = _qc_load_v(ckv_cache + base_row * (gpt * QC), ckv_scales + base_row * gpt,
+                              r_base, 0, offs_c, in_range, QC, 1, D_c, D_c)
+            tile = _rot_h32(tile, h32, BLOCK_R, D_c)
+        else:
+            tile = tl.load(ckv_cache + base_row * D_c + r_base[:, None] * D_c + offs_c[None, :],
+                           mask = in_range[:, None], other = 0.0)
+        tl.store(out_ckv + r[:, None] * D_c + offs_c[None, :], tile, mask = in_range[:, None])
+        if D_r > 0:
+            offs_r2 = tl.arange(0, D_r)
+            kpe = tl.load(kpe_cache + base_row * D_r + r_base[:, None] * D_r + offs_r2[None, :],
+                          mask = in_range[:, None], other = 0.0)
+            tl.store(out_kpe + r[:, None] * D_r + offs_r2[None, :], kpe, mask = in_range[:, None])
+    else:
+        pos = tile_start + r
+        page = pos // page_size
+        off = pos - page * page_size
+        phys_v = tl.load(block_table_b + page, mask = in_range, other = 0)
+        tok = phys_v * page_size + off
+        if QC > 0:
+            tile = _qc_load_v(ckv_cache, ckv_scales, tok, 0, offs_c, in_range, QC, 1, D_c, D_c)
+            # h32 is symmetric orthonormal, so the same multiply that rotates also unrotates
+            tile = _rot_h32(tile, h32, BLOCK_R, D_c)
+        else:
+            tile = tl.load(ckv_cache + tok[:, None] * D_c + offs_c[None, :],
+                           mask = in_range[:, None], other = 0.0)
+        tl.store(out_ckv + r[:, None] * D_c + offs_c[None, :], tile, mask = in_range[:, None])
+        if D_r > 0:
+            offs_r2 = tl.arange(0, D_r)
+            kpe = tl.load(kpe_cache + tok[:, None] * D_r + offs_r2[None, :],
+                          mask = in_range[:, None], other = 0.0)
+            tl.store(out_kpe + r[:, None] * D_r + offs_r2[None, :], kpe, mask = in_range[:, None])
 
 
 @triton.jit(do_not_specialize = ["R"])
@@ -563,10 +650,11 @@ def _mla_absorb_kernel(
     QK_DIM: tl.constexpr,
     Q_STRIDE: tl.constexpr,   # row stride of q; > H * QK_DIM when the projection is padded
     D_nope: tl.constexpr,
-    NOPE_PAD: tl.constexpr,   # next pow2 of D_nope (192 for GLM-style heads)
+    NOPE_PAD: tl.constexpr,   # kept for AOT signature compatibility; K-loop uses BLOCK_K
     D_c: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr = 64,
 ):
     """Per-head absorb q_lat_h = q_nope_h @ W_UK_h, reading W_UK straight out of the flat
     (D_c, H*D_nope) layout the MHA prefill uses -- one stored form serves both paths, and no
@@ -578,16 +666,22 @@ def _mla_absorb_kernel(
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     valid_m = offs_m < R
-    offs_k = tl.arange(0, NOPE_PAD)
-    valid_k = offs_k < D_nope
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
 
-    q_t = tl.load(q + offs_m[:, None] * Q_STRIDE + head * QK_DIM + offs_k[None, :],
-                  mask = valid_m[:, None] & valid_k[None, :], other = 0.0)
-    # W_UK_h^T columns live at flat[:, head*D_nope : (head+1)*D_nope]; the dot wants (K, N)
-    w_t = tl.load(w_uk_flat + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + offs_k[None, :],
-                  mask = valid_k[None, :], other = 0.0)
-    acc = tl.dot(q_t, tl.trans(w_t))
+    for k0 in range(0, D_nope, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        if D_nope % BLOCK_K != 0:
+            valid_k = offs_k < D_nope
+            q_t = tl.load(q + offs_m[:, None] * Q_STRIDE + head * QK_DIM + offs_k[None, :],
+                          mask = valid_m[:, None] & valid_k[None, :], other = 0.0)
+            w_t = tl.load(w_uk_flat + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + offs_k[None, :],
+                          mask = valid_k[None, :], other = 0.0)
+        else:
+            q_t = tl.load(q + offs_m[:, None] * Q_STRIDE + head * QK_DIM + offs_k[None, :],
+                          mask = valid_m[:, None], other = 0.0)
+            w_t = tl.load(w_uk_flat + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + offs_k[None, :])
+        acc = tl.dot(q_t, tl.trans(w_t), acc = acc)
     tl.store(out + (head * R + offs_m[:, None]) * D_c + offs_n[None, :],
              acc.to(tl.float16), mask = valid_m[:, None])
 
@@ -640,27 +734,34 @@ def _mla_stage_kernel(
     D_nope: tl.constexpr,
     D_c: tl.constexpr,     # must be a power of 2 (tl.arange)
     D_r: tl.constexpr,
+    BLOCK_H: tl.constexpr = 8,
 ):
     """Staging between the projections and the rope/attention kernels for the graph-captured
     decode path: applies kv_a_layernorm to the latent, splits off the rope key and gathers
-    the rope columns of every query head into a dense token-major tensor. One program per
-    row; every operand is a static, so the captured node needs no patching."""
+    the rope columns of every query head into a dense token-major tensor.
+    Grid: (R, 1 + cdiv(H, BLOCK_H) if D_r > 0 else 1); pid_y == 0 handles ckv/kpe, the
+    remaining CTAs gather BLOCK_H query heads in parallel."""
     row = tl.program_id(0)
+    pid_y = tl.program_id(1)
 
-    offs_c = tl.arange(0, D_c)
-    x = tl.load(ckv_kpe + row * CKV_STRIDE + offs_c).to(tl.float32)
-    rmf = 1.0 / tl.sqrt(tl.sum(x * x) / D_c + eps)
-    w = tl.load(kv_norm_w + offs_c).to(tl.float32)
-    tl.store(ckv + row * D_c + offs_c, (x * w * rmf).to(tl.float16))
-
-    if D_r > 0:
+    if pid_y == 0:
+        offs_c = tl.arange(0, D_c)
+        x = tl.load(ckv_kpe + row * CKV_STRIDE + offs_c).to(tl.float32)
+        rmf = tl.rsqrt(tl.sum(x * x) / D_c + eps)
+        w = tl.load(kv_norm_w + offs_c).to(tl.float32)
+        tl.store(ckv + row * D_c + offs_c, (x * w * rmf).to(tl.float16))
+        if D_r > 0:
+            offs_r = tl.arange(0, D_r)
+            tl.store(kpe + row * D_r + offs_r,
+                     tl.load(ckv_kpe + row * CKV_STRIDE + D_c + offs_r))
+    elif D_r > 0:
+        offs_h = (pid_y - 1) * BLOCK_H + tl.arange(0, BLOCK_H)
+        valid_h = offs_h < n_q_heads
         offs_r = tl.arange(0, D_r)
-        tl.store(kpe + row * D_r + offs_r,
-                 tl.load(ckv_kpe + row * CKV_STRIDE + D_c + offs_r))
-
-        for h in range(n_q_heads):
-            v = tl.load(q_full + row * Q_STRIDE + h * QK_DIM + D_nope + offs_r)
-            tl.store(q_pe + (row * n_q_heads + h) * D_r + offs_r, v)
+        v = tl.load(q_full + row * Q_STRIDE + offs_h[:, None] * QK_DIM + D_nope + offs_r[None, :],
+                    mask = valid_h[:, None], other = 0.0)
+        tl.store(q_pe + (row * n_q_heads + offs_h[:, None]) * D_r + offs_r[None, :],
+                 v, mask = valid_h[:, None])
 
 
 @triton.jit(do_not_specialize = [
@@ -687,7 +788,8 @@ def _mla_prefill_mha_kernel(
     n_q_heads: tl.constexpr,
     QK_DIM: tl.constexpr,
     D_nope: tl.constexpr,
-    D_nope_pad: tl.constexpr,   # next_power_of_2(D_nope); GLM-5.2 has D_nope 192
+    D_nope_hi: tl.constexpr,    # largest power-of-2 <= D_nope (128 for both 128 and 192)
+    D_nope_lo_pad: tl.constexpr,  # next power-of-2 of (D_nope - D_nope_hi), 0 when D_nope is pow2
     D_r: tl.constexpr,
     D_v: tl.constexpr,
     scale: tl.constexpr,
@@ -708,20 +810,30 @@ def _mla_prefill_mha_kernel(
     pid_m = tl.program_id(0)
     head = tl.program_id(1)
 
+    if tile_masked != 0:
+        n_hi = tl.maximum(
+            tl.minimum(tile_len, past0 + tl.minimum((pid_m + 1) * BLOCK_M, s_len) - tile_start),
+            0,
+        )
+    else:
+        n_hi = tile_len
+
+    # Queries strictly before this tile have no causal keys here; if this is an intermediate
+    # tile their running softmax state is unchanged.
+    if n_hi == 0 and tile_init == 0 and tile_final == 0:
+        return
+
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     valid_m = offs_m < s_len
     q_abs = past0 + offs_m
 
-    offs_nope = tl.arange(0, D_nope_pad)
-    nope_ok = offs_nope < D_nope
+    offs_hi = tl.arange(0, D_nope_hi)
+    D_nope_lo: tl.constexpr = D_nope - D_nope_hi
+    offs_lo = tl.arange(0, D_nope_lo_pad if D_nope_lo_pad > 0 else 1)
+    lo_ok = offs_lo < D_nope_lo
     offs_r = tl.arange(0, D_r if D_r > 0 else 1)
     offs_v = tl.arange(0, D_v)
-
-    qb = q + ((q_row0 + offs_m[:, None]) * n_q_heads + head) * QK_DIM
-    q_n = tl.load(qb + offs_nope[None, :],
-                  mask = valid_m[:, None] & nope_ok[None, :], other = 0.0)
-    if D_r > 0:
-        q_p = tl.load(qb + D_nope + offs_r[None, :], mask = valid_m[:, None], other = 0.0)
+    qk_scale_log2e = scale * 1.4426950408889634
 
     sb = head * s_len + offs_m
     if tile_init != 0:
@@ -734,35 +846,55 @@ def _mla_prefill_mha_kernel(
         acc = tl.load(state_acc + sb[:, None] * D_v + offs_v[None, :],
                       mask = valid_m[:, None], other = 0.0)
 
-    for n0 in range(0, tile_len, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
-        in_r = offs_n < tile_len
-
-        kt = tl.load(k_nope + offs_n[None, :] * (n_q_heads * D_nope) + head * D_nope + offs_nope[:, None],
-                     mask = in_r[None, :] & nope_ok[:, None], other = 0.0)
-        scores = tl.dot(q_n, kt)
+    if n_hi > 0:
+        qb = q + ((q_row0 + offs_m[:, None]) * n_q_heads + head) * QK_DIM
+        q_n0 = tl.load(qb + offs_hi[None, :], mask = valid_m[:, None], other = 0.0)
+        if D_nope_lo_pad > 0:
+            if D_nope_lo_pad > D_nope_lo:
+                q_n1 = tl.load(qb + D_nope_hi + offs_lo[None, :],
+                               mask = valid_m[:, None] & lo_ok[None, :], other = 0.0)
+            else:
+                q_n1 = tl.load(qb + D_nope_hi + offs_lo[None, :], mask = valid_m[:, None], other = 0.0)
         if D_r > 0:
-            kt_pe = tl.load(k_pe + offs_n[None, :] * D_r + offs_r[:, None],
-                            mask = in_r[None, :], other = 0.0)
-            scores = tl.dot(q_p, kt_pe, acc = scores)
-        scores = scores * scale
+            q_p = tl.load(qb + D_nope + offs_r[None, :], mask = valid_m[:, None], other = 0.0)
 
-        valid = valid_m[:, None] & in_r[None, :]
-        if tile_masked != 0:
-            valid = valid & ((tile_start + offs_n)[None, :] <= q_abs[:, None])
-        scores = tl.where(valid, scores, -float("inf"))
+        for n0 in range(0, n_hi, BLOCK_N):
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            in_r = offs_n < n_hi
 
-        m_new = tl.maximum(m, tl.max(scores, axis = 1))
-        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
-        p = tl.exp(scores - m_exp[:, None])
-        p = tl.where(valid, p, 0.0)
-        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
-        l = l * alpha + tl.sum(p, axis = 1)
+            k_n0 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + offs_hi[None, :],
+                           mask = in_r[:, None], other = 0.0)
+            scores = tl.dot(q_n0, tl.trans(k_n0))
+            if D_nope_lo_pad > 0:
+                if D_nope_lo_pad > D_nope_lo:
+                    k_n1 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + D_nope_hi + offs_lo[None, :],
+                                   mask = in_r[:, None] & lo_ok[None, :], other = 0.0)
+                else:
+                    k_n1 = tl.load(k_nope + offs_n[:, None] * (n_q_heads * D_nope) + head * D_nope + D_nope_hi + offs_lo[None, :],
+                                   mask = in_r[:, None], other = 0.0)
+                scores = tl.dot(q_n1, tl.trans(k_n1), acc = scores)
+            if D_r > 0:
+                k_p = tl.load(k_pe + offs_n[:, None] * D_r + offs_r[None, :],
+                              mask = in_r[:, None], other = 0.0)
+                scores = tl.dot(q_p, tl.trans(k_p), acc = scores)
+            scores = scores * qk_scale_log2e
 
-        v_t = tl.load(v + offs_n[:, None] * (n_q_heads * D_v) + head * D_v + offs_v[None, :],
-                      mask = in_r[:, None], other = 0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v_t.dtype), v_t)
-        m = m_new
+            valid = valid_m[:, None] & in_r[None, :]
+            if tile_masked != 0:
+                valid = valid & ((tile_start + offs_n)[None, :] <= q_abs[:, None])
+            scores = tl.where(valid, scores, -float("inf"))
+
+            m_new = tl.maximum(m, tl.max(scores, axis = 1))
+            m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_exp[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+            l = l * alpha + tl.sum(p, axis = 1)
+
+            v_t = tl.load(v + offs_n[:, None] * (n_q_heads * D_v) + head * D_v + offs_v[None, :],
+                          mask = in_r[:, None], other = 0.0)
+            acc *= alpha[:, None]
+            acc = tl.dot(p.to(v_t.dtype), v_t, acc)
+            m = m_new
 
     if tile_final != 0:
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
@@ -1035,9 +1167,10 @@ def mla_attn_triton_decode(
                 print(f" !! dump failed: {e2}")
             raise
         if num_splits > 1:
-            _mla_decode_combine_kernel[(programs,)](
+            block_d = min(64, D_c)
+            _mla_decode_combine_kernel[(programs, D_c // block_d)](
                 partial_o, partial_ml, out, h32, num_splits,
-                qc_bits, bsz, q_len, n_q_heads, D_c, block_m, block_h, block_rows,
+                qc_bits, bsz, q_len, n_q_heads, D_c, block_m, block_h, block_rows, block_d,
                 num_warps = 4, num_stages = 1,
             )
             _dbg_sync("mla_decode_combine", q_lat.device)
@@ -1128,9 +1261,10 @@ def mla_attn_triton_prefill_mha(
 
     # 99KB-smem devices (SM120 / consumer Ampere+) cannot hold the default 128-row q tile at
     # these head dims, and 64 KB parts (RDNA, Turing) at head dims of 256 not even the kv tiles
-    # beside a 32-row one; probe once per (device, dims) and remember the largest tiles that fit
-    fb_key = (dev.index, qk_dim, v_head_dim, block_m, block_n, num_stages)
-    block_m, block_n, num_stages = _mha_block_m.get(fb_key, (block_m, block_n, num_stages))
+    # beside a 32-row one; pick the largest config that fits once via smem.pick_config
+    d_nope_hi = 1 << (qk_nope_head_dim.bit_length() - 1)
+    d_nope_lo = qk_nope_head_dim - d_nope_hi
+    d_nope_lo_pad = triton.next_power_of_2(d_nope_lo) if d_nope_lo > 0 else 0
 
     if qc is not None:
         from .triton_paged import _get_h32
@@ -1165,7 +1299,31 @@ def mla_attn_triton_prefill_mha(
     out = torch.empty((R, H, v_head_dim), dtype = torch.half, device = dev)
 
     npps = block_table.shape[1]
+    ladder = []
+    bm_, bn_, ns_ = block_m, block_n, num_stages
+    while True:
+        ladder.append((bm_, bn_, ns_))
+        if bm_ > 32:
+            bm_ //= 2
+        elif ns_ > 1:
+            ns_ = 1
+        elif bn_ > 16:
+            bn_ //= 2
+        else:
+            break
     with torch.cuda.device(dev):
+        pick_key = (qk_dim, v_head_dim, qk_nope_head_dim, D_r, block_m, block_n, num_warps, num_stages)
+        block_m, block_n, num_stages = pick_config(
+            dev, "mla_prefill_mha", pick_key, ladder,
+            lambda cfg: shared_bytes(
+                _mla_prefill_mha_kernel,
+                (q, k_nope_t, v_t, kpe_t, state_m, state_l, state_acc, out,
+                 0, q_len, 0, ts, 0, 1, 1, 1,
+                 H, qk_dim, qk_nope_head_dim, d_nope_hi, d_nope_lo_pad,
+                 D_r, v_head_dim, float(softmax_scale), cfg[0], cfg[1]),
+                num_warps = num_warps, num_stages = cfg[2],
+            ),
+        )
         for b in range(bsz):
             total = int(host_seqlens[b]) + pre_appended_len
             past0 = total - q_len
@@ -1181,31 +1339,16 @@ def mla_attn_triton_prefill_mha(
                 # Up-projection as two plain contiguous GEMMs (never the strided-batched form)
                 torch.mm(ckv_t[:tl_len], w_uk_flat, out = k_nope_t[:tl_len])
                 torch.mm(ckv_t[:tl_len], w_uv_flat, out = v_t[:tl_len])
-                while True:
-                    try:
-                        _mla_prefill_mha_kernel[(triton.cdiv(q_len, block_m), H)](
-                            q, k_nope_t, v_t, kpe_t,
-                            state_m, state_l, state_acc, out,
-                            b * q_len, q_len, a, tl_len, past0,
-                            int(ti == 0), int(ti == len(tiles) - 1), int(e - 1 > past0),
-                            H, qk_dim, qk_nope_head_dim, triton.next_power_of_2(qk_nope_head_dim),
-                            D_r, v_head_dim, float(softmax_scale),
-                            block_m, block_n,
-                            num_warps = num_warps, num_stages = num_stages,
-                        )
-                        _mha_block_m[fb_key] = (block_m, block_n, num_stages)
-                        break
-                    except triton.runtime.errors.OutOfResources:
-                        # Launch failed before running anything, so smaller tiles are safe: the q tile
-                        # down to 32 rows first, then the kv tile and its pipeline depth
-                        if block_m > 32:
-                            block_m //= 2
-                        elif num_stages > 1:
-                            num_stages = 1
-                        elif block_n > 16:
-                            block_n //= 2
-                        else:
-                            raise AssertionError("MHA prefill kernel does not fit in shared memory")
+                _mla_prefill_mha_kernel[(triton.cdiv(q_len, block_m), H)](
+                    q, k_nope_t, v_t, kpe_t,
+                    state_m, state_l, state_acc, out,
+                    b * q_len, q_len, a, tl_len, past0,
+                    int(ti == 0), int(ti == len(tiles) - 1), int(e - 1 > past0),
+                    H, qk_dim, qk_nope_head_dim, d_nope_hi, d_nope_lo_pad,
+                    D_r, v_head_dim, float(softmax_scale),
+                    block_m, block_n,
+                    num_warps = num_warps, num_stages = num_stages,
+                )
     _dbg_sync("mla_prefill_mha", dev)
     return out
 

@@ -69,11 +69,11 @@ def random_weight_outputs() -> dict:
                 ut.append(trellis(hid, inter, K)); us.append(suh(hid)); uv.append(svh(inter))
                 dt.append(trellis(inter, hid, K)); ds.append(suh(inter)); dv.append(svh(hid))
             layers = [(False, ext.exl3_moe_cpu_make_layer(gt, gs, gv, ut, us, uv, dt, ds, dv, [], [], [],
-                                                          0 if gated else 2, 0.0, 0))]
+                                                          0 if gated else 2, 0.0, 0.0, 0))]
             if swz_capable:
                 sw = lambda ts: [swizzle(t) for t in ts]
                 layers.append((True, ext.exl3_moe_cpu_make_layer(sw(gt), gs, gv, sw(ut), us, uv, sw(dt), ds, dv,
-                                                                 [], [], [], 0 if gated else 2, 0.0, 1)))
+                                                                 [], [], [], 0 if gated else 2, 0.0, 0.0, 1)))
             cases = []
             for tokens in (1, 2, 3, 4, 5, 256):
                 x = torch.randn(tokens, hid, generator = g).half()
@@ -134,7 +134,7 @@ def ladder_outputs(dirs: dict) -> dict:
             [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
             [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
             [t[0] for t in dn], [t[1] for t in dn], [t[2] for t in dn],
-            [], [], [], 0, 0.0, 0)
+            [], [], [], 0, 0.0, 0.0, 0)
         for m in range(1, 5):
             x = torch.randn(m, H).half()
             sel = torch.stack([torch.randperm(LADDER_E)[:LADDER_TOPK] for _ in range(m)]).int()
@@ -221,7 +221,7 @@ def _arena_repack_and_replacement():
     def layer(ex, packed):
         lists = [tensors for p in ("g", "u", "d")
                  for tensors in ([e[0] for e in ex[p]], [e[1] for e in ex[p]], [e[2] for e in ex[p]])]
-        return ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0 if ex["g"] else 2, 0.0, int(packed))
+        return ext.exl3_moe_cpu_make_layer(*lists, [], [], [], 0 if ex["g"] else 2, 0.0, 0.0, int(packed))
 
     def forward(handle):
         out = torch.empty(5, H, dtype = torch.float)

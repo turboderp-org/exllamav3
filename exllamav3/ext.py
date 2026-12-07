@@ -135,7 +135,8 @@ else:
     extra_ldflags = []
 
     if windows:
-        extra_ldflags += ["cublas.lib"]
+        # cuBLASLt is called directly by igemm_had.cu
+        extra_ldflags += ["cublas.lib", "cublasLt.lib"]
         if sys.base_prefix != sys.prefix:
             extra_ldflags += [f"/LIBPATH:{os.path.join(sys.base_prefix, 'libs')}"]
     elif torch.version.hip:

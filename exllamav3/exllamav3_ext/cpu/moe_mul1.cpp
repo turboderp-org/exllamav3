@@ -2952,11 +2952,12 @@ struct Pool
     static constexpr int DISPATCH_NW_BITS = 16;
     static int dispatch_nw(uint64_t d) { return (int) (d & ((1ull << DISPATCH_NW_BITS) - 1)); }
     std::vector<int> core_order;
+    int pin_base = 0;       // first core_order entry the threads pin to (exl3_moe_cpu_pool_pin_siblings)
 
     void pin_self(int idx)
     {
         if (core_order.empty()) return;
-        const int enc = core_order[idx % core_order.size()];
+        const int enc = core_order[(pin_base + idx) % core_order.size()];
 #ifdef __linux__
         cpu_set_t set;
         CPU_ZERO(&set);
@@ -2979,6 +2980,7 @@ struct Pool
     {
         pin_self(idx);
         int idle = 0;
+        std::chrono::steady_clock::time_point idle_since{};
         while (true) {
             const uint64_t g = dispatch.load(std::memory_order_acquire);
             if (g == seen)
@@ -2991,7 +2993,16 @@ struct Pool
                 // Matches the outer job-ring poll's threshold (moe_handoff.cu)
                 if (++idle < 65536) { cpu_pause(); continue; }
 #ifdef __linux__
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                {
+                    // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
+                    // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
+                    if (idle == 65536) idle_since = std::chrono::steady_clock::now();
+                    const auto idle_for = std::chrono::steady_clock::now() - idle_since;
+                    if (idle_for < std::chrono::milliseconds(100)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    else if (idle_for < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    idle = 65536 + 1;
+                }
 #else
                 // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
                 // (default 15.6 ms), and the run() barrier turns one late waker into everyone
@@ -3271,6 +3282,20 @@ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size
                 const float gv = std::min(g[i], lim);
                 const float uv = std::clamp(u[i], -lim, lim);
                 g[i] = (uv + 1.0f) * gv / (1.0f + std::exp(std::min(-1.702f * gv, exp_max)));
+            }
+            break;
+        }
+        case 5: {
+            // Inkling2 softcapped swiglu: softcap(g) * sigmoid(g) * softcap(u) with softcap(x, c) =
+            // c * tanh(x / c), c = act_limit for the gate and act_limit2 for the up path. The
+            // sigmoid sees the raw gate (matching softcap_swiglu_kernel_* on the GPU)
+            const float lg = L.act_limit, lu = L.act_limit2;
+            const float rg = 1.0f / lg, ru = 1.0f / lu;
+            for (size_t i = 0; i < count; ++i) {
+                const float gv = g[i];
+                const float gc = lg * std::tanh(gv * rg);
+                const float uc = lu * std::tanh(u[i] * ru);
+                g[i] = gc * uc / (1.0f + std::exp(std::min(-gv, exp_max)));
             }
             break;
         }
@@ -3845,6 +3870,7 @@ int64_t exl3_moe_cpu_make_layer
     const std::vector<at::Tensor>& down_bias,
     int64_t activation,
     double act_limit,
+    double act_limit2,
     int64_t swizzled
 )
 {
@@ -3855,13 +3881,16 @@ int64_t exl3_moe_cpu_make_layer
     const bool gated = !gate_trellis.empty();
     TORCH_CHECK(E > 0, "exl3_moe_cpu_make_layer: no experts");
     TORCH_CHECK(down_trellis.size() == E && (!gated || gate_trellis.size() == E), "expert count mismatch");
-    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3) : activation == 2, "gated experts take silu/gelu/swiglu_oai, gateless take relu2");
+    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3 || activation == 5) : activation == 2,
+                "gated experts take silu/gelu/swiglu_oai/swiglu_softcap, gateless take relu2");
+    TORCH_CHECK(activation != 5 || (act_limit > 0.0 && act_limit2 > 0.0), "swiglu_softcap: both limits must be positive");
     TORCH_CHECK(gate_bias.empty() || gate_bias.size() == E, "gate bias count mismatch");
     TORCH_CHECK(up_bias.empty() || up_bias.size() == E, "up bias count mismatch");
     TORCH_CHECK(down_bias.empty() || down_bias.size() == E, "down bias count mismatch");
     layer->num_experts = static_cast<int>(E);
     layer->activation = static_cast<int>(activation);
     layer->act_limit = static_cast<float>(act_limit);
+    layer->act_limit2 = static_cast<float>(act_limit2);
     for (size_t e = 0; e < E; ++e) {
         if (gated) {
             layer->gates.push_back(make_matrix(gate_trellis[e], gate_suh[e], gate_svh[e],
@@ -3914,6 +3943,16 @@ std::pair<std::vector<int64_t>, int64_t> exl3_moe_cpu_core_order()
 {
     const CoreOrder co = physical_core_order();
     return { std::vector<int64_t>(co.order.begin(), co.order.end()), co.n_phys };
+}
+
+// Pin this process's pool threads from the first SMT sibling on: a second worker process (an MTP head's) then shares
+// the main model's physical cores instead of time-slicing the same LPs. Short of siblings (no SMT, hybrid E-cores) the
+// order wraps onto the main pool's LPs, and set_moe_cpu_hot keeps only one pool hot. Call before the pool's first use
+void exl3_moe_cpu_pool_pin_siblings()
+{
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    TORCH_CHECK(g_pool.spawned == 0, "exl3_moe_cpu_pool_pin_siblings: pool threads already pinned");
+    g_pool.pin_base = physical_core_order().n_phys;
 }
 
 // Prime from the handoff worker before its GPU payload is ready.
@@ -4203,6 +4242,7 @@ void exl3_moe_cpu_forward
 #define NO_MOE_CPU() TORCH_CHECK(false, "CPU MoE offload (moe_mul1) is not available on this CPU architecture (x86 AVX2/AVX-512 only)")
 void exl3_moe_cpu_set_prof(bool) {}
 void exl3_moe_cpu_pool_prime(int) {}
+void exl3_moe_cpu_pool_pin_siblings() {}
 int64_t exl3_moe_cpu_pool_stress(int, int, int, int) { NO_MOE_CPU(); return 0; }
 std::pair<std::vector<int64_t>, int64_t> exl3_moe_cpu_core_order() { return { {}, 0 }; }
 void exl3_moe_cpu_stage_experts(int64_t, const uint32_t*, int, uint8_t*, int) { NO_MOE_CPU(); }
@@ -4217,7 +4257,7 @@ int64_t exl3_moe_cpu_make_layer(
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
     const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
-    int64_t, double, int64_t) { NO_MOE_CPU(); return 0; }
+    int64_t, double, double, int64_t) { NO_MOE_CPU(); return 0; }
 void exl3_moe_cpu_free_layer(int64_t) {}
 void exl3_moe_cpu_forward_raw(int64_t, const at::Half*, const int32_t*, const at::Half*, float*, int, int, int) { NO_MOE_CPU(); }
 void exl3_moe_cpu_forward(int64_t, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t) { NO_MOE_CPU(); }

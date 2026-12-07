@@ -107,7 +107,10 @@ class MoeCpuTuning:
         # draft/MTP equivalent) takes precedence per host when set (MoeCpuHost.__init__).
         # Default: physical cores minus host_cores; cpu_count/2 when host_cores is 0 or the
         # topology is unreadable
-        _, n_phys = ext.exl3_moe_cpu_core_order()
+        order, n_phys = ext.exl3_moe_cpu_core_order()
+        # The pools' placement (moe_mul1.cpp): the main one pins the physical-core prefix of the core order, the
+        # others its SMT siblings, wrapping around when short
+        self.n_phys, self.n_lps = n_phys, len(order)
         self.threads = int(os.environ.get(
             "EXL3_MOE_CPU_THREADS",
             default_worker_threads(n_phys, self.host_cores) if n_phys and self.host_cores > 0
@@ -674,7 +677,8 @@ class _HugeArena:
         return dst.view(tensor.dtype).view(tensor.shape)
 
 
-def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None):
+def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None,
+                        pin_siblings = False):
     """
     Child entry point: receives ("layer", spec) messages, loading each layer's expert tensors
     (deferred, multithreaded) and acking, until ("start", shm_name, layout) switches it into the
@@ -699,6 +703,9 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         err = apply_process_affinity(cpus)
         if err is not None:
             print(f" !! CPU MoE worker affinity: {err}; worker confined to the host's LPs")
+    if pin_siblings:
+        # A draft component's pool beside the main model's: share its physical cores, not its LPs
+        cext.exl3_moe_cpu_pool_pin_siblings()
 
     if os.name == "nt":
         # Hold 1 ms timer resolution for this process (per-process since Windows 10 2004): the
@@ -848,7 +855,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
                     [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
                     biases(g), biases(u), biases(d),
-                    spec["activation"], spec["act_limit"],
+                    spec["activation"], spec["act_limit"], spec["act_limit2"],
                     1 if swz else 0,
                 )
                 layer_views.append((g, u, d))
@@ -968,6 +975,33 @@ def _pinning_exhausted(e: Exception) -> bool:
     return "out of memory" in str(e).lower()
 
 
+def _pools_share_lps(hosts):
+    """Whether the main model's pool and the other components' would run on the same LPs: no SMT, fewer SMT siblings
+    than draft threads, or a main pool larger than the physical cores"""
+    text = hosts.get("text")
+    others = sum(host.threads for comp, host in hosts.items() if comp != "text")
+    return text is not None and others > 0 and \
+        (text.threads > TUNING.n_phys or others > TUNING.n_lps - TUNING.n_phys)
+
+
+# Hot polling trades busy cores for the wake-up of a napping worker. That wake-up is only slow enough to be worth the
+# trade on Windows; elsewhere a worker is back before polling would have saved anything
+HOT_POLLING = os.name == "nt"
+
+
+def set_moe_cpu_hot(config, text, draft):
+    """Hot polling of a config's CPU MoE workers across the MTP draft/verify handoff: `text` for the main model's,
+    `draft` for every other component's. Does nothing where hot polling is off (HOT_POLLING)"""
+    if not HOT_POLLING:
+        return
+    hosts = getattr(config, "moe_cpu_hosts", {})
+    if text and draft and _pools_share_lps(hosts):
+        # Two hot pools on the same LPs time-slice each other (2-3x slower steps): only the drafting one polls
+        text = False
+    for comp, host in hosts.items():
+        host.set_hot(text if comp == "text" else draft)
+
+
 class MoeCpuHost:
 
     @classmethod
@@ -1005,6 +1039,7 @@ class MoeCpuHost:
         # draft_moe_cpu_threads for anything else (MTP head / draft model); falls back to the
         # tuning default (EXL3_MOE_CPU_THREADS env, else physical cores minus EXL3_MOE_HOST_CORES)
         comp = getattr(config.infer_params, "moe_cpu_component", "text")
+        self.component = comp
         cfg_threads = getattr(config.infer_params,
             "moe_cpu_threads" if comp == "text" else "draft_moe_cpu_threads", None)
         self.threads = cfg_threads or TUNING.threads
@@ -1037,7 +1072,7 @@ class MoeCpuHost:
         self._arena_pending = None
         self.layer_blocks = []
         self.layer_auxloc = []
-        # Promote-on-miss transfers (see BlockSparseMLP_CPU._split_promote_step): per device a
+        # Promote-on-miss transfers (see block_sparse_mlp_cpu._split_promote_decide): per device a
         # stream of its own and two expert-sized staging buffers (packed and native order)
         self._promo = {}
         self.batch_recon = TUNING.stream_batch_recon
@@ -1050,7 +1085,8 @@ class MoeCpuHost:
         self.proc = ctx.Process(
             target = _moe_cpu_child_main,
             args = (child_conn, self.model_dir, self.threads, self.stage_threads,
-                    self.pinned, TUNING.arena_huge if self.pinned else "", _HOST_ORIG_CPUS),
+                    self.pinned, TUNING.arena_huge if self.pinned else "", _HOST_ORIG_CPUS,
+                    self.component != "text"),
             daemon = True,
         )
         self.proc.start()
@@ -1189,7 +1225,7 @@ class MoeCpuHost:
                   flush = True)
 
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None, interm_fp32 = False):
+                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -1206,7 +1242,9 @@ class MoeCpuHost:
         self._spawn()
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
-            activation = activation, act_limit = act_limit,
+            # activation: BlockSparseMLP.activation_fn_idx (0 silu, 1 gelu, 2 gateless relu2, 3 swiglu_oai,
+            # 5 swiglu_softcap, which takes act_limit for the gate and act_limit2 for the up projection)
+            activation = activation, act_limit = act_limit, act_limit2 = act_limit2,
             hi = hi, ho = ho, topk = topk,
             num_experts = len(up_keys),
             proj_dims = proj_dims,
@@ -1290,6 +1328,7 @@ class MoeCpuHost:
         u32 = np.frombuffer(self.shm.buf, dtype = np.uint32)
         self.v_quit = u32[0:1]
         self.v_pass_wake = u32[16:17]
+        self.v_hot = u32[17:18]
         self.v_abort = u32[32:33]
         self.v_ready = u32[48:49]
         self.v_jobs_tail = u32[64:65]
@@ -1770,6 +1809,10 @@ class MoeCpuHost:
             gf = g.float().clamp(max = lim)
             uf = u.float().clamp(-lim, lim)
             return ((uf + 1.0) * gf * torch.sigmoid(1.702 * gf)).half()
+        if act == 5:
+            a = torch.empty(g.shape, dtype = torch.half, device = g.device)
+            ext.softcap_swiglu_mul(g, u, a, spec["act_limit"], spec["act_limit2"])
+            return a
         uf = torch.nn.functional.relu(u.float())
         return (uf * uf).half()
 
@@ -1781,7 +1824,14 @@ class MoeCpuHost:
     # (_stream_layout), the GPU slots in native order, so a transfer repacks through the staging
     # buffers with the same bounded strided copies the child loader uses, including fractional
     # halfword planes. The caller orders the transfers against the compute streams
-    # (BlockSparseMLP_CPU._split_promote_step).
+    # (block_sparse_mlp_cpu._split_promote_decide).
+
+    def set_hot(self, hot):
+        """Keep the worker polling between passes (the next one is a draft/verify handoff away, sooner than a nap's
+        wake-up), or let it nap again"""
+        if self.started:
+            self.v_hot[0] = 1 if hot else 0
+
 
     def promote_ready(self, layer_idx, cpu_local):
         """Whether worker expert `cpu_local` of `layer_idx` can be moved by DMA: the arena is
@@ -1810,6 +1860,12 @@ class MoeCpuHost:
 
     def promo_stream(self, device):
         return self._promo_state(device)["stream"]
+
+
+    def promo_drain(self):
+        """Wait for the in-flight promote-on-miss transfers, ahead of releasing the GPU slots and arena pages they write"""
+        for P in self._promo.values():
+            P["stream"].synchronize()
 
 
     def _promo_parts(self, layer_idx, linears):
@@ -1965,10 +2021,10 @@ class MoeCpuHost:
 
     def _stream_fused_t(self, spec, aux, h):
         """Fused-kernel row capacity for a streamed layer, 0 when the layer isn't eligible
-        (same rule as support_fused on the GPU side: silu/gelu gated or relu2 gateless, no
-        per-expert biases, no padded dims)"""
+        (same rule as support_fused on the GPU side: silu/gelu/swiglu_softcap gated or relu2
+        gateless, no per-expert biases, no padded dims)"""
         return TUNING.stream_fused_t if (
-            spec["activation"] in (0, 1, 2) and spec["hi"] == h and spec["ho"] == h
+            spec["activation"] in (0, 1, 2, 5) and spec["hi"] == h and spec["ho"] == h
             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
         ) else 0
 
@@ -1986,7 +2042,8 @@ class MoeCpuHost:
                       for p in (("g", "u", "d") if gated else ("u", "d"))}
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
-                spec["activation"], spec["act_limit"], device, scales)
+                spec["activation"], spec["act_limit"], device, scales,
+                act_limit2 = spec["act_limit2"])
             st["recon"][layer_idx] = recon
         return recon
 
@@ -2037,7 +2094,7 @@ class MoeCpuHost:
 
     def _submit_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
                                  streamed, st, counts_h, flat, shifted, neg):
-        from ..modules.moe_batch_recon import plan_groups
+        from ..modules.moe_batch_recon import RECON_ROWS
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
@@ -2234,7 +2291,8 @@ class MoeCpuHost:
                         tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
                         tblt[6], tblt[7], tblt[8],
                         False, True, False, True, False, True,
-                        float(spec["act_limit"] or 0.0), n_act, None, None, lo, hi, mt
+                        float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
+                        n_act, None, None, lo, hi, mt, None
                     )
 
             # Heavy tier: batched reconstruct (groups of experts, a handful of launches per
@@ -2243,8 +2301,9 @@ class MoeCpuHost:
             if recon is not None:
                 # Experts above the batched tier's row cap stay on the per-expert loop (large
                 # slabs pad and stream more than they save in launches)
-                single = [(bi, e) for bi, e in heavy if counts_h[e] > recon.max_rows]
-                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= recon.max_rows]
+                row_cap = min(recon.max_rows, RECON_ROWS)
+                single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
+                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= row_cap]
             else:
                 # No batched tier (EXL3_MOE_STREAM_BATCH_RECON=0 or biased experts): every
                 # heavy expert runs on the per-expert loop below
@@ -2267,7 +2326,7 @@ class MoeCpuHost:
                 y_ext, tok_ext, w_ext = recon_ctx
                 base = vslot.data_ptr()
                 slot_of = {e: bi for bi, e in heavy}
-                for grp in plan_groups([e for _, e in heavy], lambda e: counts_h[e], recon.cap):
+                for grp in recon.plan([e for _, e in heavy], lambda e: counts_h[e]):
                     # Trellis addresses inside the VRAM slot, per projection
                     bb = [base + slot_of[e] * exp_b for e in grp]
                     recon.run_group(
@@ -2382,7 +2441,7 @@ class MoeCpuHost:
             self.wviews = None
             self.sstate = None
             self._dev_bufs = {}
-            self.v_quit = self.v_pass_wake = self.v_abort = self.v_ready = None
+            self.v_quit = self.v_pass_wake = self.v_hot = self.v_abort = self.v_ready = None
             self.v_jobs_tail = self.v_jobs_head = self.v_jobs = None
             self.v_stage_tail = self.v_stage_head = self.v_stage_jobs = None
             self._flags_u32 = None

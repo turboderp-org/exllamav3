@@ -1,7 +1,7 @@
 import os
 
 import torch
-from ...util.backend import DSA_MQA, DSA_N_SPLITS, DSA_SPLIT_WARPS
+from ...util.backend import ROCM, DSA_MQA, DSA_N_SPLITS, DSA_SPLIT_WARPS
 
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
@@ -34,7 +34,17 @@ N_SPLITS = DSA_N_SPLITS
 BLOCK_H = 16
 
 
-def _compile_split(dev, sig_s: dict, consts_s: dict):
+def _dsa_pointer_range_32(kl, ring) -> bool:
+    """ROCm: True when every pool and ring allocation fits under 2 GB (enables 32-bit buffer ops)."""
+    if not ROCM:
+        return False
+    tensors = [ring]
+    if kl is not None:
+        tensors += [getattr(kl, n, None) for n in ("pool_c", "pool_r", "pool_s", "pool_idx")]
+    return all(t.untyped_storage().nbytes() < 2 ** 31 for t in tensors if isinstance(t, torch.Tensor))
+
+
+def _compile_split(dev, sig_s: dict, consts_s: dict, pointer_range_32: bool = False):
     """The decode split kernel: on ROCm the MQA kernel (dsa_mqa.py) where the shape allows it, else upstream's
     at 8 warps, which spills far less to scratch on these parts"""
     if DSA_MQA:
@@ -42,8 +52,9 @@ def _compile_split(dev, sig_s: dict, consts_s: dict):
         if t is not None:
             sig = dict(sig_s) | {n: "constexpr" for n in ("HP", "BD", "KC", "KSTAGES")}
             return _compile_kernel(dev, dsa_mqa._dsa_decode_mqa_kernel, sig, dsa_mqa.decode_consts(consts_s, t),
-                                   dsa_mqa.DECODE_WARPS, 1)
-    return _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2)
+                                   dsa_mqa.DECODE_WARPS, 1, pointer_range_32 = pointer_range_32)
+    return _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2,
+                           pointer_range_32 = pointer_range_32)
 
 
 def _exl3_bc(lin):
@@ -69,6 +80,7 @@ class BCDsa:
         self.has_comp = m.compressor is not None
         self.has_idx = m.indexer is not None
         self.kl = kl
+        self.pr32 = _dsa_pointer_range_32(kl if self.has_comp else None, rsl.ring[slot])
         self.pool_bits = kl.k_bits if (self.has_comp and kl.quant) else 0
         self.epp = kl.epp if self.has_comp else PAGE_SIZE
         self.slot = rs.slot
@@ -248,7 +260,8 @@ class BCDsa:
                 scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
                 SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
+            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
+                                     pointer_range_32 = self.pr32)
 
         hb = -(-H // BLOCK_H)
         # Split-decode partials: one backing per device sized for the largest slot, viewed to
@@ -284,7 +297,7 @@ class BCDsa:
             SEQ = 1, MULTIROW = 0, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             Q_SPLIT = 0, OUT_LATENT = 0, QC = self.pool_bits,
         )
-        k_split = _compile_split(dev, sig_s, consts_s)
+        k_split = _compile_split(dev, sig_s, consts_s, pointer_range_32 = self.pr32)
 
         sig_c = {
             "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
@@ -299,7 +312,8 @@ class BCDsa:
             HPG = hpg, BLOCK_H = BLOCK_H, BLOCK_D = 128,
             SEQ = 1, MULTIROW = 0, OUT_LATENT = 0, QC = self.pool_bits,
         )
-        k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2)
+        k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
+                                    pointer_range_32 = ROCM)
 
         fan_c = fan_ah = None
         if self.fan is not None:
@@ -398,6 +412,7 @@ class BCDsaBatch:
         self.has_comp = m.compressor is not None
         self.has_idx = m.indexer is not None
         self.kl = kl
+        self.pr32 = _dsa_pointer_range_32(kl if self.has_comp else None, rsl.ring)
         self.pool_bits = kl.k_bits if (self.has_comp and kl.quant) else 0
         self.epp = kl.epp if self.has_comp else PAGE_SIZE
         self.kp = -(-m.index_topk // 32) * 32 if self.has_idx else 32
@@ -563,7 +578,8 @@ class BCDsaBatch:
                 scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
                 SEQ = S, MULTIROW = 1, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
+            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
+                                     pointer_range_32 = self.pr32)
 
         hb = -(-H // BLOCK_H)
         n_splits = 8
@@ -597,7 +613,7 @@ class BCDsaBatch:
             SEQ = S, MULTIROW = 1, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             Q_SPLIT = 0, OUT_LATENT = 0, QC = self.pool_bits,
         )
-        k_split = _compile_split(dev, sig_s, consts_s)
+        k_split = _compile_split(dev, sig_s, consts_s, pointer_range_32 = self.pr32)
 
         sig_c = {
             "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
@@ -612,7 +628,8 @@ class BCDsaBatch:
             HPG = hpg, BLOCK_H = BLOCK_H, BLOCK_D = 128,
             SEQ = S, MULTIROW = 1, OUT_LATENT = 0, QC = self.pool_bits,
         )
-        k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2)
+        k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
+                                    pointer_range_32 = ROCM)
 
         outs = [qa_st, kv_st]
         if self.has_comp:

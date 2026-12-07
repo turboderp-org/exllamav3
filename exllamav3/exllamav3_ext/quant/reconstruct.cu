@@ -22,8 +22,8 @@ void reconstruct_tile
     constexpr int packed_size = 16 * K + (HALF ? 8 : 0);  // in uint16s
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int k = blockIdx.y;
     int n = blockIdx.x * 8;
     int tiles_n = gridDim.x;
@@ -38,7 +38,7 @@ void reconstruct_tile
 
     // Dequant
     register FragB frag[2];
-    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id * 8, frag[0], frag[1]);
+    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id << 3, frag[0], frag[1]);
 
     // Shuffle from tensor core layout to row major tile
 //    __shared__ half tile[16 * 8 * 16];
@@ -59,11 +59,11 @@ void reconstruct_tile
         half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
         half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
         half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-        int r0 = (lane_id % 4) * 2;
+        int r0 = (lane_id & 3) << 1;
         int r1 = r0 + 1;
         int r2 = r0 + 8;
         int r3 = r0 + 9;
-        int c0 = lane_id / 8;
+        int c0 = lane_id >> 3;
         int c1 = c0 + 4;
         tile[r0][warp_id][c0] = m0;
         tile[r1][warp_id][c0] = m1;
@@ -77,8 +77,8 @@ void reconstruct_tile
     __syncthreads();
 
     // Store unpacked tile
-    int r = t / 16;
-    int c = t % 16;
+    int r = t >> 4;
+    int c = t & 15;
     int4* tile_int4 = (reinterpret_cast<int4*> (tile));
     int4* out_int4 = ((int4*) g_unpacked) + (k * 16 + r) * 2 * out_blocks_n + n * 2 + c;
     *out_int4 = tile_int4[t];
@@ -224,8 +224,8 @@ void reconstruct_had_tile
     constexpr float r_scale = 0.08838834764831845f;
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int kb = blockIdx.y;
     int nb = blockIdx.x;
     int n = nb * 8;
@@ -239,23 +239,29 @@ void reconstruct_had_tile
         return R * 64 + (q ^ ((R >> 2) & 31)) * 2 + p;
     };
 
-    constexpr int j_int4 = packed_size / 8;
-    for (int u = t; u < 8 * 8 * j_int4; u += RH_THREADS)
+    constexpr unsigned j_int4 = packed_size / 8;
+    for (unsigned u = (unsigned) t; u < 64u * j_int4; u += RH_THREADS)
     {
-        int j = u / (8 * j_int4);
-        int r = u % (8 * j_int4);
+        unsigned j = u / (8u * j_int4);
+        unsigned r = u % (8u * j_int4);
         const uint16_t* gp = g_packed +
-            ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+            ((size_t) ((kb * 8 + (int) j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
         ((int4*) s_packed[j])[r] = ((const int4*) gp)[r];
     }
     __syncthreads();
 
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int r0_base = (lane_id & 3) << 1;
+    const int c0 = lane_id >> 3;
+    const int wn = warp_id & 7;
+    const int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
+    const int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
+
     for (int jj = 0; jj < 8 * 8 / (RH_THREADS / 32); ++jj)
     {
-        int j = (warp_id / 8) * (8 / (RH_THREADS / 256)) + jj;
-        int wn = warp_id % 8;
+        int j = (warp_id >> 3) * (8 / (RH_THREADS / 256)) + jj;
         register FragB frag[2];
-        dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
+        dq_dispatch_pre<K, cb, HALF>(s_packed[j][wn], dq_meta, frag[0], frag[1]);
 
         half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0][0], 4, 32);
         half2 n1 = __shfl_down_sync(0xFFFFFFFF, frag[0][1], 4, 32);
@@ -272,13 +278,10 @@ void reconstruct_had_tile
             half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
             half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
             half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-            int r0 = j * 16 + (lane_id % 4) * 2;
+            int r0 = (j << 4) + r0_base;
             int r1 = r0 + 1;
             int r2 = r0 + 8;
             int r3 = r0 + 9;
-            int c0 = lane_id / 8;
-            int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
-            int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
             stile[tix(r0, q0, p0)] = m0;
             stile[tix(r1, q0, p0)] = m1;
             stile[tix(r2, q0, p0)] = m2;
@@ -628,3 +631,156 @@ void reconstruct_batch
     );
     cuda_check(cudaPeekAtLastError());
 }
+
+#if !defined(USE_ROCM)
+
+// Global weight scale for mul1 reconstruct_int8_slice:
+// exact codebook is (byte_sum - 510.2683) * K_INV with K_INV = 1774 / 262144.
+// q = (byte_sum - 509) >> 2 maps [0, 1020] -> [-128, 127] with bin center 4*q + 510.5, zero clipping.
+static constexpr float RECON_INT8_SCALE_MUL1 = 4.0f * (1774.0f / 262144.0f);
+
+__device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
+{
+    uint32_t prod = w * 0x83DCD12Du;
+    int s;
+    asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(s) : "r"(prod), "r"(0x01010101u), "r"(-509));
+    return (uint32_t) (s >> 2);
+}
+
+// Reconstruct a 128 (K) x 32 (N) mul1 block directly into transposed [N_slice, K] int8 (row-major).
+// Each of 8 warps loads and decodes 2 adjacent 16x16 n-tiles for one k-tile j = warp_id,
+// packs 4 contiguous k-bytes via a 1-lane shuffle, stages into bank-conflict-free s_out[32][36],
+// and all 256 threads issue one coalesced 16-byte int4 store (full 128-byte cache lines per row).
+template <int K, bool HALF = false>
+__global__ __launch_bounds__(256)
+void reconstruct_int8_kernel
+(
+    int8_t* __restrict__ g_unpacked,
+    const uint16_t* __restrict__ g_packed,
+    int packed_blocks_n,
+    int packed_n_offset,
+    int size_k
+)
+{
+    constexpr int packed_size = 16 * K + (HALF ? 8 : 0);
+    constexpr int row_int4 = 2 * (packed_size / 8);  // <= 32 for all K <= 8
+
+    int t = threadIdx.x;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
+    int kb = blockIdx.y;
+    int nb = blockIdx.x;
+
+    __shared__ uint32_t s_packed[8][2][packed_size / 2];
+    __shared__ uint32_t s_out[32][36];  // 32 rows x 128 B (padded to 144 B -> zero bank conflicts, 16B aligned)
+
+    // Each warp loads its own k-tile (2 adjacent n-tiles, contiguous in memory)
+    const uint16_t* gp = g_packed +
+        ((size_t) (kb * 8 + warp_id) * packed_blocks_n + packed_n_offset + nb * 2) * packed_size;
+    if (lane_id < row_int4)
+        ((int4*) s_packed[warp_id])[lane_id] = ((const int4*) gp)[lane_id];
+    __syncwarp();
+
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int col0 = lane_id >> 2;
+    const int k_u32_0 = warp_id * 4 + ((lane_id & 2) >> 1);
+    const int k_u32_1 = k_u32_0 + 2;
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+    {
+        uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+        dq_extract_w8_pre<K, HALF>(s_packed[warp_id][ni], dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
+        uint32_t p01 = __byte_perm(mul1_to_i8_byte(w0), mul1_to_i8_byte(w1), 0x0040u);
+        uint32_t p23 = __byte_perm(mul1_to_i8_byte(w2), mul1_to_i8_byte(w3), 0x0040u);
+        uint32_t p45 = __byte_perm(mul1_to_i8_byte(w4), mul1_to_i8_byte(w5), 0x0040u);
+        uint32_t p67 = __byte_perm(mul1_to_i8_byte(w6), mul1_to_i8_byte(w7), 0x0040u);
+
+        uint32_t q01 = __shfl_down_sync(0xFFFFFFFFu, p01, 1, 32);
+        uint32_t q23 = __shfl_down_sync(0xFFFFFFFFu, p23, 1, 32);
+        uint32_t q45 = __shfl_down_sync(0xFFFFFFFFu, p45, 1, 32);
+        uint32_t q67 = __shfl_down_sync(0xFFFFFFFFu, p67, 1, 32);
+
+        if (!(lane_id & 1))
+        {
+            int row_n0 = ni * 16 + col0;
+            int row_n1 = row_n0 + 8;
+            s_out[row_n0][k_u32_0] = __byte_perm(p01, q01, 0x5410u);
+            s_out[row_n0][k_u32_1] = __byte_perm(p23, q23, 0x5410u);
+            s_out[row_n1][k_u32_0] = __byte_perm(p45, q45, 0x5410u);
+            s_out[row_n1][k_u32_1] = __byte_perm(p67, q67, 0x5410u);
+        }
+    }
+    __syncthreads();
+
+    int row_n = t >> 3;
+    int vec_k = t & 7;
+    int4 val = ((const int4*) s_out[row_n])[vec_k];
+    int4* dst = ((int4*) g_unpacked) + (size_t) (nb * 32 + row_n) * (size_k >> 4) + (kb * 8 + vec_k);
+    *dst = val;
+}
+
+constexpr auto reconstruct_int8_kernel_instances = std::array
+{
+    reconstruct_int8_kernel<1>, reconstruct_int8_kernel<2>, reconstruct_int8_kernel<3>, reconstruct_int8_kernel<4>,
+    reconstruct_int8_kernel<5>, reconstruct_int8_kernel<6>, reconstruct_int8_kernel<7>, reconstruct_int8_kernel<8>,
+    reconstruct_int8_kernel<1, true>, reconstruct_int8_kernel<2, true>, reconstruct_int8_kernel<3, true>
+};
+
+float reconstruct_int8_slice
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    float K_,
+    bool mcg,
+    bool mul1,
+    int64_t n_offset
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const BitsK bk = bits_from_K(K_);
+    const int K = bk.bits;
+    TORCH_CHECK(mul1 && !mcg, "reconstruct_int8_slice: requires the mul1 codebook");
+    TORCH_CHECK_DTYPE(unpacked, kChar);
+    TORCH_CHECK_DIM(unpacked, 2);
+    TORCH_CHECK(unpacked.is_contiguous(), "reconstruct_int8_slice: unpacked must be contiguous [N_slice, K]");
+    TORCH_CHECK_SHAPES(unpacked, 1, packed, 0, 16);
+    TORCH_CHECK_SIZE(packed, 2, 16 * K + (bk.half ? 8 : 0));
+
+    int size_n = (int) unpacked.size(0);
+    int size_k = (int) unpacked.size(1);
+    int packed_cols = (int) packed.size(1);
+
+    TORCH_CHECK(size_k % 128 == 0, "reconstruct_int8_slice: K must be divisible by 128");
+    TORCH_CHECK(size_n % 32 == 0, "reconstruct_int8_slice: N_slice must be divisible by 32");
+    TORCH_CHECK(n_offset % 32 == 0, "reconstruct_int8_slice: n_offset must be divisible by 32");
+    TORCH_CHECK(n_offset >= 0, "reconstruct_int8_slice: n_offset must be non-negative");
+    TORCH_CHECK(n_offset + size_n <= packed.size(1) * 16, "reconstruct_int8_slice: slice exceeds packed bounds");
+
+    if (unpacked.numel() == 0)
+        return RECON_INT8_SCALE_MUL1;
+
+    int packed_n_offset = (int) (n_offset / 16);
+    dim3 blockDim(256);
+    dim3 gridDim(size_n / 32, size_k / 128);
+
+    int cbi = bk.half ? (8 + K - 1) : (K - 1);
+    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_int8_kernel_instances.size(),
+                "kernel index out of range: ", cbi);
+
+    auto fn = reconstruct_int8_kernel_instances[cbi];
+    fn<<<gridDim, blockDim, 0, stream>>>
+    (
+        (int8_t*) unpacked.data_ptr(),
+        (const uint16_t*) packed.data_ptr(),
+        packed_cols,
+        packed_n_offset,
+        size_k
+    );
+    cuda_check(cudaPeekAtLastError());
+    return RECON_INT8_SCALE_MUL1;
+}
+
+#endif

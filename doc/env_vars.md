@@ -14,6 +14,7 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 |---|---|---|---|
 | `EXL3_QKV_SLICE` | `1` | `0` | the RDNA multi-matrix GEMV has no sliced form |
 | `EXL3_INT8_GEMV` | `2` | `0` | the RDNA fdot2 GEMVs are faster at these shapes |
+| `EXL3_INT8_PREFILL` | `1` | `0` | CUDA-only `mma.m16n8k32` INT8 prefill path (`sm_80+`) |
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
@@ -112,6 +113,16 @@ On ROCm both kernels run on RDNA's int8 WMMA instructions (`rocm/det_gemm_rocm.c
 per-chunk integer sums are exact and the fp32 combination keeps the same fixed order, so ranks
 agree across RDNA generations as well.
 
+### `EXL3_GR_MIX_FAST` (default: `1`)
+
+Single-GPU fast paths of the gated residual. Outside tensor-parallel mode, prefill-sized mixes run
+fp16 tensor-core Triton kernels in place of the int8 tiled kernel above, and a site's residual
+update is deferred and folded into the next site's mix. On CUDA the same deferral applies to
+decode steps of one or two rows, where the update runs inside the next site's `gr_mix` launch.
+Set to `0` to run every prefill mix through the deterministic tiled kernel and to apply each
+residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
+setting.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -154,6 +165,15 @@ Prefill of the PLE (n-gram) layer runs its fused stream pass in row slabs of thi
 carrying the short-conv state between slabs and adding each slab's result into the stream in
 place. The pass holds several full-width fp32 working tensors of the stream stack so the slab 
 bounds that. 1024 is the fastest slab measured. Set to `0` to run the chunk whole.
+
+### `EXL3_PLE_FAST` (default: `1`)
+
+Single-token decode fast path of the PLE (n-gram) layer, for one sequence on layers that carry
+recurrent state. The stream update (norms, gate, short-convolution tap and state shift) runs as
+one fused kernel per stream, and when the n-gram table streams from disk the rows of the next
+step are gathered ahead of time on the C++ gather pool. Layers the fused kernel does not cover
+(head or value norms, branch scales, quantized or biased key/value projections) keep the general
+path. Set to `0` to run decode through the general path with no decode prefetch.
 
 ### `EXL3_BC_DSA_DEBUG` (default: `0`)
 
@@ -207,6 +227,14 @@ Query-length threshold for the prefill staging pass at `EXL3_QC_STAGING=1`. Chun
 this keep the direct path, which reads less global memory (relevant for short trailing chunks
 over long contexts at low cache bitrates). Where the staged window feeds SDPA (`EXL3_SDPA_PREFILL`
 below) every prefill chunk stages. Tuning/testing knob.
+
+### `EXL3_QSA_UNION` (default: `1`)
+
+Union-grouped sparse prefill for QSA layers. Consecutive query rows are processed in groups: the
+blocks any row of a group selected are loaded from the K/V cache once and masked per
+(query, block), which gives the same result as attending row by row. Applies to single-sequence
+prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
+in the supported range. Set to `0` to disable.
 
 ### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
 
@@ -279,7 +307,8 @@ forces shuffle extraction, `1` forces shared-memory staging. Testing only.
 Fused int8-activation GEMV for tensors quantized with the mul1 codebook: one cooperative launch
 covering the input Hadamard, activation quantization, dp4a GEMV and output Hadamard. `2`
 (default) is the plain int8 mode, `1` the error-feedback residual mode (~15–16 bit effective
-activation precision, slightly slower), `0` disables the path.
+activation precision, slightly slower), `0` disables the path. Single-row calls may be taken by
+the FP32-exact GEMV first, see `EXL3_FP32_GEMV`.
 
 Tensors quantized with other codebooks are unaffected and keep their regular kernels. When the
 mode is enabled, gate/up (and other same-input) tensor pairs that the int8 path can take are
@@ -289,12 +318,29 @@ and unfused configurations.
 
 ### `EXL3_INT8_GEMV_MAX_K` (default: per-arch)
 
-Highest bitrate K the int8 GEMV path accepts; above it the regular fp16 kernel runs instead.
+Highest bitrate K the int8 GEMV path accepts; above it the FP32-exact GEMV (single-row calls,
+see `EXL3_FP32_GEMV`) or the regular fp16 kernel runs instead.
 The default is 6 on Hopper and Blackwell and 5 elsewhere: Ampere is DRAM-bound from K = 6 up,
 where the int8 path's reduced per-weight compute no longer helps (and Ada is marginal there),
 but on Hopper the fp16 kernel is throughput-bound at K = 6 as well. Values up to 8 can be forced
 to test the crossover on unmeasured parts; the MGEMM unfusing threshold below follows this cap
 automatically.
+
+### `EXL3_FP32_GEMV` (default: `1`; CUDA only)
+
+FP32-exact streaming GEMV for single-row (m = 1) calls on tensors quantized with the mul1
+codebook at integer bitrates K = 1 to 8, on Ampere and newer. It accumulates in fp32 directly
+from the codebook's byte sums, so the activations are not quantized as they are on the int8 path.
+The launch is not cooperative, and the input and output widths must be multiples of 128. The same
+kernels cover single-row multi-matrix (`exl3_mgemm`) bundles, sliced or not, and single-slot MoE
+decode (one token, one expert) at K = 5 to 8.
+
+`0` disables the path. `1` (default) takes every eligible call the int8 GEMV declines (K above
+`EXL3_INT8_GEMV_MAX_K`, widths that are a multiple of 128 but not of 256, `EXL3_INT8_GEMV=0`) and
+also goes ahead of the int8 GEMV where it is the faster of the two for the architecture, bitrate
+and shape: on Ada from K = 2, on Blackwell from K = 3 and at K = 2 for output widths up to 8192,
+on Ampere from K = 4, and at lower K on small matrices. Architectures it was not measured on keep
+the int8 path first. `2` always tries it ahead of the int8 GEMV.
 
 ### `EXL3_MGEMM_K_THRESHOLD` (default: per-arch), `EXL3_MGEMM_N_THRESHOLD` (default: `8192`)
 
@@ -307,17 +353,50 @@ pins it on every device.
 
 ### `EXL3_NO_FUSED_RECONSTRUCT` (default: `0`)
 
-Set to disable original-basis weight reconstruction on the hgemm prefill path. Long inputs to
-EXL3 linears run reconstruct-then-GEMM; by default the reconstruct kernel emits the weights in
-the original basis. Both 128-point Hadamard transforms and the sign vectors are folded into
-the (memory-bound) reconstruct kernel's shared-memory epilogue, so the GEMM runs on the raw
-input and the standalone input/output Hadamard launches disappear (previously ~14% of
+Set to disable original-basis weight reconstruction on the fp16 hgemm prefill path (used when
+`EXL3_INT8_PREFILL=0`, on ROCm/Turing, for non-`mul1` layers, or above `EXL3_INT8_PREFILL_MAX_K`).
+Long inputs to EXL3 linears run reconstruct-then-GEMM; by default the fp16 reconstruct kernel emits
+the weights in the original basis. Both 128-point Hadamard transforms and the sign vectors are
+folded into the (memory-bound) reconstruct kernel's shared-memory epilogue, so the GEMM runs on the
+raw input and the standalone input/output Hadamard launches disappear (previously ~14% of
 long-chunk prefill GPU time; ~+6-7% prefill throughput on DeepSeek-V4-Flash). The fused kernel
 does k·n-proportional extra work while the saved Hadamard traffic scales with rows·(k+n), so it
 engages at 1024+ input rows (breakeven is ~400–900 depending on shape); below that, and for the
 per-expert MoE dequant path (small row counts per expert), the rotated-basis pipeline
 (input Hadamard → GEMM → output Hadamard) is kept. Set to `1` to force the rotated-basis
 pipeline everywhere, for A/B testing.
+
+### `EXL3_INT8_PREFILL` (default: `1` on CUDA `sm_80+`, `0` on ROCm; CUDA only)
+
+INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
+`EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
+path is taken (chunk rows > 144 or forced reconstruct). Weights are reconstructed directly to
+symmetric `int8` with a fixed per-tensor scale derived from the `mul1` codebook, activations are
+Hadamard-rotated and per-row quantized to `int8` (fused directly into `silu_mul`/`gelu_mul`/
+`relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores. Layers
+above `EXL3_INT8_PREFILL_MAX_K` (e.g. `lm_head` at 6–8 bpw), legacy `mcg`/`3inst` tensors, and
+`sm_75` (Turing) devices automatically fall back to the fp16 reconstruct path.
+
+- `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
+- `1` (default on CUDA `sm_80+`): custom `mma.sync.aligned.m16n8k32` INT8 GEMM (`igemm_had_dequant`)
+  with the 128-point output Hadamard, dequantization scales, and `svh` sign vector fused into the
+  shared-memory epilogue. Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3×
+  long-chunk prefill speedup across Ampere, Ada, and Blackwell with negligible quality delta
+  (`KL ~ 0.001–0.002`, `|ΔPPL| < 0.3%`).
+- `2`: `cublasLtMatmul` (`int8 × int8 → int32`) followed by a standalone Hadamard dequantization
+  kernel (`had_r_128_dequant_int32`), requiring an `int32` scratch buffer; kept for A/B comparison.
+
+### `EXL3_INT8_PREFILL_MAX_K` (default: `5`)
+
+Highest EXL3 bitrate `K` (integer or half-integer) eligible for `EXL3_INT8_PREFILL`. Layers with
+`K` above this cap (such as high-bitrate `lm_head` projections at 6–8 bpw) remain on the fp16
+reconstruct path. Set up to `8` to test higher bitrates on the INT8 path.
+
+### `EXL3_INT8_SLICE_N` (default: `32768`)
+
+Maximum column slice width (rounded down to a multiple of 128) used when slicing wide matrices on
+the `EXL3_INT8_PREFILL` path. Matrices wider than this limit are split into balanced 128-aligned
+slices to bound the `int8` weight scratch buffer (and `int32` accumulator buffer in mode `2`).
 
 ### `EXLLAMAV3_TUNE_CACHE` (default: platform cache dir)
 
@@ -371,6 +450,12 @@ shared memory; the parent's forward pass never blocks on the CPU. During prefill
 additionally stream their weights to the GPU and run there (via the fused kernel or per-expert
 dequant, by size) while the CPU works the remaining tail. See `-mclt`/`-dmclt` below for 
 thread configuration, and the knobs below for tuning the split.
+
+`-mcs`/`--moe_cpu_split` (main model) and `-dmcs`/`--draft_moe_cpu_split` (draft model or MTP
+head) instead run the tail N routed experts of every eligible layer on the CPU. Each component
+takes one mode or the other, and N counts against that component's own number of routed experts
+per layer. A draft model or MTP head stays entirely on the GPU unless it is given a setting of
+its own.
 
 These knobs are collected in `exllamav3/model/moe_cpu_host.py`'s `MoeCpuTuning` class (read once
 from the environment at import); for a same-process sweep, mutate fields on the module-level
@@ -426,8 +511,8 @@ Maximum per-expert assignment count eligible for the fused `exl3_moe` GPU kernel
 covers a whole batch of experts, up to three with the row tiles of `EXL3_MOE_MTILE`); above
 this an expert still streams but runs through the batched reconstruct tier
 (`EXL3_MOE_STREAM_BATCH_RECON`) or the per-expert reconstruct path instead. Same eligibility as
-the GPU-resident fused path otherwise (mul1, silu/gelu gated or relu2 gateless, no per-expert
-biases, no padded dims); ineligible layers use the reconstruct path for every streamed expert
+the GPU-resident fused path otherwise (mul1, silu/gelu/swiglu_softcap gated or relu2 gateless, no
+per-expert biases, no padded dims); ineligible layers use the reconstruct path for every streamed expert
 regardless of count. The default was 512 while the alternative above it was the per-expert
 loop; with the batched tier there, 128-256 measure best (Qwen3.8 4090 + 3090 split, 4k
 chunks: 512 -> 256 +4%; mistral-small-4 119B full offload on the PRO 6000: +2.8%), and the
@@ -605,6 +690,24 @@ the narrow tile (32 columns per block, k split 16 ways), `1` the wide one (128 c
 4 x 4 warps). Unset picks per stage: wide on Ampere/Ada at every shape, on Blackwell only for
 k >= 4096 or k >= 2048 with 32 or more (token, expert) slots. Testing knob only.
 
+### `EXL3_MOE_DP4A` (default: `1`; CUDA only)
+
+Register-streaming FP32-exact kernels for the fused decode MoE path, for experts quantized with
+the mul1 codebook at K = 1 to 4, including the half-integer rates 1.5, 2.5 and 3.5. Each warp
+streams four adjacent tiles from global memory into registers and accumulates in fp32 from the
+codebook's byte sums, in place of the fp16 tensor-core kernel. Used for single-token decode and
+for sparse batches of up to four rows (no more (token, expert) slots than local experts); shared
+experts and denser batches keep the tensor-core kernel. The gate/up stage and the down stage are
+selected independently by their bitrates. Set to `0` to use the tensor-core kernels everywhere.
+
+### `EXL3_ROUTING_FAST` (default: `1`)
+
+MoE routers that produce fp32 logits (the std and std_bias forms) project prefill-sized batches of
+more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed by
+`ext.routing_std_logits`, outside tensor-parallel mode. Decode- and MTP-sized row counts keep the
+fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
+kernel at every row count.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
@@ -662,10 +765,10 @@ side stream, and once the copy has landed the placement map sends later routes t
 least-used resident that was not routed goes the other way into the worker slot the promotion
 freed, so the resident set follows the conversation token by token instead of once per sweep, and
 no transfer reads the checkpoint or stops the worker. Needs the pinned arena because the parent
-process DMAs the expert bytes straight between the GPU slots and the worker's memory. Up to six
-promotions per step over all layers (one per layer), and as many demotions; the spares' own experts
-start in the worker. `EXL3_MOE_CPU_SWAP_DEBUG=1` prints the transfer counts, the hit rate and the
-step's bookkeeping cost every 128 steps.
+process DMAs the expert bytes straight between the GPU slots and the worker's memory. Up to
+`EXL3_MOE_CPU_PROMOTE_BUDGET` promotions per step over all layers (one per layer), and as many
+demotions; the spares' own experts start in the worker. `EXL3_MOE_CPU_SWAP_DEBUG=1` prints the
+transfer counts, the hit rate and the step's bookkeeping cost every 128 steps.
 
 Both dynamic modes save each layer's decayed expert selection counts to
 `~/.cache/exllamav3/expert_stats/<hash>.json` (`$XDG_CACHE_HOME` if set; the hash covers the model
@@ -674,6 +777,19 @@ model permutes the experts hottest first from that profile, so the GPU slice sta
 experts instead of the checkpoint's arbitrary head. A profile from a different workload only costs
 what the default placement costs anyway, and the map adapts from there. `EXL3_MOE_CPU_SPLIT_STATS`
 (an explicit stats file in the same per-layer format) takes precedence.
+
+### `EXL3_MOE_CPU_PROMOTE_BUDGET` (default: `6`; `3` on Windows and WSL2)
+
+Promotions promote-on-miss may issue per decode step over all layers, at most one per layer (and
+as many demotions). A step routes far more experts to the worker than the budget can move, so the
+budget bounds how fast the resident set follows a change of topic or the start of a session, and it
+is normally spent on every step. Each transfer also costs host time and copies on a side stream, so
+the best value depends on the machine: where worker experts are expensive (fewer cores, no AVX-512)
+a larger budget (e.g. `12` to `24`) raises the hit rate and decode speed, most visibly with MTP
+drafting, while a CPU fast enough to hide its experts behind the GPU's own work gains nothing from
+the extra transfers and can come out slightly slower. The default is lower where the GPU is driven through
+WDDM (Windows, and WSL2, detected by `/dev/dxg`): streams run in submission order there, so every
+transfer delays the next draft forward. `0` issues no transfers.
 
 ### `EXL3_MOE_CPU_PROMOTE_VERIFY` (default: unset)
 

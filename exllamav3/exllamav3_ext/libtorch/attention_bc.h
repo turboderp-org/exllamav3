@@ -185,4 +185,61 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("qsa_split_len") = 0,
     py::arg("qsa_programs") = 0
 )
-.def("run", &BC_Attention::run);
+.def("set_head_clip", &BC_Attention::set_head_clip,
+    py::arg("q_scale"),
+    py::arg("q_threshold"),
+    py::arg("q_log_alpha"),
+    py::arg("q_log_floor"),
+    py::arg("k_scale"),
+    py::arg("k_threshold"),
+    py::arg("k_log_alpha"),
+    py::arg("k_log_floor")
+)
+.def("set_kv_conv", &BC_Attention::set_kv_conv,
+    py::arg("k_weight"),
+    py::arg("v_weight"),
+    py::arg("k_dyn"),
+    py::arg("v_dyn"),
+    py::arg("k_offset"),
+    py::arg("v_offset"),
+    py::arg("groups")
+)
+.def("set_query_terms", &BC_Attention::set_query_terms,
+    py::arg("rel_proj"),
+    py::arg("rel_scale"),
+    py::arg("rel_bank"),
+    py::arg("rel_threshold"),
+    py::arg("rel_log_alpha"),
+    py::arg("rel_log_floor"),
+    py::arg("sink_weight"),
+    py::arg("sink_bias")
+)
+.def("configure_slot_extras", &BC_Attention::configure_slot_extras,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("regime"),
+    py::arg("kvc") = c10::nullopt,
+    py::arg("dyn") = c10::nullopt,
+    py::arg("rel_st") = c10::nullopt,
+    py::arg("rel") = c10::nullopt,
+    py::arg("qsinks") = c10::nullopt
+)
+.def("run", &BC_Attention::run,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("x"),
+    py::arg("y"),
+    py::arg("cache_seqlens"),
+    py::arg("block_table"),
+    py::arg("position"),
+    py::arg("positions"),
+    py::arg("position_ids"),
+    py::arg("inv_freq_override"),
+    py::arg("regime"),
+    py::arg("t_total"),
+    py::arg("xk") = c10::nullopt,
+    py::arg("xv") = c10::nullopt,
+    py::arg("conv_state") = c10::nullopt,
+    py::arg("conv_slots") = c10::nullopt,
+    py::arg("clip_positions") = c10::nullopt
+);

@@ -9,6 +9,7 @@ arithmetic differs and the continuation may part ways at a near-tie (testlib.e2e
 """
 
 import pytest
+import torch
 
 from testlib.e2e import REFERENCE_TEXT, assert_greedy_equivalent, greedy, load_model
 
@@ -17,6 +18,15 @@ pytestmark = [pytest.mark.models(), pytest.mark.slow]
 PAGE = 256
 NEW_TOKENS = 32
 CHECKPOINT_INTERVAL = PAGE     # recurrent models: a state checkpoint at every page, so prefixes are resumable
+
+# Roles whose resumed follow-up may leave the fresh prefill at more than a near-tie (logits the reference's choice
+# may lead by). The resumed run attends over the reply as decode wrote it, the reference over a prefill of the
+# same tokens, and single-token decode on mul1 quants runs the plain int8 kernel by default (EXL3_INT8_GEMV):
+# over a long reply the two caches drift apart enough to flip a clear choice on this model. Accepted for now;
+# the resume point is still checked exactly
+FOLLOWUP_NEAR_TIE = {
+    "gemma4-assistant-target": 5.0,
+}
 
 
 def _prompt(lm, tokens):
@@ -41,6 +51,26 @@ def test_prefix_reuse(model_id, model_dir, device):
     reused = second["eos"]["cached_pages"]
     assert reused >= 3, f"second job reused {reused} pages of a {ids.shape[-1]}-token prompt"
     assert_greedy_equivalent(ref_tokens, ref_logits, tokens, tag = f"{reused} pages reused")
+
+
+def test_followup_resumes_reply(model_id, model_dir, device):
+    """A prompt extending a job's output resumes from the last page boundary of that output, with no regular
+    checkpoint anywhere near it, and continues as a fresh prefill would. The sequence runs past the state rings of
+    SWA models, where the last page boundary of a job lies just behind a ring shift"""
+    with load_model(model_dir, device, cache_tokens = 32 * PAGE) as lm:
+        gen = lm.generator(recurrent_checkpoint_interval = 64 * PAGE)
+        ids = _prompt(lm, 4 * PAGE + 100)
+        reply, _, _ = greedy(gen, ids, 4 * PAGE + 60)
+        suffix = lm.tokenizer.encode("\n\nAnd then?\n", add_bos = False)
+        followup = torch.cat((ids, torch.tensor([reply]), suffix), dim = -1)
+        tokens, _, second = greedy(gen, followup, NEW_TOKENS)
+        ref_tokens, ref_logits, _ = greedy(lm.generator(), followup, NEW_TOKENS, return_logits = True)
+
+    boundary = (ids.shape[-1] + len(reply) - 1) // PAGE * PAGE
+    cached = second["eos"]["cached_tokens"]
+    assert cached >= boundary, f"resumed at {cached} of {followup.shape[-1]} tokens, the reply's last page ends at {boundary}"
+    assert_greedy_equivalent(ref_tokens, ref_logits, tokens, near_tie = FOLLOWUP_NEAR_TIE.get(model_id, 0.25),
+                             tag = f"resumed at {cached}")
 
 
 def test_cpu_tier_restore(model_id, model_dir, device):

@@ -150,17 +150,19 @@ def quantize_tiles(tiles, quant_args: dict):
     Quantize a batch of 16x16 tiles on the current device.
 
     tiles is shaped (num_tiles, 256) in the kernel's expected element order. The CUDA extension returns both the
-    reconstructed float tile values and the short encoded indices used later for packing. Length-160 rows
-    (n-gram embedding vectors, mul1 codebook only) are accepted too and quantized as single tail-biting rings.
+    reconstructed float tile values and the short encoded indices used later for packing. Rows of another even
+    length (n-gram embedding vectors, mul1 codebook only) are accepted too and quantized as single tail-biting
+    rings.
     """
     if frac_k(quant_args["K"]) is not None:
         return quantize_tiles_frac(tiles, quant_args)
     tiles = tiles.contiguous()
-    assert tiles.shape[1] in (256, 160)
     assert tiles.dtype == torch.float
 
     K = quant_args["K"]
     mcg, mul1 = quant_codebook(quant_args)
+    assert tiles.shape[1] == 256 or (mul1 and tiles.shape[1] % 2 == 0), \
+        "quantize_tiles: tile length must be 256, or an even row length with the mul1 codebook"
     cb = 2 if mul1 else 1 if mcg else 0
     quantized_tiles = torch.zeros_like(tiles)
     quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
@@ -271,9 +273,14 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     # Get pinned buffers
     pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(tiles.shape[0])
 
-    # Copy input tiles to pinned memory. Input is always on the first device in the split
+    # Copy input tiles to pinned memory. Input is always on the first device in the split. The caller produced
+    # the tiles on its current stream and will consume the results there (the batched scale search runs on the
+    # default stream; the LDLQ loops already run on main_stream, where both waits are no-ops), so the fan-out
+    # stream is ordered after the caller's stream on entry and the caller's stream after the fan-in on exit
     copy_input_event = torch.cuda.Event(blocking = False)
     main_stream = get_quant_stream(devices[0])
+    caller_stream = torch.cuda.current_stream(tiles.device)
+    main_stream.wait_stream(caller_stream)
     with torch.cuda.stream(main_stream):
         tiles = tiles.contiguous()
         pin_tiles.copy_(tiles, non_blocking = True)
@@ -384,6 +391,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
         q_idx = torch.empty_like(tiles, dtype = torch.short, device = devices[0])
         q_tiles.copy_(pin_q_tiles, non_blocking = True)
         q_idx.copy_(pin_q_idx, non_blocking = True)
+    caller_stream.wait_stream(main_stream)
 
     return q_tiles, q_idx
 
@@ -819,7 +827,7 @@ def prepare_H_out(H_out: torch.Tensor, sv: torch.Tensor, quant_args: dict, verbo
     blockwise_preapply_had_l_(Ho, had_n)
     Ho /= Ho.diagonal().mean().clamp_min(1e-30)
     Ho.diagonal().add_(quant_args.get("sigma_reg_out", quant_args.get("sigma_reg", 0.025)))
-    L_out, Ho = block_ldl(Ho, 16, quant_args, verbose)
+    L_out, Ho = block_ldl(Ho, 16, quant_args, verbose, debug_info = {"key": f"{quant_args.get('key')}.out", "sv": sv})
     L_out.diagonal().fill_(0.0)
     return L_out.to(device), Ho.to(device)
 
@@ -954,6 +962,25 @@ def block_trace(A, B, block_size = 1024):
         partial = torch.einsum("ik,ij,jk->", A, B_block, A_j_block)
         total += partial.item()
     return total
+
+
+def block_trace_pair_streamed(W, Q, H, device, col_block = 8192):
+    """
+    Compute (trace(E.T @ H @ E), trace(W.T @ H @ W)) with E = W - Q, streaming column blocks of W and Q
+    to the device. Each column of W contributes independently to the trace, so this matches
+    block_trace(W - Q, H), block_trace(W, H) without materializing a full-size error tensor on the host
+    or moving full-size copies of W and E to the device.
+    """
+    num = 0.0
+    den = 0.0
+    for c_start in range(0, W.shape[1], col_block):
+        c_end = min(c_start + col_block, W.shape[1])
+        Wb = W[:, c_start:c_end].to(device)
+        Eb = Wb - Q[:, c_start:c_end].to(device)
+        num += block_trace(Eb, H)
+        den += block_trace(Wb, H)
+        del Wb, Eb
+    return num, den
 
 
 def ldlq_batched(
@@ -1583,6 +1610,9 @@ def original_H(H_data: dict, device, cache: bool = False) -> torch.Tensor:
     return H
 
 
+# Floor on the scaled Hessian's diagonal, as a share of its mean (see scaled_ldl)
+SCALED_DIAG_FLOOR = 1e-3
+
 def scaled_ldl(H_orig: torch.Tensor, su: torch.Tensor, quant_args: dict) -> torch.Tensor:
     """
     Block LDL of the Hessian in the domain LDLQ actually quantizes in. finalize_capture_H factors the
@@ -1598,9 +1628,16 @@ def scaled_ldl(H_orig: torch.Tensor, su: torch.Tensor, quant_args: dict) -> torc
     s = su.view(-1).float().to(H_orig.device)
     H = H_orig * s.unsqueeze(0)
     H *= s.unsqueeze(1)
+    # An input channel the weight barely reads (a dead unit: its scale sits orders of magnitude below the
+    # rest) takes its share of finalize_capture_H's damping down with it. Once the rotation mixes it with
+    # live channels, that falls below what fp32 resolves, and a matrix that is positive definite on paper
+    # stops factoring. Such channels are held at a diagonal floor far under the live ones; an error left in
+    # them does not reach the output either way
+    d = H.diagonal()
+    d.clamp_(min = SCALED_DIAG_FLOOR * d.mean().item())
     blockwise_preapply_had_r_(H, had_k)
     blockwise_preapply_had_l_(H, had_k)
-    L, _ = block_ldl(H, 16, quant_args, False)
+    L, _ = block_ldl(H, 16, quant_args, False, debug_info = {"key": quant_args.get("key"), "su": su})
     dr = torch.arange(L.shape[0], device = L.device)
     L[dr, dr] = 0
     return L
@@ -1613,7 +1650,7 @@ def damping_share(quant_args: dict) -> float:
 
 
 def refit_scales(weight: torch.Tensor, weight_q: torch.Tensor, H: torch.Tensor, su: torch.Tensor, sv: torch.Tensor,
-                 rounds: int = 2, chunk: int = 16384, damping: float = 0.0):
+                 rounds: int = 2, chunk: int = 16384, damping: float = 0.0, report_before: bool = True):
     """
     Free post-quantization polish: refit the stored per-channel fp16 scales (suh on the input side, svh on
     the output side) to the quantized weight in the Hessian metric, holding the trellis fixed. With
@@ -1621,7 +1658,8 @@ def refit_scales(weight: torch.Tensor, weight_q: torch.Tensor, H: torch.Tensor, 
     per input row r solves ((Q Q^T) o H) r = rowsum(Q o (H W)); alternated. Returns the rescaled weight_q
     and the output error before / after, trace(E H E^T) / trace(W H W^T) = |X E|^2 / |X W|^2 over the
     calibration rows. The fits use H as given (damped); `damping` is the share of H's mean diagonal that
-    finalize_capture_H added, taken back out of the diagonal for the reported error only
+    finalize_capture_H added, taken back out of the diagonal for the reported error only. The error before
+    the refit costs a pass over the weight that nothing else needs: None without `report_before`
     """
     dev = weight_q.device
     H = H.to(dev)
@@ -1659,7 +1697,7 @@ def refit_scales(weight: torch.Tensor, weight_q: torch.Tensor, H: torch.Tensor, 
             E = cols(weight, a, b) - Qx[:, a:b]
             e += (E * (H_err @ E)).sum().item()
         return e / max(den_err, 1e-30)
-    e_before = err(Q)
+    e_before = err(Q) if report_before else None
     for _ in range(rounds):
         # output-side scales
         num = torch.zeros(n, device=dev)
@@ -1835,8 +1873,27 @@ def quantize_exl3(
 
         pb.update(tiles_k)
 
-        # Metrics
-        if not q_fallback:
+        # Metrics. The scale refit below reports the error of what is stored and replaces the regularized-domain
+        # proxy, so that one is only worked out where it is shown or returned
+        refit = not q_fallback and H is not None and not quant_args.get("no_refit")
+        if q_fallback:
+            proxy_err = mse_err
+        elif refit and not verbose:
+            proxy_err = None
+            weight_r = None
+            H_out_r = None
+        elif H_out_r is None and weight_r.device.type == "cpu":
+            # Large tensors are quantized with CPU work buffers. Stream the one-sided proxy in column
+            # blocks instead of allocating a full-size fp32 error tensor on the host and on the device.
+            try:
+                Hd = H.to(device)
+                num, den = block_trace_pair_streamed(weight_r, weight_q, Hd, device)
+                proxy_err = num / max(den, 1e-8)
+            except torch.OutOfMemoryError:
+                proxy_err = -1.0
+            weight_r = None
+            Hd = None
+        else:
             try:
                 E = weight_r - weight_q  # may run on CPU
                 W = weight_r
@@ -1866,8 +1923,6 @@ def quantize_exl3(
                 W = None
                 Hd = None
                 proxy_err = -1.0
-        else:
-            proxy_err = mse_err
 
         # free_mem()
 
@@ -1878,11 +1933,12 @@ def quantize_exl3(
         weight_q *= sv
 
         # Polish: refit the per-channel fp16 scales to the quantized weight (free at inference)
-        if not q_fallback and H is not None and not quant_args.get("no_refit"):
+        if refit:
             # On the quantization device whichever device H is parked on, so the result doesn't depend on swapping
             H_orig = unrotate_H(H.to(device), H_data["su"])
             weight_q, su_f, sv_f, e_before, e_after = refit_scales(weight_orig, weight_q, H_orig, su, sv,
-                                                                   damping = damping_share(quant_args))
+                                                                   damping = damping_share(quant_args),
+                                                                   report_before = verbose)
             del H_orig
             su = su_f.view(-1, 1).to(su.dtype)
             sv = sv_f.view(1, -1).to(sv.dtype)
@@ -1941,6 +1997,11 @@ def _get_stage_buf(device_index: int, slot: int, nbytes: int):
         return buf
 
 
+def _materialize(w, device) -> torch.Tensor:
+    """A weight as a tensor on `device`: packed conversion-time inners (LinearFP16Packed) dequantize there"""
+    return w.dequant_weight(device) if hasattr(w, "dequant_weight") else w
+
+
 class _WeightStager:
     """
     Stages CPU-swapped weights to the device through pinned buffers on a side stream, one
@@ -1955,8 +2016,12 @@ class _WeightStager:
         self.slot = 0
         self.pending = {}
 
-    def prefetch(self, t: int, w: torch.Tensor):
+    def prefetch(self, t: int, w):
         if t in self.pending:
+            return
+        if hasattr(w, "dequant_weight"):
+            # A packed (natively quantized) weight: dequantized on this device, on the consuming stream
+            self.pending[t] = (w.dequant_weight(self.device), None)
             return
         if w.is_cuda:
             self.pending[t] = (w if w.device == self.device else w.to(self.device), None)
@@ -2051,7 +2116,7 @@ def quantize_exl3_batch(
 
         for t in range(n_t):
             if finalized[t] is None:
-                results[t] = quantize_exl3(weights[t].float(), H_datas[t], quant_args_list[t], False, None, verbose)[1:]
+                results[t] = quantize_exl3(_materialize(weights[t], device).float(), H_datas[t], quant_args_list[t], False, None, verbose)[1:]
 
         if not batch_idx:
             return results
@@ -2169,19 +2234,24 @@ def quantize_exl3_batch(
                         dev_cache[("H", device.index)] = Hd
             else:
                 Hd = finalized[t][0].to(device)
-            try:
-                E = weight_rs[bi] - weight_qs[bi]
-                num = block_trace(E, Hd)
-                E = None
-                den = block_trace(weight_rs[bi], Hd)
-                proxy_err = num / max(den, 1e-8)
-            except torch.OutOfMemoryError:
-                E = None
-                proxy_err = -1.0
+            # As in quantize_exl3, the refit's error replaces the regularized-domain proxy
+            refit = not qa.get("no_refit")
+            if refit:
+                proxy_err = None
+            else:
+                try:
+                    E = weight_rs[bi] - weight_qs[bi]
+                    num = block_trace(E, Hd)
+                    E = None
+                    den = block_trace(weight_rs[bi], Hd)
+                    proxy_err = num / max(den, 1e-8)
+                except torch.OutOfMemoryError:
+                    E = None
+                    proxy_err = -1.0
             weight_rs[bi] = None
 
             # Polish: refit the per-channel fp16 scales to the quantized weight (free at inference)
-            if not qa.get("no_refit"):
+            if refit:
                 wq = weight_qs[bi].to(device)
                 wq = preapply_had_l_(wq, had_k)
                 wq *= su
@@ -2189,7 +2259,8 @@ def quantize_exl3_batch(
                 wq *= sv
                 H_orig = unrotate_H(Hd, H_datas[t]["su"])
                 _, su_f, sv_f, e_before, e_after = refit_scales(origs[t], wq, H_orig, su, sv,
-                                                                damping = damping_share(qa))
+                                                                damping = damping_share(qa),
+                                                                report_before = verbose)
                 del wq, H_orig
                 su = su_f.view(-1, 1).to(su.dtype)
                 sv = sv_f.view(1, -1).to(sv.dtype)

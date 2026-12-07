@@ -3,6 +3,7 @@ import logging
 import torch
 import os
 from ..model.model import Model
+from ..model.prefill_pipeline import PrefillPipeline
 from ..cache.cache import Cache
 from ..cache.recurrent import RecurrentCache, PairedState, host_pool, mp_host_pool_release
 from ..tokenizer.tokenizer import Tokenizer
@@ -16,7 +17,10 @@ from .pagetable import PageTable, is_content_hash
 from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
+from ..model.moe_cpu_host import set_moe_cpu_hot
+from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
+from .pagetable import prev_ids
 from .filter import Filter
 from concurrent.futures import ThreadPoolExecutor
 from .sampler import Sampler
@@ -63,6 +67,8 @@ class Generator:
         recurrent_cache_size: int = 4 * 1024**3,
         recurrent_checkpoint_interval: int = None,
         recurrent_checkpoint_interval_pp: int = 32768,
+        rolling_checkpoint: bool = True,
+        pipelined_prefill: bool = True,
         ngram_match_min: int = 0,
         dynamic_draft_tokens: bool = False,
         draft_confidence: float = 0.4,
@@ -230,6 +236,17 @@ class Generator:
             multiple of the page size. Checkpoints land on the first chunk boundary at least this far past the
             previous one, so the interval need not be a multiple of the chunk size. Default is 32768 tokens
 
+        :param rolling_checkpoint:
+            Leave a checkpoint at the last page boundary of every job's output, so that a follow-up prompt
+            extending it replays less than a page instead of up to a checkpoint interval. States that can't
+            roll back in place keep one copy per active job, updated at every page and outside
+            recurrent_cache_size until the job ends. Ignored if model doesn't use recurrent states
+
+        :param pipelined_prefill:
+            With the model split across devices, let them work on different prefill chunks at once, each device
+            on its own thread (see PrefillPipeline). Ignored where a split can't: tensor parallel, CPU expert
+            offload, attention pinned to one device, a draft model on several devices or reading the target's cache
+
         :param kwargs:
         """
 
@@ -377,6 +394,9 @@ class Generator:
         # both sides checkpoint together into this one pool (see PairedState)
         self.recurrent_cache_size = recurrent_cache_size
         self.target_recurrent = bool(self.model.caps.get("recurrent_states"))
+        # Models that hash each token with its predecessors (n-gram layers without recurrent state)
+        # take the ids before every forward's input from the caller
+        self.prev_ids = self.model.caps.get("prev_ids", 0)
         self.draft_recurrent = bool(draft_model is not None and draft_model.caps.get("recurrent_states"))
         if self.target_recurrent:
             if self.max_draft_tokens > cache.max_history:
@@ -421,6 +441,22 @@ class Generator:
             "checkpoint interval must be a multiple of the page size (256)"
         self.recurrent_checkpoint_interval = recurrent_checkpoint_interval
         self.recurrent_checkpoint_interval_pp = recurrent_checkpoint_interval_pp
+        self.rolling_checkpoint = rolling_checkpoint and self.recurrent_cache is not None
+
+        # One pipeline per model: a retired generator may not have been closed
+        previous = getattr(self.model, "pipeline", None)
+        if previous is not None:
+            previous.close()
+        self.pipeline = None
+        plan = PrefillPipeline.plan(self.model, cache, draft_model) if pipelined_prefill else None
+        if plan is not None:
+            on_idle = self.recurrent_cache.write_settled if self.recurrent_cache is not None else None
+            self.pipeline = PrefillPipeline(self.model, *plan, on_idle = on_idle)
+        self.model.pipeline = self.pipeline
+        if draft_model is not None:
+            draft_model.pipeline = self.pipeline
+        if self.recurrent_cache is not None:
+            self.recurrent_cache.pipeline = self.pipeline
 
         # Drafting mode
         if draft_model is not None and draft_model.caps.get("attach_target"):
@@ -649,6 +685,7 @@ class Generator:
         return job.serial_number
 
 
+    @torch.inference_mode()
     def cancel(
         self,
         job: Job
@@ -667,8 +704,12 @@ class Generator:
         if job in self.pending_jobs:
             self.pending_jobs.remove(job)
         elif job in self.active_jobs:
-            job.deallocate_pages()
-            self.active_jobs.remove(job)
+            # The checkpoint may have rolled the state back by the time it fails: the job has to go either way
+            try:
+                job.commit_recurrent_checkpoint()
+            finally:
+                job.deallocate_pages()
+                self.active_jobs.remove(job)
         if num_jobs and not self.num_remaining_jobs():
             self.on_queue_drained()
 
@@ -793,6 +834,12 @@ class Generator:
         if self.recurrent_cache is not None:
             self.recurrent_checkpoint()
 
+        # Generation runs in the foreground, on devices and draft state the prefill pipeline has finished with
+        if self.pipeline is not None:
+            if self.pipeline.busy and any(job.is_prefill_done() for job in self.active_jobs):
+                self.pipeline.flush()
+            self.reap_pipeline_failures(results)
+
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
@@ -803,7 +850,10 @@ class Generator:
             if self.dflash_draft:
                 draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
             elif self.mtp_draft:
+                # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
+                set_moe_cpu_hot(self.model.config, text = True, draft = True)
                 draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
+                set_moe_cpu_hot(self.model.config, text = True, draft = False)
             else:
                 draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
 
@@ -822,6 +872,9 @@ class Generator:
             )
 
         self.iterate_gen(results, draft_tokens)
+        if not self.active_jobs and self.draft_model and self.mtp_draft:
+            # No draft follows the last verify: let the workers nap
+            set_moe_cpu_hot(self.model.config, text = False, draft = False)
         if round_start is not None and draft_tokens is not None:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
@@ -851,6 +904,14 @@ class Generator:
         RAM, in the tensor-parallel ranks too), the CPU page cache tier (cpu_cache_size of pinned memory),
         the pinned staging and draft buffers, and the filter thread pool.
         """
+        if self.pipeline is not None:
+            self.pipeline.close()
+            self.model.pipeline = None
+            if self.draft_model is not None:
+                self.draft_model.pipeline = None
+            if self.recurrent_cache is not None:
+                self.recurrent_cache.pipeline = None
+            self.pipeline = None
         if self.disk_page_cache is not None:
             # Persist what is still only in VRAM or RAM, then let the writer drain before its sources go away.
             # After abort() (generator error), nothing is written
@@ -1008,6 +1069,9 @@ class Generator:
         budget = self.cpu_page_cache.max_slots // 4 - len(disk.pending_pages)
         if budget <= 0:
             return
+        # A sequence's position runs ahead of the devices while prefill chunks are in flight
+        if self.pipeline is not None:
+            self.pipeline.flush()
         pages = []
         for job in self.active_jobs:
             for seq in job.sequences:
@@ -1050,13 +1114,16 @@ class Generator:
             # jobs since the last one have left in VRAM
             self._flush_pass = None
             self.flush_cache_to_disk(max_pages = self._idle_flush_budget())
+        if self.pipeline is not None:
+            self.pipeline.flush()
         if self.recurrent_cache is not None:
-            self.recurrent_cache.prune_stranded()
             # The pruned checkpoints' buffers went back to the stash pool; drop them so the RAM
-            # is actually returned (the next stash reallocates once)
-            host_pool.release()
-            if self.model.loaded_tp:
-                self.model.tp_dispatch_all(mp_host_pool_release, ())
+            # is actually returned (the next stash reallocates once). Without pruning the pool holds
+            # about one checkpoint per job that just ended, which the next turn's stashes reuse
+            if self.recurrent_cache.prune_stranded():
+                host_pool.release()
+                if self.model.loaded_tp:
+                    self.model.tp_dispatch_all(mp_host_pool_release, ())
         self.pagetable.defrag()
         # Dynamic expert placement: apply any pending swap sweep now, between generations —
         # a placement change perturbs the logits slightly (same expert, different device
@@ -1069,6 +1136,7 @@ class Generator:
     def recurrent_checkpoint(self):
         for job in self.active_jobs:
             job.maybe_stash_recurrent(self.recurrent_cache)
+            job.update_rolling_checkpoint()
 
 
     def update_visualizer(self):
@@ -1208,12 +1276,19 @@ class Generator:
 
         self._draft_conf_round = None
 
+        # A block drafter takes one forward for the whole window and returns all of its columns at once. One
+        # that shares the target's cache writes its block there, at the positions the verification pass
+        # takes: as many as the job's pages are guaranteed to hold past its K/V position, whatever the
+        # window of this round
+        block = self.draft_model.caps.get("block_draft", False)
+        block_window = self.num_draft_tokens if block else window
+
         # Get shape of active batch
         batch_size = 0
         max_seq_len = 0
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
-            max_seq_len = max(max_seq_len, job.get_max_seq_len() + window + 1)
+            max_seq_len = max(max_seq_len, job.get_max_seq_len() + block_window + 1)
             batch_size += 1
         if batch_size == 0:
             return None
@@ -1238,6 +1313,7 @@ class Generator:
         # Collect input IDs
         input_ids_list = []
         mtp_hidden_list = []
+        mtp_aux_list = []
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             assert len(job.sequences) == 1, "Qwen3.5 MTP drafting does not currently support CFG/multi-sequence jobs"
@@ -1251,9 +1327,12 @@ class Generator:
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
             mtp_hidden_list.append(job.mtp_last_hidden)
+            mtp_aux_list.append(job.mtp_last_aux)
         batch_ids = self.draft_input_ids_pinned[:batch_size, :]
         batch_ids.copy_(torch.cat(input_ids_list, dim = 0))
         temp_hidden = torch.cat(mtp_hidden_list, dim = 0)
+        # Whatever else the target exported for the drafter (see iterate_gen), carried the same way
+        temp_aux = [torch.cat(rows, dim = 0) for rows in zip(*mtp_aux_list)]
 
         # Greedy sample batched draft tokens. As in iterate_draftmodel_gen, drafting stops once
         # every row's running product of estimated conditional acceptance probabilities falls
@@ -1273,11 +1352,18 @@ class Generator:
         target_kv = self.draft_model.caps.get("draft_uses_target_cache", False)
         if target_kv:
             kv_seqlens = cache_seqlens.clone()
+            # Behind an image with three-axis positions, a row's position is its K/V slot plus the job's offset
+            kv_positions = kv_seqlens
+            if "mrope" in self.model.caps:
+                offsets = [job.alt_rope_offset for job in self.active_jobs if job.is_prefill_done()]
+                if any(offsets):
+                    kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
             target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
-        for idx in range(window):
+        for idx in range(1 if block else window):
             params = {
                 "target_hidden": temp_hidden,
+                "target_aux": temp_aux,
                 "attn_mode": "flash_attn",
                 "block_table": block_index,
                 "cache": self.cache if target_kv else self.draft_cache,
@@ -1286,13 +1372,16 @@ class Generator:
                 "sparse_head": self._sparse_flag,
             }
             if target_kv:
-                params["positions"] = kv_seqlens
+                params["positions"] = kv_positions
                 if target_states is not None:
                     params["source_recurrent_states"] = target_states
             if cal is not None:
                 params["export_draft_conf"] = True
             if draft_emb is not None:
                 params["draft_embedding"] = draft_emb
+            if block:
+                params["draft_window"] = window
+                params["draft_block_window"] = block_window
             batch_state = self.draft_model.forward(batch_ids, params)
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
@@ -1306,6 +1395,21 @@ class Generator:
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
+            if block:
+                # The block is drafted already: cut the verified part at the first position whose confidence
+                # falls below the calibrated threshold, taking the longest cut across rows, and keep the
+                # whole block with its scores for labelling (as iterate_draftmodel_dflash_gen)
+                window = new_ids.shape[-1]
+                if cal is not None and draft_conf is not None:
+                    conf = draft_conf.float().cpu()
+                    below = conf < cal.threshold()
+                    first_below = below.int().argmax(dim = 1)
+                    cuts = torch.where(below.any(dim = 1), first_below, torch.full_like(first_below, window))
+                    window = int(cuts.max().item())
+                    self._draft_conf_round = {"ids": new_ids.cpu(), "conf": conf, "window": window}
+                    if window == 0:
+                        return None
+                break
             if cal is not None and draft_conf is not None:
                 c = draft_conf.float().cpu()
                 conf_cols.append(c)
@@ -1314,7 +1418,7 @@ class Generator:
                 if idx + 1 < window and max(reach) < cal.confidence:
                     window = idx + 1
                     break
-        self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1))
+        self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {
@@ -1649,6 +1753,19 @@ class Generator:
         params["dev_cache"] = dev_cache
 
 
+    def _sync_verify_pass(self, device):
+        """Wait for the queued pass's sampled tokens. Ahead of the wait, while the GPU still runs the pass: the CPU MoE
+        workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
+        transfers queue on the promotion stream, so only the compute stream is waited on)"""
+        config = self.model.config
+        if self.mtp_draft:
+            set_moe_cpu_hot(config, text = False, draft = False)
+        promote_tick(config.infer_params)
+        torch.cuda.current_stream(device).synchronize()
+        if self.mtp_draft:
+            set_moe_cpu_hot(config, text = False, draft = True)
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -1768,6 +1885,8 @@ class Generator:
             "pinned_staging": True,
         }
         self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
+        if self.prev_ids:
+            params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
         batch_logits = self.model.forward(
@@ -1857,7 +1976,7 @@ class Generator:
                     sampled = (pinned[k:k + 1],) + sampled[1:]
                 launched.append((job, token_logits, sampled))
             if launched:
-                torch.cuda.synchronize(batch_logits.device)
+                self._sync_verify_pass(batch_logits.device)
                 # The sampled tokens are the next forward's inputs
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
@@ -1899,7 +2018,6 @@ class Generator:
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
                 pinned_w = torch.empty((max(batch_size, 32), max(W, 8)), dtype = torch.long, pin_memory = True)
                 self.draft_sample_pinned = pinned_w
-            any_cuda = False
             row = 0
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
@@ -1925,11 +2043,10 @@ class Generator:
                     if is_cuda:
                         pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
                         sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
-                        any_cuda = True
                     staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
-            if any_cuda:
-                torch.cuda.synchronize(batch_logits.device)
+            # Also with nothing staged: the serial walk below waits for this pass anyway
+            self._sync_verify_pass(batch_logits.device)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2011,7 +2128,7 @@ class Generator:
                     # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
                     # draft acceptance so state can be stashed at an exact page boundary.
                     if draft_tokens is not None and i < batch_logits.shape[1] - 1:
-                        cp_boundary = batch_states is not None and job.is_checkpoint_boundary()
+                        cp_boundary = batch_states is not None and job.is_stash_boundary()
                         if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
@@ -2161,10 +2278,14 @@ class Generator:
                         },
                     )
 
-                # The next unprocessed token is paired with the preceding target hidden state.
+                # The next unprocessed token is paired with the preceding target hidden state, and with
+                # anything else the drafter had the target export for that position
                 job.mtp_last_hidden = target_hidden[
                     a_idx:b_idx, accepted_length - 1:accepted_length, :
                 ].clone()
+                job.mtp_last_aux = [
+                    s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
+                ]
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
@@ -2173,6 +2294,7 @@ class Generator:
         for job in completed_jobs + requeuing_jobs:
             if job in requeuing_jobs and self.recurrent_cache is not None:
                 job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            job.commit_recurrent_checkpoint()
             job.deallocate_pages()
             self.active_jobs.remove(job)
 
@@ -2185,6 +2307,14 @@ class Generator:
         # Defrag. Physical page indices can only be compacted when no active block tables are using them.
         if num_jobs and not self.num_remaining_jobs():
             self.on_queue_drained()
+
+
+    def reap_pipeline_failures(self, results: list):
+        """Fail the jobs whose work in the prefill pipeline raised, which only comes out once it has moved on"""
+        for job, error in self.pipeline.take_failures():
+            if job is not None:
+                self.reap_failed_job(job, error, results)
+            self.pipeline.forget_owner(job)
 
 
     def reap_failed_job(self, job, error, results: list):

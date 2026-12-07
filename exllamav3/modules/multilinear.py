@@ -53,6 +53,9 @@ class SlicedMultiLinear:
     Slice pointers index the trellis / svh at the slice's first column; the kernel gets the
     source's full width as the row stride and writes each slice in place into the source's
     output. c_ptrs() builds the per-slice output pointer table for a set of output tensors.
+
+    Narrow linears on the same terms (extra) ride along without a say in the slice width: cut at
+    the same width, with a last slice of what is left.
     """
 
     def __init__(
@@ -60,9 +63,12 @@ class SlicedMultiLinear:
         device: torch.Device,
         linears: list[Linear],
         min_width: int = 256,
+        extra: list[Linear] | None = None,
     ):
         import math
         self.device = device
+        num_main = len(linears)
+        linears = linears + (extra or [])
         self.linears = linears
         self.num_src = len(linears)
 
@@ -83,11 +89,11 @@ class SlicedMultiLinear:
         # Equal slice width: the gcd of the widths, which has to be a whole number of 128-column
         # blocks and not so narrow that a slice can't fill its group
         widths = [l.out_features for l in linears]
-        self.width = math.gcd(*widths)
-        if self.width % 128 != 0 or self.width < min_width:
+        self.width = math.gcd(*widths[:num_main])
+        if self.width % 128 != 0 or self.width < min_width or any(w % 128 != 0 for w in widths):
             raise ValueError(f"SlicedMultiLinear: unsuitable slice width {self.width} for widths {widths}")
 
-        trellis_ptrs, svh_ptrs, targets, offsets, strides, srcs = [], [], [], [], [], []
+        trellis_ptrs, svh_ptrs, targets, offsets, strides, srcs, slice_widths = [], [], [], [], [], [], []
         for i, l in enumerate(linears):
             trellis = l.inner.trellis     # (K_in / 16, N / 16, 16 * bits) int16
             assert trellis.dim() == 3 and trellis.shape[-1] == 16 * self.K and trellis.dtype == torch.int16
@@ -99,6 +105,7 @@ class SlicedMultiLinear:
                 offsets.append(n0)
                 strides.append(l.out_features)
                 srcs.append(i)
+                slice_widths.append(min(self.width, l.out_features - n0))
         self.num_slices = len(targets)
         self.slice_targets = targets
         self.slice_offsets = offsets
@@ -106,11 +113,13 @@ class SlicedMultiLinear:
         self.ptrs_trellis = torch.tensor(trellis_ptrs, dtype = torch.long, device = device)
         self.ptrs_svh = torch.tensor(svh_ptrs, dtype = torch.long, device = device)
         self.ptrs_suh = torch.tensor([l.inner.suh.data_ptr() for l in linears], dtype = torch.long, device = device)
-        self.size_n_list = torch.full((self.num_slices,), self.width, dtype = torch.int32, device = device)
+        self.size_n_list = torch.tensor(slice_widths, dtype = torch.int32, device = device)
+        # Slices of unequal width: a width dividing them all, which exl3_mgemm needs to pick its column tile
+        self.n_div = 0 if min(slice_widths) == self.width else math.gcd(*slice_widths)
         self.n_stride_list = torch.tensor(strides, dtype = torch.int32, device = device)
         self.had_src_list = torch.tensor(srcs, dtype = torch.int32, device = device)
         # CPU descriptor for the C++ graph builders: target, column offset, width, row stride, source
-        self.meta = torch.tensor([targets, offsets, [self.width] * self.num_slices, strides, srcs], dtype = torch.int32)
+        self.meta = torch.tensor([targets, offsets, slice_widths, strides, srcs], dtype = torch.int32)
 
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""

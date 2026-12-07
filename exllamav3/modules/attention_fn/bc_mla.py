@@ -1,5 +1,5 @@
 import torch
-from ...util.backend import DSA_SPLIT_WARPS
+from ...util.backend import ROCM, DSA_SPLIT_WARPS
 from ...util.device_copy import to_device
 
 from ...ext import exllamav3_ext as ext
@@ -10,18 +10,15 @@ from .bc_attn import bc_attn_enable, _trace_build, _compile_kernel, _get_sm_coun
 
 
 def mla_absorb_signature() -> tuple[dict, bool]:
-    """Signature and pointer_range_32 flag for the AOT compile of _mla_absorb_kernel. On HIP every pointer
-    is tagged ":16" AND pointer_range_32 is set (all the kernel's allocations are MB-scale
-    statics). The specializations compile to three different binaries on gfx1100/triton 3.7.1:
-    bare is a 64 KB-LDS 277-spill variant that emits NaN/garbage (surfaced downstream as
-    all-NaN logits and a "!!!!!" generation loop), divisibility-only is finite-but-wrong by
-    up to ~0.4 in rare elements, and both attrs together are exact (32 KB, 41 spills).
-    test_mla.py's wide-NoPE graph-vs-dispatch case covers the shape."""
-    sig = {"q": "*fp16", "w_uk_flat": "*fp16", "out": "*fp16", "R": "i32"}
-    if torch.version.hip:
-        sig = {k: (v + ":16" if v.startswith("*") else v) for k, v in sig.items()}
-        return sig, True
-    return sig, False
+    """Signature and pointer_range_32 flag for the AOT compile of _mla_absorb_kernel. Every pointer
+    is tagged ":16" (all operands are whole allocations), and on HIP pointer_range_32 is set as well
+    (all allocations are MB-scale statics/weights). The specializations compile to three different
+    binaries on gfx1100/triton 3.7.1: bare is a 64 KB-LDS 277-spill variant that emits NaN/garbage
+    (surfaced downstream as all-NaN logits and a "!!!!!" generation loop), divisibility-only is
+    finite-but-wrong by up to ~0.4 in rare elements, and both attrs together are exact (32 KB, 41
+    spills). test_mla.py's wide-NoPE graph-vs-dispatch case covers the shape."""
+    sig = {"q": "*fp16:16", "w_uk_flat": "*fp16:16", "out": "*fp16:16", "R": "i32"}
+    return sig, ROCM
 
 """
 Graph-captured decode attention for MLA (BC_MLAttention): the whole decode block -- q
@@ -134,9 +131,36 @@ class BCMLA:
             h32 = h32,
         )
 
+        # Layers with attention sinks or a sliding window (Hy4) run on the gathered kernels at any
+        # context length: the module hands over the selection each step (its window or visible
+        # prefix, or its own indexer's picks), so to the graph they are shared-indexer layers that
+        # are always in the selection regime. The elementwise output gate is one more projection
+        # of the block input, applied before o_proj
+        self.gathered = m.key_sinks is not None or m.window > 0
+        if self.gathered:
+            self.indexer_mode = "shared"
+            self.index_topk = m.window or m.index_topk
+            self.index_kpool = 0
+            self.cache_kidx = None
+            self.k_pad = -(-self.index_topk // 32) * 32
+            self.bc.set_indexer(
+                mode = 2, wq_b = None, wk_w = None, k_norm_w = None, k_norm_b = None,
+                weights_w = None, kidx = None,
+                n_heads = m.index_n_heads, head_dim = m.index_head_dim, topk = self.index_topk,
+            )
+            self.sinks = m.sinks.float().contiguous() if m.sinks is not None else None
+            self.bc.set_gathered(
+                sinks = self.sinks,
+                out_gate = m.out_gate.inner.bc if m.out_gate is not None else None,
+            )
+            self.slot_indices = {}
+            self.configured = set()
+            return
+
         # DSA lightning indexer (GLM-5.2). Full layers project/norm/rope/append keys every
         # step and score + select in the sparse regime; shared layers gather through an
         # externally produced index list (patched pointer). See mla_attention.h
+        self.sinks = None
         self.indexer_mode = m.indexer_mode
         self.index_topk = m.index_topk
         # kpool (GLM5.3): the key plane packs [k || gate_scores] rows and selection runs over
@@ -182,6 +206,17 @@ class BCMLA:
         self.slot_indices = {}
         self.configured = set()
 
+    def _pointer_range_32(self) -> bool:
+        """ROCm: whether every cache/plane allocation addressed by the MLA/DSA kernels fits under 2 GB
+        (enables 32-bit buffer loads/stores; statics and weights are always well under 2 GB)."""
+        if not ROCM:
+            return False
+        caches = (
+            self.cache_ckv, self.cache_kpe, self.cache_scales,
+            getattr(self, "cache_kidx", None), getattr(self, "cache_kpool", None),
+        )
+        return all(t.untyped_storage().nbytes() < 2 ** 31 for t in caches if isinstance(t, torch.Tensor))
+
     def _configure(self, bsz: int, q_len: int, regime: int):
         import triton
         from .mla_triton import (
@@ -201,14 +236,15 @@ class BCMLA:
         D_c, D_r = self.kv_lora_rank, self.qk_rope_head_dim
         D_nope, D_v, QK = self.qk_nope_head_dim, self.v_head_dim, self.qk_head_dim
         R = bsz * q_len
+        pr32 = self._pointer_range_32()
 
         k_stage = _compile_kernel(dev, _mla_stage_kernel,
-            {n: "*fp16" for n in ("q_full", "ckv_kpe", "kv_norm_w", "q_pe", "ckv", "kpe")}
+            {n: "*fp16:16" for n in ("q_full", "ckv_kpe", "kv_norm_w", "q_pe", "ckv", "kpe")}
             | {n: "constexpr" for n in (
-                "eps", "n_q_heads", "QK_DIM", "Q_STRIDE", "CKV_STRIDE", "D_nope", "D_c", "D_r")},
+                "eps", "n_q_heads", "QK_DIM", "Q_STRIDE", "CKV_STRIDE", "D_nope", "D_c", "D_r", "BLOCK_H")},
             dict(eps = float(m.norm_eps), n_q_heads = H, QK_DIM = QK, Q_STRIDE = self.w_q,
-                 CKV_STRIDE = self.w_kv, D_nope = D_nope, D_c = D_c, D_r = D_r),
-            4, 2)
+                 CKV_STRIDE = self.w_kv, D_nope = D_nope, D_c = D_c, D_r = D_r, BLOCK_H = 8),
+            4, 2, pointer_range_32 = ROCM)
 
         absorb_bm = min(64, triton.next_power_of_2(max(R, 16)))
         _absorb_sig, _absorb_range = mla_absorb_signature()
@@ -216,10 +252,10 @@ class BCMLA:
         k_absorb = _compile_kernel(dev, _mla_absorb_kernel,
             _absorb_sig
             | {n: "constexpr" for n in (
-                "n_q_heads", "QK_DIM", "Q_STRIDE", "D_nope", "NOPE_PAD", "D_c", "BLOCK_M", "BLOCK_N")},
+                "n_q_heads", "QK_DIM", "Q_STRIDE", "D_nope", "NOPE_PAD", "D_c", "BLOCK_M", "BLOCK_N", "BLOCK_K")},
             dict(n_q_heads = H, QK_DIM = QK, Q_STRIDE = self.w_q, D_nope = D_nope,
                  NOPE_PAD = triton.next_power_of_2(D_nope), D_c = D_c,
-                 BLOCK_M = absorb_bm, BLOCK_N = 128),
+                 BLOCK_M = absorb_bm, BLOCK_N = 128, BLOCK_K = 64),
             4, 2,
             pointer_range_32 = _absorb_range)
 
@@ -227,21 +263,21 @@ class BCMLA:
             groups = D_c // 32
             w_tot = groups * self.k_bits
             k_append = _compile_kernel(dev, _mla_kv_quant_scatter_kernel,
-                {"tmp_q": "*i32", "tmp_s": "*fp16", "kpe_new": "*fp16", "qk": "*i32",
-                 "sk": "*fp16", "kpe_cache": "*fp16", "block_table": "*i32",
+                {"tmp_q": "*i32:16", "tmp_s": "*fp16:16", "kpe_new": "*fp16:16", "qk": "*i32:16",
+                 "sk": "*fp16:16", "kpe_cache": "*fp16:16", "block_table": "*i32:16",
                  "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
                 | {n: "constexpr" for n in ("page_size", "W_TOT", "W_PAD", "N_G", "D_r")},
                 dict(page_size = PAGE_SIZE, W_TOT = w_tot,
                      W_PAD = triton.next_power_of_2(w_tot), N_G = groups, D_r = D_r),
-                2, 2)
+                2, 2, pointer_range_32 = pr32)
         else:
             k_append = _compile_kernel(dev, _mla_kv_update_kernel,
-                {"ckv_new": "*fp16", "kpe_new": "*fp16", "ckv_cache": "*fp16",
-                 "kpe_cache": "*fp16", "block_table": "*i32", "cache_seqlens": "*i32",
+                {"ckv_new": "*fp16:16", "kpe_new": "*fp16:16", "ckv_cache": "*fp16:16",
+                 "kpe_cache": "*fp16:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
                  "num_pages_per_seq": "i32", "append_len": "i32"}
                 | {n: "constexpr" for n in ("page_size", "D_c", "D_r")},
                 dict(page_size = PAGE_SIZE, D_c = D_c, D_r = D_r),
-                4, 2)
+                4, 2, pointer_range_32 = pr32)
 
         # Same tuning as the dispatch wrapper (mla_attn_triton_decode)
         block_m = triton.next_power_of_2(q_len)
@@ -260,12 +296,14 @@ class BCMLA:
         target = 2 * _get_sm_count(dev)
         splits_cap = max(1, min(target // programs, 128))
 
-        cache_t = "*i32" if self.quant else "*fp16"
-        k_split = _compile_kernel(dev, _mla_decode_split_kernel,
-            {"q_lat": "*fp16", "q_pe": "*fp16", "ckv_cache": cache_t, "kpe_cache": "*fp16",
-             "ckv_scales": "*fp16", "h32": "*fp16", "block_table": "*i32",
-             "cache_seqlens": "*i32", "out": "*fp16", "partial_o": "*fp32",
-             "partial_ml": "*fp32", "split_len": "i32", "num_pages_per_seq": "i32",
+        # A gathered layer never runs the dense flash-decoding pair
+        dense = not self.gathered
+        cache_t = "*i32:16" if self.quant else "*fp16:16"
+        k_split = dense and _compile_kernel(dev, _mla_decode_split_kernel,
+            {"q_lat": "*fp16:16", "q_pe": "*fp16:16", "ckv_cache": cache_t, "kpe_cache": "*fp16:16",
+             "ckv_scales": "*fp16:16", "h32": "*fp16:16", "block_table": "*i32:16",
+             "cache_seqlens": "*i32", "out": "*fp16:16", "partial_o": "*fp32:16",
+             "partial_ml": "*fp32:16", "split_len": "i32", "num_pages_per_seq": "i32",
              "num_splits": "i32"}
             | {n: "constexpr" for n in (
                 "QC", "QC_TRANS", "Q_PE_TM", "bsz", "q_len", "pre_appended_len", "n_q_heads",
@@ -276,24 +314,25 @@ class BCMLA:
                  D_r = D_r, scale = float(self.sm_scale), CAUSAL = True, FINAL = False,
                  BLOCK_M = block_m, BLOCK_H = block_h, BLOCK_ROWS = block_rows,
                  BLOCK_N = block_n),
-            n_warps, n_stages)
+            n_warps, n_stages, pointer_range_32 = pr32) or None
 
-        k_combine = _compile_kernel(dev, _mla_decode_combine_kernel,
-            {"partial_o": "*fp32", "partial_ml": "*fp32", "out": "*fp16", "h32": "*fp16",
+        combine_bd = min(64, D_c)
+        k_combine = dense and _compile_kernel(dev, _mla_decode_combine_kernel,
+            {"partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
              "num_splits": "i32"}
             | {n: "constexpr" for n in (
-                "QC", "bsz", "q_len", "n_q_heads", "D_c", "BLOCK_M", "BLOCK_H", "BLOCK_ROWS")},
+                "QC", "bsz", "q_len", "n_q_heads", "D_c", "BLOCK_M", "BLOCK_H", "BLOCK_ROWS", "BLOCK_D")},
             dict(QC = self.k_bits, bsz = bsz, q_len = q_len, n_q_heads = H, D_c = D_c,
-                 BLOCK_M = block_m, BLOCK_H = block_h, BLOCK_ROWS = block_rows),
-            4, 1)
+                 BLOCK_M = block_m, BLOCK_H = block_h, BLOCK_ROWS = block_rows, BLOCK_D = combine_bd),
+            4, 1, pointer_range_32 = ROCM) or None
 
         unfold_bm = min(64, triton.next_power_of_2(max(R, 16)))
         k_unfold = _compile_kernel(dev, _mla_unfold_kernel,
-            {"o_lat": "*fp16", "w_uv_flat": "*fp16", "out": "*fp16", "R": "i32"}
+            {"o_lat": "*fp16:16", "w_uv_flat": "*fp16:16", "out": "*fp16:16", "R": "i32"}
             | {n: "constexpr" for n in ("n_q_heads", "D_c", "D_v", "BLOCK_M", "BLOCK_K")},
             dict(n_q_heads = H, D_c = D_c, D_v = D_v, BLOCK_M = unfold_bm,
                  BLOCK_K = mla_unfold_block_k(dev, H, D_c, D_v, unfold_bm)),
-            4, 2)
+            4, 2, pointer_range_32 = ROCM)
 
         # Static intermediates, shared between layers on the same device. Bucketed flat
         # backings sliced to shape: every (bsz, q_len) slot draws from the same per-tag
@@ -313,8 +352,8 @@ class BCMLA:
         q_lat = sbuf("bcm_qlat", H, R, D_c)
         o_lat = sbuf("bcm_olat", H, R, D_c)
         o = sbuf("bcm_o", R, H * D_v)
-        partial_o = sbuf("bcm_po", programs * splits_cap * block_rows * D_c, dtype = torch.float)
-        partial_ml = sbuf("bcm_ml", programs * splits_cap * block_rows * 2, dtype = torch.float)
+        partial_o = sbuf("bcm_po", programs * splits_cap * block_rows * D_c if dense else 1, dtype = torch.float)
+        partial_ml = sbuf("bcm_ml", programs * splits_cap * block_rows * 2 if dense else 1, dtype = torch.float)
         if self.quant:
             qtmp = sbuf("bcm_qtmp", R, D_c // 32 * self.k_bits, dtype = torch.int)
             stmp = sbuf("bcm_stmp", R, D_c // 32)
@@ -332,6 +371,8 @@ class BCMLA:
 
         if self.indexer_mode is not None:
             self._configure_dsa(bsz, q_len, regime)
+        if m.out_gate is not None:
+            self.bc.configure_slot_gate(bsz, q_len, regime, sbuf("bcm_gate", R, H * D_v))
 
     def _configure_dsa(self, bsz: int, q_len: int, regime: int):
         from .mla_triton import (
@@ -374,6 +415,7 @@ class BCMLA:
         k_idx_norm = k_plane_append = k_fewq = None
         x_st = kidx = kidx_n = qidx = wts = scores = None
         fewq_gy = 0
+        pr32 = self._pointer_range_32()
         if full:
             Hi, Di = m.index_n_heads, m.index_head_dim
             x_st = sbuf("bcm_xst", R_pad, self.hidden_size)
@@ -381,15 +423,15 @@ class BCMLA:
             kidx = sbuf("bcm_kidxr", R_pad, Di)
             kidx_n = sbuf("bcm_kidxn", R, Di)
             k_idx_norm = _compile_kernel(dev, _mla_idx_norm_kernel,
-                {"k_raw": "*fp16", "w": "*fp16", "b": "*fp16", "k_out": "*fp16", "R": "i32"}
+                {"k_raw": "*fp16:16", "w": "*fp16:16", "b": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
                 | {n: "constexpr" for n in ("eps", "D")},
-                dict(eps = float(self.idx_norm_eps), D = Di), 2, 1)
-            plane_sig = {"rows_new": "*fp16", "plane_cache": "*fp16", "block_table": "*i32",
+                dict(eps = float(self.idx_norm_eps), D = Di), 2, 1, pointer_range_32 = ROCM)
+            plane_sig = {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
                  "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"} \
                 | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")}
             k_plane_append = _compile_kernel(dev, _mla_plane_update_kernel, plane_sig,
                 dict(page_size = PAGE_SIZE, D = Di,
-                     DST_D = 2 * Di if P else 0, DST_OFF = 0), 2, 2)
+                     DST_D = 2 * Di if P else 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
 
         gidx = pool_idx = None
         k_gate_append = k_pool_update = k_pool_expand = None
@@ -398,13 +440,15 @@ class BCMLA:
             gidx = sbuf("bcm_gidx", R_pad, Di)
             gidx.zero_()
             k_gate_append = _compile_kernel(dev, _mla_plane_update_kernel, plane_sig,
-                dict(page_size = PAGE_SIZE, D = Di, DST_D = 2 * Di, DST_OFF = Di), 2, 2)
+                dict(page_size = PAGE_SIZE, D = Di, DST_D = 2 * Di, DST_OFF = Di), 2, 2,
+                pointer_range_32 = pr32)
             k_pool_update = _compile_kernel(dev, _dsa_pool_update_kernel,
-                {"plane": "*fp16", "pool_plane": "*fp16", "ape": "*fp32",
-                 "block_table": "*i32", "cache_seqlens": "*i32",
+                {"plane": "*fp16:16", "pool_plane": "*fp16:16", "ape": "*fp32:16",
+                 "block_table": "*i32:16", "cache_seqlens": "*i32",
                  "num_pages_per_row": "i32", "append_len": "i32"}
                 | {n: "constexpr" for n in ("page_size", "P", "D", "MAXPOOLS")},
-                dict(page_size = PAGE_SIZE, P = P, D = Di, MAXPOOLS = q_len // P + 1), 2, 1)
+                dict(page_size = PAGE_SIZE, P = P, D = Di, MAXPOOLS = q_len // P + 1), 2, 1,
+                pointer_range_32 = pr32)
 
         indices = dsa_arr = ws_ml = ws_acc = None
         k_dsa_split = k_dsa_combine = None
@@ -447,7 +491,8 @@ class BCMLA:
                     SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // P if P else PAGE_SIZE,
                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
                 )
-                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
+                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
+                                         pointer_range_32 = pr32)
                 fewq_gy = s_max // 128
 
             # The indices static is deliberately SHARED between layers (one tag): layers run
@@ -458,12 +503,12 @@ class BCMLA:
                 from .dsa_triton import _dsa_pool_expand_kernel
                 pool_idx = sbuf("bcm_pool_idx", R, kp_pool, dtype = torch.int32)
                 k_pool_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                    {"pool_idx": "*i32", "out": "*i32", "q_pos0": "i32"}
+                    {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
                     | {n: "constexpr" for n in (
                         "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
                     dict(P = P, SEL = sel, K_pad = kp, KP_pool = kp_pool,
                          TAIL = 1 if m.index_kpool_tail else 0, SEQ = q_len,
-                         MULTIROW = 0, BLOCK = 256), 4, 1)
+                         MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
             if bsz > 1:
                 dsa_arr = g_tensor_cache.get(dev, (2, MAX_BSZ), torch.int32, "bcm_dsa_arr")
             # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
@@ -500,7 +545,8 @@ class BCMLA:
                 QC = self.k_bits if self.quant else 0,
             )
             # ROCm: 8 warps spill far less to scratch on these parts
-            k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2)
+            k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2,
+                                          pointer_range_32 = pr32)
 
             sig_c = {
                 "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
@@ -511,12 +557,13 @@ class BCMLA:
                 "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
                 "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
             consts_c = dict(
-                H = H, D_c = D_c, D_r = D_r, HAS_SINKS = False, DEROTATE = False,
+                H = H, D_c = D_c, D_r = D_r, HAS_SINKS = self.sinks is not None, DEROTATE = False,
                 HPG = 0, BLOCK_H = BLOCK_H, BLOCK_D = 128,
                 SEQ = 1, MULTIROW = 0, OUT_LATENT = 1,
                 QC = self.k_bits if self.quant else 0,
             )
-            k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2)
+            k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
+                                            pointer_range_32 = ROCM)
 
         self.bc.configure_slot_dsa(
             bsz, q_len, regime, x_st, kidx, kidx_n, qidx, wts, scores, indices,
@@ -542,7 +589,16 @@ class BCMLA:
         if self.index_kpool and bsz > 1:
             return None
 
-        if self.indexer_mode is None:
+        ext_k_len = 0
+        if self.gathered:
+            sel = params.get("mla_selection")
+            if sel is None or sel[0].shape[1] != self.k_pad:
+                return None
+            ext_indices, ext_k_len = sel
+            regime, t_total = 1, 0
+            if bsz == 1:
+                position = params["_mla_host_seqlens"][0]
+        elif self.indexer_mode is None:
             regime, t_total, ext_indices = 0, 0, None
         else:
             host_seqlens = params.get("_mla_host_seqlens")
@@ -568,9 +624,13 @@ class BCMLA:
             except BCKernelTooLarge:
                 return None   # eager path sizes its own tiles
             self.configured.add((bsz, q_len, regime))
+        assert block_table.data_ptr() % 16 == 0, \
+            "BC_MLAttention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
+        assert ext_indices is None or ext_indices.data_ptr() % 16 == 0, \
+            "BC_MLAttention: ext_indices must be 16-byte aligned"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, regime, t_total, ext_indices)
+                    position_ids, regime, t_total, ext_indices, ext_k_len)
         if regime and self.indexer_mode == "full":
             params["dsa_topk_indices"] = self.slot_indices[(bsz, q_len)]
         return y
@@ -596,6 +656,7 @@ def build_bc_mla(module, layer):
     m = module
     H, D_c, D_r, D_v = m.num_q_heads, m.kv_lora_rank, m.qk_rope_head_dim, m.v_head_dim
     dev = torch.device(m.device)
+    gathered = m.key_sinks is not None or m.window > 0
     if not (
         bc_attn_enable and
         # NoPE models (D_r 0) compile the rope stages out, as do models whose pe slices are
@@ -621,10 +682,24 @@ def build_bc_mla(module, layer):
         # The graph runs attention straight into o_proj; a head-wise output gate (Ling 3.x)
         # sits between them and is only applied by the dispatch path
         m.head_gate is None and
+        # The elementwise output gate (Hy4) is one more graph projection of the block input, wired
+        # into the gathered form of the graph only
+        (m.out_gate is None or (
+            gathered and _proj_ok(m.out_gate, in_features = m.hidden_size, out_features = H * D_v)
+        )) and
+        # Attention sinks and sliding windows (Hy4) run on the gathered kernels through a selection
+        # of fixed stride, which takes a window or an indexer budget to bound it
+        (not gathered or (
+            (m.key_sinks is None or m.sinks is not None) and (m.window > 0 or m.indexer_mode is not None)
+        )) and
+        # A caller-made selection (a drafter reusing its target's) enters the graph the same way
+        (m.indexer_mode != "external" or gathered) and
         # DSA indexer layers (GLM-5.2): full layers need the quantized wq_b, the fp16 key/
-        # weight heads, the biased key norm and the paged key plane on this cache layer
-        (m.indexer_mode is None or (
+        # weight heads, the biased key norm and the paged key plane on this cache layer. A gathered
+        # layer's indexer stays with the module, which hands the graph its selection
+        (m.indexer_mode is None or gathered or (
             _is_pow2(m.index_head_dim) and m.qk_rope_head_dim <= m.index_head_dim and
+            m.index_kpool_mode == "gate" and
             # kpool (GLM5.3): pools never straddle pages, selection counts whole pools, and
             # full layers need the gate/APE tensors and the pooled plane
             (not m.index_kpool or (
@@ -641,7 +716,7 @@ def build_bc_mla(module, layer):
                 m.idx_wk.inner.weight.dtype == torch.half and
                 getattr(m.idx_weights.inner, "weight", None) is not None and
                 m.idx_weights.inner.weight.dtype == torch.half and
-                m.idx_k_norm.weight is not None and m.idx_k_norm.bias is not None and
+                m.idx_k_norm.weight is not None and getattr(m.idx_k_norm, "bias", None) is not None and
                 layer.get_idx() is not None
             ))
         )) and
