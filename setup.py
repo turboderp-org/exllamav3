@@ -80,6 +80,11 @@ if hip:
 # of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
 libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
 
+# Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
+if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
+    cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
+    print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
+
 setup_kwargs = (
     {
         "ext_modules": [

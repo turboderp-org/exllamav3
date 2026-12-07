@@ -556,6 +556,15 @@ dispatches (on Linux, transitioning into graduated naps; on Windows, parking via
 with a Dekker wakeup handshake so hot-spinning workers avoid `WakeByAddressAll` syscalls). Set to
 `0` to park immediately after the brief intra-layer `PAUSE` window.
 
+### `EXL3_MOE_CLANG_CL` (default: unset)
+
+Windows build option (setup.py and the JIT build): path to a `clang-cl.exe` that compiles the CPU MoE
+kernel units (`exllamav3_ext/cpu/moe_mul1*.cpp`) in place of `cl.exe`; every other unit is unchanged.
+The kernels select their ISA per function with `target()` attributes, which MSVC does not have, and
+MSVC builds them into roughly 10x slower code (single-thread `exl3_moe_cpu_benchmark_tiers` on an
+i7-12700H: 0.56 GB/s with `cl.exe`, 5.9 GB/s with clang-cl). FMA contraction stays off, so the outputs
+are bit-identical to the `cl.exe` build. Tested with clang-cl 23.1.7 from the LLVM release archive.
+
 ### `EXL3_MOE_CPU_MAX_ISA` (default: unset)
 
 Caps the CPU kernel's runtime ISA detection at `scalar`, `avx2`, `bw`/`avx512bw`,
