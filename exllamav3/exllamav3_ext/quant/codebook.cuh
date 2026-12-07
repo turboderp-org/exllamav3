@@ -133,6 +133,18 @@ __device__ inline half2 decode_3inst_2(uint32_t x0, uint32_t x1)
         x1 *= 0x83DCD12Du;
         return decode_mul1_product_2(x0, x1);
     }
+#if !defined(USE_ROCM)
+    if constexpr (cb == 102)
+    {
+        // Raw mul1 (1024 + byte_sum as exact fp16): caller applies k_inv / k_bias in fp32 epilogue
+        x0 *= 0x83DCD12Du;
+        x1 *= 0x83DCD12Du;
+        uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
+        uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);
+        half2_uint32 h01(__byte_perm(sum0, sum1, 0x5410u));
+        return h01.as_half2;
+    }
+#endif
 }
 
 template <int cb>
