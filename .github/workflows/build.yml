@@ -264,9 +264,12 @@ jobs:
 
       # Compiler cache diagnostics. The restored cache carries ccache's counters from the builds
       # that filled it, so they are zeroed here and the statistics step reports this job alone.
-      # CCACHE_DEBUG leaves a <object>.ccache-input-text next to every object file, listing what
+      # CCACHE_DEBUG writes a <object>.ccache-input-text for every object file, listing what
       # went into its hash; diffing the file for one source between a fast and a slow job shows
-      # what made the slow one miss. Those files and the ccache log are uploaded per job
+      # what made the slow one miss. Those files and the ccache log are uploaded per job.
+      # CCACHE_DEBUGDIR keeps them out of the build tree (under it by the object's absolute path):
+      # the link goes through ccache too, and a debug log next to the linked extension in
+      # build/lib would be packaged into the wheel
       - name: Compiler cache diagnostics
         run: |
           Write-Output "Restored cache key: '${{ steps.compiler_cache.outputs.cache-matched-key }}'"
@@ -275,6 +278,7 @@ jobs:
             ccache -z
             ccache -p | Select-String "base_dir|compiler_check|direct_mode|hash_dir|sloppiness|max_size"
             Write-Output "CCACHE_DEBUG=1" >> "$env:GITHUB_ENV"
+            Write-Output "CCACHE_DEBUGDIR=$(Join-Path $env:RUNNER_TEMP 'ccache-debug')" >> "$env:GITHUB_ENV"
             Write-Output "CCACHE_LOGFILE=$(Join-Path $env:RUNNER_TEMP 'ccache.log')" >> "$env:GITHUB_ENV"
           }
 
@@ -684,7 +688,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ccache.log
             ${{ runner.temp }}/sccache.log
-            build/**/*.ccache-input-text
+            ${{ runner.temp }}/ccache-debug/**/*.ccache-input-text
           retention-days: 7
           if-no-files-found: warn
 

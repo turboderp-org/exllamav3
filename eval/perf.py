@@ -70,7 +70,7 @@ def workload_ids(pos, length):
 
 
 # -batched: rows of a batch read the token stream this far apart, so no two rows decode the same text
-BATCH_SIZES = [1, 2, 4, 8, 16, 32]
+BATCH_SIZES = [1, 2, 3, 4, 8, 16, 32]
 ROW_STRIDE = 1024
 
 def row_ids(pos, length, bsz = 1):
@@ -120,14 +120,17 @@ def measure_prefill(args, model, cache, warmup = False):
     results = {}
     max_progress = sum(lengths)
     with (ProgressBar("Warmup" if warmup else "Prefill", max_progress) as pb):
-        for length in lengths:
+        for index, length in enumerate(lengths):
             cuda_sync_active()
             with Timer() as t:
                 start, end = 0, length
                 pre_time = 0
-                if length >= chunk_size * 2:
-                    pre_time = (length // 2) / results[length // 2]
-                    start = length // 2
+                # A small chunk can reach the reuse threshold on the first measurement.
+                if index > 0 and length >= chunk_size * 2:
+                    half = length // 2
+                    # The final length may be capped before the next doubling.
+                    start = half if half in results else lengths[index - 1]
+                    pre_time = start / results[start]
                 chunks = [(i, min(i + chunk_size, end)) for i in range(start, end, chunk_size)]
                 recurrent = [cache.get_test_state(start)] if is_recurrent else None
                 for start, end in chunks:

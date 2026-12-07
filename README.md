@@ -5,7 +5,7 @@
 
 [Installation](#installation) · [Supported models](#architecture-support) · [Examples](#examples) · [Quantization](#exl3-quantization) · [Community](#community)
 
-ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs, with flexible quantization and parallel inference.
+ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs (NVIDIA with CUDA, AMD with ROCm), with flexible quantization and parallel inference.
 
 - **Quantization** - [EXL3](#exl3-quantization), based on QTIP, plus 2–8 bit cache quantization.
 - **Parallel inference** - Flexible tensor-parallel and expert-parallel inference for consumer hardware setups.
@@ -14,7 +14,7 @@ ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs
 - **Integrations** - Broad [HF model support](#architecture-support), a [Transformers plugin](examples/transformers_integration.py), and an OpenAI-compatible API via [TabbyAPI](https://github.com/theroyallab/tabbyAPI/).
 
 > [!TIP]
-> **Looking for a server?** [TabbyAPI](https://github.com/theroyallab/tabbyAPI/) is the official and recommended backend server. It provides an OpenAI-compatible API for local or remote inference, HF model downloading, embedding model support, and HF Jinja2 chat templates. Its startup script manages and installs prerequisites to help you get started.
+> **Looking for a server?** [TabbyAPI](https://github.com/theroyallab/tabbyAPI/) is the official and recommended backend server. It provides an OpenAI-compatible API for local or remote inference, HF model downloading, embedding model support, and HF Jinja2 chat templates. Its start script detects NVIDIA and AMD GPUs and installs the prerequisites for you; see its [quick start](https://github.com/theroyallab/tabbyAPI#quick-start).
 
 <p align="center">
   <img src="doc/qb_kld.png" width="640" alt="Llama 3.1 8B Instruct quantization benchmark across bits per weight">
@@ -22,22 +22,39 @@ ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs
 
 ## Installation
 
-Start by making sure you have the appropriate version of [PyTorch](https://pytorch.org/get-started/locally/) installed (CUDA 12.4 or later) since the Torch dependency is not automatically handled by `pip`. Then pick a method below:
+Start by making sure you have the appropriate version of [PyTorch](https://pytorch.org/get-started/locally/) installed (CUDA 12.4 or later, or ROCm 10.0 or later) since the Torch dependency is not automatically handled by `pip`. Then pick a method below.
+
+Supported GPUs:
+- **NVIDIA** (CUDA, Linux and Windows): Turing (`sm_75`) and newer.
+- **AMD** (ROCm, Linux): RDNA (`gfx10`) and newer. The kernels require wave32, so CDNA (Instinct) GPUs are not supported.
 
 ### Prebuilt wheel · recommended
 
-Pick a wheel from the [releases page](https://github.com/turboderp-org/exllamav3/releases), then e.g.:
+Pick a wheel from the [releases page](https://github.com/turboderp-org/exllamav3/releases) (`+cuXXX` for NVIDIA, `+rocmXX` for AMD), then e.g.:
 
 ```sh
-pip install https://github.com/turboderp-org/exllamav3/releases/download/v0.0.6/exllamav3-0.0.6+cu128.torch2.8.0-cp313-cp313-linux_x86_64.whl
+# NVIDIA
+pip install https://github.com/turboderp-org/exllamav3/releases/download/v1.7.0/exllamav3-1.7.0+cu132.torch2.13.0-cp313-cp313-linux_x86_64.whl
+
+# AMD: the ROCm build of PyTorch comes from AMD's index, with the device package for each GPU type in the system
+pip install rocm-bootstrap
+GPU_EXTRAS=$(rocm-bootstrap-detect -u | sed 's/^/device-/' | paste -sd, -)
+pip install --extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/ \
+            --extra-index-url https://stable.repo.amd.com/rocm/core/whl-next/ \
+            "torch[${GPU_EXTRAS:?no AMD GPU detected}]==2.13.0+rocm10.0.0"
+pip install https://github.com/turboderp-org/exllamav3/releases/download/v1.7.0/exllamav3-1.7.0+rocm10.0.torch2.13.0-cp313-cp313-linux_x86_64.whl
 ```
+
+The wheel name encodes what it was built for: `exllamav3-<version>+<cuXXX or rocmXX.X>.torch<torch version>-<Python tag>-<platform>.whl`. Pick the wheel that matches your Python version (`cp313` = Python 3.13), OS, and installed `torch` version and CUDA/ROCm build. In the AMD example:
+- `GPU_EXTRAS`: `rocm-bootstrap-detect` lists the GPU targets in the system (e.g. `gfx1201`), which select PyTorch's device packages (e.g. `torch[device-gfx1201]`). Without a device package, `torch` installs but cannot run on the GPU.
+- `2.13.0+rocm10.0.0`: must match the `torch2.13.0` and `rocm10.0` tags of the wheel.
 
 ### Install from PyPI
 
 ```sh
 pip install exllamav3
 ```
-Note that the PyPI package does not contain a prebuilt extension and requires the CUDA toolkit and build prerequisites (i.e. VS Build Tools on Windows, gcc on Linux, `python-dev` headers etc.).
+Note that the PyPI package does not contain a prebuilt extension and requires the CUDA toolkit (or the ROCm SDK) and build prerequisites (i.e. VS Build Tools on Windows, gcc on Linux, `python-dev` headers etc.).
 
 ### Build from source
 
@@ -50,9 +67,9 @@ Note that the PyPI package does not contain a prebuilt extension and requires th
 `torch` can be installed in three ways (from least to most effort):
 1. **with `uv`, setting only `--extra cuXXX`** installs `torch` automatically with the specified CUDA version, `torch` version is selected by `uv` from compatible versions in the specific index associated with the chosen CUDA version (options 1 and 2)
 2. **with `uv`, creating a thin project that depends on `exllamav3[cuXXX]` and pins a specific `torch` version** — like (1) but `torch` is pinned in the thin project's `pyproject.toml`, see [pinning a specific PyTorch version (optional)](#pinning-a-specific-pytorch-version-optional) for details
-3. Manually with `uv pip` or `pip` (options 3 and 4)
+3. Manually with `uv pip` or `pip` (options 3, 4 and 5)
 
-The flavor extras (`--extra`) are `cu124`, `cu126`, `cu128`, `cu129`, `cu130`, and `cu132` — pick the one matching your installed CUDA build. Both `uv sync` and `pip install .` build the package in an isolated environment where your `torch` is not visible, so they install the extension sources and compile them at first import (JIT, a few minutes once per torch version). For a precompiled install run `pip install --no-build-isolation .` in an environment that already has `torch`, or use the release wheels. Selecting a flavor installs the matching CUDA build of `torch`.
+The flavor extras (`--extra`) are `cu124`, `cu126`, `cu128`, `cu129`, `cu130`, and `cu132` — pick the one matching your installed CUDA build. For ROCm, see Option 5. Both `uv sync` and `pip install .` build the package in an isolated environment where your `torch` is not visible, so they install the extension sources and compile them at first import (JIT, a few minutes once per torch version). For a precompiled install run `pip install --no-build-isolation .` in an environment that already has `torch`, or use the release wheels. Selecting a flavor installs the matching CUDA build of `torch`.
 
 **Option 1 — Working in the cloned repo directly (`uv sync`):**
 
@@ -104,6 +121,22 @@ On Windows, you also need the `triton-windows` package (declared as a dependency
 # install a CUDA-enabled torch first so it matches your setup, e.g.:
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install .
+```
+
+**Option 5 — ROCm (AMD) with `pip`:**
+
+PyTorch and the ROCm SDK (including its development files) come from AMD's package index, with the device packages for the detected GPUs (see [Prebuilt wheel](#prebuilt-wheel--recommended)); keep the ROCm version of `torch` and `rocm` the same. Building without isolation compiles the extension against the installed `torch`, for the GPU targets in `PYTORCH_ROCM_ARCH`.
+
+```sh
+pip install rocm-bootstrap
+GPU_EXTRAS=$(rocm-bootstrap-detect -u | sed 's/^/device-/' | paste -sd, -)
+pip install --extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/ \
+            --extra-index-url https://stable.repo.amd.com/rocm/core/whl-next/ \
+            "torch[${GPU_EXTRAS:?no AMD GPU detected}]==2.13.0+rocm10.0.0" "rocm[libraries,devel]==10.0.0"
+python -m rocm_sdk init
+# GPU targets to compile for: the detected GPUs, or set by hand, e.g. "gfx11-generic;gfx12-generic"
+export PYTORCH_ROCM_ARCH=$(rocm-bootstrap-detect -u | paste -sd';' -)
+pip install --no-build-isolation .
 ```
 
 </details>
@@ -161,6 +194,8 @@ installations once the venv is active, `python convert.py -i ...`
 
 - `MAX_JOBS`: by default ninja may launch too many processes and run out of system memory for 
 compilation. Set this to a reasonable value like 4 in that case.
+- `PYTORCH_ROCM_ARCH`: (ROCm) GPU targets to compile for, e.g. `gfx1201` or `gfx12-generic`.
+- `ROCM_HOME`: (ROCm) use this ROCm installation instead of the pip-installed SDK.
 - `EXLLAMA_NOCOMPILE`: set to install the library without compiling the C++/CUDA extension. Torch
 will build/load it at runtime instead.
 - `EXLLAMA_EXT_LINEINFO`, `EXLLAMA_EXT_COMPRESS`: see [doc/env_vars.md](doc/env_vars.md).

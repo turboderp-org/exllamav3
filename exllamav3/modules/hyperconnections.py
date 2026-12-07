@@ -22,6 +22,9 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
+# Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
+_gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
@@ -456,7 +459,7 @@ class GatedResidual(Module):
     """
 
     FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
-    DECODE_FOLD_MAX_R = 2       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,
@@ -490,6 +493,31 @@ class GatedResidual(Module):
         self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
 
+    @staticmethod
+    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device | str) -> torch.Tensor:
+        stc = config.stc
+        w_key = f"{key_prefix}.weight"
+        if stc.has_tensor(w_key) or not stc.has_tensor_group(key_prefix, [["sv", "svh"], ["su", "suh"], "trellis"]):
+            return stc.get_tensor(w_key, device, no_defer = True, arena = False)
+
+        # Fallback for checkpoints with EXL3-quantized hyper-connection projections
+        from .linear import Linear
+        dev = torch.device(device)
+        trellis_key = f"{key_prefix}.trellis"
+        shape = stc.find_stc(trellis_key).get_tensor_meta(trellis_key)[trellis_key]["shape"]
+        in_f, out_f = shape[0] * 16, shape[1] * 16
+        recon_dev = dev if dev.type != "cpu" else (
+            torch.device("cuda") if torch.cuda.is_available() else dev
+        )
+        with stc.eager_load():
+            lin = Linear(config, key_prefix, in_f, out_f, qmap = None, pad_to = 16)
+            lin.load(recon_dev)
+            try:
+                w = lin.inner.get_weight_tensor().T.to(device = dev, dtype = torch.half).contiguous()
+            finally:
+                lin.unload()
+        return w
+
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
         """keep_source_weights: keep the fp16 projection tables after the kernel-layout copies
@@ -500,8 +528,8 @@ class GatedResidual(Module):
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
         # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        down = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_down", device)
+        up = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_up", device)
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
@@ -748,6 +776,7 @@ class GatedResidual(Module):
         else:
             if pend is not None:
                 hc_flush(params)
+            sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:
                 # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
                 # reuses segments across chunk sizes), never statics
@@ -757,36 +786,51 @@ class GatedResidual(Module):
                     return buf[: numel].view(shape)
                 Mpad = self.proj_h.shape[0]
                 proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
-                S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
-                Rpad = -(-R // 64) * 64
                 post = ws((R, H), torch.float) if self.use_combine else None
                 mixed = ws((R, Dh), torch.half)
-                ext.gr_mix_tiled(
-                    s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
-                    ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((R, H), torch.float),
-                    ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
-                )
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    S = ext.gr_mix_tiled_slices(Rn, Dh, Mpad)
+                    Rpad = -(-Rn // 64) * 64
+                    ext.gr_mix_tiled(
+                        s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                        ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
+                        ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
+                        post[r0:r1] if post is not None else None, mixed[r0:r1]
+                    )
             else:
                 self._require_source_weights("the cuBLAS path")
                 post = torch.empty((R, H), dtype = torch.float, device = dev) \
                     if self.use_combine else None
-                normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
-                ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
-                             self.rms_eps, 0.0, 1.0, False, False, H)
-                dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
-                t = F.silu(dm[:, : self.rank] / H)
-                if self.use_combine:
-                    post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-                g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
-                mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
-                         * normed.float().view(R, H, Dh)).mean(dim = -2).half()
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    normed = torch.empty((Rn * H, Dh), dtype = torch.half, device = dev)
+                    ext.rms_norm(s3[r0:r1].view(Rn * H, Dh), self.w_h, normed,
+                                 self.rms_eps, 0.0, 1.0, False, False, H)
+                    dm = torch.matmul(normed.view(Rn, H * Dh), self.proj_h[: self.proj_m].t())  # (Rn, rank [+ H])
+                    t = F.silu(dm[:, : self.rank] / H)
+                    if self.use_combine:
+                        post[r0:r1].copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
+                    g = torch.matmul(t, self.up_h.t())                             # (Rn, H * Dh)
+                    mixed[r0:r1].copy_((torch.sigmoid(g.float()).view(Rn, H, Dh)
+                                        * normed.float().view(Rn, H, Dh)).mean(dim = -2).half())
         return post, mixed
 
     def mix(self, streams: torch.Tensor, params: dict):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
         post, mixed = self._mix(streams, params = params)
-        return post.view(b, s, self.hc_mult), None, mixed.view(b, s, self.hidden_size)
+        mixed = mixed.view(b, s, self.hidden_size)
+        if params is not None and params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
+        return post.view(b, s, self.hc_mult), None, mixed
 
     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
         """HyperConnection.mix_norm interface: the norm is never folded here (normed False)"""
@@ -886,6 +930,12 @@ class GatedResidual(Module):
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
         mixed = mixed.view(b, s, self.hidden_size)
+        if params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
         dt = out_dtype or self.out_dtype
         return mixed if dt is None else mixed.to(dt)
 

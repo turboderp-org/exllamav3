@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 from ..model.config import Config
 from ..util.tensor import get_for_device, buffered_arange, to2, g_tensor_cache
@@ -10,6 +11,10 @@ from .gated_rmsnorm import GatedRMSNorm
 from .gated_delta_net import GDNLayerState
 from .gated_delta_net_fn import causal_conv1d_update
 from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN
+
+# Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/SSD scratch
+# on large chunks (e.g. 32k -> 8x4k); 0 disables
+_mamba2_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 
@@ -435,6 +440,75 @@ class Mamba2(Module):
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
 
+        # Subdivide long prefill chunks into bounded row blocks carrying conv and recurrent states
+        # across blocks so projection/conv/SSD/norm scratch stays flat above the sub-chunk size.
+        sub = _mamba2_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            not save_history and not spec_step and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            sub_seq = max(1, sub // bsz)
+            if not save_state:
+                conv_state = torch.zeros(
+                    (bsz, self.fdim_qkv, self.conv1d_weight_flat.shape[-1]),
+                    dtype = torch.bfloat16,
+                    device = self.device,
+                )
+                recurrent_state = torch.zeros(
+                    (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
+                    dtype = torch.float,
+                    device = self.device,
+                )
+                recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
+                slots_scan = recurrent_slots
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                xs = x[:, t0:t1]
+                if not xs.is_contiguous():
+                    xs = xs.contiguous()
+                osub = self._forward_chunk(
+                    xs, params,
+                    conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    True, False, False, None, stage,
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
+                out[:, t0:t1].copy_(osub)
+                del osub
+            x = out
+        else:
+            x = self._forward_chunk(
+                x, params,
+                conv_state, recurrent_state, recurrent_slots, slots_scan, slots_scan_in,
+                save_state, save_history, scan_history, spec_step, stage,
+            )
+
+        # TP reduction
+        if self.tp_reduce:
+            self.tp_collect(params["backend"], x)
+
+        return to2(x, out_dtype, self.out_dtype)
+
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        conv_state,
+        recurrent_state,
+        recurrent_slots,
+        slots_scan,
+        slots_scan_in,
+        save_state: bool,
+        save_history: bool,
+        scan_history: bool,
+        spec_step,
+        stage,
+    ) -> torch.Tensor:
+        bsz, seqlen, _ = x.shape
+
         # Input projection, flat split [z, xBC, dt]. Under TP the dt section is replicated on
         # every rank (its per-group row count never tile-aligns); slice out this rank's heads
         proj = self.in_proj.forward(x, params)
@@ -508,13 +582,7 @@ class Mamba2(Module):
         core_attn_out = core_attn_out.view(bsz, seqlen, self.v_dim)
 
         # Output projection
-        x = self.o_proj.forward(core_attn_out, params)
-
-        # TP reduction
-        if self.tp_reduce:
-            self.tp_collect(params["backend"], x)
-
-        return to2(x, out_dtype, self.out_dtype)
+        return self.o_proj.forward(core_attn_out, params)
 
 
     def ssd_chunked(self, mixed_xbc, dt, g, recurrent_state, save_state, params, bsz, seqlen, history = False):

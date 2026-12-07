@@ -493,3 +493,54 @@ def test_ple_forward_streams_decode_multistep(device):
         )
         torch.testing.assert_close(cs_dec, cs_ref[0], rtol = 2 * ULP16, atol = 1e-3)
         torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)
+
+
+@pytest.mark.parametrize("seq", [2, 3, 4])
+@pytest.mark.parametrize("with_conv", [True, False])
+@torch.inference_mode()
+def test_ple_forward_streams_decode_multitok(device, seq, with_conv):
+    """Multi-token (seq = 2..4) ple_forward_streams_decode matches ple_forward_streams / fused reference."""
+    H, D, ple_dim, ksize, dilation = 4, 512, 128, 4, 3
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    t = make_ple_inputs(device, 1, seq, H, D, ple_dim, ksize, dilation, with_conv, torch.half, seed = 29 + seq)
+    win = (ksize - 1) * dilation
+
+    st_ref = t["streams"].clone()
+    st_dec = t["streams"].clone()
+    key_buf = torch.empty((seq, H * D), dtype = torch.half, device = device)
+    val_buf = torch.empty((seq, D), dtype = torch.half, device = device)
+
+    if with_conv:
+        delta = torch.empty_like(st_ref)
+        conv_stream = torch.empty((1, H * D, win + seq), dtype = torch.half, device = device)
+        ext.ple_forward_streams(
+            st_ref, t["emb"], t["key_w"], t["value_w"],
+            t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+            t["conv_state"], eps, gate_scale, dilation, delta, conv_stream,
+        )
+        st_ref.add_(delta)
+        cs_ref = conv_stream[0, :, -win:].contiguous()
+
+        cs_dec = t["conv_state"][0].clone()
+        ext.ple_forward_streams_decode(
+            st_dec, t["emb"], t["key_w"], t["value_w"],
+            t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0,
+        )
+        torch.testing.assert_close(cs_dec, cs_ref, rtol = 2 * ULP16, atol = 1e-3)
+        torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)
+    else:
+        kv_w = torch.cat([t["key_w"], t["value_w"]], dim = 1).contiguous()
+        delta = torch.empty_like(st_ref)
+        ext.ple_forward_streams_fused(
+            st_ref, t["emb"], kv_w,
+            t["norm_key_w"], t["norm_query_w"],
+            eps, 1.0, gate_scale, delta,
+        )
+        st_ref.add_(delta)
+        ext.ple_forward_streams_decode(
+            st_dec, t["emb"], t["key_w"], t["value_w"],
+            t["norm_key_w"], t["norm_query_w"], None, None, None,
+            key_buf, val_buf, eps, 1.0, gate_scale, 1, 1.0,
+        )
+        torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)

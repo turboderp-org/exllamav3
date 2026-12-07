@@ -1,8 +1,9 @@
 """
 Stand-ins for driving the CPU page tier (exllamav3/generator/cpu_cache.py) without a model or generator.
 
-The tier only needs, per cache, a `layers` dict whose values expose get_tensors() (page-major tensors, None
-entries skipped) and, per stored page, the page table's (phash, prev_hash, page_index, sequence) record.
+The tier only needs, per cache, a `layers` dict whose values expose get_archive_tensors() (the page-major
+tensors a page is archived with, None entries skipped) and, per stored page, the page table's (phash, prev_hash,
+page_index, sequence) record.
 
     FakeCacheLayer([tensor, None])      one cache layer over the given tensors
     page(tag, page_index, prev = None)  a page record whose hash is phash(tag) and whose tokens are all `tag`
@@ -22,6 +23,10 @@ class FakeCacheLayer:
         self.tensors = tensors
 
     def get_tensors(self):
+        return self.tensors
+
+    def get_archive_tensors(self):
+        # Every tensor of the stand-in is archived; a real layer may leave some out (QSAPlanes)
         return self.tensors
 
 

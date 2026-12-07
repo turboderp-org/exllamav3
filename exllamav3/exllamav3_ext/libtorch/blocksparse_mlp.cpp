@@ -1,4 +1,6 @@
 #include <Python.h>
+#include <cstdlib>
+#include <cstring>
 #include "blocksparse_mlp.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -93,10 +95,11 @@ void BC_BlockSparseMLP::run_bszN
     // Shared experts run through their own multi-row graph first (same stream); the kernel adds
     // the result into the routed sum, through the sigmoid gate when there is one
     c10::optional<at::Tensor> sh_o;
-    if (sh_coop)
+    if (sh_coop && (num_tokens == 1 || !shared_experts))
     {
-        // One-expert fused launch at the shared expert's own bit width (expert 0, weight 1);
-        // the sigmoid gate, if any, is applied by the routed launch when it merges the result
+        // One-expert fused launch at single-token decode (exl3_moe_coop_fp32 at K >= 5 / dp4a at
+        // K <= 4); for num_tokens > 1, the CUDA-graphed BC_GatedMLP beats the generic cooperative
+        // shared-expert launch on K = 8 (and avoids the extra exl3_moe_coop_rot_kernel launch).
         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
         exl3_moe_coop_run(sh_coop_p, sh_K_gu, sh_K_d, sh_cb, y, sh_sel.slice(0, 0, num_tokens), sh_rw.slice(0, 0, num_tokens), c10::nullopt);
         sh_o = out_d_sh_n;
@@ -619,6 +622,43 @@ void BC_BlockSparseMLP::run_single_expert
 }
 
 
+static bool single_expert_int8_eligible(int device)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char* e = std::getenv("EXL3_INT8_PREFILL");
+        mode = (e && *e) ? std::atoi(e) : 1;
+    }
+    if (mode != 1) return false;
+
+    static int dev_ok[MAX_DEVICES];
+    static bool dev_known[MAX_DEVICES];
+    if (device < 0 || device >= MAX_DEVICES) return false;
+    if (dev_known[device]) return dev_ok[device] != 0;
+    const auto* prop = at::cuda::getDeviceProperties(device);
+#if defined(USE_ROCM)
+    bool ok = (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0) ||
+              (std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
+#else
+    bool ok = prop->major >= 8;
+#endif
+    dev_ok[device] = ok ? 1 : 0;
+    dev_known[device] = true;
+    return ok;
+}
+
+static float single_expert_int8_max_k()
+{
+    static float v = -1.0f;
+    if (v < 0.0f)
+    {
+        const char* e = std::getenv("EXL3_INT8_PREFILL_MAX_K");
+        v = (e && *e) ? (float) std::atof(e) : 5.0f;
+    }
+    return v;
+}
+
 void BC_BlockSparseMLP::run_single_expert_dq
 (
     const at::Tensor& y,
@@ -629,12 +669,94 @@ void BC_BlockSparseMLP::run_single_expert_dq
     at::Tensor& out
 )
 {
-    int bsz = y.size(0);
+    int64_t bsz = y.size(0);
+    int64_t Hi = y.size(1);
+    int64_t I = interm_a.size(1);
+    int64_t Ho = out.size(1);
+
+    at::Tensor interm1 = interm.slice(0, 0, bsz);
+    at::Tensor interm2 = interm.slice(0, bsz, bsz * 2);
+
+    // INT8 tensor-core / WMMA fast path for mul1 experts: zero extra scratch (reuses yh and
+    // dq_temp_up/down), eliminates both output had_r_128 passes and fuses gated act + down had_r_128.
+    const float max_k = single_expert_int8_max_k();
+    const bool int8_ok =
+        bsz > 0 &&
+        y.dtype() == at::kHalf &&
+        (Hi % 128 == 0) && (I % 128 == 0) && (Ho % 128 == 0) &&
+        up_mul1 && !up_mcg && up_K <= max_k &&
+        down_mul1 && !down_mcg && down_K <= max_k &&
+        (!gated || (gate_mul1 && !gate_mcg && gate_K <= max_k)) &&
+        yh.is_contiguous() && yh.dtype() == at::kHalf &&
+        dq_temp_up.is_contiguous() && dq_temp_down.is_contiguous() &&
+        interm1.stride(1) == 1 && interm2.stride(1) == 1 && out.stride(1) == 1 &&
+        single_expert_int8_eligible(y.get_device());
+
+    if (int8_ok)
+    {
+        at::Tensor y_c = y.is_contiguous() ? y : y.contiguous();
+        at::Tensor yh_bytes = yh.view(at::kChar).reshape({-1});
+        at::Tensor xq = yh_bytes.narrow(0, 0, bsz * Hi).view({bsz, Hi});
+        at::Tensor rs = yh_bytes.narrow(0, bsz * Hi, bsz * 4).view(at::kFloat).view({bsz});
+        at::Tensor wq_up = dq_temp_up.view(at::kChar).reshape({-1}).narrow(0, 0, I * Hi).view({I, Hi});
+
+        if (gated)
+        {
+            had_r_128_quant_int8(y_c, xq, rs, gates[expert_idx]->suh, 1.0f);
+            float ws_g = reconstruct_int8_slice(wq_up, gates[expert_idx]->trellis, gate_K, false, true, 0);
+            igemm_had_dequant(xq, wq_up, interm1, rs, gates[expert_idx]->svh, ws_g);
+        }
+
+        had_r_128_quant_int8(y_c, xq, rs, ups[expert_idx]->suh, 1.0f);
+        float ws_u = reconstruct_int8_slice(wq_up, ups[expert_idx]->trellis, up_K, false, true, 0);
+        igemm_had_dequant(xq, wq_up, interm2, rs, ups[expert_idx]->svh, ws_u);
+
+        // Down input buffer in yh (disjoint from interm1/interm2/interm_a); allocate only if I > ~4*Hi
+        at::Tensor xq_d, rs_d;
+        if (yh_bytes.numel() >= bsz * I + bsz * 4)
+        {
+            xq_d = yh_bytes.narrow(0, 0, bsz * I).view({bsz, I});
+            rs_d = yh_bytes.narrow(0, bsz * I, bsz * 4).view(at::kFloat).view({bsz});
+        }
+        else
+        {
+            xq_d = at::empty({bsz, I}, y.options().dtype(at::kChar));
+            rs_d = at::empty({bsz}, y.options().dtype(at::kFloat));
+        }
+
+        const int fused_act = gated ? (act_silu ? 0 : (act_gelu ? 1 : (act_relu2 ? 2 : -1))) : -1;
+        if (fused_act >= 0 && interm1.is_contiguous() && interm2.is_contiguous())
+        {
+            act_mul_had_r_128_quant_int8(
+                interm1, interm2, xq_d, rs_d, downs[expert_idx]->suh, fused_act, act_limit, 1.0f);
+        }
+        else
+        {
+            if (!gated)
+                relu_mul(interm2, interm2, interm_a, act_limit);
+            else if (act_silu)
+                silu_mul(interm1, interm2, interm_a, act_limit);
+            else if (act_gelu)
+                gelu_mul(interm1, interm2, interm_a, act_limit);
+            else if (act_silu_oai)
+                silu_oai_mul(interm1, interm2, interm_a, act_limit);
+            else if (act_softcap)
+                softcap_swiglu_mul(interm1, interm2, interm_a, act_limit, act_limit2);
+            else if (act_relu2)
+                relu2_mul(interm1, interm2, interm_a, act_limit);
+
+            at::Tensor ia_c = interm_a.is_contiguous() ? interm_a : interm_a.contiguous();
+            had_r_128_quant_int8(ia_c, xq_d, rs_d, downs[expert_idx]->suh, 1.0f);
+        }
+
+        at::Tensor wq_down = dq_temp_down.view(at::kChar).reshape({-1}).narrow(0, 0, Ho * I).view({Ho, I});
+        float ws_d = reconstruct_int8_slice(wq_down, downs[expert_idx]->trellis, down_K, false, true, 0);
+        igemm_had_dequant(xq_d, wq_down, out, rs_d, downs[expert_idx]->svh, ws_d);
+        return;
+    }
 
     at::Tensor yh1 = yh.slice(0, 0, bsz);
     at::Tensor yh2 = yh.slice(0, bsz, bsz * 2);
-    at::Tensor interm1 = interm.slice(0, 0, bsz);
-    at::Tensor interm2 = interm.slice(0, bsz, bsz * 2);
 
     if (gated)
     {

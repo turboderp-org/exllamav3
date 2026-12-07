@@ -162,3 +162,66 @@ def test_bc_vs_eager(qsa_attn, cache, device):
     gate.lt("pooled plane rfn", pool_rfn, 1e-3)
     gate.lt("multi-token steps max rfn", max(mt), 0.05)
     gate.assert_passes()
+
+
+@pytest.mark.parametrize("cache", ["fp16", "q8"])
+@torch.inference_mode()
+def test_bc_vs_eager_batched(qsa_attn, cache, device):
+    """Batched QSA sparse decode (bsz > 1, heterogeneous seqlens spanning below/above the sparse
+    threshold, q_len = 1 and 4, capture + replay + block-table width growth) matches the eager path."""
+    import exllamav3.modules.attn as attn_mod
+    from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+    from exllamav3.constants import PAGE_SIZE
+
+    config, attn = qsa_attn
+    g = torch.Generator().manual_seed(17)
+    gate = Gate(f"QSA BC batched vs eager ({cache} cache)")
+
+    for bsz, q_len, init_lens in ((4, 1, [0, 100, 2100, 2400]), (4, 4, [5, 100, 2100, 2400])):
+        pages_per_seq = (max(init_lens) + 64 + PAGE_SIZE - 1) // PAGE_SIZE
+        total_tokens = bsz * pages_per_seq * PAGE_SIZE
+        if cache == "fp16":
+            layer = CacheLayer_qsa(config, attn, cache_id = 0, max_num_tokens = total_tokens)
+        else:
+            layer = CacheLayer_qsa_quant(config, attn, cache_id = 0, max_num_tokens = total_tokens,
+                                         k_bits = 8, v_bits = 8)
+        layer.alloc(device)
+        bt = torch.arange(bsz * pages_per_seq, dtype = torch.int32, device = device).view(bsz, pages_per_seq).contiguous()
+        for b, L in enumerate(init_lens):
+            if L == 0:
+                continue
+            xb = (torch.randn(1, L, attn.hidden_size, generator = g) * 0.5).half().to(device)
+            bt_b = bt[b:b + 1].clone()
+            for t in range(0, L, 512):
+                c = min(512, L - t)
+                attn.forward(xb[:, t:t + c].contiguous(), {
+                    "attn_mode": "flash_attn", "cache": layer, "block_table": bt_b,
+                    "cache_seqlens": torch.tensor([t], dtype = torch.int32),
+                    "positions": torch.tensor([t], dtype = torch.int32),
+                    "causal": True, "batch_shape": (1, total_tokens),
+                })
+
+        cur = list(init_lens)
+        errs = []
+        for step in range(4):
+            xt = (torch.randn(bsz, q_len, attn.hidden_size, generator = g) * 0.5).half().to(device)
+            seqlens = torch.tensor(cur, dtype = torch.int32)
+            bt_step = torch.cat([bt, torch.zeros((bsz, 2), dtype = torch.int32, device = device)], dim = 1).contiguous() if step == 3 else bt
+            def mk():
+                return {
+                    "attn_mode": "flash_attn", "cache": layer, "block_table": bt_step,
+                    "cache_seqlens": seqlens, "positions": seqlens,
+                    "causal": True, "batch_shape": (bsz, total_tokens),
+                }
+            with mutated([attn_mod], "_bc_attn_enable", False):
+                o_eager = attn.forward(xt, mk()).clone()
+            o_bc = attn.forward(xt, mk()).clone()
+            errs.append(rfn(o_bc, o_eager))
+            cur = [l + q_len for l in cur]
+        bca = attn.bc_attn[id(layer)]
+        gate.true(f"b={bsz} q={q_len} captured", (bsz, q_len, 1) in bca.slot_widths)
+        gate.lt(f"b={bsz} q={q_len} max rfn", max(errs), 0.05)
+        layer.free()
+        attn.bc_attn.pop(id(layer), None)
+
+    gate.assert_passes()

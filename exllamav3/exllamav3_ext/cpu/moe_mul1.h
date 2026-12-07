@@ -2,6 +2,7 @@
 
 #include <ATen/Tensor.h>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -130,11 +131,31 @@ int64_t exl3_moe_cpu_pool_stress(int threads, int iters, int small, int spin);  
 // count; empty when EXL3_MOE_CPU_PIN=0.
 std::pair<std::vector<int64_t>, int64_t> exl3_moe_cpu_core_order();
 
-// Kernel availability (dispatch happens internally; these are informational, post-env-cap).
+// Kernel availability (dispatch happens internally; these reflect the active tier, post-env-cap).
 bool exl3_moe_cpu_has_avx2();
 bool exl3_moe_cpu_has_avx512_bw();
 bool exl3_moe_cpu_has_avx512_vnni();
 bool exl3_moe_cpu_has_avx512_vbmi();
+
+// Smart tier discovery, selection, and auto-benchmarking.
+// Canonical tier names: "scalar", "avx2", "bw", "vnni", "vbmi".
+std::string exl3_moe_cpu_active_tier();
+std::string exl3_moe_cpu_active_tier_display();
+std::vector<std::string> exl3_moe_cpu_supported_tiers();
+// Select active tier by name (or "heuristic" for the highest supported tier).
+// Allowed only when no CPU MoE layers are currently registered (packed layouts depend on tier).
+void exl3_moe_cpu_select_tier(const std::string& tier);
+// Sub-1s mini-benchmark of all supported SIMD tiers using each tier's packed layout and the real
+// worker pool. Returns (best_tier, [(tier, gbps), ...]) sorted fastest-first. If select_best is
+// true, activates best_tier before returning.
+std::pair<std::string, std::vector<std::pair<std::string, double>>> exl3_moe_cpu_benchmark_tiers(
+    int64_t threads,
+    int64_t k = 2048,
+    int64_t n = 1024,
+    double K = 4.0,
+    bool swizzled = true,
+    bool select_best = true
+);
 
 // Packed-layout rules for one trellis rate K (possibly half-integer) under the runtime ISA
 // tier. swizzle_group: 0 = native tile order, 8 = band-8 (AVX-512 banded kernels, K8 excepted),

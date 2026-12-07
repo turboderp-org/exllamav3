@@ -31,6 +31,7 @@ def l2norm_fwd_kernel1(
     eps,
     D,
     BD: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
 ):
     i_t = tl.program_id(0)
     x += i_t * D
@@ -43,12 +44,13 @@ def l2norm_fwd_kernel1(
     b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x) + eps)
     b_y = b_x * b_rstd
     tl.store(y + cols, b_y, mask=mask)
-    tl.store(rstd + i_t, b_rstd)
+    if STORE_RSTD:
+        tl.store(rstd + i_t, b_rstd)
 
 
 @autotune(
     configs=[triton.Config({"BT": BT}, num_warps=num_warps) for num_warps in [1, 2, 4, 8, 16] for BT in BT_LIST],
-    key=["D", "NB"],
+    key=["D", "NB", "STORE_RSTD"],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=["T"])
@@ -62,6 +64,7 @@ def l2norm_fwd_kernel(
     BD: tl.constexpr,
     NB: tl.constexpr,
     BT: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64)
     o_t = i_t * BT + tl.arange(0, BT)
@@ -70,20 +73,22 @@ def l2norm_fwd_kernel(
     m_x = m_t[:, None] & (o_d[None, :] < D)
     p_x = x + o_t[:, None] * D + o_d[None, :]
     p_y = y + o_t[:, None] * D + o_d[None, :]
-    p_rstd = rstd + o_t
 
     b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
     b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
     b_y = b_x * b_rstd[:, None]
 
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
-    tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
+    if STORE_RSTD:
+        p_rstd = rstd + o_t
+        tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
 
 
 def l2norm_fwd(
     x: torch.Tensor,
     eps: float = 1e-6,
     output_dtype: torch.dtype | None = None,
+    return_rstd: bool = True,
 ):
     x_shape_og = x.shape
     x = x.view(-1, x.shape[-1])
@@ -100,7 +105,7 @@ def l2norm_fwd(
     if D > BD:
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
-    rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
+    rstd = torch.empty((T,), dtype=torch.float32, device=x.device) if return_rstd else x
     if D <= 512:
         # NOTE(tylerr): Avoid excessive recompilation and autotuning by tolerating a larger range
         # of T before recompiling the kernel.
@@ -119,6 +124,7 @@ def l2norm_fwd(
             D=D,
             BD=BD,
             NB=NB,
+            STORE_RSTD=return_rstd,
         )
     else:
         l2norm_fwd_kernel1[(T,)](
@@ -128,8 +134,9 @@ def l2norm_fwd(
             eps=eps,
             D=D,
             BD=BD,
+            STORE_RSTD=return_rstd,
         )
-    return y.view(x_shape_og), rstd.view(x_shape_og[:-1])
+    return y.view(x_shape_og), (rstd.view(x_shape_og[:-1]) if return_rstd else None)
 
 
 def l2norm(

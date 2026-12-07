@@ -266,6 +266,7 @@ class Model_LSMixin(ABC):
                             backup_dtype = dummy_state.dtype
 
                         num_exports = len(params.get("export_states") or [])
+                        prev_gr_export_next = params.get("_gr_export_next")
 
                         # Load module
                         defer = module.can_defer_load()
@@ -433,6 +434,10 @@ class Model_LSMixin(ABC):
                         # States the failed attempt exported belong to the module now retried elsewhere
                         if params.get("export_states"):
                             del params["export_states"][num_exports:]
+                        if prev_gr_export_next is None:
+                            params.pop("_gr_export_next", None)
+                        else:
+                            params["_gr_export_next"] = prev_gr_export_next
                         if "recurrent_states" in params:
                             for rs in params["recurrent_states"]:
                                 rs.reset()
@@ -523,6 +528,7 @@ class Model_LSMixin(ABC):
             h.begin_pass()
         self.run_section(x, params, 0, self.last_kv_end, True)
         hc_flush(params)
+        params.pop("_gr_export_next", None)
         del params["prefill"]
         return None
 
@@ -536,6 +542,7 @@ class Model_LSMixin(ABC):
             h.begin_pass()
         x = self.run_section(x, params, 0, len(self.fwd_modules), False)
         hc_flush(params)
+        params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         if pending is not None:

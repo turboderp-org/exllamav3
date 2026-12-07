@@ -183,7 +183,8 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("fewq_gy") = 0,
     py::arg("qsa_splits") = 0,
     py::arg("qsa_split_len") = 0,
-    py::arg("qsa_programs") = 0
+    py::arg("qsa_programs") = 0,
+    py::arg("dsa_arr") = c10::nullopt
 )
 .def("set_head_clip", &BC_Attention::set_head_clip,
     py::arg("q_scale"),

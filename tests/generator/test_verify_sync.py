@@ -123,3 +123,15 @@ def test_busy_generator_keeps_the_handoff(monkeypatch):
     calls = []
     _mtp_generator(monkeypatch, calls, lambda g: _verify(g, finishes = False)).iterate()
     assert calls[-1] == (False, True)
+
+
+def test_verify_sync_skips_hot_drop_without_draft_cpu_host(monkeypatch, device):
+    calls = _record(monkeypatch)
+    cfg_text_only = SimpleNamespace(infer_params = None, moe_cpu_hosts = {"text": object()})
+    Generator._sync_verify_pass(SimpleNamespace(model = SimpleNamespace(config = cfg_text_only), mtp_draft = True), device)
+    assert calls == ["tick"]
+
+    calls.clear()
+    cfg_with_mtp = SimpleNamespace(infer_params = None, moe_cpu_hosts = {"text": object(), "mtp": object()})
+    Generator._sync_verify_pass(SimpleNamespace(model = SimpleNamespace(config = cfg_with_mtp), mtp_draft = True), device)
+    assert calls == [("hot", False, False), "tick", ("hot", False, True)]

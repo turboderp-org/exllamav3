@@ -397,11 +397,13 @@ class NGramEmbedding(Module):
             self.table.prefetch(history, n * self.num_heads, self._resolve)
 
     def prefetch_decode(self, history: torch.Tensor):
-        """Lightweight C++ async decode prefetch for disk-streamed tables (single token)."""
+        """Lightweight C++ async decode prefetch for disk-streamed tables (decode-sized inputs:
+        single tokens, speculative verification and small batches)."""
         if self.table is None or not self.table.on_disk or history.dim() != 2:
             return
-        if history.shape[0] == 1 and history.shape[1] - self.context_len == 1:
-            self.table.prefetch_decode(history, self.num_heads, self._resolve)
+        n = history.shape[0] * (history.shape[1] - self.context_len)
+        if 0 < n < PREFETCH_MIN_TOKENS:
+            self.table.prefetch_decode(history, n * self.num_heads, self._resolve)
 
     @override
     def forward(

@@ -5,7 +5,14 @@
 #include <pybind11/pybind11.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
 #endif
 #include <algorithm>
 #include <cstdint>
@@ -211,6 +218,120 @@ constexpr size_t GATHER_INLINE_MAX_RUNS = 64;
 // Reads a cold gather keeps in flight
 constexpr int GATHER_POOL_THREADS = 128;
 
+// Linux-only read-only mmap cache for safetensors row tables: maps the same OS page cache
+// that pread populates (zero extra anonymous RAM), turning warm prefill gathers of 100k+ tiny
+// rows from hundreds of thousands of pread syscalls into direct user-space memcpy while
+// MADV_RANDOM avoids wasteful kernel readahead on cold faults. Keyed by fd and validated
+// against (st_dev, st_ino, st_size) on every lookup; shared_ptr keeps mappings alive across
+// any in-flight GatherJob if an fd is closed and reused. EXL3_NGRAM_MMAP=0 disables.
+struct MmapRegion
+{
+    const uint8_t* base = nullptr;
+    size_t size = 0;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    ~MmapRegion()
+    {
+        if (base) munmap(const_cast<uint8_t*>(base), size);
+    }
+};
+
+struct MmapCache
+{
+    std::mutex mx;
+    std::unordered_map<int, std::shared_ptr<MmapRegion>> by_fd;
+
+    std::shared_ptr<MmapRegion> get(int fd)
+    {
+        static bool enabled = []() {
+            const char* e = std::getenv("EXL3_NGRAM_MMAP");
+            return !e || e[0] != '0';
+        }();
+        if (!enabled) return nullptr;
+
+        struct stat st {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+            return nullptr;
+        const size_t fsz = (size_t) st.st_size;
+
+        {
+            std::lock_guard<std::mutex> lk(mx);
+            auto it = by_fd.find(fd);
+            if (it != by_fd.end())
+            {
+                auto& r = it->second;
+                if (r && r->dev == st.st_dev && r->ino == st.st_ino && r->size == fsz)
+                    return r;
+            }
+        }
+
+        void* p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) return nullptr;
+        madvise(p, fsz, MADV_RANDOM);
+
+        auto reg = std::make_shared<MmapRegion>();
+        reg->base = (const uint8_t*) p;
+        reg->size = fsz;
+        reg->dev = st.st_dev;
+        reg->ino = st.st_ino;
+
+        std::lock_guard<std::mutex> lk(mx);
+        auto& slot = by_fd[fd];
+        if (slot && slot->dev == st.st_dev && slot->ino == st.st_ino && slot->size == fsz)
+            return slot;
+        slot = reg;
+        return reg;
+    }
+};
+
+MmapCache* mmap_cache()
+{
+    static MmapCache* cache = new MmapCache();   // leaked: outlives detached GatherPool threads
+    return cache;
+}
+
+static int available_cpus()
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0)
+    {
+        int n = CPU_COUNT(&set);
+        if (n > 0) return n;
+    }
+    return 4;
+}
+
+// Probe a handful of evenly spaced runs with RWF_NOWAIT to tell whether a large prefill
+// gather is already warm in the OS page cache (so we don't wake 128 threads onto 1-2 host LPs)
+static bool probe_runs_warm(
+    int fd,
+    int64_t base_offset,
+    int64_t row_bytes,
+    int64_t uid_base,
+    const int64_t* up,
+    const std::vector<std::pair<int64_t, int64_t>>& runs
+)
+{
+#ifdef RWF_NOWAIT
+    constexpr size_t PROBE_N = 8;
+    size_t n_runs = runs.size();
+    if (!n_runs) return true;
+    uint8_t probe_byte = 0;
+    struct iovec iov { &probe_byte, 1 };
+    size_t step = std::max<size_t>(1, n_runs / PROBE_N);
+    for (size_t r = 0, tested = 0; r < n_runs && tested < PROBE_N; r += step, ++tested)
+    {
+        int64_t off = base_offset + (up[runs[r].first] - uid_base) * row_bytes;
+        ssize_t got = preadv2(fd, &iov, 1, (off_t) off, RWF_NOWAIT);
+        if (got != 1) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 struct GatherJob
 {
     int fd;
@@ -219,6 +340,8 @@ struct GatherJob
     int64_t uid_base;
     const int64_t* up;
     uint8_t* op;
+    std::shared_ptr<MmapRegion> mmap_reg;
+    const uint8_t* mmap_base = nullptr;
     std::vector<int64_t> uids_owned;
     std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
     size_t next = 0;                                  // guarded by GatherPool::mx
@@ -237,6 +360,20 @@ struct GatherPool
 
     static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
+        if (c->mmap_base)
+        {
+            int64_t i = i0;
+            while (i < i1)
+            {
+                int64_t j = i + 1;
+                while (j < i1 && c->up[j] == c->up[j - 1] + 1) ++j;
+                int64_t off = c->base_offset + (c->up[i] - c->uid_base) * c->row_bytes;
+                int64_t nbytes = (j - i) * c->row_bytes;
+                std::memcpy(c->op + i * c->row_bytes, c->mmap_base + off, (size_t) nbytes);
+                i = j;
+            }
+            return;
+        }
         int64_t i = i0;
         while (i < i1)
         {
@@ -279,7 +416,7 @@ struct GatherPool
         }
     }
 
-    void submit(GatherJob* job)
+    void submit(GatherJob* job, size_t max_workers = (size_t) GATHER_POOL_THREADS)
     {
         std::unique_lock<std::mutex> lk(mx);
         if (!started)
@@ -292,11 +429,11 @@ struct GatherPool
         }
         job->next = 0;
         job->pending = job->tasks.size();
-        size_t n_tasks = job->tasks.size();
+        size_t n_wake = std::min(job->tasks.size(), std::max<size_t>(1, max_workers));
         jobs.push_back(job);
-        // A short task list wakes only as many workers as it has spans
-        if (n_tasks < (size_t) GATHER_POOL_THREADS)
-            for (size_t i = 0; i < n_tasks; ++i) cv_work.notify_one();
+        // Wake only as many workers as needed for this gather's concurrency
+        if (n_wake < (size_t) GATHER_POOL_THREADS)
+            for (size_t i = 0; i < n_wake; ++i) cv_work.notify_one();
         else
             cv_work.notify_all();
     }
@@ -331,9 +468,9 @@ struct GatherPool
         job->done_cv.wait(dlk, [&] { return job->pending == 0; });
     }
 
-    void run(GatherJob* job)
+    void run(GatherJob* job, size_t max_workers = (size_t) GATHER_POOL_THREADS)
     {
-        submit(job);
+        submit(job, max_workers);
         drain_and_wait(job);
     }
 };
@@ -346,14 +483,14 @@ GatherPool* gather_pool()
 
 static void build_tasks(
     const std::vector<std::pair<int64_t, int64_t>>& runs,
-    std::vector<std::pair<int64_t, int64_t>>& tasks
+    std::vector<std::pair<int64_t, int64_t>>& tasks,
+    size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS
 )
 {
     // One span task per run keeps every cold read in flight at once; past a few tasks per worker,
     // group whole runs into span tasks so the queue overhead stays negligible (a worker issues its
     // group's runs sequentially -- pool-width reads still in flight)
     size_t n_runs = runs.size();
-    const size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
     size_t group = (n_runs + max_tasks - 1) / max_tasks;
     tasks.reserve((n_runs + group - 1) / group);
     for (size_t r = 0; r < n_runs; r += group)
@@ -361,6 +498,38 @@ static void build_tasks(
         size_t r1 = std::min(n_runs, r + group);
         tasks.emplace_back(runs[r].first, runs[r1 - 1].first + runs[r1 - 1].second);
     }
+}
+
+static size_t prepare_large_gather(
+    GatherJob* job,
+    const std::vector<std::pair<int64_t, int64_t>>& runs,
+    int64_t U
+)
+{
+    size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
+    size_t max_workers = (size_t) GATHER_POOL_THREADS;
+    if (runs.size() > GATHER_INLINE_MAX_RUNS)
+    {
+        auto reg = mmap_cache()->get(job->fd);
+        if (reg)
+        {
+            int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
+            int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
+            if (min_off >= 0 && max_end <= (int64_t) reg->size)
+            {
+                job->mmap_reg = std::move(reg);
+                job->mmap_base = job->mmap_reg->base;
+            }
+        }
+        if (probe_runs_warm(job->fd, job->base_offset, job->row_bytes, job->uid_base, job->up, runs))
+        {
+            int cpus = available_cpus();
+            max_workers = (size_t) std::max(1, std::min(cpus, 8));
+            max_tasks = std::max<size_t>(2, max_workers * 2);
+        }
+    }
+    build_tasks(runs, job->tasks, max_tasks);
+    return max_workers;
 }
 
 }  // namespace
@@ -436,8 +605,8 @@ void ngram_gather_cpu
     }
     #endif
 
-    build_tasks(runs, job.tasks);
-    gather_pool()->run(&job);
+    size_t max_workers = prepare_large_gather(&job, runs, U);
+    gather_pool()->run(&job, max_workers);
     TORCH_CHECK(!job.failed.load(), "ngram_gather_cpu: short read");
 }
 
@@ -509,8 +678,8 @@ int64_t ngram_gather_start_cpu
     job->uids_owned.assign(up, up + U);
     job->up = job->uids_owned.data();
     job->op = op;
-    build_tasks(runs, job->tasks);
-    gather_pool()->submit(job);
+    size_t max_workers = prepare_large_gather(job, runs, U);
+    gather_pool()->submit(job, max_workers);
     return (int64_t) (uintptr_t) job;
 }
 

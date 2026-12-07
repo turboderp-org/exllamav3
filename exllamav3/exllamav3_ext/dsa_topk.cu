@@ -941,14 +941,15 @@ __global__ void dsa_seq_state_kernel
     int* __restrict__ arr,               // (2, arr_stride) i32 out
     const int bsz,
     const int q_len,
-    const int arr_stride
+    const int arr_stride,
+    const int compress_rate
 )
 {
     int b = threadIdx.x;
     if (b >= bsz) return;
     int sl = seqlens[b];
     arr[b] = sl;
-    arr[arr_stride + b] = sl + q_len;
+    arr[arr_stride + b] = (sl + q_len) / compress_rate;
 }
 
 void dsa_seq_state_gr
@@ -957,7 +958,8 @@ void dsa_seq_state_gr
     at::Tensor& arr,                     // (2, arr_stride) i32, device static
     int bsz,
     int q_len,
-    Graph* graph
+    Graph* graph,
+    int compress_rate
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(cache_seqlens.device());
@@ -967,12 +969,15 @@ void dsa_seq_state_gr
     TORCH_CHECK_DTYPE(arr, kInt);
     TORCH_CHECK(arr.dim() == 2 && arr.size(0) == 2 && arr.size(1) >= bsz && arr.is_contiguous(),
                 "dsa_seq_state: bad state array");
+    TORCH_CHECK(compress_rate >= 1, "dsa_seq_state: bad compress_rate");
 
-    dsa_seq_state_kernel<<<1, 32, 0, stream>>>
+    int threads = ((bsz + 31) / 32) * 32;
+    if (threads < 32) threads = 32;
+    dsa_seq_state_kernel<<<1, threads, 0, stream>>>
     (
         (const int*) cache_seqlens.data_ptr(),
         (int*) arr.data_ptr(),
-        bsz, q_len, (int) arr.size(1)
+        bsz, q_len, (int) arr.size(1), compress_rate
     );
     cuda_check(cudaPeekAtLastError());
     if (graph)
