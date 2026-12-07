@@ -80,36 +80,10 @@ if hip:
 # of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
 libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
 
-if precompile and torch and windows:
-    _clang_cl = os.environ.get("EXL3_MOE_CLANG_CL", "").strip()
-    if _clang_cl and os.path.isfile(_clang_cl):
-        _orig_write_ninja = cpp_extension._write_ninja_file
-
-        def _patched_write_ninja(path, *args, **kwargs):
-            _orig_write_ninja(path, *args, **kwargs)
-            with open(path, "r", encoding="utf-8") as f:
-                txt = f.read()
-            if "moe_mul1.obj: compile " in txt and "rule clang_moe_compile" not in txt:
-                cflags_m = next((l for l in txt.splitlines() if l.startswith("cflags = ")), "")
-                import re
-                raw_cf = cflags_m[len("cflags = "):]
-                clean_cf = re.sub(r"(?:^|\s)/(?:GL|W3|O2)(?=\s|$)", " ", raw_cf).strip()
-                clang_rule = (
-                    f'clang_moe = "{_clang_cl}"\n'
-                    f"clang_moe_cflags = {clean_cf} /O2 /clang:-O3 /clang:-ffp-contract=off /arch:AVX2 "
-                    f"/DWIN32_LEAN_AND_MEAN /DNOMINMAX "
-                    f"/clang:-Wno-unused-function /clang:-Wno-ignored-attributes /clang:-Wno-deprecated-declarations "
-                    f"-DTORCH_API_INCLUDE_EXTENSION_H -DTORCH_EXTENSION_NAME=exllamav3_ext /std:c++17\n"
-                    f"rule clang_moe_compile\n"
-                    f"  command = $clang_moe $clang_moe_cflags /c $in /Fo$out\n"
-                )
-                txt = txt.replace("rule compile\n", clang_rule + "\nrule compile\n", 1)
-                txt = txt.replace("moe_mul1.obj: compile ", "moe_mul1.obj: clang_moe_compile ")
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(txt)
-                print(f" -- [setup.py] Compiling moe_mul1.cpp with clang-cl: {_clang_cl}", flush=True)
-
-        cpp_extension._write_ninja_file = _patched_write_ninja
+# Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
+if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
+    cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
+    print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
 
 setup_kwargs = (
     {
