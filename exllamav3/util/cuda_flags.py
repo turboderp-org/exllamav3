@@ -250,8 +250,8 @@ def rewrite_clang_cl_ninja_file(content: str, clang_cl: str) -> str:
     cflags = " ".join(f for f in flags if f not in ("/GL", "/O1", "/O2", "/Ox"))
     rule = (
         "rule clang_cl_compile\n"
-        f'  command = "{clang_cl}" /showIncludes {cflags} /O2 /clang:-O3 /clang:-ffp-contract=off '
-        "-Wno-unused-command-line-argument -c $in /Fo$out $post_cflags\n"
+        f'  command = "{clang_cl}" /showIncludes {cflags} $post_cflags '
+        "/O2 /clang:-O3 /clang:-ffp-contract=off -Wno-unused-command-line-argument -c $in /Fo$out\n"
         "  deps = msvc\n\n"
     )
     content = content.replace("rule compile\n", rule + "rule compile\n", 1)
