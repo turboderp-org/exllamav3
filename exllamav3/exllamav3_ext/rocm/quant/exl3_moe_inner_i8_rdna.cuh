@@ -480,19 +480,18 @@ void moe_gemm_pipe_i8
                     {
 #if RDNA_WMMA_GFX12
                         half* dst = rp + out_col(n, 0);
-                        moe_pipe::u32x4_t prev = *(const moe_pipe::u32x4_t*) dst;
-                        half2 p0 = __builtin_bit_cast(half2, prev[0]);
-                        half2 p1 = __builtin_bit_cast(half2, prev[1]);
-                        half2 p2 = __builtin_bit_cast(half2, prev[2]);
-                        half2 p3 = __builtin_bit_cast(half2, prev[3]);
-                        half2 h0 = __floats2half2_rn(__half2float(__low2half(p0))  + (float) frag_c[m][n][0] * sc,
-                                                     __half2float(__high2half(p0)) + (float) frag_c[m][n][1] * sc);
-                        half2 h1 = __floats2half2_rn(__half2float(__low2half(p1))  + (float) frag_c[m][n][2] * sc,
-                                                     __half2float(__high2half(p1)) + (float) frag_c[m][n][3] * sc);
-                        half2 h2 = __floats2half2_rn(__half2float(__low2half(p2))  + (float) frag_c[m][n][4] * sc,
-                                                     __half2float(__high2half(p2)) + (float) frag_c[m][n][5] * sc);
-                        half2 h3 = __floats2half2_rn(__half2float(__low2half(p3))  + (float) frag_c[m][n][6] * sc,
-                                                     __half2float(__high2half(p3)) + (float) frag_c[m][n][7] * sc);
+                        // Unpack as one half8_t: __builtin_bit_cast(half2, v[i]) on the u32x4_t elements is
+                        // miscompiled by AMD clang (23 and 24 at least): only v[0] is loaded and its two halves
+                        // are used for all eight values.
+                        const half8_t prev = __builtin_bit_cast(half8_t, *(const moe_pipe::u32x4_t*) dst);
+                        half2 h0 = __floats2half2_rn((float) prev[0] + (float) frag_c[m][n][0] * sc,
+                                                     (float) prev[1] + (float) frag_c[m][n][1] * sc);
+                        half2 h1 = __floats2half2_rn((float) prev[2] + (float) frag_c[m][n][2] * sc,
+                                                     (float) prev[3] + (float) frag_c[m][n][3] * sc);
+                        half2 h2 = __floats2half2_rn((float) prev[4] + (float) frag_c[m][n][4] * sc,
+                                                     (float) prev[5] + (float) frag_c[m][n][5] * sc);
+                        half2 h3 = __floats2half2_rn((float) prev[6] + (float) frag_c[m][n][6] * sc,
+                                                     (float) prev[7] + (float) frag_c[m][n][7] * sc);
                         moe_pipe::u32x4_t v = {
                             __builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
                             __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3)
