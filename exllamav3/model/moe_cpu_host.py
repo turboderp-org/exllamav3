@@ -182,20 +182,29 @@ ext.exl3_moe_cpu_set_memops(TUNING.memops)
 
 # Host placement is per process: planned for the first started host's worker count and kept
 # for later hosts (MTP head, draft model, reload). Workers spawned after it restore the
-# pre-pin mask (_HOST_ORIG_CPUS) so their pool can pin outside the host's LPs
+# pre-pin mask (_HOST_ORIG_CPUS) so their pool can pin outside the host's LPs. The placement
+# is released by _restore_host_affinity() when the last counted host shuts down, so the
+# process-wide mask does not leak into processes spawned afterwards (or into a later load,
+# which then replans from the full mask instead of reusing a stale one)
 _HOST_AFFINITY_THREADS: int | None = None
 _HOST_ORIG_CPUS: list[int] | None = None
+_HOST_AFFINITY_LIVE: int = 0
 
 
-def _apply_host_affinity(threads: int, host_cores: int):
+def _apply_host_affinity(threads: int, host_cores: int) -> bool:
     """Confine the host process to the CPUs the worker pool leaves free. Never raises: an OS
-    failure leaves the host unpinned with a notice."""
-    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS
+    failure leaves the host unpinned with a notice. Returns True when this host joined the
+    process-wide placement (its shutdown must release it via _restore_host_affinity), False
+    when no placement is active for this host."""
+    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS, _HOST_AFFINITY_LIVE
     if _HOST_AFFINITY_THREADS is not None:
         if threads > _HOST_AFFINITY_THREADS:
             print(f" -- CPU MoE host affinity: placement planned for {_HOST_AFFINITY_THREADS} workers, "
                   f"kept for a {threads}-thread worker")
-        return
+        if _HOST_ORIG_CPUS is None:
+            return False
+        _HOST_AFFINITY_LIVE += 1
+        return True
     _HOST_AFFINITY_THREADS = threads
     order, n_phys = ext.exl3_moe_cpu_core_order()
     cpus = plan_host_cpus(order, n_phys, threads, host_cores)
@@ -203,18 +212,41 @@ def _apply_host_affinity(threads: int, host_cores: int):
         if host_cores > 0 and n_phys:
             print(" -- CPU MoE host affinity: no LP free of workers in one processor group; "
                   "host threads left unpinned")
-        return
+        return False
     try:
         orig = process_cpus()
     except OSError as e:
         print(f" !! CPU MoE host affinity: {e}; host threads left unpinned")
-        return
+        return False
     err = apply_process_affinity(cpus)
     if err is not None:
         print(f" !! CPU MoE host affinity: {err}; host threads left unpinned")
-        return
+        return False
     _HOST_ORIG_CPUS = orig
+    _HOST_AFFINITY_LIVE = 1
     print(f" -- CPU MoE host affinity: host on LPs {[enc & 0xFFFF for enc in cpus]}")
+    return True
+
+
+def _restore_host_affinity():
+    """Release one host's share of the process-wide placement. When the last counted host
+    shuts down, restore the mask _apply_host_affinity() saved and reset the globals, so a
+    later load replans and processes spawned afterwards no longer inherit the confined
+    mask. Never raises: a failed restore leaves a notice and the globals reset."""
+    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS, _HOST_AFFINITY_LIVE
+    if _HOST_AFFINITY_LIVE <= 0:
+        return
+    _HOST_AFFINITY_LIVE -= 1
+    if _HOST_AFFINITY_LIVE > 0 or _HOST_ORIG_CPUS is None:
+        return
+    orig = _HOST_ORIG_CPUS
+    _HOST_ORIG_CPUS = None
+    _HOST_AFFINITY_THREADS = None
+    err = apply_process_affinity(orig)
+    if err is not None:
+        print(f" !! CPU MoE host affinity: could not restore original mask: {err}")
+    else:
+        print(f" -- CPU MoE host affinity: restored original mask (LPs {[enc & 0xFFFF for enc in orig]})")
 
 
 # memfd_create only ships in CPython when the interpreter was built against glibc >= 2.27; conda
@@ -1027,6 +1059,7 @@ class MoeCpuHost:
         self.live_layers = 0
         self.acked = 0
         self.started = False
+        self._affinity_counted = False
         self.shm = None
         self.proc = None
         self.conn = None
@@ -1405,7 +1438,7 @@ class MoeCpuHost:
                ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar")))
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
         # The worker was spawned before this and pins its own threads; keep the host off them
-        _apply_host_affinity(self.threads, TUNING.host_cores)
+        self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
 
     def _start_watchdog(self):
         """
@@ -2483,3 +2516,10 @@ class MoeCpuHost:
             self.shm = None
         self.started = False
         self.by_key = {}
+        # Last counted host out releases the process-wide placement: restore the mask
+        # saved at apply time so processes spawned afterwards (and a later load, which
+        # then replans) see the full mask again. Clearing the flag first keeps a second
+        # shutdown() (atexit after the live-layers path) from double-counting
+        if self._affinity_counted:
+            self._affinity_counted = False
+            _restore_host_affinity()
