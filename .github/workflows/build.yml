@@ -611,6 +611,16 @@ jobs:
             # torch takes this command verbatim for the ninja nvcc rule (nvcc is on PATH from the
             # CUDA install step; the host compiler from the VS shell)
             $env:PYTORCH_NVCC = "sccache nvcc"
+            if ('${{ inputs.target }}' -eq 'windows_smoke') {
+              $clangCl = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source
+              if (-not $clangCl -and (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe')) {
+                $clangCl = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+              }
+              if (-not $clangCl) { throw "clang-cl.exe not found on windows-2022 runner" }
+              Write-Host "Using clang-cl for CPU MoE units: $clangCl"
+              & $clangCl --version
+              $env:EXL3_MOE_CLANG_CL = $clangCl
+            }
           } else {
             $env:PYTORCH_NVCC = "ccache ${{ steps.cuda-toolkit-Linux.outputs.CUDA_PATH }}/bin/nvcc"
             # torch < 2.11 writes nvcc's --generate-dependencies-with-compile into the ninja rule for the
