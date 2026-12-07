@@ -430,19 +430,13 @@ void moe_gemm_pipe
                     for (int n = 0; n < FN; ++n)
                     {
 #if RDNA_WMMA_GFX12
-                        u32x4_t prev = *(const u32x4_t*) (rp + out_col(n, 0));
-                        half2 p0 = __builtin_bit_cast(half2, prev[0]);
-                        half2 p1 = __builtin_bit_cast(half2, prev[1]);
-                        half2 p2 = __builtin_bit_cast(half2, prev[2]);
-                        half2 p3 = __builtin_bit_cast(half2, prev[3]);
-                        frag_c[m][n][0] += __half2float(__low2half(p0));
-                        frag_c[m][n][1] += __half2float(__high2half(p0));
-                        frag_c[m][n][2] += __half2float(__low2half(p1));
-                        frag_c[m][n][3] += __half2float(__high2half(p1));
-                        frag_c[m][n][4] += __half2float(__low2half(p2));
-                        frag_c[m][n][5] += __half2float(__high2half(p2));
-                        frag_c[m][n][6] += __half2float(__low2half(p3));
-                        frag_c[m][n][7] += __half2float(__high2half(p3));
+                        // Unpack as one half8_t: __builtin_bit_cast(half2, v[i]) on the u32x4_t elements is
+                        // miscompiled by AMD clang (23 and 24 at least): only v[0] is loaded and its two halves
+                        // are used for all eight values.
+                        const half8_t prev = __builtin_bit_cast(half8_t, *(const u32x4_t*) (rp + out_col(n, 0)));
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            frag_c[m][n][j] += (float) prev[j];
 #else
                         #pragma unroll
                         for (int j = 0; j < 8; ++j)
