@@ -383,7 +383,7 @@ def _win32_large_page_alloc(size: int, min_size: int):
             None, want, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)
         if addr or want <= floor:
             break
-        want = max(((want >> 1) // gran) * gran, floor)
+        want = max(((want >> 1) // granularity) * granularity, floor)
     if not addr:
         return None
     buf = (ctypes.c_uint8 * want).from_address(addr)
