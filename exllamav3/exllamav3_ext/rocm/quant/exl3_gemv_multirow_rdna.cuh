@@ -126,10 +126,10 @@ bool exl3_mgemv_multirow_conv1d_try_launch
     Graph* graph
 );
 
-// Fused bsz <= 8 MoE decode (gate|up as one 2S-slot GEMV, activation folded into the down projection's input
-// rotation, weighted grouped down GEMV), called by BC_BlockSparseMLP::run_bszN on ROCm
+// Fused bsz <= 8 MoE decode (gate|up as one 2S-slot or S-slot GEMV, activation folded into the down
+// projection's input rotation, weighted grouped down GEMV), called by BC_BlockSparseMLP::run_bszN on ROCm
 #include <ATen/ATen.h>
-bool exl3_rocm_moe_decode_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d);
+bool exl3_rocm_moe_decode_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d, bool gated = true);
 void exl3_rocm_moe_decode
 (
     const at::Tensor& y,
@@ -141,13 +141,22 @@ void exl3_rocm_moe_decode
     const at::Tensor& d_trellis,
     const at::Tensor& d_suh,
     const at::Tensor& d_svh,
+    const c10::optional<at::Tensor>& g_bias,
+    const c10::optional<at::Tensor>& u_bias,
+    const c10::optional<at::Tensor>& d_bias,
     at::Tensor& yh,
     at::Tensor& gu,
     at::Tensor& a_had,
     at::Tensor& out,
+    at::Tensor& out_dst,
     int64_t K_gu,
     int64_t cb_gu,
     int64_t K_d,
     int64_t cb_d,
-    double act_limit
+    int64_t act,
+    bool gated,
+    double act_limit,
+    double act_limit2,
+    int64_t min_expert,
+    int64_t max_expert
 );

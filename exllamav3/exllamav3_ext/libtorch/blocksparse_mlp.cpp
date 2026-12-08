@@ -310,25 +310,27 @@ bool BC_BlockSparseMLP::run_bszN_rdna
     const int Hi = (int) yh2.size(-1);
     const int I = (int) interm_a2.size(-1);
     const int Ho = (int) out_d2.size(-1);
-    if (y.size(-1) != Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
+    const int n_proj = gated ? 2 : 1;
+    if (y.size(-1) > Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
     if (selected_experts.scalar_type() != at::kLong || routing_weights.scalar_type() != at::kHalf) return false;
-    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb)) return false;
-    if (yh2.numel() < (int64_t) 2 * S * Hi || interm_gu.numel() < (int64_t) 2 * S * I
+    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, gated)) return false;
+    if (yh2.numel() < (int64_t) n_proj * S * Hi || interm_gu.numel() < (int64_t) n_proj * S * I
         || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
+
+    const int H = (int) out_bszn.size(-1);
+    at::Tensor dst = out_bszn.slice(0, 0, bsz);
 
     exl3_rocm_moe_decode
     (
         y, selected_experts, routing_weights,
         rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
         down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
-        yh2, interm_gu, interm_a2, out_d2,
-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit
+        gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
+        yh2, interm_gu, interm_a2, out_d2, dst,
+        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
+        rdna_act, gated, act_limit, act_limit2,
+        min_expert, max_expert
     );
-
-    const int H = (int) out_bszn.size(-1);
-    at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
-    at::Tensor dst = out_bszn.slice(0, 0, bsz);
-    dst.copy_(routed);
 
     if (sh_o)
     {
@@ -535,20 +537,31 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         rdna_K_gu = kcode(up_K);
         rdna_K_d = kcode(down_K);
         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
+        rdna_act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
+                   act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
+                   act_gelu ? MOE_COOP_ACT_GELU :
+                   act_relu2 ? MOE_COOP_ACT_RELU2 :
+                   MOE_COOP_ACT_SILU;
         // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above
         const char* env = std::getenv("EXL3_ROCM_MOE_DECODE");
         rdna_moe = !(env && env[0] == '0')
-            && gated && act_silu && !act_gelu && !act_silu_oai && !act_relu2 && !act_softcap
-            && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs
-            && min_expert < 0
             && rdna_K_gu && rdna_K_d
             && interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf
             && out_d2.scalar_type() == at::kFloat;
         if (rdna_moe)
         {
-            rdna_gu_trellis = at::cat({gate_ptrs_trellis, up_ptrs_trellis}).contiguous();
-            rdna_gu_suh = at::cat({gate_ptrs_suh, up_ptrs_suh}).contiguous();
-            rdna_gu_svh = at::cat({gate_ptrs_svh, up_ptrs_svh}).contiguous();
+            if (gated)
+            {
+                rdna_gu_trellis = at::cat({gate_ptrs_trellis, up_ptrs_trellis}).contiguous();
+                rdna_gu_suh = at::cat({gate_ptrs_suh, up_ptrs_suh}).contiguous();
+                rdna_gu_svh = at::cat({gate_ptrs_svh, up_ptrs_svh}).contiguous();
+            }
+            else
+            {
+                rdna_gu_trellis = up_ptrs_trellis;
+                rdna_gu_suh = up_ptrs_suh;
+                rdna_gu_svh = up_ptrs_svh;
+            }
         }
     }
 #endif

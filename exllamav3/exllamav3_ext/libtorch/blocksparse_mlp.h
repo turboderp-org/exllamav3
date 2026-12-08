@@ -99,10 +99,10 @@ struct BC_BlockSparseMLP
 
 #if defined(USE_ROCM)
     // RDNA fused decode (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_rocm_moe_decode): taken by run_bszN
-    // for gated SiLU experts without biases or expert-range masking; anything else keeps the kernels above
+    // across all activations, gated/non-gated experts, expert biases, and TP/EP expert-range masking
     bool rdna_moe = false;
-    at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate tables then up tables
-    int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0;
+    at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
+    int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
     bool run_bszN_rdna(
         const at::Tensor& y,
         const at::Tensor& selected_experts,
