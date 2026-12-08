@@ -14,6 +14,7 @@ from ...util.tensor import g_tensor_cache
 
 _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
+_ROCM = tl.constexpr(ROCM)
 
 
 def _is_power_of_2(x: int) -> bool:
@@ -1234,10 +1235,15 @@ def _decode_split_body(
     offs_n_base = tl.arange(0, BLOCK_N)
     block_table_b = block_table + batch * num_pages_per_seq
     gpt = n_kv_heads * head_dim // 32
+    # Single-page scalar block_table lookup + 64-bit base pointer: on ROCm at HD_PAD >= 256 with
+    # BLOCK_ROWS >= 32, hoisting the loop-invariant 2D offset tensors and keeping 64-bit base_row
+    # live across QK/softmax/V adds VGPR spills (9-15% slower on gfx1100 FP16, 3-5% on Q8), while
+    # BLOCK_ROWS == 16 (q_len=1..2), HD_PAD <= 128, and CUDA benefit from it
+    SCALAR_PAGE: tl.constexpr = (page_size % BLOCK_N == 0) and not (_ROCM and HD_PAD >= 256 and BLOCK_ROWS >= 32)
 
     for n0 in range(n_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
-        if page_size % BLOCK_N == 0:
+        if SCALAR_PAGE:
             phys = tl.load(block_table_b + n0 // page_size)
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
             if QCK > 0:
@@ -1319,7 +1325,7 @@ def _decode_split_body(
         alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
         l_new = l * alpha + tl.sum(p, axis=1)
 
-        if page_size % BLOCK_N == 0:
+        if SCALAR_PAGE:
             if QCV > 0:
                 v_tile = _qc_load_v(
                     v_cache + base_row * (gpt * QCV),
@@ -1883,6 +1889,7 @@ def _paged_attn_prefill_inner(
     SRC_NEW: tl.constexpr,
     BLOCK_N: tl.constexpr,
     REL_EXTENT: tl.constexpr,  # > 0: add rel[row, d] to the logit of the key d positions back, d < REL_EXTENT
+    WIDE_INDEX: tl.constexpr = False,
 ):
     """One pass over kv tiles [n_start, n_end). With MASKED = False the tiles are known to be
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
@@ -1892,6 +1899,12 @@ def _paged_attn_prefill_inner(
     offs_d = tl.arange(0, HD_PAD)
     d_mask = offs_d < head_dim
     gpt = n_kv_heads * head_dim // 32
+    # On CUDA fp16 cache at HD_PAD >= 256 (4-warp 64x32 tile, register-saturated at 255 regs),
+    # hoisting the loop-invariant 2D offset tensors + keeping 64-bit base_row live across
+    # QK/softmax/V increases stack spills (+3-11% slower on sm_86/89/120); keep scalar lookup for
+    # HD_PAD < 256, quantized direct loads (which pass 1D offs_n_base without 2D hoisted offsets),
+    # ROCm (8-warp tiles), and giant caches (>= 2^31 elements) that need 64-bit cache indexing
+    SCALAR_PAGE: tl.constexpr = (page_size % BLOCK_N == 0) and (_ROCM or HD_PAD < 256 or QCK > 0 or QCV > 0 or WIDE_INDEX)
     for n0 in range(n_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
         if SRC_NEW:
@@ -1905,7 +1918,7 @@ def _paged_attn_prefill_inner(
                 k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end, other = 0.0)
             else:
                 k_tile = tl.load(k_ptrs)
-        elif page_size % BLOCK_N == 0:
+        elif SCALAR_PAGE:
             phys = tl.load(block_table_b + n0 // page_size)
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
             if QCK > 0:
@@ -1992,7 +2005,7 @@ def _paged_attn_prefill_inner(
                 v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
             else:
                 v_tile = tl.load(v_ptrs)
-        elif page_size % BLOCK_N == 0:
+        elif SCALAR_PAGE:
             if QCV > 0:
                 v_tile = _qc_load_v(
                     v_cache + base_row * (gpt * QCV), v_scales + base_row * gpt,
@@ -2193,7 +2206,7 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
         n_new = tl.maximum(s_lo, past)
         if CAUSAL and HAS_WINDOW_LEFT:
@@ -2311,19 +2324,19 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, False, BLOCK_N, 0,
+                False, False, BLOCK_N, 0, WIDE_INDEX,
             )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
     elif CAUSAL and HAS_WINDOW_LEFT:
         n_in = tl.minimum(
@@ -2334,19 +2347,19 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
     elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
@@ -2354,20 +2367,20 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
     else:
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
         )
 
     if IS_SPLIT:
@@ -3206,12 +3219,14 @@ def paged_attn_triton_prefill(
     if rel_extent and hd_pad <= 128:
         cfg = (64, 128, 8, 1) if window_left >= 0 else (128, 128, 8, 1)
     # RDNA (wave32): eight warps over a 128-row q tile, so each wave still owns whole 16-row WMMA tiles;
-    # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS.
+    # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS. Sliced staging
+    # reloads the BLOCK_M x 256 fp32 accumulator on resume (128 KB at BLOCK_M=128 > 64 KB LDS), so skip
+    # straight to (64, 32, 8, 1) instead of letting tile_ladder step down to the spilling 4-warp (64, 32, 4, 2).
     if ROCM:
         if hd_pad <= 128:
             cfg = (128, 32, 8, 2)
         elif hd_pad <= 256 and qc is None:
-            if q.shape[1] >= 128:
+            if q.shape[1] >= 128 and staging_slices is None:
                 cfg = (128, 32, 8, 2 if gfx_arch(q.device) == "gfx1100" else 1)
             else:
                 cfg = (64, 32, 8, 1)
@@ -3313,11 +3328,12 @@ def paged_attn_triton_prefill(
             partial_ml = q  # unused
 
         grid = (q_blocks, bsz * n_q_heads, splits)
-        # int64 index math only when an element offset can actually cross 2^31 (q/out, or the
-        # fp32 partial buffer); common geometries keep pure int32 codegen
+        # int64 index math only when an element offset can actually cross 2^31 (q/out, the fp32
+        # partial buffer, or a paged cache past 2^31 elements); common geometries keep pure int32 codegen
         wide_index = max(
             bsz * q_len * n_q_heads * head_dim,
             q_blocks * bsz * n_q_heads * splits * block_m * hd_pad,
+            0 if new_kv_mode == 2 else max(kc_.numel(), vc_.numel()),
         ) >= 1 << 31
         args = (
             q, kc_, vc_, bt_, cache_seqlens, out,
