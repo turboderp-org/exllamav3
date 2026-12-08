@@ -1178,6 +1178,22 @@ two ranks, fp16-level rounding beyond, at the same PCIe traffic as the bf16 wire
 always use the bf16 wire (fp16 lacks the range for residual-stream outliers). Set to `1` to
 force the bf16 wire for fp16 payloads too, e.g. for A/B comparison.
 
+### `EXL3_TP_DIRECT_AR` (default: `1`)
+
+Bypass the CPU reduce helper process for decode-size all-reduces in the native TP backend on small
+world sizes (2 GPUs up to 128 KB wire, 3 GPUs up to 16 KB, 4 GPUs up to 8 KB). Each GPU writes its
+16-byte-vectorized wire slice into a dedicated 8-slot pinned host ring, polls peer stage flags
+directly, and sums contributing ranks in canonical ascending rank order in fp32 (bit-exact across
+ranks). Larger payloads and larger world sizes fall back to the CPU helper path. Set to `0` to
+force the CPU helper path everywhere.
+
+### `EXL3_TP_FUSED_AR_NORM` (default: `1`)
+
+Fuse direct GPU-SHM decode all-reduces in `TransformerBlock` with the following residual add and
+`RMSNorm` (`x += reduced; y = rms_norm(x)`) into a single kernel, eliminating the intermediate
+residual-add and norm launches on standard pre-norm blocks. Requires `EXL3_TP_DIRECT_AR=1`. Set
+to `0` to run direct all-reduce and `RMSNorm` as separate launches.
+
 ### `EXL3_TP_NCCL_FP32` (default: `0`)
 
 NCCL backend only: reduce fp32 payloads in fp32 instead of over a bf16 wire (which is what the

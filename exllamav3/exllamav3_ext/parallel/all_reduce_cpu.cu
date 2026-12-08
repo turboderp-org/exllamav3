@@ -448,15 +448,13 @@ void pg_all_reduce_cpu_kernel
     }
 }
 
-// Single-chunk (decode-size) fast path: the same protocol as the cooperative kernel above, but
-// as two ordinary kernels in stream order (send, then recv). Measured 1-3 us/op faster than the
-// cooperative launch at decode payloads, and this form is CUDA-graph-capturable. Multi-chunk
-// payloads take the striped cooperative pipeline above instead.
-
+// Single-chunk (decode-size) fast path: one non-cooperative block in stream order does both
+// send and recv (saving a kernel launch and a second PCIe read of cpusum_stage_device).
+// CUDA-graph-capturable. Multi-chunk payloads take the striped cooperative pipeline above.
 
 template <int dtype>
 __global__ __launch_bounds__(NUM_THREADS)
-void pg_all_reduce_cpu_send_kernel
+void pg_all_reduce_cpu_single_kernel
 (
     PGContext* __restrict__ ctx,
     int this_device,
@@ -464,42 +462,7 @@ void pg_all_reduce_cpu_send_kernel
     uint8_t* __restrict__ shbuf_ptr,
     size_t data_size,
     size_t shbuf_size,
-    bool contributor
-)
-{
-    const uint32_t buf_slot_size = (shbuf_size / (MAX_DEVICES + 1) / 1024) * 1024;
-    const uint32_t max_buf_stages = buf_slot_size / CPUREDUCE_CHUNK_SIZE;
-    int t = threadIdx.x;
-
-    __shared__ uint32_t cc;
-    if (t == 0)
-        cc = (uint32_t)ldg_acquire_sys_u32(ctx->cpusum_stage_device + this_device * REDUCE_STAGE_STRIDE);
-    __syncthreads();
-    uint32_t stage = cc & 0x7fffffffu;
-
-    if (contributor)
-    {
-        uint8_t* dst = shbuf_ptr + buf_slot_size * this_device + (stage % max_buf_stages) * CPUREDUCE_CHUNK_SIZE;
-        arc_wire_send<dtype>(data_ptr, data_ptr + data_size, dst, t, NUM_THREADS);
-    }
-
-    uint32_t next = (stage + 1u) & 0x7fffffffu;
-    if (!contributor) next |= 0x80000000u;
-    __syncthreads();
-    if (t == 0)
-        stg_release_sys_u32(ctx->cpusum_stage_device + this_device * REDUCE_STAGE_STRIDE, next);
-}
-
-template <int dtype>
-__global__ __launch_bounds__(NUM_THREADS)
-void pg_all_reduce_cpu_recv_kernel
-(
-    PGContext* __restrict__ ctx,
-    int this_device,
-    uint8_t* __restrict__ data_ptr,
-    uint8_t* __restrict__ shbuf_ptr,
-    size_t data_size,
-    size_t shbuf_size,
+    bool contributor,
     uint32_t* abort_flag
 )
 {
@@ -507,30 +470,53 @@ void pg_all_reduce_cpu_recv_kernel
     const uint32_t max_buf_stages = buf_slot_size / CPUREDUCE_CHUNK_SIZE;
     int t = threadIdx.x;
 
-    // The send kernel ran earlier on this stream, so this device's flag already holds stage + 1
-    __shared__ uint32_t cc;
+    __shared__ uint32_t s_stage;
+    if (t == 0)
+        s_stage = (uint32_t)ldg_acquire_sys_u32(ctx->cpusum_stage_device + this_device * REDUCE_STAGE_STRIDE)
+                  & 0x7fffffffu;
+    __syncthreads();
+    uint32_t stage = s_stage;
+
+    if (contributor)
+    {
+        uint8_t* dst = shbuf_ptr + buf_slot_size * this_device + (stage % max_buf_stages) * CPUREDUCE_CHUNK_SIZE;
+        arc_wire_send<dtype>(data_ptr, data_ptr + data_size, dst, t, NUM_THREADS);
+    }
+
+    uint32_t target = (stage + 1u) & 0x7fffffffu;
+    uint32_t next = contributor ? target : (target | 0x80000000u);
+    __syncthreads();
     if (t == 0)
     {
-        cc = (uint32_t)ldg_acquire_sys_u32(ctx->cpusum_stage_device + this_device * REDUCE_STAGE_STRIDE)
-             & 0x7fffffffu;
-        uint64_t deadline = sync_deadline();
+        stg_release_sys_u32(ctx->cpusum_stage_device + this_device * REDUCE_STAGE_STRIDE, next);
+        uint32_t spins = 0;
         uint64_t sleep = SYNC_MIN_SLEEP;
+        uint64_t deadline = 0;
         while (true)
         {
             uint32_t ep = (uint32_t)ldg_acquire_sys_u32(&ctx->cpusum_stage_cpu);
-            if (ep >= cc) break;
-            __nanosleep(sleep);
-            if (sleep < SYNC_MAX_SLEEP) sleep <<= 1;
-            else if (check_timeout(ctx, deadline, "pg_all_reduce_cpu_recv_kernel"))
+            if (ep >= target) break;
+            if (spins < 256)
             {
-                *abort_flag = 1;
-                break;
+                ++spins;
+                __nanosleep(32);
+            }
+            else
+            {
+                if (!deadline) deadline = sync_deadline();
+                __nanosleep(sleep);
+                if (sleep < SYNC_MAX_SLEEP) sleep <<= 1;
+                else if (check_timeout(ctx, deadline, "pg_all_reduce_cpu_single_kernel"))
+                {
+                    *abort_flag = 1;
+                    break;
+                }
             }
         }
     }
     __syncthreads();
+    if (*abort_flag) return;
 
-    uint32_t stage = (cc - 1u) & 0x7fffffffu;
     const uint8_t* src = shbuf_ptr + buf_slot_size * MAX_DEVICES + (stage % max_buf_stages) * CPUREDUCE_CHUNK_SIZE;
     arc_wire_recv<dtype>(src, data_ptr, data_ptr + data_size, t, NUM_THREADS);
 
@@ -538,7 +524,7 @@ void pg_all_reduce_cpu_recv_kernel
     // step with the global stage sequence
     __syncthreads();
     if (t == 0)
-        stg_release_sys_u32(ctx->cpusum_stage_recv + this_device * REDUCE_STAGE_STRIDE, cc);
+        stg_release_sys_u32(ctx->cpusum_stage_recv + this_device * REDUCE_STAGE_STRIDE, target);
 }
 
 void pg_all_reduce_cpu
@@ -595,31 +581,25 @@ void pg_all_reduce_cpu
         if (!logged && trace_wire) { logged = true; printf(" -- all_reduce: fp16 wire active\n"); }
     }
 
-    // Single-chunk payloads (all decode-size reduces) take the split send/recv path; larger
+    // Single-chunk payloads (all decode-size reduces) take the 1-block fused send+recv path; larger
     // payloads use the cooperative kernel, whose resident blocks pipeline send/recv across chunks
     if (cpu_data_size <= CPUREDUCE_CHUNK_SIZE)
     {
         PGContext* ctx_d = (PGContext*) ctx_dev;
         if (tensor.dtype() == at::kFloat)
         {
-            pg_all_reduce_cpu_send_kernel<PARCK_MODE_FLOAT><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor);
-            pg_all_reduce_cpu_recv_kernel<PARCK_MODE_FLOAT><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, abort_flag_ptr);
+            pg_all_reduce_cpu_single_kernel<PARCK_MODE_FLOAT><<<1, NUM_THREADS, 0, stream>>>
+                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor, abort_flag_ptr);
         }
         else if (tensor.dtype() == at::kHalf && !fp16_wire)
         {
-            pg_all_reduce_cpu_send_kernel<PARCK_MODE_HALF><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor);
-            pg_all_reduce_cpu_recv_kernel<PARCK_MODE_HALF><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, abort_flag_ptr);
+            pg_all_reduce_cpu_single_kernel<PARCK_MODE_HALF><<<1, NUM_THREADS, 0, stream>>>
+                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor, abort_flag_ptr);
         }
         else if (tensor.dtype() == at::kBFloat16 || fp16_wire)
         {
-            pg_all_reduce_cpu_send_kernel<PARCK_MODE_BF16><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor);
-            pg_all_reduce_cpu_recv_kernel<PARCK_MODE_BF16><<<1, NUM_THREADS, 0, stream>>>
-                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, abort_flag_ptr);
+            pg_all_reduce_cpu_single_kernel<PARCK_MODE_BF16><<<1, NUM_THREADS, 0, stream>>>
+                (ctx_d, this_device, data_ptr, shbuf_ptr, device_data_size, shbuf_size, contributor, abort_flag_ptr);
         }
         else TORCH_CHECK(false, "pg_all_reduce_cpu: Unknown dtype");
     }
@@ -692,4 +672,667 @@ void pg_all_reduce_cpu
     // Master also queues up CPU reduction. Job will be popped in separate CPU reduce process
     if (is_master)
         push_reduce_job((PGContext*) ctx, cpu_data_size, device_mask, wire_dtype);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct GPU-SHM decode all-reduce (no CPU helper process in the critical path)
+//
+// Each rank writes its 16-byte-vectorized wire payload (8x bf16 or 8x fp16) into its own slot
+// in pinned host SHM, publishes its dense-rank stage counter, polls peers directly, and sums
+// all contributing ranks in canonical ascending rank order (0..NRANKS-1) in fp32 so every GPU
+// produces bit-identical results across architectures.
+//
+// Ring safety: a rank cannot start stage s+2 without first finishing stage s+1, which required
+// every peer to publish stage s+1 (after finishing stage s). With DIRECT_REDUCE_SLOTS = 8 (>=3),
+// no rank can ever overwrite a slot still being read by a peer, with zero recv-ack flags.
+
+template <int dtype>
+__device__ __forceinline__ uint4 direct_pack_u4(const uint8_t* data, int i)
+{
+    if constexpr (dtype == PARCK_MODE_FLOAT)
+    {
+        const uint4* d4 = (const uint4*) data;
+        uint4 v0 = d4[2 * i];
+        uint4 v1 = d4[2 * i + 1];
+        return uint4 {
+            ((v0.y + 0x8000u) & 0xffff0000u) | ((v0.x + 0x8000u) >> 16),
+            ((v0.w + 0x8000u) & 0xffff0000u) | ((v0.z + 0x8000u) >> 16),
+            ((v1.y + 0x8000u) & 0xffff0000u) | ((v1.x + 0x8000u) >> 16),
+            ((v1.w + 0x8000u) & 0xffff0000u) | ((v1.z + 0x8000u) >> 16)
+        };
+    }
+    else
+    {
+        // PARCK_MODE_HALF (fp16 wire) and PARCK_MODE_BF16 (bf16 wire): raw 16B copy
+        return ((const uint4*) data)[i];
+    }
+}
+
+template <int dtype>
+__device__ __forceinline__ void direct_unpack_8f(uint4 p, float out[8])
+{
+    if constexpr (dtype == PARCK_MODE_HALF)
+    {
+        half2 h0 = *reinterpret_cast<const half2*>(&p.x);
+        half2 h1 = *reinterpret_cast<const half2*>(&p.y);
+        half2 h2 = *reinterpret_cast<const half2*>(&p.z);
+        half2 h3 = *reinterpret_cast<const half2*>(&p.w);
+        out[0] = __half2float(h0.x); out[1] = __half2float(h0.y);
+        out[2] = __half2float(h1.x); out[3] = __half2float(h1.y);
+        out[4] = __half2float(h2.x); out[5] = __half2float(h2.y);
+        out[6] = __half2float(h3.x); out[7] = __half2float(h3.y);
+    }
+    else
+    {
+        out[0] = __uint_as_float(p.x << 16);
+        out[1] = __uint_as_float(p.x & 0xffff0000u);
+        out[2] = __uint_as_float(p.y << 16);
+        out[3] = __uint_as_float(p.y & 0xffff0000u);
+        out[4] = __uint_as_float(p.z << 16);
+        out[5] = __uint_as_float(p.z & 0xffff0000u);
+        out[6] = __uint_as_float(p.w << 16);
+        out[7] = __uint_as_float(p.w & 0xffff0000u);
+    }
+}
+
+template <int dtype>
+__device__ __forceinline__ void direct_round_wire_8f(float acc[8])
+{
+    if constexpr (dtype == PARCK_MODE_HALF)
+    {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            acc[k] = __half2float(__float2half_rn(acc[k]));
+    }
+    else
+    {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            acc[k] = __uint_as_float((__float_as_uint(acc[k]) + 0x8000u) & 0xffff0000u);
+    }
+}
+
+template <int dtype>
+__device__ __forceinline__ void direct_store_8f(uint8_t* data, int i, const float acc[8])
+{
+    if constexpr (dtype == PARCK_MODE_FLOAT)
+    {
+        uint4* d4 = (uint4*) data;
+        d4[2 * i] = uint4 {
+            (__float_as_uint(acc[0]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[1]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[2]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[3]) + 0x8000u) & 0xffff0000u
+        };
+        d4[2 * i + 1] = uint4 {
+            (__float_as_uint(acc[4]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[5]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[6]) + 0x8000u) & 0xffff0000u,
+            (__float_as_uint(acc[7]) + 0x8000u) & 0xffff0000u
+        };
+    }
+    else if constexpr (dtype == PARCK_MODE_HALF)
+    {
+        half2 h0 = __floats2half2_rn(acc[0], acc[1]);
+        half2 h1 = __floats2half2_rn(acc[2], acc[3]);
+        half2 h2 = __floats2half2_rn(acc[4], acc[5]);
+        half2 h3 = __floats2half2_rn(acc[6], acc[7]);
+        uint4 packed;
+        packed.x = *reinterpret_cast<uint32_t*>(&h0);
+        packed.y = *reinterpret_cast<uint32_t*>(&h1);
+        packed.z = *reinterpret_cast<uint32_t*>(&h2);
+        packed.w = *reinterpret_cast<uint32_t*>(&h3);
+        ((uint4*) data)[i] = packed;
+    }
+    else
+    {
+        uint4 packed {
+            (((__float_as_uint(acc[1]) + 0x8000u) & 0xffff0000u) | ((__float_as_uint(acc[0]) + 0x8000u) >> 16)),
+            (((__float_as_uint(acc[3]) + 0x8000u) & 0xffff0000u) | ((__float_as_uint(acc[2]) + 0x8000u) >> 16)),
+            (((__float_as_uint(acc[5]) + 0x8000u) & 0xffff0000u) | ((__float_as_uint(acc[4]) + 0x8000u) >> 16)),
+            (((__float_as_uint(acc[7]) + 0x8000u) & 0xffff0000u) | ((__float_as_uint(acc[6]) + 0x8000u) >> 16))
+        };
+        ((uint4*) data)[i] = packed;
+    }
+}
+
+template <int NRANKS>
+__device__ __forceinline__ uint32_t direct_sync_peers
+(
+    PGContext* __restrict__ ctx,
+    int rank,
+    uint32_t stage,
+    bool contributor,
+    uint32_t* abort_flag
+)
+{
+    uint32_t target = (stage + 1u) & 0x7fffffffu;
+    uint32_t pub = contributor ? target : (target | 0x80000000u);
+    stg_release_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE, pub);
+
+    uint32_t cmask = contributor ? (1u << rank) : 0u;
+    #pragma unroll
+    for (int r = 0; r < NRANKS; ++r)
+    {
+        if (r == rank) continue;
+        uint32_t spins = 0;
+        uint64_t sleep = SYNC_MIN_SLEEP;
+        uint64_t deadline = 0;
+        uint32_t fv = 0;
+        while (true)
+        {
+            fv = (uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + r * REDUCE_STAGE_STRIDE);
+            if ((fv & 0x7fffffffu) >= target) break;
+            if (spins < 256)
+            {
+                ++spins;
+                __nanosleep(32);
+            }
+            else
+            {
+                if (!deadline) deadline = sync_deadline();
+                __nanosleep(sleep);
+                if (sleep < SYNC_MAX_SLEEP) sleep <<= 1;
+                else if (check_timeout(ctx, deadline, "pg_all_reduce_direct"))
+                {
+                    *abort_flag = 1;
+                    return 0u;
+                }
+            }
+        }
+        if ((fv & 0x80000000u) == 0u) cmask |= (1u << r);
+    }
+    return cmask;
+}
+
+template <int dtype, int NRANKS>
+__global__ __launch_bounds__(NUM_THREADS)
+void pg_all_reduce_direct_kernel
+(
+    PGContext* __restrict__ ctx,
+    uint8_t* __restrict__ shbuf_ptr,
+    uint8_t* __restrict__ data_ptr,
+    int n8,
+    int rank,
+    uint32_t stage,
+    bool contributor,
+    uint32_t* abort_flag
+)
+{
+    int t = threadIdx.x;
+    uint32_t slot = stage & (DIRECT_REDUCE_SLOTS - 1u);
+    uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+
+    // Keep first 16B pack in register when the whole payload fits in one pass (common q_len=1 case)
+    uint4 cached_pack = {0, 0, 0, 0};
+    if (contributor)
+    {
+        if (n8 <= NUM_THREADS)
+        {
+            if (t < n8)
+            {
+                cached_pack = direct_pack_u4<dtype>(data_ptr, t);
+                my_dst[t] = cached_pack;
+            }
+        }
+        else
+        {
+            for (int i = t; i < n8; i += NUM_THREADS)
+                my_dst[i] = direct_pack_u4<dtype>(data_ptr, i);
+        }
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_cmask;
+    if (t == 0)
+        s_cmask = direct_sync_peers<NRANKS>(ctx, rank, stage, contributor, abort_flag);
+    __syncthreads();
+    if (*abort_flag) return;
+    uint32_t cmask = s_cmask;
+
+    for (int i = t; i < n8; i += NUM_THREADS)
+    {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        bool first = true;
+        #pragma unroll
+        for (int r = 0; r < NRANKS; ++r)
+        {
+            if (!(cmask & (1u << r))) continue;
+            uint4 p;
+            if (r == rank)
+                p = (n8 <= NUM_THREADS) ? cached_pack : direct_pack_u4<dtype>(data_ptr, i);
+            else
+            {
+                const uint4* peer_src = (const uint4*)(shbuf_ptr + (size_t)(r * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+                p = peer_src[i];
+            }
+            float vals[8];
+            direct_unpack_8f<dtype>(p, vals);
+            if (first)
+            {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] = vals[k];
+                first = false;
+            }
+            else
+            {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] += vals[k];
+            }
+        }
+        direct_store_8f<dtype>(data_ptr, i, acc);
+    }
+}
+
+void pg_all_reduce_direct
+(
+    uintptr_t ctx,
+    uintptr_t ctx_dev,
+    int world_size,
+    int rank,
+    int this_device,
+    at::Tensor& tensor,
+    bool contributor,
+    uintptr_t shbuf_dev,
+    uint32_t stage,
+    at::Tensor& abort_flag
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    pg_check_timeout(ctx);
+
+    const size_t numel = tensor.numel();
+    if (!numel) return;
+    TORCH_CHECK(numel % 8 == 0, "pg_all_reduce_direct: numel must be multiple of 8");
+    TORCH_CHECK(numel * 2 <= DIRECT_REDUCE_SLOT_BYTES, "pg_all_reduce_direct: payload exceeds slot size");
+    TORCH_CHECK(world_size >= 2 && world_size <= 4, "pg_all_reduce_direct: unsupported world_size");
+
+    PGContext* ctx_d = (PGContext*) ctx_dev;
+    uint8_t* shbuf_ptr = (uint8_t*) shbuf_dev;
+    uint8_t* data_ptr = (uint8_t*) tensor.data_ptr();
+    uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
+    int n8 = (int)(numel >> 3);
+
+    #define LAUNCH_DIRECT(DTYPE) \
+        do { \
+            if (world_size == 2) \
+                pg_all_reduce_direct_kernel<DTYPE, 2><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+            else if (world_size == 3) \
+                pg_all_reduce_direct_kernel<DTYPE, 3><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+            else \
+                pg_all_reduce_direct_kernel<DTYPE, 4><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+        } while (0)
+
+    if (tensor.dtype() == at::kFloat) LAUNCH_DIRECT(PARCK_MODE_FLOAT);
+    else if (tensor.dtype() == at::kHalf) LAUNCH_DIRECT(PARCK_MODE_HALF);
+    else if (tensor.dtype() == at::kBFloat16) LAUNCH_DIRECT(PARCK_MODE_BF16);
+    else TORCH_CHECK(false, "pg_all_reduce_direct: Unknown dtype");
+    #undef LAUNCH_DIRECT
+
+    cuda_check(cudaPeekAtLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused Direct GPU-SHM All-Reduce + Residual Add (residual_x += reduced) + RMSNorm -> y_norm
+//
+// Parallelizes multiple rows across warps of the 1024-thread block (rows=1 -> 32 warps/row,
+// rows=2 -> 16 warps/row, rows=4 -> 8 warps/row, rows=5..8 -> 4 warps/row, etc.) so MTP verify
+// batches reduce and normalize all rows concurrently in one pass.
+
+template <int py_dtype, int NRANKS>
+__global__ __launch_bounds__(NUM_THREADS)
+void pg_all_reduce_direct_resid_rmsnorm_kernel
+(
+    PGContext* __restrict__ ctx,
+    uint8_t* __restrict__ shbuf_ptr,
+    const uint8_t* __restrict__ partial_y,
+    uint8_t* __restrict__ residual_x,
+    const uint8_t* __restrict__ norm_w,
+    uint8_t* __restrict__ y_norm,
+    int rows,
+    int dim,
+    float eps,
+    float constant_bias,
+    float constant_scale,
+    int res_fp16,
+    int w_mode,       // 0 = unweighted, 1 = fp16 weight, 2 = bf16 weight
+    int out_fp32,
+    int rank,
+    uint32_t stage,
+    bool contributor,
+    uint32_t* abort_flag
+)
+{
+    int t = threadIdx.x;
+    int d8 = dim >> 3;
+    int n8 = rows * d8;
+    uint32_t slot = stage & (DIRECT_REDUCE_SLOTS - 1u);
+    uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+
+    // Phase 1: send partial_y (16B vectorized wire format)
+    uint4 cached_pack = {0, 0, 0, 0};
+    if (contributor)
+    {
+        if (n8 <= NUM_THREADS)
+        {
+            if (t < n8)
+            {
+                cached_pack = direct_pack_u4<py_dtype>(partial_y, t);
+                my_dst[t] = cached_pack;
+            }
+        }
+        else
+        {
+            for (int i = t; i < n8; i += NUM_THREADS)
+                my_dst[i] = direct_pack_u4<py_dtype>(partial_y, i);
+        }
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_cmask;
+    if (t == 0)
+        s_cmask = direct_sync_peers<NRANKS>(ctx, rank, stage, contributor, abort_flag);
+    __syncthreads();
+    if (*abort_flag) return;
+    uint32_t cmask = s_cmask;
+
+    // Phase 2: partition 32 warps evenly across rows (exact floor division, so rows=3 gets 10 warps/row
+    // and rows=5 gets 6 warps/row -> 960/1024 active threads instead of wasting 37.5% on next-pow2)
+    int warp_id = t >> 5;
+    int lane_id = t & 31;
+    int row_groups = (rows < 32) ? rows : 32;
+    int warps_per_row = 32 / row_groups;
+    int row_slot = warp_id / warps_per_row;
+    int local_warp = warp_id - row_slot * warps_per_row;
+    int local_t = local_warp * 32 + lane_id;
+    int row_threads = warps_per_row * 32;
+
+    __shared__ float s_warp_sum[32];
+
+    for (int row_base = 0; row_base < rows; row_base += row_groups)
+    {
+        int row = (row_slot < row_groups) ? (row_base + row_slot) : rows;
+        float sq = 0.0f;
+        float cached_x[4][8];
+        bool keep_reg = (d8 <= 4 * row_threads);
+
+        if (row < rows)
+        {
+            size_t row_off = (size_t)row * dim;
+            int iter = 0;
+            for (int j = local_t; j < d8; j += row_threads, ++iter)
+            {
+                int i = row * d8 + j;
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                bool first = true;
+                #pragma unroll
+                for (int r = 0; r < NRANKS; ++r)
+                {
+                    if (!(cmask & (1u << r))) continue;
+                    uint4 p;
+                    if (r == rank)
+                        p = (n8 <= NUM_THREADS && i == t) ? cached_pack : direct_pack_u4<py_dtype>(partial_y, i);
+                    else
+                    {
+                        const uint4* peer_src = (const uint4*)(shbuf_ptr + (size_t)(r * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+                        p = peer_src[i];
+                    }
+                    float vals[8];
+                    direct_unpack_8f<py_dtype>(p, vals);
+                    if (first)
+                    {
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) acc[k] = vals[k];
+                        first = false;
+                    }
+                    else
+                    {
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) acc[k] += vals[k];
+                    }
+                }
+                direct_round_wire_8f<py_dtype>(acc);
+
+                // residual_x += acc (matching norm.cu's add_resid_in rounding)
+                float xv[8];
+                if (res_fp16)
+                {
+                    uint4 rv = ((const uint4*)((const half*)residual_x + row_off))[j];
+                    half2 h0 = *reinterpret_cast<const half2*>(&rv.x);
+                    half2 h1 = *reinterpret_cast<const half2*>(&rv.y);
+                    half2 h2 = *reinterpret_cast<const half2*>(&rv.z);
+                    half2 h3 = *reinterpret_cast<const half2*>(&rv.w);
+                    h0 = __floats2half2_rn(__half2float(h0.x) + acc[0], __half2float(h0.y) + acc[1]);
+                    h1 = __floats2half2_rn(__half2float(h1.x) + acc[2], __half2float(h1.y) + acc[3]);
+                    h2 = __floats2half2_rn(__half2float(h2.x) + acc[4], __half2float(h2.y) + acc[5]);
+                    h3 = __floats2half2_rn(__half2float(h3.x) + acc[6], __half2float(h3.y) + acc[7]);
+                    uint4 out_r;
+                    out_r.x = *reinterpret_cast<uint32_t*>(&h0);
+                    out_r.y = *reinterpret_cast<uint32_t*>(&h1);
+                    out_r.z = *reinterpret_cast<uint32_t*>(&h2);
+                    out_r.w = *reinterpret_cast<uint32_t*>(&h3);
+                    ((uint4*)((half*)residual_x + row_off))[j] = out_r;
+                    xv[0] = __half2float(h0.x); xv[1] = __half2float(h0.y);
+                    xv[2] = __half2float(h1.x); xv[3] = __half2float(h1.y);
+                    xv[4] = __half2float(h2.x); xv[5] = __half2float(h2.y);
+                    xv[6] = __half2float(h3.x); xv[7] = __half2float(h3.y);
+                }
+                else
+                {
+                    float4* rx4 = (float4*)((float*)residual_x + row_off);
+                    float4 r0 = rx4[2 * j];
+                    float4 r1 = rx4[2 * j + 1];
+                    xv[0] = r0.x + acc[0]; xv[1] = r0.y + acc[1];
+                    xv[2] = r0.z + acc[2]; xv[3] = r0.w + acc[3];
+                    xv[4] = r1.x + acc[4]; xv[5] = r1.y + acc[5];
+                    xv[6] = r1.z + acc[6]; xv[7] = r1.w + acc[7];
+                    rx4[2 * j]     = float4{xv[0], xv[1], xv[2], xv[3]};
+                    rx4[2 * j + 1] = float4{xv[4], xv[5], xv[6], xv[7]};
+                }
+
+                #pragma unroll
+                for (int k = 0; k < 8; ++k)
+                {
+                    sq = fmaf(xv[k], xv[k], sq);
+                    if (keep_reg) cached_x[iter][k] = xv[k];
+                }
+            }
+        }
+
+        // Warp + deterministic cross-warp reduction for this row
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sq += __shfl_xor_sync(0xffffffffu, sq, off);
+
+        float rsum = 0.0f;
+        if (warps_per_row > 1)
+        {
+            if (lane_id == 0) s_warp_sum[warp_id] = sq;
+            __syncthreads();
+            if (row < rows)
+            {
+                int wbase = row_slot * warps_per_row;
+                for (int w = 0; w < warps_per_row; ++w)
+                    rsum += s_warp_sum[wbase + w];
+            }
+        }
+        else
+        {
+            rsum = sq;
+        }
+
+        if (row < rows)
+        {
+            float rmf = rsqrtf(rsum / (float)dim + eps) * constant_scale;
+            size_t row_off = (size_t)row * dim;
+            int iter = 0;
+            for (int j = local_t; j < d8; j += row_threads, ++iter)
+            {
+                float xv[8];
+                if (keep_reg)
+                {
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) xv[k] = cached_x[iter][k];
+                }
+                else if (res_fp16)
+                {
+                    uint4 rv = ((const uint4*)((const half*)residual_x + row_off))[j];
+                    half2 h0 = *reinterpret_cast<const half2*>(&rv.x);
+                    half2 h1 = *reinterpret_cast<const half2*>(&rv.y);
+                    half2 h2 = *reinterpret_cast<const half2*>(&rv.z);
+                    half2 h3 = *reinterpret_cast<const half2*>(&rv.w);
+                    xv[0] = __half2float(h0.x); xv[1] = __half2float(h0.y);
+                    xv[2] = __half2float(h1.x); xv[3] = __half2float(h1.y);
+                    xv[4] = __half2float(h2.x); xv[5] = __half2float(h2.y);
+                    xv[6] = __half2float(h3.x); xv[7] = __half2float(h3.y);
+                }
+                else
+                {
+                    const float4* rx4 = (const float4*)((const float*)residual_x + row_off);
+                    float4 r0 = rx4[2 * j];
+                    float4 r1 = rx4[2 * j + 1];
+                    xv[0] = r0.x; xv[1] = r0.y; xv[2] = r0.z; xv[3] = r0.w;
+                    xv[4] = r1.x; xv[5] = r1.y; xv[6] = r1.z; xv[7] = r1.w;
+                }
+
+                if (w_mode == 1)
+                {
+                    uint4 wv = ((const uint4*)norm_w)[j];
+                    half2 h0 = *reinterpret_cast<const half2*>(&wv.x);
+                    half2 h1 = *reinterpret_cast<const half2*>(&wv.y);
+                    half2 h2 = *reinterpret_cast<const half2*>(&wv.z);
+                    half2 h3 = *reinterpret_cast<const half2*>(&wv.w);
+                    float w[8] = {
+                        __half2float(h0.x) + constant_bias, __half2float(h0.y) + constant_bias,
+                        __half2float(h1.x) + constant_bias, __half2float(h1.y) + constant_bias,
+                        __half2float(h2.x) + constant_bias, __half2float(h2.y) + constant_bias,
+                        __half2float(h3.x) + constant_bias, __half2float(h3.y) + constant_bias
+                    };
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) xv[k] = xv[k] * w[k] * rmf;
+                }
+                else if (w_mode == 2)
+                {
+                    uint4 wv = ((const uint4*)norm_w)[j];
+                    float w[8] = {
+                        __uint_as_float(wv.x << 16) + constant_bias,
+                        __uint_as_float(wv.x & 0xffff0000u) + constant_bias,
+                        __uint_as_float(wv.y << 16) + constant_bias,
+                        __uint_as_float(wv.y & 0xffff0000u) + constant_bias,
+                        __uint_as_float(wv.z << 16) + constant_bias,
+                        __uint_as_float(wv.z & 0xffff0000u) + constant_bias,
+                        __uint_as_float(wv.w << 16) + constant_bias,
+                        __uint_as_float(wv.w & 0xffff0000u) + constant_bias
+                    };
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) xv[k] = xv[k] * w[k] * rmf;
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) xv[k] = xv[k] * rmf;
+                }
+
+                if (out_fp32)
+                {
+                    float4* yo4 = (float4*)((float*)y_norm + row_off);
+                    yo4[2 * j]     = float4{xv[0], xv[1], xv[2], xv[3]};
+                    yo4[2 * j + 1] = float4{xv[4], xv[5], xv[6], xv[7]};
+                }
+                else
+                {
+                    half2 o0 = __floats2half2_rn(xv[0], xv[1]);
+                    half2 o1 = __floats2half2_rn(xv[2], xv[3]);
+                    half2 o2 = __floats2half2_rn(xv[4], xv[5]);
+                    half2 o3 = __floats2half2_rn(xv[6], xv[7]);
+                    uint4 packed;
+                    packed.x = *reinterpret_cast<uint32_t*>(&o0);
+                    packed.y = *reinterpret_cast<uint32_t*>(&o1);
+                    packed.z = *reinterpret_cast<uint32_t*>(&o2);
+                    packed.w = *reinterpret_cast<uint32_t*>(&o3);
+                    ((uint4*)((half*)y_norm + row_off))[j] = packed;
+                }
+            }
+        }
+
+        if (warps_per_row > 1 && row_base + row_groups < rows)
+            __syncthreads();
+    }
+}
+
+void pg_all_reduce_direct_resid_rmsnorm
+(
+    uintptr_t ctx,
+    uintptr_t ctx_dev,
+    int world_size,
+    int rank,
+    int this_device,
+    const at::Tensor& partial_y,
+    at::Tensor& residual_x,
+    const c10::optional<at::Tensor>& norm_w,
+    at::Tensor& y_norm,
+    float eps,
+    float constant_bias,
+    float constant_scale,
+    bool contributor,
+    uintptr_t shbuf_dev,
+    uint32_t stage,
+    at::Tensor& abort_flag
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    pg_check_timeout(ctx);
+
+    const size_t numel = partial_y.numel();
+    if (!numel) return;
+    int dim = (int) partial_y.size(-1);
+    int rows = (int) (numel / dim);
+    TORCH_CHECK(dim % 8 == 0, "pg_all_reduce_direct_resid_rmsnorm: dim must be multiple of 8");
+    TORCH_CHECK(numel * 2 <= DIRECT_REDUCE_SLOT_BYTES, "pg_all_reduce_direct_resid_rmsnorm: payload exceeds slot size");
+    TORCH_CHECK(world_size >= 2 && world_size <= 4, "pg_all_reduce_direct_resid_rmsnorm: unsupported world_size");
+    TORCH_CHECK(residual_x.dtype() == at::kFloat || residual_x.dtype() == at::kHalf, "bad residual_x dtype");
+    TORCH_CHECK(y_norm.dtype() == at::kFloat || y_norm.dtype() == at::kHalf, "bad y_norm dtype");
+
+    int res_fp16 = (residual_x.dtype() == at::kHalf) ? 1 : 0;
+    int out_fp32 = (y_norm.dtype() == at::kFloat) ? 1 : 0;
+    int w_mode = 0;
+    const uint8_t* w_ptr = nullptr;
+    if (norm_w.has_value())
+    {
+        const at::Tensor& wt = norm_w.value();
+        w_ptr = (const uint8_t*) wt.data_ptr();
+        if (wt.dtype() == at::kHalf) w_mode = 1;
+        else if (wt.dtype() == at::kBFloat16) w_mode = 2;
+        else TORCH_CHECK(false, "pg_all_reduce_direct_resid_rmsnorm: unsupported norm_w dtype");
+    }
+
+    PGContext* ctx_d = (PGContext*) ctx_dev;
+    uint8_t* shbuf_ptr = (uint8_t*) shbuf_dev;
+    const uint8_t* py_ptr = (const uint8_t*) partial_y.data_ptr();
+    uint8_t* rx_ptr = (uint8_t*) residual_x.data_ptr();
+    uint8_t* yn_ptr = (uint8_t*) y_norm.data_ptr();
+    uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
+
+    #define LAUNCH_FUSED(DTYPE) \
+        do { \
+            if (world_size == 2) \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 2><<<1, NUM_THREADS, 0, stream>>> \
+                    (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
+            else if (world_size == 3) \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 3><<<1, NUM_THREADS, 0, stream>>> \
+                    (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
+            else \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 4><<<1, NUM_THREADS, 0, stream>>> \
+                    (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
+        } while (0)
+
+    if (partial_y.dtype() == at::kFloat) LAUNCH_FUSED(PARCK_MODE_FLOAT);
+    else if (partial_y.dtype() == at::kHalf) LAUNCH_FUSED(PARCK_MODE_HALF);
+    else if (partial_y.dtype() == at::kBFloat16) LAUNCH_FUSED(PARCK_MODE_BF16);
+    else TORCH_CHECK(false, "pg_all_reduce_direct_resid_rmsnorm: Unknown partial_y dtype");
+    #undef LAUNCH_FUSED
+
+    cuda_check(cudaPeekAtLastError());
 }

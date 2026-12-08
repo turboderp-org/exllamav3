@@ -68,6 +68,9 @@ class Model_TPMixin:
         # command yet when forward_tp returns
         self.tp_pending_acks = []
         self.tp_pending_refs = None
+        # Deferred GDN/Mamba recurrent-state rewinds (see GDNState.rewind): piggybacked onto the
+        # next forward_tp/prefill_tp or flushed before any other TP-wide RPC
+        self.tp_pending_rewinds = []
 
     def create_tp_context(self, tp_backend: str):
         """
@@ -163,6 +166,7 @@ class Model_TPMixin:
         log_tp(None, "Destroying TP context")
 
         # Collect any deferred forward acks so quit commands aren't interleaved with stale results
+        self.tp_pending_rewinds = []
         try:
             self.tp_drain_acks()
         except Exception:
@@ -304,6 +308,18 @@ class Model_TPMixin:
         return r
 
 
+    def tp_flush_rewinds(self):
+        if not self.tp_pending_rewinds:
+            return
+        from ..modules.gated_delta_net import mp_cache_recurrent_rewind
+        rewinds, self.tp_pending_rewinds = self.tp_pending_rewinds, []
+        for rw in rewinds:
+            for device in self.active_devices:
+                self.tp_worker_dispatch(device, mp_cache_recurrent_rewind, rw)
+            for device in self.active_devices:
+                self.tp_worker_result(device)
+
+
     def tp_worker_dispatch_wait_multi(self, active_devices: list[int], fn, args, dev_args: list | None = None):
         """
         Dispatch a function to multiple workers and wait for all corresponding results.
@@ -311,6 +327,7 @@ class Model_TPMixin:
         For TP-wide calls, pass devices in self.active_devices order so the output-device pseudo-worker remains
         last for both dispatch and result collection.
         """
+        self.tp_flush_rewinds()
         self.tp_worker_dispatch_multi(active_devices, fn, args, dev_args)
         return self.tp_worker_wait_multi(active_devices)
 
@@ -364,6 +381,7 @@ class Model_TPMixin:
         process, this order gives child workers a chance to enter any collective/barrier before the main process
         does.
         """
+        self.tp_flush_rewinds()
         for device in self.active_devices:
             self.tp_worker_dispatch(device, func, args)
         for device in self.active_devices:
@@ -387,18 +405,15 @@ class Model_TPMixin:
         return r
 
 
-    def tp_dispatch_lm_head_argmax(self, args, return_max: bool = False):
+    def tp_dispatch_lm_head_argmax(self, state: torch.Tensor, return_max: bool = False):
         """
         Compute argmax over a tensor-parallel sharded LM head.
 
         Each device that owns a non-empty LM-head slice computes local maximum values and vocabulary indices for
-        its shard. The partial maxima are gathered to the output device, where the final winner is selected and the
-        global token index is returned. With return_max, the winning logit value comes back alongside (the same
-        value the layer-split path exports as draft confidence); it is already on the output device from the
-        gather, so this adds no transfer or synchronization.
-
-        Dispatch follows self.active_devices order so the output-device pseudo-worker, if participating, runs after
-        the spawned workers have been sent their local argmax command.
+        its shard. The partial (value, index) pairs are packed into one int32 gather_small to the output device,
+        where the final winner is selected and the global token index is returned. When state is already on the
+        output GPU and every active device participates, state moves across ranks via GPU-side backend.broadcast
+        without a synchronous D2H copy through SMProducer, and child None acks are deferred like forward_tp.
         """
         ad = {}
         for device in self.active_devices:
@@ -407,50 +422,54 @@ class Model_TPMixin:
                 ad[device] = a
 
         if len(ad) == 1 and self.tp_output_device in ad:
+            self.tp_drain_acks()
             v, i = self.tp_worker_dispatch_single(
                 self.tp_output_device,
                 mp_model_forward_lm_head_argmax,
-                args + (ad[self.tp_output_device], None, None, self.config.vocab_size)
+                (state, {}, ad[self.tp_output_device], None, None, self.config.vocab_size)
             )
             return (i, v) if return_max else i
 
         gd = sorted(set(ad.keys()) | {self.tp_output_device})
-        ldims = [1 if d in ad else 0 for d in gd]
+        ldims = [2 if d in ad else 0 for d in gd]
 
-        dispatched = []
+        self.tp_drain_acks()
+        gpu_bcast = (
+            state.is_cuda and
+            state.device.index == self.tp_output_device and
+            len(gd) == len(self.active_devices)
+        )
+        if gpu_bcast:
+            child_in = (tuple(state.shape), state.dtype)
+            out_in = state
+        else:
+            shared = self.tp_producer.send(state)
+            child_in = shared
+            out_in = shared
+
+        child_dispatched = []
         for device in self.active_devices:
-            if device in gd:
-                self.tp_worker_dispatch(
-                    device,
-                    mp_model_forward_lm_head_argmax,
-                    args + (ad.get(device, -1), gd, ldims, self.config.vocab_size)
-                )
-                dispatched.append(device)
+            if device not in gd:
+                continue
+            d_in = out_in if device == self.tp_output_device else child_in
+            d_args = (d_in, {}, ad.get(device, -1), gd, ldims, self.config.vocab_size)
+            conn = self.mp_parent_conn[device]
+            if device != self.tp_output_device:
+                _check_command(mp_model_forward_lm_head_argmax, d_args)
+                child_dispatched.append(device)
+            conn.send((mp_model_forward_lm_head_argmax, d_args))
 
-        results = []
-        for device in dispatched:
-            r = self.tp_worker_result(device)
-            if r is not None:
-                results.append((device, r))
+        out_pair, v_dtype = self.tp_worker_result(self.tp_output_device)
+        self.tp_pending_acks = child_dispatched
+        self.tp_pending_refs = None if gpu_bcast else (child_in,)
 
-        assert len(results) == 1 and results[0][0] == self.tp_output_device, \
-            "TP logic error"
-
-        device = self.tp_output_device
-        vals, inds = [], []
-        all_vals, all_inds = results[0][1]
-        p = 0
-        for d, ldim in zip(gd, ldims):
-            if d in ad:
-                vals.append(all_vals[..., p].to(device))
-                inds.append(all_inds[..., p].to(device))
-            p += ldim
-        vals = torch.stack(vals, dim = -1)
-        inds = torch.stack(inds, dim = -1)
+        pairs = out_pair.view(*out_pair.shape[:-1], -1, 2)
+        vals = pairs[..., 0].view(torch.float32)
+        inds = pairs[..., 1].to(torch.long)
         winner = vals.argmax(dim = -1, keepdim = True)
         argmax = inds.gather(-1, winner).squeeze(-1)
         if return_max:
-            return argmax, vals.gather(-1, winner).squeeze(-1)
+            return argmax, vals.gather(-1, winner).squeeze(-1).to(v_dtype)
         return argmax
 
 
@@ -746,6 +765,10 @@ class Model_TPMixin:
     ):
         self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
 
+        if self.tp_pending_rewinds:
+            params["_tp_rewinds"] = self.tp_pending_rewinds
+            self.tp_pending_rewinds = []
+
         x, reserve = self.prepare_inputs_for_tp(x, params)
         # active_devices order sends work to spawned CUDA workers first and the main-process output device last.
         # mp_model_forward enters backend barriers, so dispatching the synchronous pseudo-worker early would block
@@ -768,6 +791,7 @@ class Model_TPMixin:
         self.tp_pending_acks.append(-1)
         # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        params.pop("_tp_rewinds", None)
         self.restore_tp_params(params, reserve)
         return None
 
@@ -784,6 +808,12 @@ class Model_TPMixin:
         warmup = bool(params.get("tp_warmup"))
         if not warmup:
             self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+        else:
+            self.tp_drain_acks()
+
+        if self.tp_pending_rewinds:
+            params["_tp_rewinds"] = self.tp_pending_rewinds
+            self.tp_pending_rewinds = []
 
         x, reserve = self.prepare_inputs_for_tp(x, params)
         # Keep the output-device pseudo-worker last for the same reason as prefill_tp(): its send() path executes
@@ -814,6 +844,7 @@ class Model_TPMixin:
         # than letting the next family's cache op hit the short steady-state timeout
         if warmup:
             self.tp_drain_acks(timeout = WARMUP_DISPATCH_TIMEOUT)
+        params.pop("_tp_rewinds", None)
         self.restore_tp_params(params, reserve)
         return out
 

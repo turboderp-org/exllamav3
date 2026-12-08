@@ -19,10 +19,16 @@ from ..util import log_tp
 GLOBALS_SIZE = 128*1024
 SHBUF_SIZE = 16 * 1024 ** 2
 _nccl_fp32 = os.environ.get("EXL3_TP_NCCL_FP32", "0") != "0"
+_direct_ar_env = os.environ.get("EXL3_TP_DIRECT_AR", "1") != "0"
+_fused_ar_norm_env = os.environ.get("EXL3_TP_FUSED_AR_NORM", "1") != "0"
+_no_fp16_wire_env = os.environ.get("EXL3_TP_NO_FP16_WIRE", "0") != "0"
 # 17 slots (16 devices + accumulator) x 2MB: 8 ring stages of the 256KB reduce chunk size
 SHBUF_SIZE_R = 17 * 8 * 256 * 1024
 SHBUF_SIZE_S = 16 * 1024
 SHBUF_SIZE_LL = 16 * 1024
+# Direct GPU-SHM ring: 8 slots x 128KB per participating rank (must match DIRECT_REDUCE_* in context.cuh)
+DIRECT_REDUCE_SLOTS = 8
+DIRECT_REDUCE_SLOT_BYTES = 128 * 1024
 # MAX_CPU_REDUCE = SHBUF_SIZE_R // 17 // 256 * 256
 
 class TPBackend:
@@ -36,8 +42,23 @@ class TPBackend:
     def fwd_barrier(self):
         raise NotImplementedError()
 
+    def supports_fused_ar_rmsnorm(self, x: torch.Tensor) -> bool:
+        return False
 
-class TPBackendNull:
+    def can_direct_all_reduce(self, tensor: torch.Tensor) -> bool:
+        return False
+
+    def arm_defer_all_reduce(self, armed: bool):
+        pass
+
+    def try_defer_all_reduce(self, tensor: torch.Tensor, contribution: bool) -> bool:
+        return False
+
+    def take_deferred_all_reduce(self):
+        return None
+
+
+class TPBackendNull(TPBackend):
     """
     Collective-free stand-in used by Model.warmup() in TP mode: every rank walks its module list
     on its own and compiles/tunes its kernels concurrently with the others, never waiting in a
@@ -71,7 +92,7 @@ class TPBackendNull:
         pass
 
 
-class TPBackendNCCL:
+class TPBackendNCCL(TPBackend):
 
     def __init__(
         self,
@@ -218,7 +239,7 @@ class TPBackendNCCL:
         pass
 
 
-class TPBackendNative:
+class TPBackendNative(TPBackend):
 
     def __init__(
         self,
@@ -251,19 +272,39 @@ class TPBackendNative:
         self.shm_r_name = uuid + "_r"
         self.shm_s_name = uuid + "_s"
         self.shm_ll_name = uuid + "_ll"
+        self.shm_d_name = uuid + "_d"
         self.device = device
         self.max_num_devices = max(active_devices) + 1
         self.active_devices = active_devices
+        self.sorted_devices = sorted(active_devices)
+        self.world_size = len(active_devices)
+        self.rank = self.sorted_devices.index(device) if device >= 0 else -1
         self.shbuf_size = shbuf_size
         self.master = master
         self.cpu = cpu
         self.cpu_is_pinned = False
+
+        # Direct GPU-SHM decode all-reduce bypasses the CPU helper process for small world sizes:
+        # for 2 GPUs each GPU reads/writes 1x payload (same PCIe traffic, zero CPU hop); for 3-4 GPUs
+        # direct all-to-all still wins at small decode vectors before fan-in favors the CPU helper.
+        if _direct_ar_env and self.world_size == 2:
+            self.direct_max_wire = DIRECT_REDUCE_SLOT_BYTES
+        elif _direct_ar_env and self.world_size == 3:
+            self.direct_max_wire = 16 * 1024
+        elif _direct_ar_env and self.world_size == 4:
+            self.direct_max_wire = 8 * 1024
+        else:
+            self.direct_max_wire = 0
+        self.direct_stage = 0
+        self._defer_collect = False
+        self._deferred_collect = None
 
         size_g = GLOBALS_SIZE
         size_b = self.shbuf_size
         size_r = SHBUF_SIZE_R
         size_s = SHBUF_SIZE_S
         size_ll = SHBUF_SIZE_LL
+        size_d = self.world_size * DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES if self.direct_max_wire > 0 else 0
 
         if master:
             log_tp(device, f"Creating SHMs")
@@ -277,6 +318,9 @@ class TPBackendNative:
             log_tp(device, f"Created SHM: {self.shm_s_name}, {size_s} bytes")
             self.shm_ll = shared_memory.SharedMemory(create = True, size = size_ll, name = self.shm_ll_name)
             log_tp(device, f"Created SHM: {self.shm_ll_name}, {size_ll} bytes")
+            self.shm_d = shared_memory.SharedMemory(create = True, size = size_d, name = self.shm_d_name) if size_d else None
+            if self.shm_d is not None:
+                log_tp(device, f"Created SHM: {self.shm_d_name}, {size_d} bytes")
             self.buf_g = np.ndarray((size_g,), dtype = np.uint8, buffer = self.shm_g.buf)
             self.buf_b = np.ndarray((size_b,), dtype = np.uint8, buffer = self.shm_b.buf)
             self.buf_r = np.ndarray((size_r,), dtype = np.uint8, buffer = self.shm_r.buf)
@@ -287,12 +331,16 @@ class TPBackendNative:
             self.buf_r[:] = 0
             self.buf_s[:] = 0
             self.buf_ll[:] = 0
+            if self.shm_d is not None:
+                self.buf_d = np.ndarray((size_d,), dtype = np.uint8, buffer = self.shm_d.buf)
+                self.buf_d[:] = 0
         else:
             self.shm_g = None
             self.shm_b = None
             self.shm_r = None
             self.shm_s = None
             self.shm_ll = None
+            self.shm_d = None
             deadline = time.time() + 15
             log_tp(device, f"Opening SHMs")
             first_fnf = True
@@ -313,6 +361,9 @@ class TPBackendNative:
                     if self.shm_ll is None:
                         self.shm_ll = shared_memory.SharedMemory(name = self.shm_ll_name)
                         log_tp(device, f"Opened SHM {self.shm_ll_name}")
+                    if size_d and self.shm_d is None:
+                        self.shm_d = shared_memory.SharedMemory(name = self.shm_d_name)
+                        log_tp(device, f"Opened SHM {self.shm_d_name}")
                     break
                 except (FileNotFoundError, ValueError):
                     # ValueError ("cannot mmap an empty file"): the master has created the name but not sized it yet
@@ -344,11 +395,13 @@ class TPBackendNative:
         self.tensor_r = get_local_tensor(self.shm_r.buf, size_r)
         self.tensor_s = get_local_tensor(self.shm_s.buf, size_s)
         self.tensor_ll = get_local_tensor(self.shm_ll.buf, size_ll)
+        self.tensor_d = get_local_tensor(self.shm_d.buf, size_d) if self.shm_d is not None else None
         self.ptr_g = self.tensor_g.data_ptr()
         self.ptr_b = self.tensor_b.data_ptr()
         self.ptr_r = self.tensor_r.data_ptr()
         self.ptr_s = self.tensor_s.data_ptr()
         self.ptr_ll = self.tensor_ll.data_ptr()
+        self.ptr_d = self.tensor_d.data_ptr() if self.tensor_d is not None else 0
         # Register the shared regions as pinned, mapped host memory and get the device-side aliases to pass to
         # kernels. On Linux desktop the alias equals the host pointer, but under WDDM (native Windows, and
         # potentially WSL2) the host pointer is not directly usable in kernels and the alias must be used instead.
@@ -358,6 +411,7 @@ class TPBackendNative:
         self.dev_r = self.ptr_r
         self.dev_s = self.ptr_s
         self.dev_ll = self.ptr_ll
+        self.dev_d = self.ptr_d
         if not self.cpu:
             def register(name, ptr, nbytes):
                 log_tp(device, f"Host register {name}")
@@ -383,6 +437,8 @@ class TPBackendNative:
             self.dev_r = register("R", self.ptr_r, self.tensor_r.numel())
             self.dev_s = register("S", self.ptr_s, self.tensor_s.numel())
             self.dev_ll = register("LL", self.ptr_ll, self.tensor_ll.numel())
+            if self.tensor_d is not None:
+                self.dev_d = register("D", self.ptr_d, self.tensor_d.numel())
 
         # Init global context
         if master:
@@ -402,6 +458,9 @@ class TPBackendNative:
             cuda_host_unregister(self.ptr_s)
             log_tp(self.device, f"Host unregister LL")
             cuda_host_unregister(self.ptr_ll)
+            if self.tensor_d is not None:
+                log_tp(self.device, f"Host unregister D")
+                cuda_host_unregister(self.ptr_d)
         self.shm_g.close()
         log_tp(self.device, f"Closed {self.shm_g_name}")
         self.shm_b.close()
@@ -412,6 +471,9 @@ class TPBackendNative:
         log_tp(self.device, f"Closed {self.shm_s_name}")
         self.shm_ll.close()
         log_tp(self.device, f"Closed {self.shm_ll_name}")
+        if self.shm_d is not None:
+            self.shm_d.close()
+            log_tp(self.device, f"Closed {self.shm_d_name}")
         if self.master:
             log_tp(self.device, f"Master unlink G")
             self.shm_g.unlink()
@@ -423,6 +485,9 @@ class TPBackendNative:
             self.shm_s.unlink()
             log_tp(self.device, f"Master unlink LL")
             self.shm_ll.unlink()
+            if self.shm_d is not None:
+                log_tp(self.device, f"Master unlink D")
+                self.shm_d.unlink()
 
 
     def fwd_barrier(self):
@@ -456,8 +521,63 @@ class TPBackendNative:
             )
 
 
+    def can_direct_all_reduce(self, tensor: torch.Tensor) -> bool:
+        if self.direct_max_wire <= 0:
+            return False
+        n = tensor.numel()
+        if n == 0 or (n & 7) != 0 or n * 2 > self.direct_max_wire:
+            return False
+        if not tensor.is_contiguous():
+            return False
+        dt = tensor.dtype
+        if dt == torch.half and _no_fp16_wire_env:
+            return False
+        return dt in (torch.float, torch.half, torch.bfloat16)
+
+    def supports_fused_ar_rmsnorm(self, x: torch.Tensor) -> bool:
+        if not _fused_ar_norm_env or self.direct_max_wire <= 0:
+            return False
+        n = x.numel()
+        return (
+            n > 0 and n * 2 <= self.direct_max_wire and
+            x.is_contiguous() and (x.shape[-1] & 7) == 0 and
+            x.dtype in (torch.float, torch.half)
+        )
+
+    def arm_defer_all_reduce(self, armed: bool):
+        self._defer_collect = armed
+        if armed:
+            self._deferred_collect = None
+
+    def try_defer_all_reduce(self, tensor: torch.Tensor, contribution: bool) -> bool:
+        if self._defer_collect and self.can_direct_all_reduce(tensor):
+            self._defer_collect = False
+            self._deferred_collect = (tensor, contribution)
+            return True
+        return False
+
+    def take_deferred_all_reduce(self):
+        d = self._deferred_collect
+        self._deferred_collect = None
+        return d
+
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
-        # if tensor.numel() * 2 < MAX_CPU_REDUCE:
+        if self.can_direct_all_reduce(tensor):
+            stage = self.direct_stage
+            self.direct_stage = (stage + 1) & 0x7fffffff
+            ext.pg_all_reduce_direct(
+                self.ptr_g,
+                self.dev_g,
+                self.world_size,
+                self.rank,
+                self.device,
+                tensor,
+                contribution,
+                self.dev_d,
+                stage,
+                self.abort_flag,
+            )
+            return
         ext.pg_all_reduce_cpu(
             self.ptr_g,
             self.dev_g,
@@ -471,18 +591,37 @@ class TPBackendNative:
             self.master,
             self.abort_flag
         )
-        # else:
-        #     ext.pg_all_reduce(
-        #         self.ptr_g,
-        #         self.dev_g,
-        #         self.active_devices,
-        #         self.device,
-        #         self.active_devices[0],
-        #         tensor,
-        #         self.dev_b,
-        #         self.shbuf_size,
-        #         self.abort_flag
-        #     )
+
+    def all_reduce_resid_rmsnorm(
+        self,
+        partial_y: torch.Tensor,
+        residual_x: torch.Tensor,
+        norm,
+        contribution: bool = True,
+        out_dtype: torch.dtype = torch.half,
+    ) -> torch.Tensor:
+        y_norm = torch.empty(partial_y.shape, dtype = out_dtype, device = partial_y.device)
+        stage = self.direct_stage
+        self.direct_stage = (stage + 1) & 0x7fffffff
+        ext.pg_all_reduce_direct_resid_rmsnorm(
+            self.ptr_g,
+            self.dev_g,
+            self.world_size,
+            self.rank,
+            self.device,
+            partial_y,
+            residual_x,
+            norm.weight,
+            y_norm,
+            norm.rms_norm_eps,
+            norm.constant_bias,
+            norm.constant_scale,
+            contribution,
+            self.dev_d,
+            stage,
+            self.abort_flag,
+        )
+        return y_norm
 
 
     def gather(

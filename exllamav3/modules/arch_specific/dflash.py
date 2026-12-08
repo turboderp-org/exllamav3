@@ -118,11 +118,12 @@ class DFlashInputLayer(Module):
         bsz, seqlen = x.shape
         noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
         x = torch.cat((x, noise_mask), dim = -1)
-        if not self.attached_model().loaded_tp:
-            x = self.attached_model().modules[0].forward(x, params)
+        attached = self.attached_model()
+        if not attached.loaded_tp:
+            x = attached.modules[0].forward(x, params)
         else:
-            x = self.attached_model().tp_producer.send(x)
-            x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
+            emb_mod = attached.tp_output_rank_modules()[0]
+            x = emb_mod.forward(emb_mod.prepare_for_device(x, params), params)
         if self.input_embedding_scale != 1.0:
             x = x * self.input_embedding_scale
         if self.mask_embedding is not None:

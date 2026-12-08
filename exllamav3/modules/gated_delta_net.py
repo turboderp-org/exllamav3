@@ -192,7 +192,9 @@ class GDNState:
             if not self.cache.model.loaded_tp:
                 _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             else:
-                self.cache.model.tp_dispatch_all(mp_cache_recurrent_rewind, (id(self.cache),) + args)
+                # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
+                # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
+                self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
             # The scratch row now holds the committed state: the whole pass, or the replayed
             # accepted prefix. It becomes the base row
             self.parity = 1 - self.parity

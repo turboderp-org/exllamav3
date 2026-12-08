@@ -153,12 +153,13 @@ class Qwen4ExpMTPInputLayer(Module):
             * self.norm_hidden_w
         h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
 
-        # Token embedding via the attached model (in the TP output worker when the target is TP)
-        if not self.attached_model().loaded_tp:
-            emb = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
+        # Token embedding via the attached model (output rank's embedding module runs in this process)
+        attached = self.attached_model()
+        if not attached.loaded_tp:
+            emb = attached.modules[0].forward(x, params, out_dtype = torch.half)
         else:
-            emb = self.attached_model().tp_producer.send(x)
-            emb = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (emb, params)).half()
+            emb_mod = attached.tp_output_rank_modules()[0]
+            emb = emb_mod.forward(emb_mod.prepare_for_device(x, params), params, out_dtype = torch.half)
         emb = self.pre_fc_norm_embedding.forward(to_device(emb, self.device), params)
         emb = self.fc_embedding.forward(emb, params)                           # (b, s, D)
 
