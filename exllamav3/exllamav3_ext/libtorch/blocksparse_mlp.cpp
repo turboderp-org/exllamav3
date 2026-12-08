@@ -73,19 +73,28 @@ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
     }
 }
 
-// EXL3_MOE_SHARED_STREAM=1 (default) runs the shared expert on a dedicated non-blocking aux
-// stream so it overlaps routing + routed MoE, joining on main_stream right before routed Kernel B
-// (CUDA) or the shared-expert merge (ROCm). Set EXL3_MOE_SHARED_STREAM=0 to run on the single
-// main stream.
-static bool moe_shared_stream_enabled()
+// EXL3_MOE_SHARED_STREAM: unset (auto) runs the shared expert on a dedicated non-blocking aux
+// stream whenever the caller allows it (pure-GPU MoE on CUDA and ROCm, overlapping routing +
+// routed MoE before joining on main_stream right before routed Kernel B / shared-expert merge;
+// disabled by default for ROCm CPU-split decode where cross-stream events stall behind
+// hipStreamWaitValue64, issue #706). Set EXL3_MOE_SHARED_STREAM=0 to force single-stream or =1
+// to force aux-stream everywhere.
+static int moe_shared_stream_mode()
 {
-    static int enabled = -1;
-    if (enabled < 0)
+    static int mode = -2;
+    if (mode == -2)
     {
         const char* e = std::getenv("EXL3_MOE_SHARED_STREAM");
-        enabled = (e && *e == '0') ? 0 : 1;
+        if (!e || !*e) mode = -1;
+        else mode = (*e == '0') ? 0 : 1;
     }
-    return enabled != 0;
+    return mode;
+}
+
+static bool moe_shared_stream_use(bool allow_aux_stream)
+{
+    const int mode = moe_shared_stream_mode();
+    return mode == 1 || (mode == -1 && allow_aux_stream);
 }
 
 struct MoeSharedStreamCtx
@@ -138,7 +147,7 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
     cudaEvent_t sh_ready_ev = nullptr;
     c10::optional<c10::cuda::CUDAStreamGuard> aux_guard;
 
-    if (allow_aux_stream && moe_shared_stream_enabled() && out_d_sh)
+    if (moe_shared_stream_use(allow_aux_stream) && out_d_sh)
     {
         int device = y.get_device();
         cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(device).stream();
@@ -194,7 +203,8 @@ void BC_BlockSparseMLP::run_bszN
 (
     const at::Tensor& y,
     at::Tensor& selected_experts,
-    at::Tensor& routing_weights
+    at::Tensor& routing_weights,
+    bool allow_aux_stream
 )
 {
     // Two fused launches per layer cover every (token, expert) slot of the batch (see
@@ -208,10 +218,10 @@ void BC_BlockSparseMLP::run_bszN
 
     c10::cuda::CUDAGuard device_guard(y.device());
 
-    // Shared experts run on an aux stream (default, unless EXL3_MOE_SHARED_STREAM=0) so they
-    // overlap routed MoE execution before merging the result (through the sigmoid gate if any)
+    // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
+    // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
     c10::optional<at::Tensor> sh_o;
-    cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, true);
+    cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, allow_aux_stream);
 #if defined(USE_ROCM)
     if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
 #endif
@@ -252,7 +262,7 @@ void BC_BlockSparseMLP::run_bszN_routed
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
-    if (moe_shared_stream_enabled() && (sh_coop || shared_experts) && out_d_sh)
+    if (moe_shared_stream_use(true) && (sh_coop || shared_experts) && out_d_sh)
     {
         int num_tokens = (int) y.size(0);
         TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");

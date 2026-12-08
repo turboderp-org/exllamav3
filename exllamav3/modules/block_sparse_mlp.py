@@ -1700,7 +1700,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # quantized paths apply), so this is the last tier
         else:
             assert bszn_eligible
-            self.bc.run_bszN(y, selected_experts, routing_weights)
+            # On ROCm with a pending CPU-split handoff, keep the shared expert on main_stream
+            # (unless EXL3_MOE_SHARED_STREAM=1 forces aux stream): cross-stream hipEvent syncs
+            # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
+            # pure-GPU decode keeps the aux-stream overlap.
+            if torch.version.hip and cpu_pending is not None:
+                self.bc.run_bszN(y, selected_experts, routing_weights, False)
+            else:
+                self.bc.run_bszN(y, selected_experts, routing_weights)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
 

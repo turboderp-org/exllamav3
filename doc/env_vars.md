@@ -83,6 +83,15 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
 expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
 rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
 
+### `EXL3_MOE_SHARED_STREAM` (default: unset / auto)
+
+Whether MoE decode runs the shared expert on a dedicated non-blocking auxiliary stream so it
+overlaps routing and routed MoE execution before joining `main_stream` prior to the routed
+merge. When unset (auto), the aux stream is used for pure-GPU MoE on both CUDA and ROCm, and
+disabled for ROCm CPU-split decode where cross-stream `hipEvent` synchronization stalls behind
+`hipStreamWaitValue64` (issue #706). Set to `0` to force single-stream execution everywhere, or `1`
+to force the aux stream everywhere (including ROCm CPU-split decode).
+
 ### `EXL3_HC_FOLD` (default: `1`)
 
 Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts

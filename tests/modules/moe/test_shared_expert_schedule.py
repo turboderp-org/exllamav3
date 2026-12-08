@@ -99,3 +99,42 @@ def test_fused_shared_expert_is_not_run_twice():
     result = BlockSparseMLP.forward(layer, torch.ones(1, 1, 4), {})
     torch.testing.assert_close(result, torch.full((1, 1, 4), 9.))
     assert events == ["fused", "collect"]
+
+
+@pytest.mark.parametrize("hip, pending, expect_disable", [
+    (None, True, False),
+    ("7.2", True, True),
+    ("7.2", False, False),
+])
+def test_rocm_cpu_split_disables_aux_stream(monkeypatch, hip, pending, expect_disable):
+    """ROCm CPU-split decode passes allow_aux_stream=False to run_bszN (issue #706);
+    pure-GPU ROCm and CUDA keep the default aux stream."""
+    monkeypatch.setattr(torch.version, "hip", hip)
+    calls = []
+    output = torch.zeros(1, 4)
+
+    def fused(*args):
+        calls.append(args)
+        output.fill_(1)
+
+    layer = SimpleNamespace(
+        alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32,
+        bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True, bc_routable = False,
+        experts_cfg = SimpleNamespace(out_bszn = output), f_threshold = 128,
+        is_quantized = True, config = SimpleNamespace(infer_params = SimpleNamespace(no_reconstruct = False)),
+        support_quant_paths = True, router_pre_norm = None, routed_pre_norm = None,
+        latent_in = None, latent_out = None, routing_gate = object(), routing_cfg = None,
+        routing_fn = lambda *args: (torch.zeros(1, 1, dtype = torch.long), torch.ones(1, 1)),
+        routing_device = None, cpu_split_first = 0 if pending else None,
+        cpu_split_submit = lambda *args: (None, object() if pending else None),
+        cpu_split_combine = lambda result, *args: result,
+        cpu_offload = False, intermediate_size = 4, num_local_experts = 1, tp_reduce = False,
+        shared_experts = None, shared_experts_post_norm = None,
+        routed_post_norm = None, shared_gate = None,
+    )
+    BlockSparseMLP.forward(layer, torch.ones(1, 1, 4), {})
+    assert len(calls) == 1
+    if expect_disable:
+        assert len(calls[0]) == 4 and calls[0][3] is False
+    else:
+        assert len(calls[0]) == 3

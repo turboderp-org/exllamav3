@@ -202,7 +202,8 @@ struct BC_BlockSparseMLP
     (
         const at::Tensor& y,
         at::Tensor& selected_experts,
-        at::Tensor& routing_weights
+        at::Tensor& routing_weights,
+        bool allow_aux_stream = true
     );
 
     // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
