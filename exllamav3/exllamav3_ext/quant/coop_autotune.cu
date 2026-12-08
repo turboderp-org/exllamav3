@@ -23,7 +23,7 @@
 namespace
 {
 
-constexpr uint64_t COOP_AUTOTUNE_VERSION = 6;
+constexpr uint64_t COOP_AUTOTUNE_VERSION = 7;
 constexpr char DISK_CACHE_MAGIC[8] = { 'E', 'X', '3', 'A', 'T', 'U', 'N', 'E' };
 constexpr uint32_t DISK_CACHE_FORMAT = 1;
 
@@ -457,7 +457,8 @@ void measure_stage
     size_t keep,
     cudaEvent_t start,
     cudaEvent_t end,
-    const ThrashBuffer& thrash_buf
+    const ThrashBuffer& thrash_buf,
+    bool probe = true
 )
 {
     TORCH_CHECK(!candidates.empty(), "CoopKernelAutotuner: no candidates in stage");
@@ -466,28 +467,31 @@ void measure_stage
     {
         candidate.samples.clear();
         candidate.samples.reserve(rounds);
-        CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
-
-        // One untimed launch avoids first-use effects from contaminating the first measured round.
-        cuda_check(EXL3_COOP_LAUNCH
-        (
-            candidate.kernel,
-            dim3(candidate.num_sms, 1, candidate.concurrency),
-            candidate.block_dim,
-            kernel_args,
-            smem,
-            stream
-        ));
-        if (debug_autotune())
+        if (probe)
         {
-            fprintf(stderr, "[autotune probe] kernel=%p grid=%dx%dx%d block=%d smem=%zu ... ",
-                    candidate.kernel, candidate.num_sms, 1, candidate.concurrency, candidate.block_dim, smem);
-            fflush(stderr);
-            cuda_check(cudaStreamSynchronize(stream));
-            fprintf(stderr, "ok\n");
+            CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
+
+            // One untimed launch avoids first-use effects from contaminating the first measured round.
+            cuda_check(EXL3_COOP_LAUNCH
+            (
+                candidate.kernel,
+                dim3(candidate.num_sms, 1, candidate.concurrency),
+                candidate.block_dim,
+                kernel_args,
+                smem,
+                stream
+            ));
+            if (debug_autotune())
+            {
+                fprintf(stderr, "[autotune probe] kernel=%p grid=%dx%dx%d block=%d smem=%zu ... ",
+                        candidate.kernel, candidate.num_sms, 1, candidate.concurrency, candidate.block_dim, smem);
+                fflush(stderr);
+                cuda_check(cudaStreamSynchronize(stream));
+                fprintf(stderr, "ok\n");
+            }
         }
     }
-    cuda_check(cudaStreamSynchronize(stream));
+    if (probe) cuda_check(cudaStreamSynchronize(stream));
 
     std::vector<int> order(candidates.size());
     std::iota(order.begin(), order.end(), 0);
@@ -519,6 +523,126 @@ void measure_stage
     keep_best(candidates, keep);
 }
 
+static void push_unique_sms
+(
+    std::vector<ExpandedCandidate>& out,
+    const CoopAutotuneCandidate& base,
+    int num_sms
+)
+{
+    if (num_sms < 1 || num_sms > base.max_num_sms) return;
+    int max_concurrency = MAX(base.max_concurrency, 1);
+    int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+    int concurrency = MAX(MIN(total_sms / num_sms, max_concurrency), 1);
+    for (const ExpandedCandidate& e : out)
+    {
+        if (e.tag == base.tag && e.num_sms == num_sms && e.concurrency == concurrency) return;
+    }
+    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, 0.0f, {} });
+}
+
+// Structural grid candidates for one shape: instead of stepping num_sms by 2 across the whole GPU,
+// target the exact points where Stream-K column straddling vanishes (multiples / wave divisors of
+// tiles_n = N / TILESIZE_N) and where mgemm concurrency (floor(total_sms / c)) packs the GPU,
+// plus a compact fractional safety net.
+static void expand_structural_candidates
+(
+    std::vector<ExpandedCandidate>& out,
+    const CoopAutotuneCandidate& base,
+    size_t numel_B
+)
+{
+    int max_concurrency = MAX(base.max_concurrency, 1);
+    int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+    int tiles_n = base.tiles_n;
+
+    push_unique_sms(out, base, base.max_num_sms);
+
+    if (max_concurrency == 1)
+    {
+        int total_tiles = (int) (numel_B / (size_t) base.block_dim / 16);
+        int min_num_sms = MAX(2, MIN(total_tiles / 32, base.max_num_sms) / 2 * 2);
+
+        if (tiles_n > 0)
+        {
+            // Zero-straddle multiples k * tiles_n <= max_num_sms (including the 85..100% band),
+            // prioritizing the largest counts down to min_num_sms / 75% of max_num_sms
+            int k_max = base.max_num_sms / tiles_n;
+            int floor_sms = MAX(2, MIN(min_num_sms, base.max_num_sms * 3 / 4));
+            int added = 0;
+            for (int k = k_max; k >= 1 && added < 6; --k)
+            {
+                int v = k * tiles_n;
+                if (v < floor_sms && added >= 2) break;
+                push_unique_sms(out, base, v);
+                ++added;
+            }
+            // Zero-straddle wave divisors of tiles_n (whole N-columns per SM, zero split-K locks)
+            for (int w = 1; w <= 4; ++w)
+            {
+                int v0 = tiles_n / w;
+                int v1 = (tiles_n + w - 1) / w;
+                if (v0 >= min_num_sms) push_unique_sms(out, base, v0);
+                if (v1 >= min_num_sms) push_unique_sms(out, base, v1);
+            }
+        }
+
+        // Compact fractional safety net for awkward tiles_n or power-limited sweet spots
+        if (min_num_sms < base.max_num_sms)
+        {
+            static const int fracs[][2] = { {7, 8}, {3, 4}, {5, 8}, {1, 2}, {3, 8}, {1, 4} };
+            for (const auto& f : fracs)
+            {
+                int v = MAX(2, (base.max_num_sms * f[0] / f[1]) & ~1);
+                if (v >= min_num_sms) push_unique_sms(out, base, v);
+            }
+        }
+    }
+    else
+    {
+        // Multi-matrix (mgemm): exact concurrency cliff points floor(total_sms / c) where
+        // c * num_sms maximizes SM utilization, plus zero-straddle tiles_n multiples at each cliff
+        if (max_concurrency >= total_sms || base.max_num_sms == 1)
+            push_unique_sms(out, base, 1);
+
+        int c_limit = MIN(max_concurrency, total_sms);
+        int prev_waves = -1;
+        for (int c = 1; c <= c_limit; ++c)
+        {
+            int waves = (max_concurrency + c - 1) / c;
+            if (c > 8 && waves == prev_waves) continue;
+            prev_waves = waves;
+
+            int cliff = MIN(base.max_num_sms, total_sms / c);
+            if (cliff < 1) continue;
+            push_unique_sms(out, base, cliff);
+
+            if (tiles_n > 0)
+            {
+                int k = cliff / tiles_n;
+                if (k >= 1)
+                {
+                    int v = k * tiles_n;
+                    if (MAX(MIN(total_sms / v, max_concurrency), 1) == c)
+                        push_unique_sms(out, base, v);
+                }
+                for (int w = 1; w <= 2; ++w)
+                {
+                    int v = tiles_n / w;
+                    if (v >= 1 && v <= cliff && MAX(MIN(total_sms / v, max_concurrency), 1) == c)
+                        push_unique_sms(out, base, v);
+                }
+            }
+        }
+
+        if (max_concurrency <= 2 && base.max_num_sms >= 8)
+        {
+            push_unique_sms(out, base, (base.max_num_sms * 3 / 4) & ~1);
+            push_unique_sms(out, base, (base.max_num_sms / 2) & ~1);
+        }
+    }
+}
+
 CoopAutotuneLaunch tune
 (
     const std::vector<CoopAutotuneCandidate>& base_candidates,
@@ -528,37 +652,13 @@ CoopAutotuneLaunch tune
     size_t numel_B
 )
 {
-    std::vector<ExpandedCandidate> candidates;
+    TORCH_CHECK(!base_candidates.empty(), "CoopKernelAutotuner: no candidates");
     for (const CoopAutotuneCandidate& base : base_candidates)
     {
-        int total_tiles = numel_B / base.block_dim / 16;
-        int min_num_sms = MAX(2, MIN(total_tiles / 32, base.max_num_sms) / base.max_concurrency / 2 * 2);
-
         TORCH_CHECK(base.kernel, "CoopKernelAutotuner: null kernel candidate");
         TORCH_CHECK(base.block_dim > 0, "CoopKernelAutotuner: invalid block_dim");
         TORCH_CHECK(base.max_num_sms > 0, "CoopKernelAutotuner: invalid max_num_sms");
-        int max_concurrency = MAX(base.max_concurrency, 1);
-        int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
-
-        if (max_concurrency > 1 || base.max_num_sms == 1)
-        {
-            int concurrency = MAX(MIN(total_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, 1, concurrency, base.tag, 0.0f, {} });
-        }
-
-        for (int num_sms = min_num_sms; num_sms <= base.max_num_sms * 85 / 100; num_sms += 2)
-        {
-            int concurrency = MAX(MIN(total_sms / num_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, 0.0f, {} });
-        }
-
-        if (base.max_num_sms > 1)
-        {
-            int concurrency = MAX(MIN(total_sms / base.max_num_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, base.max_num_sms, concurrency, base.tag, 0.0f, {} });
-        }
     }
-    TORCH_CHECK(!candidates.empty(), "CoopKernelAutotuner: no candidates");
 
     // One buffer for the whole session, freed (back to the Torch pool) when tune() returns
     ThrashBuffer thrash_buf = alloc_thrash_buffer();
@@ -573,23 +673,98 @@ CoopAutotuneLaunch tune
     if (numel_B > 1e7) repeats = 4;
     if (numel_B > 1e8) repeats = 3;
     if (numel_B > 2e8) repeats = 2;
-    int max_rounds = 32;
+    int max_rounds = 16;
     if (numel_B > 1e6) max_rounds = 12;
     if (numel_B > 1e7) max_rounds = 8;
     if (numel_B > 1e8) max_rounds = 5;
     if (numel_B > 2e8) max_rounds = 2;
-    int max_cands = 7;
-    if (numel_B > 1e6) max_cands = 5;
+    int max_cands = 5;
     if (numel_B > 1e7) max_cands = 4;
     if (numel_B > 1e8) max_cands = 3;
     if (numel_B > 2e8) max_cands = 2;
 
-    if (candidates.size() > 1 && max_cands > 4)
-        measure_stage(candidates, kernel_args, smem, stream, MIN(2, max_rounds), repeats, MIN(6, max_cands), start, end, thrash_buf);
-    if (candidates.size() > 1 && max_cands > 1)
-        measure_stage(candidates, kernel_args, smem, stream, MIN(8, max_rounds), repeats, MIN(3, max_cands), start, end, thrash_buf);
+    // Phase 1: screen all compatible kernel shapes at 2 anchor grid sizes and keep the top 2-3 shapes
+    std::vector<const CoopAutotuneCandidate*> active_shapes;
+    if (base_candidates.size() <= 2)
+    {
+        for (const CoopAutotuneCandidate& base : base_candidates)
+            active_shapes.push_back(&base);
+    }
+    else
+    {
+        std::vector<ExpandedCandidate> anchors;
+        for (const CoopAutotuneCandidate& base : base_candidates)
+        {
+            int max_concurrency = MAX(base.max_concurrency, 1);
+            int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+            if (max_concurrency == 1)
+            {
+                push_unique_sms(anchors, base, base.max_num_sms);
+                int alt = 0;
+                if (base.tiles_n > 0)
+                {
+                    int k = (base.max_num_sms - 1) / base.tiles_n;
+                    if (k >= 1 && k * base.tiles_n >= base.max_num_sms / 2)
+                        alt = k * base.tiles_n;
+                }
+                if (alt == 0 && base.max_num_sms >= 8)
+                    alt = MAX(2, (base.max_num_sms * 3 / 4) & ~1);
+                if (alt > 0) push_unique_sms(anchors, base, alt);
+            }
+            else
+            {
+                int c_full = MAX(1, MIN(base.max_num_sms, total_sms / max_concurrency));
+                push_unique_sms(anchors, base, c_full);
+                if (max_concurrency >= 2)
+                {
+                    int c_half = MAX(1, MIN(base.max_num_sms, total_sms / MAX(1, max_concurrency / 2)));
+                    push_unique_sms(anchors, base, c_half);
+                }
+                push_unique_sms(anchors, base, base.max_num_sms);
+            }
+        }
+
+        measure_stage(anchors, kernel_args, smem, stream, MIN(2, max_rounds), repeats, anchors.size(), start, end, thrash_buf, true);
+
+        float best_anchor = anchors[0].latency;
+        for (const ExpandedCandidate& a : anchors)
+        {
+            bool seen = false;
+            for (const CoopAutotuneCandidate* s : active_shapes)
+                if (s->tag == a.tag) { seen = true; break; }
+            if (seen) continue;
+            if (active_shapes.size() >= 3) break;
+            if (active_shapes.size() >= 2 && a.latency > best_anchor * 1.15f) break;
+            for (const CoopAutotuneCandidate& base : base_candidates)
+                if (base.tag == a.tag) { active_shapes.push_back(&base); break; }
+        }
+    }
+
+    // Phase 2: expand structural num_sms / concurrency candidates for the surviving shapes only
+    std::vector<ExpandedCandidate> candidates;
+    for (const CoopAutotuneCandidate* base : active_shapes)
+        expand_structural_candidates(candidates, *base, numel_B);
+    TORCH_CHECK(!candidates.empty(), "CoopKernelAutotuner: no candidates");
+
     if (candidates.size() > 1)
-        measure_stage(candidates, kernel_args, smem, stream, MIN(14, max_rounds), repeats, 1, start, end, thrash_buf);
+    {
+        bool probed = (base_candidates.size() > 2);
+        if (candidates.size() > (size_t) max_cands)
+        {
+            measure_stage(candidates, kernel_args, smem, stream, MIN(3, max_rounds), repeats, (size_t) max_cands, start, end, thrash_buf, !probed);
+            probed = true;
+        }
+        if (candidates.size() > 2 && max_cands > 2)
+        {
+            measure_stage(candidates, kernel_args, smem, stream, MIN(6, max_rounds), repeats, 2, start, end, thrash_buf, !probed);
+            probed = true;
+        }
+        if (candidates.size() > 1)
+        {
+            measure_stage(candidates, kernel_args, smem, stream, MIN(12, max_rounds), repeats, 1, start, end, thrash_buf, !probed);
+            probed = true;
+        }
+    }
 
     cuda_check(cudaEventDestroy(start));
     cuda_check(cudaEventDestroy(end));
