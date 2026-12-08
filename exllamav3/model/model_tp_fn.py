@@ -10,6 +10,7 @@ from functools import lru_cache
 from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
 from ..tokenizer.mm_embedding import recv_embeddings
 from ..util import log_tp, set_t0
+from ..modules.hyperconnections import hc_flush
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
@@ -280,15 +281,18 @@ def mp_model_forward(
         x = module.prepare_for_device(x, params)
         x = module.forward(x, params)
         if stream_hash and x is not None:
+            hc_flush(params)
             import hashlib
             h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
         if prefill and idx == last_kv_module_idx:
+            hc_flush(params)
             backend.end_cpu_reduce_jobs()
             params.pop("_gr_export_next", None)
             del params["prefill"]
             return None
 
+    hc_flush(params)
     backend.end_cpu_reduce_jobs()
     params.pop("_gr_export_next", None)
     return x

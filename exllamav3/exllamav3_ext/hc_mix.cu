@@ -120,6 +120,137 @@ void hc_mix_partials_kernel
     }
 }
 
+// Row-tiled partials kernel for prefill row counts (R > 32): each block processes HC_TILED_BM rows
+// across all M fn rows, staging a 32-float4 slice of streams in shared memory so streams is read
+// once from HBM and fn is reused HC_TILED_BM times across rows. Each warp owns M / NW fn rows
+// exclusively (no cross-warp epilogue reduction); fixed lane order + explicit __fmaf_rn / __fadd_rn
+// keeps partials bit-identical across CUDA and ROCm architectures.
+#define HC_TILED_BM 8
+
+template <int H, int M_, typename FN_T>
+__global__ __launch_bounds__(M_ == 4 ? 128 : 256)
+void hc_mix_partials_tiled_kernel
+(
+    const float* __restrict__ streams,   // (R, H * D)
+    const FN_T* __restrict__ fn,         // (M, H * D) float or half
+    float* __restrict__ partials,        // (R, chunksA, M + 1)
+    const int R,
+    const int row_len,
+    const int chunk_cols
+)
+{
+    constexpr int M = M_;
+    constexpr int NW = (M == 4) ? 4 : 8;
+    constexpr int JW = M / NW;
+    constexpr int NT = NW * 32;
+    constexpr int BM = HC_TILED_BM;
+
+    __shared__ float4 sm_s[BM][32];
+
+    const int r0 = blockIdx.y * BM;
+    const int c0 = blockIdx.x * chunk_cols;
+    const int c1 = min(c0 + chunk_cols, row_len);
+    const int c0_4 = c0 / 4, c1_4 = c1 / 4;
+    const int row_len4 = row_len / 4;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int j0 = warp * JW;
+
+    float acc[BM][JW];
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb)
+        #pragma unroll
+        for (int jj = 0; jj < JW; ++jj)
+            acc[rb][jj] = 0.0f;
+    float ss[BM];
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb) ss[rb] = 0.0f;
+
+    for (int base = c0_4; base < c1_4; base += 32)
+    {
+        #pragma unroll
+        for (int u = 0; u < (BM * 32) / NT; ++u)
+        {
+            const int idx = tid + u * NT;
+            const int rb = idx >> 5;
+            const int cl = idx & 31;
+            const int gr = r0 + rb;
+            const int c = base + cl;
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (gr < R && c < c1_4)
+                sv = ((const float4*) (streams + (size_t) gr * row_len))[c];
+            sm_s[rb][cl] = sv;
+        }
+        __syncthreads();
+
+        const int c = base + lane;
+        if (c < c1_4)
+        {
+            float4 wv[JW];
+            #pragma unroll
+            for (int jj = 0; jj < JW; ++jj)
+            {
+                const int j = j0 + jj;
+                if constexpr (std::is_same_v<FN_T, half>)
+                {
+                    int2 pk = ((const int2*) fn)[(size_t) j * row_len4 + c];
+                    float2 lo = __half22float2(*(const half2*) &pk.x);
+                    float2 hi = __half22float2(*(const half2*) &pk.y);
+                    wv[jj] = make_float4(lo.x, lo.y, hi.x, hi.y);
+                }
+                else
+                    wv[jj] = ((const float4*) fn)[(size_t) j * row_len4 + c];
+            }
+            #pragma unroll
+            for (int rb = 0; rb < BM; ++rb)
+            {
+                const float4 s = sm_s[rb][lane];
+                if (warp == 0)
+                {
+                    ss[rb] = __fmaf_rn(s.x, s.x, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.y, s.y, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.z, s.z, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.w, s.w, ss[rb]);
+                }
+                #pragma unroll
+                for (int jj = 0; jj < JW; ++jj)
+                {
+                    float d = __fmaf_rn(s.x, wv[jj].x, __fmaf_rn(s.y, wv[jj].y, __fmaf_rn(s.z, wv[jj].z, __fmul_rn(s.w, wv[jj].w))));
+                    acc[rb][jj] = __fadd_rn(acc[rb][jj], d);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb)
+    {
+        const int gr = r0 + rb;
+        if (gr >= R) break;
+        float* out = partials + ((size_t) gr * gridDim.x + blockIdx.x) * (M + 1);
+        #pragma unroll
+        for (int jj = 0; jj < JW; ++jj)
+        {
+            float v = acc[rb][jj];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
+            if (lane == 0) out[j0 + jj] = v;
+        }
+        if (warp == 0)
+        {
+            float v = ss[rb];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
+            if (lane == 0) out[M] = v;
+        }
+    }
+}
+
 // NORM (decode rows): one block per row covers all D columns and runs the following RMSNorm on the collapsed
 // row (hc_fuse.cuh)
 template <int H, int M_, bool HEAD, bool HALF_OUT, bool NORM = false>
@@ -1687,6 +1818,24 @@ static void hc_mix_launch
         (const float*) base.data_ptr(), (const float*) scale.data_ptr(), \
         POST, COMB, collapsed.data_ptr(), \
         D, n_chunks_a, chunk_cols_c, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps
+    auto launch_partials = [&](auto m_tag)
+    {
+        constexpr int M_ = decltype(m_tag)::value;
+        if (R > 32)
+        {
+            dim3 grid_at(n_chunks_a, (R + HC_TILED_BM - 1) / HC_TILED_BM);
+            constexpr int nt = (M_ == 4) ? 128 : 256;
+            if (fn_half) hc_mix_partials_tiled_kernel<4, M_, half><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const half*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+            else         hc_mix_partials_tiled_kernel<4, M_, float><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const float*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+        }
+        else
+        {
+            if (fn_half) hc_mix_partials_kernel<4, M_, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
+            else         hc_mix_partials_kernel<4, M_, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        }
+    };
     if (pend || nrm)
     {
         // The pending apply runs inside the partials kernel when each stream is a whole number of
@@ -1719,8 +1868,7 @@ static void hc_mix_launch
         }
         else
         {
-            if (fn_half) hc_mix_partials_kernel<4, 24, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-            else         hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+            launch_partials(std::integral_constant<int, 24>{});
         }
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
@@ -1744,10 +1892,7 @@ static void hc_mix_launch
     }
     if (nocomb)
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 8, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 8, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 8>{});
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
         if (half_out)
@@ -1757,10 +1902,7 @@ static void hc_mix_launch
     }
     else if (!head)
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 24, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 24>{});
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
         float* comb_p = (float*) comb->data_ptr();
@@ -1771,10 +1913,7 @@ static void hc_mix_launch
     }
     else
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 4, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 4, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 4>{});
         cuda_check(cudaPeekAtLastError());
         if (half_out)
             hc_mix_finalize_kernel<4, 4, true, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));

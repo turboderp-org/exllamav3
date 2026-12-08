@@ -418,7 +418,7 @@ def test_prefill_folded_apply_and_flush(device, y_dtype):
         assert rel(params["export_states"][0], x_ref2.flatten(-2).half()) < 2e-3
         assert rel(m3.view(R, D), m3_ref.view(R, D)) < 3e-3
 
-        # Explicit hc_flush works with comb=None, and TP ("backend" in params) never defers
+        # Explicit hc_flush works with comb=None
         x_fl = x0.clone()
         p_fl = {}
         a.apply_(x_fl, y1, p1, None, p_fl)
@@ -427,11 +427,20 @@ def test_prefill_folded_apply_and_flush(device, y_dtype):
         assert "hc_pending" not in p_fl
         assert rel(x_fl, x_ref) < 1e-6
 
+        # TP ("backend" in params) defers into deterministic gr_mix_tiled for prefill (R > FUSED_MAX_R)
         x_tp = x0.clone()
         p_tp = {"backend": True}
         a.apply_(x_tp, y1, p1, None, p_tp)
-        assert "hc_pending" not in p_tp
-        assert rel(x_tp, x_ref) < 1e-6
+        if b.tiled:
+            assert "hc_pending" in p_tp
+            p2_tp, _, m2_tp = b.mix(x_tp, p_tp)
+            assert "hc_pending" not in p_tp
+            assert rel(x_tp, x_ref) < 1e-6
+            assert rel(m2_tp.view(R, D), m2_ref.view(R, D)) < 3e-3
+            assert rel(p2_tp.view(R, 4), p2_ref.view(R, 4)) < 1e-3
+        else:
+            assert "hc_pending" not in p_tp
+            assert rel(x_tp, x_ref) < 1e-6
 
 
 @pytest.mark.parametrize("deferred", [False, True])
