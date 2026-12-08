@@ -33,6 +33,24 @@ def _unload_keep_pinned(module):
             module.modules.insert(i, m)
 
 
+def _autosplit_tap_counts(export_state_layers) -> dict[int, int]:
+    """
+    Collapse layer tap specs (int layer indices or (layer_idx, instance) pairs for looped models)
+    into per-layer export counts. Autosplit runs each module once (instance 0), so any tapped
+    instance keys on layer_idx and extra tapped passes on the same layer add matching copies.
+    """
+    counts: dict[int, int] = {}
+    if not export_state_layers:
+        return counts
+    seen = set()
+    for entry in export_state_layers:
+        pair = entry if isinstance(entry, tuple) else (entry, 0)
+        if pair not in seen:
+            seen.add(pair)
+            counts[pair[0]] = counts.get(pair[0], 0) + 1
+    return counts
+
+
 class Model_LSMixin(ABC):
 
     def __init__(self):
@@ -120,9 +138,10 @@ class Model_LSMixin(ABC):
         max_batch_size: int,
         cache_weakrefs: dict,
         autosplit_no_forward: bool,
-        export_state_layers: set[int] | None = None,
+        export_state_layers: set[int | tuple[int, int]] | None = None,
         attached_modules: dict[int, list] | None = None,
         attn_device: torch.device | str | int | None = None,
+        export_state_norm_keys: set[str] | None = None,
     ):
         current_device_i = 0
         backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
@@ -133,10 +152,16 @@ class Model_LSMixin(ABC):
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
-        # Layers a draft model taps: their exported states accumulate in params over the measuring
-        # forwards, so each stays allocated on its device as it does through a real forward
-        if export_state_layers:
-            params["export_state_layers"] = set(export_state_layers)
+        # Layers and final norms a draft model taps: their exported states accumulate in params over
+        # the measuring forwards, so each stays allocated on its device as it does through a real
+        # forward. Looped targets tap (layer_idx, instance) pairs; autosplit runs each module once at
+        # instance 0, so map every tapped instance onto layer_idx and retain extra copies if a layer
+        # is tapped on more than one pass
+        tap_counts = _autosplit_tap_counts(export_state_layers)
+        if tap_counts:
+            params["export_state_layers"] = set(tap_counts)
+        if export_state_norm_keys:
+            params["export_state_norm_keys"] = set(export_state_norm_keys)
         # Modules of a drafter that loads alongside (Model.load_gen), keyed by the module here they
         # follow onto its device. They take their share of the device's budget right after it, and
         # go with it when it moves on
@@ -340,6 +365,12 @@ class Model_LSMixin(ABC):
                                     tags = ", ".join(f"{t} {n >> 20} MiB" for t, n in new_statics[:6] if n >= (1 << 20))
                                     print(f" !! autosplit: {module.key} left {resident >> 20} MiB resident during its "
                                           f"measuring forward (budgeted as transient too)" + (f": {tags}" if tags else ""))
+
+                                extra_taps = tap_counts.get(getattr(module, "layer_idx", None), 0) - 1
+                                if extra_taps > 0 and len(params.get("export_states") or []) > num_exports:
+                                    exported = params["export_states"][-1]
+                                    for _ in range(extra_taps):
+                                        params["export_states"].append(torch.empty_like(exported))
 
                                 max_transient[i] = max(max_transient.get(i, 0), transient)
                                 # Models with mixed layer type and dramatically different transient memory requirements

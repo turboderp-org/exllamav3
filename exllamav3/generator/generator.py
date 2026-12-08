@@ -488,10 +488,11 @@ class Generator:
             # target's head and the subset mirrors it
             own = getattr(self.draft_model, "sparse_head_linear", None)
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
+            vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
-                model.config.vocab_size,
-                profile_path = token_stats_path(model.config.directory, model.config.vocab_size),
+                vocab_size,
+                profile_path = token_stats_path(model.config.directory, vocab_size),
                 embedding = model.modules[0] if self.mtp_draft else None,
             )
             self.sparse_head.benchmark()

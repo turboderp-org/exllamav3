@@ -724,6 +724,11 @@ class Model(Model_TPMixin, Model_LSMixin):
 
                 # Split load
                 if not tensor_p:
+                    verifier_fn = getattr(draft_model, "verifier_params_for", None) if draft_model else None
+                    verifier_params = (
+                        verifier_fn(self) if verifier_fn is not None
+                        else (draft_model.draft_verifier_params if draft_model else {})
+                    )
                     yield from self._load_autosplit(
                         progressbar,
                         reserve_per_device,
@@ -740,9 +745,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                         max_batch_size,
                         self.cache_weakrefs,
                         autosplit_no_forward,
-                        draft_model.draft_verifier_params.get("export_state_layers") if draft_model else None,
+                        verifier_params.get("export_state_layers"),
                         attached,
                         attn_device,
+                        verifier_params.get("export_state_norm_keys"),
                     )
                     self.output_device = self.modules[-1].device
 

@@ -525,12 +525,12 @@ class SparseHead:
         return logits
 
 
-    def _transform(self, v: torch.Tensor) -> torch.Tensor:
+    def _transform(self, v: torch.Tensor, head_softcap: bool = True) -> torch.Tensor:
         """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
         lin = self.linear
         if lin.pre_scale != 1.0:
             v = v * lin.pre_scale
-        if lin.softcap != 0.0:
+        if lin.softcap != 0.0 and head_softcap:
             v = torch.tanh(v / lin.softcap) * lin.softcap
         if lin.post_scale != 1.0:
             v = v * lin.post_scale
@@ -592,17 +592,34 @@ class SparseHead:
         )
 
 
-    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    def topk(
+        self,
+        x: torch.Tensor,
+        k: int,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        head_softcap: bool = True,
+        vocab_size: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
-        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly
+        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
+        leaves out the head's own softcap (the drafter then applies its own rule, or none); vocab_size filters
+        out padding columns if the subset was built against a padded vocabulary
         """
         shape = x.shape[:-1]
-        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1]))) * scale
+        n = self.n_active
+        logits = self._logits(x.reshape(-1, x.shape[-1]))[:, :n]
+        cols = self.cols[:n]
+        if vocab_size is not None and vocab_size < self.vocab_size:
+            valid = (cols >= 0) & (cols < vocab_size)
+            logits = logits[:, valid]
+            cols = cols[valid]
+        logits = self._transform(logits, head_softcap) * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)
-        return unary.view(*shape, -1), self.cols[idx].view(*shape, -1)
+        return unary.view(*shape, -1), cols[idx].view(*shape, -1)
 
 
     # Persistence
