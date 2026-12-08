@@ -48,7 +48,8 @@ def _check_command(fn, args):
         )
 
 cleanupper = Cleanupper()
-DISPATCH_TIMEOUT = 20
+DISPATCH_TIMEOUT = 60
+WARMUP_DISPATCH_TIMEOUT = 300
 
 class Model_TPMixin:
 
@@ -209,7 +210,7 @@ class Model_TPMixin:
         log_tp(None, "Destroyed TP context")
 
 
-    def tp_drain_acks(self):
+    def tp_drain_acks(self, timeout: float = DISPATCH_TIMEOUT):
         """
         Collect deferred per-forward acks from child workers before touching the pipes or the shared
         input arena again. forward_tp/prefill_tp leave the child ranks' end-of-pass None results in
@@ -220,7 +221,7 @@ class Model_TPMixin:
         """
         pending, self.tp_pending_acks = self.tp_pending_acks, []
         for device in pending:
-            r = self.tp_worker_result(device)
+            r = self.tp_worker_result(device, timeout = timeout)
             assert r is None, "TP logic error"
         # All children have consumed the deferred pass's command; shared storages may be released
         self.tp_pending_refs = None
@@ -255,12 +256,12 @@ class Model_TPMixin:
         conn.send((fn, args))
 
 
-    def tp_worker_result(self, device):
+    def tp_worker_result(self, device, timeout: float = DISPATCH_TIMEOUT):
         """
         Await and return result from child function, and propagate any exceptions to main process
         """
         conn = self.mp_parent_conn[device]
-        if conn.poll(DISPATCH_TIMEOUT):
+        if conn.poll(timeout):
             result = conn.recv()
         else:
             raise TimeoutError("Timed out waiting for worker")
@@ -808,6 +809,11 @@ class Model_TPMixin:
         # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
         # params dict in place, so holding args alone would not keep their shared storages alive
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        # Warmup passes can trigger cold Triton JIT and GEMM autotuning independently on each rank
+        # (TPBackendNull has no collectives), so drain synchronously with a generous timeout rather
+        # than letting the next family's cache op hit the short steady-state timeout
+        if warmup:
+            self.tp_drain_acks(timeout = WARMUP_DISPATCH_TIMEOUT)
         self.restore_tp_params(params, reserve)
         return out
 
