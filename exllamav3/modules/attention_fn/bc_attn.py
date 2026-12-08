@@ -405,7 +405,9 @@ class BCAttn:
             "q": "*fp16:16", "k_cache": cache_t, "v_cache": cache_t,
             "block_table": "*i32:16", "cache_seqlens": "*i32", "out": "*fp16:16",
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
-            "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16",
+            "k_scales": "*fp8e4nv:16" if self.k_bits == 14 else "*fp16:16",
+            "v_scales": "*fp8e4nv:16" if self.v_bits == 14 else "*fp16:16",
+            "h32": "*fp16:16",
             "split_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
             "sinks": "*fp32",
         } | {n: "constexpr" for n in (
@@ -710,7 +712,10 @@ class BCAttn:
                 {"q": "*fp16:16", "k_cache": ct, "v_cache": ct, "block_table": "*i32:16",
                  "indices": "*i32:16", "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
                  "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
-                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
+                 "split_len": "i32",
+                 "k_scales": "*fp8e4nv:16" if self.k_bits == 14 else "*fp16:16",
+                 "v_scales": "*fp8e4nv:16" if self.v_bits == 14 else "*fp16:16",
+                 "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
                     "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "SEQ")},

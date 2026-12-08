@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_fp8.h>
 #include "lmq.cuh"
 
 #define MAX_WARPS 8
@@ -236,6 +237,111 @@ __device__ __forceinline__ void dequant_block_x4
 }
 
 
+__device__ __forceinline__ uint32_t quant_e2m1_round(float x)
+{
+    uint32_t s = (x < 0.0f) ? 8u : 0u;
+    float a = fabsf(x);
+    uint32_t q;
+    if      (a <= 0.25f) q = 0u;
+    else if (a <  0.75f) q = 1u;
+    else if (a <= 1.25f) q = 2u;
+    else if (a <  1.75f) q = 3u;
+    else if (a <= 2.50f) q = 4u;
+    else if (a <  3.50f) q = 5u;
+    else if (a <= 5.00f) q = 6u;
+    else                 q = 7u;
+    return s | q;
+}
+
+__device__ __forceinline__ float dequant_e2m1(uint32_t nib)
+{
+    uint32_t s = (nib & 8u) << 28;
+    uint32_t u = nib & 7u;
+    uint32_t mag_bits = (u <= 1u)
+        ? (u * 0x3f000000u)
+        : (((126u + (u >> 1)) << 23) | ((u & 1u) << 22));
+    return __uint_as_float(s | mag_bits);
+}
+
+// Quantize up to 4 groups of 32 (8 NVFP4 16-element blocks) per warp.
+// Packed layout: 4 uint32 words per 32 values (8 e2m1 nibbles/word, low nibble first),
+// E4M3FN scales: 2 bytes per 32 values (1 scale per 16-value block).
+__device__ __forceinline__ void quant_nvfp4_block_x4
+(
+    const half* __restrict__ in,
+    uint32_t* __restrict__ out,
+    uint8_t* __restrict__ out_scales,
+    const int active_groups
+)
+{
+    int lane = threadIdx.x & 31;
+    int blk = lane >> 2;
+    int sub = lane & 3;
+    bool active = blk < active_groups * 2;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    float amax = 0.0f;
+    if (active)
+    {
+        half2 h01 = ((const half2*) in)[lane * 2];
+        half2 h23 = ((const half2*) in)[lane * 2 + 1];
+        float2 f01 = __half22float2(h01);
+        float2 f23 = __half22float2(h23);
+        v0 = f01.x; v1 = f01.y; v2 = f23.x; v3 = f23.y;
+        amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+
+    float raw_sc = fminf(amax * (1.0f / 6.0f), 448.0f);
+    __nv_fp8_storage_t sc_raw = __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+    __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_raw, __NV_E4M3);
+    float real_sc = __half2float(*reinterpret_cast<const half*>(&sc_hr));
+    float inv_sc = (real_sc > 0.0f) ? __frcp_rn(real_sc) : 0.0f;
+
+    uint32_t p16 = 0u;
+    if (active)
+    {
+        p16 = quant_e2m1_round(v0 * inv_sc)
+            | (quant_e2m1_round(v1 * inv_sc) << 4)
+            | (quant_e2m1_round(v2 * inv_sc) << 8)
+            | (quant_e2m1_round(v3 * inv_sc) << 12);
+    }
+    uint32_t hi16 = __shfl_xor_sync(0xffffffff, p16, 1);
+
+    if (active && (sub & 1) == 0)
+        out[blk * 2 + (sub >> 1)] = p16 | (hi16 << 16);
+    if (active && sub == 0)
+        out_scales[blk] = (uint8_t) sc_raw;
+}
+
+__device__ __forceinline__ void dequant_nvfp4_block_x4
+(
+    const uint32_t* __restrict__ in,
+    const uint8_t* __restrict__ in_scales,
+    half* __restrict__ out,
+    const int active_groups
+)
+{
+    int lane = threadIdx.x & 31;
+    int blk = lane >> 2;
+    int sub = lane & 3;
+    if (blk >= active_groups * 2) return;
+
+    __half_raw sc_hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) in_scales[blk], __NV_E4M3);
+    float sc = __half2float(*reinterpret_cast<const half*>(&sc_hr));
+    uint32_t word = in[blk * 2 + (sub >> 1)] >> ((sub & 1) ? 16 : 0);
+
+    float v0 = dequant_e2m1((word >>  0) & 0xfu) * sc;
+    float v1 = dequant_e2m1((word >>  4) & 0xfu) * sc;
+    float v2 = dequant_e2m1((word >>  8) & 0xfu) * sc;
+    float v3 = dequant_e2m1((word >> 12) & 0xfu) * sc;
+
+    ((half2*) out)[lane * 2]     = __floats2half2_rn(v0, v1);
+    ((half2*) out)[lane * 2 + 1] = __floats2half2_rn(v2, v3);
+}
+
+
 template <int bits>
 __global__ __launch_bounds__(MAX_WARPS * 32)
 void quant_cache_cont_kernel
@@ -295,10 +401,10 @@ void quant_cache_paged_kernel
 (
     const half* __restrict__ k_in,
     uint32_t* __restrict__ k_out,
-    half* __restrict__ k_out_scales,
+    void* __restrict__ k_out_scales,
     const half* __restrict__ v_in,
     uint32_t* __restrict__ v_out,
-    half* __restrict__ v_out_scales,
+    void* __restrict__ v_out_scales,
     const uint32_t* __restrict__ cache_seqlens,
     const uint32_t* __restrict__ block_table,
     const int blocks_per_seq,
@@ -321,21 +427,28 @@ void quant_cache_paged_kernel
     int base = token_pos * groups_per_token + g0;
     int in_base = in_pos * groups_per_token + g0;
 
-    quant_block_x4<k_bits>(k_in + (size_t) in_base * 32, k_out + (size_t) base * k_bits, k_out_scales + base, sh_pack[warp], active, compand_a);
+    if constexpr (k_bits == 14)
+        quant_nvfp4_block_x4(k_in + (size_t) in_base * 32, k_out + (size_t) base * 4, (uint8_t*) k_out_scales + (size_t) base * 2, active);
+    else
+        quant_block_x4<k_bits>(k_in + (size_t) in_base * 32, k_out + (size_t) base * k_bits, (half*) k_out_scales + base, sh_pack[warp], active, compand_a);
     __syncwarp();
-    quant_block_x4<v_bits>(v_in + (size_t) in_base * 32, v_out + (size_t) base * v_bits, v_out_scales + base, sh_pack[warp], active, compand_a);
+    if constexpr (v_bits == 14)
+        quant_nvfp4_block_x4(v_in + (size_t) in_base * 32, v_out + (size_t) base * 4, (uint8_t*) v_out_scales + (size_t) base * 2, active);
+    else
+        quant_block_x4<v_bits>(v_in + (size_t) in_base * 32, v_out + (size_t) base * v_bits, (half*) v_out_scales + base, sh_pack[warp], active, compand_a);
 }
 
 #define __(i, j) quant_cache_paged_kernel<i, j>
 constexpr auto quant_cache_paged_kernel_instances = std::array
 {
-    std::array{ __(2, 2), __(2, 3), __(2, 4), __(2, 5), __(2, 6), __(2, 7), __(2, 8) },
-    std::array{ __(3, 2), __(3, 3), __(3, 4), __(3, 5), __(3, 6), __(3, 7), __(3, 8) },
-    std::array{ __(4, 2), __(4, 3), __(4, 4), __(4, 5), __(4, 6), __(4, 7), __(4, 8) },
-    std::array{ __(5, 2), __(5, 3), __(5, 4), __(5, 5), __(5, 6), __(5, 7), __(5, 8) },
-    std::array{ __(6, 2), __(6, 3), __(6, 4), __(6, 5), __(6, 6), __(6, 7), __(6, 8) },
-    std::array{ __(7, 2), __(7, 3), __(7, 4), __(7, 5), __(7, 6), __(7, 7), __(7, 8) },
-    std::array{ __(8, 2), __(8, 3), __(8, 4), __(8, 5), __(8, 6), __(8, 7), __(8, 8) }
+    std::array{ __(2, 2), __(2, 3), __(2, 4), __(2, 5), __(2, 6), __(2, 7), __(2, 8), __(2, 14) },
+    std::array{ __(3, 2), __(3, 3), __(3, 4), __(3, 5), __(3, 6), __(3, 7), __(3, 8), __(3, 14) },
+    std::array{ __(4, 2), __(4, 3), __(4, 4), __(4, 5), __(4, 6), __(4, 7), __(4, 8), __(4, 14) },
+    std::array{ __(5, 2), __(5, 3), __(5, 4), __(5, 5), __(5, 6), __(5, 7), __(5, 8), __(5, 14) },
+    std::array{ __(6, 2), __(6, 3), __(6, 4), __(6, 5), __(6, 6), __(6, 7), __(6, 8), __(6, 14) },
+    std::array{ __(7, 2), __(7, 3), __(7, 4), __(7, 5), __(7, 6), __(7, 7), __(7, 8), __(7, 14) },
+    std::array{ __(8, 2), __(8, 3), __(8, 4), __(8, 5), __(8, 6), __(8, 7), __(8, 8), __(8, 14) },
+    std::array{ __(14, 2), __(14, 3), __(14, 4), __(14, 5), __(14, 6), __(14, 7), __(14, 8), __(14, 14) }
 };
 #undef __
 
@@ -345,10 +458,10 @@ __global__ __launch_bounds__(MAX_WARPS * 32)
 void dequant_cache_paged_kernel
 (
     const uint32_t* __restrict__ k_in,
-    const half* __restrict__ k_in_scales,
+    const void* __restrict__ k_in_scales,
     half* __restrict__ k_out,
     const uint32_t* __restrict__ v_in,
-    const half* __restrict__ v_in_scales,
+    const void* __restrict__ v_in_scales,
     half* __restrict__ v_out,
     const uint32_t* __restrict__ cache_seqlens,
     const uint32_t* __restrict__ block_table,
@@ -392,8 +505,15 @@ void dequant_cache_paged_kernel
             + (token_idx % CQ_PAGE_SIZE) : token_pos;
         int base_out = out_pos * groups_per_token + g0;
 
-        dequant_block_x4<k_bits>(k_in + (size_t) base * k_bits, k_in_scales + base, k_out + (size_t) base_out * 32, active, compand_a);
-        dequant_block_x4<v_bits>(v_in + (size_t) base * v_bits, v_in_scales + base, v_out + (size_t) base_out * 32, active, compand_a);
+        if constexpr (k_bits == 14)
+            dequant_nvfp4_block_x4(k_in + (size_t) base * 4, (const uint8_t*) k_in_scales + (size_t) base * 2, k_out + (size_t) base_out * 32, active);
+        else
+            dequant_block_x4<k_bits>(k_in + (size_t) base * k_bits, (const half*) k_in_scales + base, k_out + (size_t) base_out * 32, active, compand_a);
+
+        if constexpr (v_bits == 14)
+            dequant_nvfp4_block_x4(v_in + (size_t) base * 4, (const uint8_t*) v_in_scales + (size_t) base * 2, v_out + (size_t) base_out * 32, active);
+        else
+            dequant_block_x4<v_bits>(v_in + (size_t) base * v_bits, (const half*) v_in_scales + base, v_out + (size_t) base_out * 32, active, compand_a);
 
         chunk_id += d_chunks;
     }
@@ -402,12 +522,13 @@ void dequant_cache_paged_kernel
 #define __(i, j) dequant_cache_paged_kernel<i, j>
 constexpr auto dequant_cache_paged_kernel_instances = std::array
 {
-    std::array{ __(2, 2), __(2, 3), __(2, 4), __(2, 5), __(2, 6), __(2, 7), __(2, 8) },
-    std::array{ __(3, 2), __(3, 3), __(3, 4), __(3, 5), __(3, 6), __(3, 7), __(3, 8) },
-    std::array{ __(4, 2), __(4, 3), __(4, 4), __(4, 5), __(4, 6), __(4, 7), __(4, 8) },
-    std::array{ __(5, 2), __(5, 3), __(5, 4), __(5, 5), __(5, 6), __(5, 7), __(5, 8) },
-    std::array{ __(6, 2), __(6, 3), __(6, 4), __(6, 5), __(6, 6), __(6, 7), __(6, 8) },
-    std::array{ __(7, 2), __(7, 3), __(7, 4), __(7, 5), __(7, 6), __(7, 7), __(7, 8) },
-    std::array{ __(8, 2), __(8, 3), __(8, 4), __(8, 5), __(8, 6), __(8, 7), __(8, 8) }
+    std::array{ __(2, 2), __(2, 3), __(2, 4), __(2, 5), __(2, 6), __(2, 7), __(2, 8), __(2, 14) },
+    std::array{ __(3, 2), __(3, 3), __(3, 4), __(3, 5), __(3, 6), __(3, 7), __(3, 8), __(3, 14) },
+    std::array{ __(4, 2), __(4, 3), __(4, 4), __(4, 5), __(4, 6), __(4, 7), __(4, 8), __(4, 14) },
+    std::array{ __(5, 2), __(5, 3), __(5, 4), __(5, 5), __(5, 6), __(5, 7), __(5, 8), __(5, 14) },
+    std::array{ __(6, 2), __(6, 3), __(6, 4), __(6, 5), __(6, 6), __(6, 7), __(6, 8), __(6, 14) },
+    std::array{ __(7, 2), __(7, 3), __(7, 4), __(7, 5), __(7, 6), __(7, 7), __(7, 8), __(7, 14) },
+    std::array{ __(8, 2), __(8, 3), __(8, 4), __(8, 5), __(8, 6), __(8, 7), __(8, 8), __(8, 14) },
+    std::array{ __(14, 2), __(14, 3), __(14, 4), __(14, 5), __(14, 6), __(14, 7), __(14, 8), __(14, 14) }
 };
 #undef __

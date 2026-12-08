@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from . import Model, Config, Cache, Tokenizer
 from .loader import SafetensorsCollection, VariantSafetensorsCollection
 import torch
-from .cache import CacheLayer_fp16, CacheLayer_quant
+from .cache import CacheLayer_fp16, CacheLayer_quant, parse_cache_quant_spec
 from .generator.sampler import ComboSampler
 from argparse import ArgumentParser
 import yaml
@@ -119,7 +119,7 @@ def add_args(
 
     if cache:
         parser.add_argument("-cs", "--cache_size", type = int, help = f"Total cache size in tokens, default: {default_cache_size}", default = default_cache_size)
-        parser.add_argument("-cq", "--cache_quant", type = str, help = "Use quantized cache. Specify either kv_bits or k_bits,v_bits pair")
+        parser.add_argument("-cq", "--cache_quant", type = str, help = "Use quantized cache. Specify kv_bits (2..8 or nvfp4) or k,v pair")
         parser.add_argument("-rs32", "--recurrent_state_fp32", action = "store_true", help = "Store the recurrent state of GatedDeltaNet/KDA layers in fp32 instead of the default fp16 (twice the state pool and checkpoints; the scans compute in fp32 either way). Mamba2 layers always use fp32")
         parser.add_argument("-cca", "--cache_compand_a", type = float, help = "Compand a value for simulated cache, default: 0.0", default = 0.0)
         parser.add_argument("-ccs", "--cpu_cache_size", type = float, help = f"CPU second-tier cache size, in GB, default: {default_cpu_cache_size}", default = default_cpu_cache_size)
@@ -310,13 +310,7 @@ def init(
     )
     if "cache_size" in vars(args):
         if args.cache_quant is not None:
-            split = [int(bits) for bits in args.cache_quant.split(",")]
-            if len(split) == 1:
-                k_bits = v_bits = split[0]
-            elif len(split) == 2:
-                k_bits, v_bits = tuple(split)
-            else:
-                raise ValueError("Specify either one or two bitrates for cache quantization")
+            k_bits, v_bits = parse_cache_quant_spec(args.cache_quant)
             cache = Cache(
                 model,
                 max_num_tokens = args.cache_size,

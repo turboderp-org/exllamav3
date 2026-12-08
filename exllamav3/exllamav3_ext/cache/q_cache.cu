@@ -190,14 +190,16 @@ void quant_cache_paged_gr
     const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
+    bool k_nvfp4 = (k_out_scales.scalar_type() == at::kFloat8_e4m3fn || k_out_scales.scalar_type() == at::kByte);
+    bool v_nvfp4 = (v_out_scales.scalar_type() == at::kFloat8_e4m3fn || v_out_scales.scalar_type() == at::kByte);
+
     TORCH_CHECK_DTYPE(k_in, kHalf);
     TORCH_CHECK_DTYPE(k_out, kInt);
-    TORCH_CHECK_DTYPE(k_out_scales, kHalf);
+    if (!k_nvfp4) TORCH_CHECK_DTYPE(k_out_scales, kHalf);
     TORCH_CHECK_DTYPE(v_in, kHalf);
     TORCH_CHECK_DTYPE(v_out, kInt);
-    TORCH_CHECK_DTYPE(v_out_scales, kHalf);
+    if (!v_nvfp4) TORCH_CHECK_DTYPE(v_out_scales, kHalf);
     TORCH_CHECK_SHAPES_FULL(k_in, v_in);
-    TORCH_CHECK_SHAPES_FULL(k_out_scales, v_out_scales);
     TORCH_CHECK(page_size == CQ_PAGE_SIZE, "Page size mismatch");
 
     int dim;
@@ -213,6 +215,8 @@ void quant_cache_paged_gr
     TORCH_CHECK(seq_len >= 0, "quant_cache_paged: negative seq_len");
 
     TORCH_CHECK(k_out.dim() == 3 && v_out.dim() == 3, "paged q.cache must have shape (num_pages, page_size, dim // 32 * bitrate)")
+    TORCH_CHECK(k_out_scales.size(2) == groups_per_token * (k_nvfp4 ? 2 : 1), "quant_cache_paged: k_out_scales width mismatch");
+    TORCH_CHECK(v_out_scales.size(2) == groups_per_token * (v_nvfp4 ? 2 : 1), "quant_cache_paged: v_out_scales width mismatch");
     if (!groups_per_token)
     {
         TORCH_CHECK(k_out.size(2) == 0 && v_out.size(2) == 0, "quant_cache_paged: q.cache width mismatch");
@@ -232,16 +236,18 @@ void quant_cache_paged_gr
     dim3 threads(32 * tb_usage);
 
     TORCH_CHECK(2 <= k_bits && k_bits <= 8 && 2 <= v_bits && v_bits <= 8, "no kernel for K/V bitrate");
+    TORCH_CHECK(!k_nvfp4 || k_bits == 4, "NVFP4 key cache must allocate 4 bits per value");
+    TORCH_CHECK(!v_nvfp4 || v_bits == 4, "NVFP4 value cache must allocate 4 bits per value");
     if (!seq_len || !bsz) return;
     TORCH_CHECK(blocks_per_seq > 0, "quant_cache_paged: tokens to write but no pages in block table");
 
-    void* kernel_ptr = (void*) quant_cache_paged_kernel_instances[k_bits - 2][v_bits - 2];
+    void* kernel_ptr = (void*) quant_cache_paged_kernel_instances[k_nvfp4 ? 7 : k_bits - 2][v_nvfp4 ? 7 : v_bits - 2];
     const half* k_in_ptr = (const half*) k_in.data_ptr();
     uint32_t* k_out_ptr = (uint32_t*) k_out.data_ptr();
-    half* k_out_scales_ptr = (half*) k_out_scales.data_ptr();
+    void* k_out_scales_ptr = k_out_scales.data_ptr();
     const half* v_in_ptr = (const half*) v_in.data_ptr();
     uint32_t* v_out_ptr = (uint32_t*) v_out.data_ptr();
-    half* v_out_scales_ptr = (half*) v_out_scales.data_ptr();
+    void* v_out_scales_ptr = v_out_scales.data_ptr();
     const uint32_t* cache_seqlens_ptr = (const uint32_t*) cache_seqlens.data_ptr();
     const uint32_t* block_table_ptr = (const uint32_t*) block_table.data_ptr();
     int in_cont = in_contiguous ? 1 : 0;
@@ -322,13 +328,15 @@ void dequant_cache_paged
     const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    bool k_nvfp4 = (k_in_scales.scalar_type() == at::kFloat8_e4m3fn || k_in_scales.scalar_type() == at::kByte);
+    bool v_nvfp4 = (v_in_scales.scalar_type() == at::kFloat8_e4m3fn || v_in_scales.scalar_type() == at::kByte);
+
     TORCH_CHECK_DTYPE(k_in, kInt);
-    TORCH_CHECK_DTYPE(k_in_scales, kHalf);
+    if (!k_nvfp4) TORCH_CHECK_DTYPE(k_in_scales, kHalf);
     TORCH_CHECK_DTYPE(k_out, kHalf);
     TORCH_CHECK_DTYPE(v_in, kInt);
-    TORCH_CHECK_DTYPE(v_in_scales, kHalf);
+    if (!v_nvfp4) TORCH_CHECK_DTYPE(v_in_scales, kHalf);
     TORCH_CHECK_DTYPE(v_out, kHalf);
-    TORCH_CHECK_SHAPES_FULL(k_in_scales, v_in_scales);
     TORCH_CHECK_SHAPES_FULL(k_out, v_out);
     TORCH_CHECK(page_size == CQ_PAGE_SIZE, "Page size mismatch");
 
@@ -343,6 +351,8 @@ void dequant_cache_paged
     int groups_per_token = dim / 32;
     TORCH_CHECK(dim == 32 * groups_per_token, "dim must be a multiple of 32");
     TORCH_CHECK(k_in.dim() == 3 && v_in.dim() == 3, "paged q.cache must have shape (num_pages, page_size, dim // 32 * bitrate)")
+    TORCH_CHECK(k_in_scales.size(2) == groups_per_token * (k_nvfp4 ? 2 : 1), "dequant_cache_paged: k_in_scales width mismatch");
+    TORCH_CHECK(v_in_scales.size(2) == groups_per_token * (v_nvfp4 ? 2 : 1), "dequant_cache_paged: v_in_scales width mismatch");
     if (!groups_per_token)
     {
         TORCH_CHECK(k_in.size(2) == 0 && v_in.size(2) == 0, "dequant_cache_paged: q.cache width mismatch");
@@ -365,16 +375,18 @@ void dequant_cache_paged
     int v_bits = v_in.size(2) / groups_per_token;
 
     TORCH_CHECK(2 <= k_bits && k_bits <= 8 && 2 <= v_bits && v_bits <= 8, "no kernel for K/V bitrate");
+    TORCH_CHECK(!k_nvfp4 || k_bits == 4, "NVFP4 key cache must allocate 4 bits per value");
+    TORCH_CHECK(!v_nvfp4 || v_bits == 4, "NVFP4 value cache must allocate 4 bits per value");
     if (!bsz || !pages_per_seq) return;
 
-    auto dequant_cache_paged_fn = dequant_cache_paged_kernel_instances[k_bits - 2][v_bits - 2];
+    auto dequant_cache_paged_fn = dequant_cache_paged_kernel_instances[k_nvfp4 ? 7 : k_bits - 2][v_nvfp4 ? 7 : v_bits - 2];
     dequant_cache_paged_fn<<<blocks, threads, 0, stream>>>
     (
         (const uint32_t*) k_in.data_ptr(),
-        (const half*) k_in_scales.data_ptr(),
+        k_in_scales.data_ptr(),
         (half*) k_out.data_ptr(),
         (const uint32_t*) v_in.data_ptr(),
-        (const half*) v_in_scales.data_ptr(),
+        v_in_scales.data_ptr(),
         (half*) v_out.data_ptr(),
         (const uint32_t*) cache_seqlens.data_ptr(),
         (const uint32_t*) block_table.data_ptr(),
@@ -416,13 +428,15 @@ void dequant_cache_paged_window
     const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    bool k_nvfp4 = (k_in_scales.scalar_type() == at::kFloat8_e4m3fn || k_in_scales.scalar_type() == at::kByte);
+    bool v_nvfp4 = (v_in_scales.scalar_type() == at::kFloat8_e4m3fn || v_in_scales.scalar_type() == at::kByte);
+
     TORCH_CHECK_DTYPE(k_in, kInt);
-    TORCH_CHECK_DTYPE(k_in_scales, kHalf);
+    if (!k_nvfp4) TORCH_CHECK_DTYPE(k_in_scales, kHalf);
     TORCH_CHECK_DTYPE(k_out, kHalf);
     TORCH_CHECK_DTYPE(v_in, kInt);
-    TORCH_CHECK_DTYPE(v_in_scales, kHalf);
+    if (!v_nvfp4) TORCH_CHECK_DTYPE(v_in_scales, kHalf);
     TORCH_CHECK_DTYPE(v_out, kHalf);
-    TORCH_CHECK_SHAPES_FULL(k_in_scales, v_in_scales);
     TORCH_CHECK_SHAPES_FULL(k_out, v_out);
     TORCH_CHECK(page_size == CQ_PAGE_SIZE, "Page size mismatch");
 
@@ -437,6 +451,8 @@ void dequant_cache_paged_window
     int groups_per_token = dim / 32;
     TORCH_CHECK(dim == 32 * groups_per_token, "dim must be a multiple of 32");
     TORCH_CHECK(k_in.dim() == 3 && v_in.dim() == 3, "paged q.cache must have shape (num_pages, page_size, dim // 32 * bitrate)")
+    TORCH_CHECK(k_in_scales.size(2) == groups_per_token * (k_nvfp4 ? 2 : 1), "dequant_cache_paged_window: k_in_scales width mismatch");
+    TORCH_CHECK(v_in_scales.size(2) == groups_per_token * (v_nvfp4 ? 2 : 1), "dequant_cache_paged_window: v_in_scales width mismatch");
     if (!groups_per_token)
     {
         TORCH_CHECK(k_in.size(2) == 0 && v_in.size(2) == 0, "dequant_cache_paged: q.cache width mismatch");
@@ -460,16 +476,18 @@ void dequant_cache_paged_window
     int v_bits = v_in.size(2) / groups_per_token;
 
     TORCH_CHECK(2 <= k_bits && k_bits <= 8 && 2 <= v_bits && v_bits <= 8, "no kernel for K/V bitrate");
+    TORCH_CHECK(!k_nvfp4 || k_bits == 4, "NVFP4 key cache must allocate 4 bits per value");
+    TORCH_CHECK(!v_nvfp4 || v_bits == 4, "NVFP4 value cache must allocate 4 bits per value");
     if (!bsz || !pages_per_seq) return;
 
-    auto dequant_cache_paged_fn = dequant_cache_paged_kernel_instances[k_bits - 2][v_bits - 2];
+    auto dequant_cache_paged_fn = dequant_cache_paged_kernel_instances[k_nvfp4 ? 7 : k_bits - 2][v_nvfp4 ? 7 : v_bits - 2];
     dequant_cache_paged_fn<<<blocks, threads, 0, stream>>>
     (
         (const uint32_t*) k_in.data_ptr(),
-        (const half*) k_in_scales.data_ptr(),
+        k_in_scales.data_ptr(),
         (half*) k_out.data_ptr(),
         (const uint32_t*) v_in.data_ptr(),
-        (const half*) v_in_scales.data_ptr(),
+        v_in_scales.data_ptr(),
         (half*) v_out.data_ptr(),
         (const uint32_t*) cache_seqlens.data_ptr(),
         (const uint32_t*) block_table.data_ptr(),
