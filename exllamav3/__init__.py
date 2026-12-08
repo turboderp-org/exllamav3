@@ -7,6 +7,11 @@ import os
 # however early the host touches the device
 os.environ.setdefault("ROCPROFILER_REGISTER_ENABLED", "0")
 
+# Triton 3.9 warns when TRITON_DEFAULT_FP_FUSION is unset and will flip the default to disabled
+# in Triton 3.10 (disabling FP contraction / passing --fmad=false to ptxas). Keep FMA fusion
+# enabled unless explicitly overridden; deterministic TP paths use C++/CUDA/HIP kernels, not Triton
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 try:
     import torch
 except ImportError as e:

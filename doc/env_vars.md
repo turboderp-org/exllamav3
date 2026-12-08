@@ -1228,6 +1228,13 @@ from the first device operation until the process exits, including while it is i
 `ROCPROFILER_REGISTER_ENABLED=1` for profiling runs: without registration `torch.profiler` records
 no device events. Ignored by CUDA builds.
 
+### `TRITON_DEFAULT_FP_FUSION` (set to `1` on import unless already set)
+
+Not an ExLlamaV3 variable: Triton 3.9 warns when this is unset and plans to flip its default to
+disabled in Triton 3.10 (disabling FP contraction / passing `--fmad=false`). Importing `exllamav3`
+sets it to `1` unless already set in the environment so FMA fusion stays enabled in Triton kernels
+and the deprecation warning is silenced. Export `TRITON_DEFAULT_FP_FUSION=0` to disable FP fusion.
+
 ### `EXL3_NGRAM_GATHER_PROF` (default: unset)
 
 Windows only: print per-gather statistics from the streamed n-gram table path (unique rows,
