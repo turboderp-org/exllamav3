@@ -8,7 +8,9 @@
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
 #include "../quant/bits_k.cuh"
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+    #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+#else
     #include "../quant/exl3_gemv_fp32.cuh"
 #endif
 #include "../gdn.cuh"
@@ -16,7 +18,6 @@
 
 using namespace torch::indexing;
 
-#if !defined(USE_ROCM)
 static bool gdn_fuse_conv_enabled()
 {
     static int enabled = -1;
@@ -27,7 +28,6 @@ static bool gdn_fuse_conv_enabled()
     }
     return enabled != 0;
 }
-#endif
 
 at::Tensor BC_GatedDeltaNet::run_bsz1_a
 (
@@ -268,7 +268,6 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     {
         // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
-#if !defined(USE_ROCM)
         if (gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
             x.scalar_type() == at::kHalf &&
             conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
@@ -281,6 +280,46 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             const BitsK bk = bits_from_K(qkvz_K);
             const int cb = qkvz_mul1 ? 2 : (qkvz_mcg ? 1 : 0);
             cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+#if defined(USE_ROCM)
+            if (!bk.half || exl3_rocm_half_gemv_enabled())
+            {
+                conv_fused = exl3_mgemv_multirow_conv1d_try_launch
+                (
+                    (const half*) x.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_trellis.value().data_ptr(),
+                    (void*) qkvz_carrier.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_suh.value().data_ptr(),
+                    (half*) s.qkvz_xh.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_svh.value().data_ptr(),
+                    (const int*) qkvz_size_n.data_ptr(),
+                    (void**) s.qkvz_c_ptrs.data_ptr(),
+                    (const int*) qkvz_n_stride.data_ptr(),
+                    (const int*) qkvz_had_src.data_ptr(),
+                    2,
+                    (const int*) qkvz_conv_off.data_ptr(),
+                    (void*) conv_state.data_ptr(),
+                    (const int*) slots.data_ptr(),
+                    (const void*) conv1d_weight.data_ptr(),
+                    conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
+                    (void*) s.conv_out.data_ptr(),
+                    (int) s.qkv.size(2),
+                    (int) conv_state.size(2),
+                    (int) conv1d_weight.size(1),
+                    bsz,
+                    history,
+                    R,
+                    (int) x.size(2),
+                    (int) qkvz_carrier.size(2),
+                    1,
+                    (int) qkvz_carrier.size(0),
+                    bk.half ? EXL3_HALF_BITS(bk.bits) : bk.bits,
+                    cb,
+                    x.get_device(),
+                    stream,
+                    graph
+                );
+            }
+#else
             conv_fused = exl3_mgemm_fp32_conv1d_try_launch
             (
                 (const half*) x.data_ptr(),
@@ -315,10 +354,10 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 stream,
                 graph
             );
+#endif
             if (conv_fused)
                 AT_CUDA_CHECK(cudaPeekAtLastError());
         }
-#endif
         if (!conv_fused)
         {
             at::Tensor x3 = x.view({1, R, x.size(2)});

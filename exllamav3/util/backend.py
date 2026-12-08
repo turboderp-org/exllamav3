@@ -36,8 +36,8 @@ def _env(name: str, cuda, rocm):
 
 # --- Tuning defaults --------------------------------------------------------------------------------------
 
-# Q/K/V projections as one sliced GEMM bundle (mgemm): the RDNA mgemv has no sliced form
-QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 0) != "0"
+# Q/K/V(/G/index) and GDN QKV+Z projections as one sliced GEMM bundle (mgemm)
+QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 1) != "0"
 
 # int8-activation GEMV for mul1 tensors at small m (exl3_gemv_int8.cu, which holds the same default): off on
 # ROCm, where the RDNA fdot2 GEMVs are faster at these shapes

@@ -78,6 +78,49 @@ bool exl3_mgemv_multirow_try_launch
     int num_tokens,
     const int* size_n_list,
     void** c_list,
+    const int* n_stride_list,
+    const int* had_src_list,
+    int num_had_src,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+);
+
+// Sliced multi-matrix GEMV with fused GDN causal conv1d + SiLU epilogue (c_fp32=true, cb=2,
+// m=1..4, integer K=1..8 or EXL3_HALF_BITS(1..3)). Slices with conv_col_off_list[j] >= 0 run
+// depthwise conv1d + SiLU + conv_state update directly from the rotated output registers;
+// slices with < 0 (z) store fp32 output normally.
+bool exl3_mgemv_multirow_conv1d_try_launch
+(
+    const half* A_ptr,
+    const uintptr_t* B_ptr_ptr,
+    void* C_ptr,
+    const uintptr_t* suh_ptr_ptr,
+    half* A_had_ptr,
+    const uintptr_t* svh_ptr_ptr,
+    const int* size_n_list_ptr,
+    void** c_list_ptr,
+    const int* n_stride_list_ptr,
+    const int* had_src_list_ptr,
+    int num_had_src,
+    const int* conv_col_off_list_ptr,
+    void* conv_state_ptr,
+    const int* conv_slots_ptr,
+    const void* conv_weight_ptr,
+    const void* conv_bias_ptr,
+    void* conv_out_ptr,
+    int conv_dim,
+    int conv_state_size,
+    int conv_K,
+    int conv_bsz,
+    bool conv_history,
+    int size_m,
+    int size_k,
+    int size_n,
+    int bszm_in,
+    int bszm_out,
+    int K,
+    int cb,
     int device,
     cudaStream_t stream,
     Graph* graph

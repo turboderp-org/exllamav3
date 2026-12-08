@@ -54,6 +54,7 @@
 // =============================================================================
 
 #include <cuda_fp16.h>
+#include <hip/hip_bf16.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include "../../util.h"
@@ -134,17 +135,19 @@ struct Exl3GemvMrParams
     void* Cm;               // multi-matrix
     const int64_t* indices;
     const half* weights;
+    void* conv_state;       // fused GDN conv1d epilogue (patched on graph replay)
+    const int* conv_slots;
     int seg_counters[EXL3_MGEMV_SEG_COUNTERS];
     int red_counters[EXL3_MGEMV_RED_COUNTERS];   // weighted reduce, per output segment
 };
 
-static Exl3GemvMrParams* exl3_gemv_mr_param_block(int device, bool allow_alloc)
+static Exl3GemvMrParams* exl3_gemv_mr_param_block_slot(int device, int slot, bool allow_alloc)
 {
     static std::mutex mtx;
-    static Exl3GemvMrParams* blocks[64] = {};
-    if (device < 0 || device >= 64) return nullptr;
+    static Exl3GemvMrParams* blocks[64][2] = {};
+    if (device < 0 || device >= 64 || slot < 0 || slot >= 2) return nullptr;
     std::lock_guard<std::mutex> lock(mtx);
-    if (!blocks[device] && allow_alloc)
+    if (!blocks[device][slot] && allow_alloc)
     {
         void* p = nullptr;
         if (cudaMalloc(&p, sizeof(Exl3GemvMrParams)) != cudaSuccess)
@@ -158,14 +161,27 @@ static Exl3GemvMrParams* exl3_gemv_mr_param_block(int device, bool allow_alloc)
             cudaFree(p);
             return nullptr;
         }
-        blocks[device] = (Exl3GemvMrParams*) p;
+        blocks[device][slot] = (Exl3GemvMrParams*) p;
     }
-    return blocks[device];
+    return blocks[device][slot];
+}
+
+static Exl3GemvMrParams* exl3_gemv_mr_param_block(int device, bool allow_alloc)
+{
+    return exl3_gemv_mr_param_block_slot(device, 0, allow_alloc);
+}
+
+// Dedicated param block for exl3_rocm_moe_decode so routed MoE on the main stream never races
+// on seg_counters/red_counters with shared_experts running concurrently on an aux stream.
+static Exl3GemvMrParams* exl3_moe_dec_param_block(int device, bool allow_alloc)
+{
+    return exl3_gemv_mr_param_block_slot(device, 1, allow_alloc);
 }
 
 void exl3_gemv_multirow_prewarm(int device)
 {
     (void) exl3_gemv_mr_param_block(device, true);
+    (void) exl3_moe_dec_param_block(device, true);
 }
 
 // =============================================================================
@@ -350,6 +366,279 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
     }
 }
 
+// Output Hadamard 128-point transform in registers without storing back to C (for fused epilogues)
+__device__ __forceinline__ float4 exl3_gemv_had_out_128_f_reg
+(
+    const float* __restrict__ io,
+    const half* __restrict__ scale,
+    const float r_scale,
+    const int lane
+)
+{
+    float4 v = ((const float4*) io)[lane];
+
+    float v0 = v.x;
+    float v1 = v.y;
+    float v2 = v.z;
+    float v3 = v.w;
+    float s0 = v0 + v1;
+    float d0 = v0 - v1;
+    float s1 = v2 + v3;
+    float d1 = v2 - v3;
+    v.x = s0 + s1;
+    v.y = d0 + d1;
+    v.z = s0 - s1;
+    v.w = d0 - d1;
+
+    shuffle_had_f2x32(v.x, v.y, lane);
+    shuffle_had_f2x32(v.z, v.w, lane);
+    v.x *= r_scale;
+    v.y *= r_scale;
+    v.z *= r_scale;
+    v.w *= r_scale;
+
+    half4 scales = ((const half4*) scale)[lane];
+    v.x *= __low2float(scales.x);
+    v.y *= __high2float(scales.x);
+    v.z *= __low2float(scales.y);
+    v.w *= __high2float(scales.y);
+    return v;
+}
+
+template <int M>
+__device__ __forceinline__ void exl3_gemv_fused_epilogue_mr_conv1d
+(
+    const float* acc,
+    void* Cb,
+    const int64_t row_off,
+    const int ldc,
+    const int rows_valid,
+    const int tile_n,
+    const int lane,
+    const half* __restrict__ svh,
+    int* seg_counter,
+    const int conv_off,
+    void* __restrict__ conv_state,
+    const int* __restrict__ conv_slots,
+    const void* __restrict__ conv_weight,
+    const void* __restrict__ conv_bias,
+    void* __restrict__ conv_out,
+    const int conv_dim,
+    const int conv_state_size,
+    const int conv_K,
+    const int conv_bsz,
+    const int conv_history
+)
+{
+    if (lane < 16)
+    {
+        #pragma unroll
+        for (int r = 0; r < M; ++r)
+        {
+            if (r >= rows_valid) break;
+            const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
+            ((float*) Cb)[out_idx] = acc[r];
+        }
+    }
+
+    __threadfence();
+    int old = 0;
+    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    old = __shfl(old, 0, 32);
+    if (old != 7) return;
+
+    __threadfence();
+    if (lane == 0) *seg_counter = 0;
+    const int seg = tile_n / 8;
+    const float r_scale = 0.088388347648f;  // 1/sqrt(128)
+
+    if (conv_off < 0)
+    {
+        #pragma unroll
+        for (int r = 0; r < M; ++r)
+        {
+            if (r >= rows_valid) break;
+            const int64_t seg_off = row_off + (int64_t) r * ldc + (int64_t) seg * 128;
+            exl3_gemv_had_out_128_f(((float*) Cb) + seg_off, svh + seg * 128, r_scale, lane);
+        }
+        return;
+    }
+
+    float4 vals[M];
+    #pragma unroll
+    for (int r = 0; r < M; ++r)
+    {
+        if (r < rows_valid)
+        {
+            const int64_t seg_off = row_off + (int64_t) r * ldc + (int64_t) seg * 128;
+            vals[r] = exl3_gemv_had_out_128_f_reg(((const float*) Cb) + seg_off, svh + seg * 128, r_scale, lane);
+        }
+    }
+
+    __hip_bfloat16* out_bf = (__hip_bfloat16*) conv_out;
+    const int d0 = conv_off + seg * 128 + lane * 4;
+
+    #pragma unroll
+    for (int ci = 0; ci < 4; ++ci)
+    {
+        const int d = d0 + ci;
+        float x_in[M];
+        #pragma unroll
+        for (int r = 0; r < M; ++r)
+            x_in[r] = (&vals[r].x)[ci];
+
+        const __hip_bfloat16* w_d = ((const __hip_bfloat16*) conv_weight) + (size_t) d * conv_K;
+        const float bias_d = conv_bias ? __bfloat162float(((const __hip_bfloat16*) conv_bias)[d]) : 0.0f;
+
+        if (conv_K == 4)
+        {
+            uint2 wv = *(const uint2*) w_d;
+            const __hip_bfloat16* wp = reinterpret_cast<const __hip_bfloat16*>(&wv);
+            const float w0 = __bfloat162float(wp[0]);
+            const float w1 = __bfloat162float(wp[1]);
+            const float w2 = __bfloat162float(wp[2]);
+            const float w3 = __bfloat162float(wp[3]);
+
+            if (conv_bsz == 1)
+            {
+                const int slot = conv_slots ? conv_slots[0] : 0;
+                __hip_bfloat16* state_d = ((__hip_bfloat16*) conv_state) + ((size_t) slot * conv_dim + d) * conv_state_size;
+                const float os0 = __bfloat162float(state_d[0]);
+                const float os1 = __bfloat162float(state_d[1]);
+                const float os2 = __bfloat162float(state_d[2]);
+                const float os3 = __bfloat162float(state_d[3]);
+                float x0 = os1, x1 = os2, x2 = os3;
+                #pragma unroll
+                for (int m = 0; m < M; ++m)
+                {
+                    if (m >= rows_valid) break;
+                    const float x3 = x_in[m];
+                    float a = fmaf(w3, x3, fmaf(w2, x2, fmaf(w1, x1, fmaf(w0, x0, bias_d))));
+                    a *= 1.0f / (1.0f + __expf(-a));
+                    out_bf[(size_t) m * conv_dim + d] = __float2bfloat16_rn(a);
+                    x0 = x1; x1 = x2; x2 = x3;
+                }
+                const float os[4] = { os0, os1, os2, os3 };
+                if (!conv_history)
+                {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        int src_t = rows_valid + k;
+                        float v = (src_t < 4) ? os[src_t] : x_in[src_t - 4];
+                        state_d[k] = __float2bfloat16_rn(v);
+                    }
+                }
+                else
+                {
+                    const int total = 4 + rows_valid;
+                    const int write_size = conv_state_size < total ? conv_state_size : total;
+                    const int dst_start = conv_state_size - write_size;
+                    const int src_start = total - write_size;
+                    for (int j = 0; j < write_size; ++j)
+                    {
+                        int src_t = src_start + j;
+                        float v = (src_t < 4) ? os[src_t] : x_in[src_t - 4];
+                        state_d[dst_start + j] = __float2bfloat16_rn(v);
+                    }
+                }
+            }
+            else
+            {
+                #pragma unroll
+                for (int b = 0; b < M; ++b)
+                {
+                    if (b >= rows_valid) break;
+                    const int slot = conv_slots ? conv_slots[b] : b;
+                    __hip_bfloat16* state_d = ((__hip_bfloat16*) conv_state) + ((size_t) slot * conv_dim + d) * conv_state_size;
+                    const float os0 = __bfloat162float(state_d[0]);
+                    const float os1 = __bfloat162float(state_d[1]);
+                    const float os2 = __bfloat162float(state_d[2]);
+                    const float os3 = __bfloat162float(state_d[3]);
+                    const float x3 = x_in[b];
+                    float a = fmaf(w3, x3, fmaf(w2, os3, fmaf(w1, os2, fmaf(w0, os1, bias_d))));
+                    a *= 1.0f / (1.0f + __expf(-a));
+                    out_bf[(size_t) b * conv_dim + d] = __float2bfloat16_rn(a);
+                    if (!conv_history)
+                    {
+                        state_d[0] = __float2bfloat16_rn(os1);
+                        state_d[1] = __float2bfloat16_rn(os2);
+                        state_d[2] = __float2bfloat16_rn(os3);
+                        state_d[3] = __float2bfloat16_rn(x3);
+                    }
+                    else
+                    {
+                        const float sv[5] = { os0, os1, os2, os3, x3 };
+                        const int write_size = conv_state_size < 5 ? conv_state_size : 5;
+                        const int dst_start = conv_state_size - write_size;
+                        const int src_start = 5 - write_size;
+                        for (int j = 0; j < write_size; ++j)
+                            state_d[dst_start + j] = __float2bfloat16_rn(sv[src_start + j]);
+                    }
+                }
+            }
+        }
+        else
+        {
+            constexpr int MAX_K = 16;
+            float w[MAX_K];
+            #pragma unroll
+            for (int k = 0; k < MAX_K; ++k)
+                if (k < conv_K) w[k] = __bfloat162float(w_d[k]);
+            const int seqlen = (conv_bsz == 1) ? rows_valid : 1;
+            for (int b = 0; b < conv_bsz; ++b)
+            {
+                const int slot = conv_slots ? conv_slots[b] : b;
+                __hip_bfloat16* state_d = ((__hip_bfloat16*) conv_state) + ((size_t) slot * conv_dim + d) * conv_state_size;
+                float os[MAX_K], win[MAX_K];
+                #pragma unroll
+                for (int k = 0; k < MAX_K; ++k)
+                    if (k < conv_K) os[k] = __bfloat162float(state_d[k]);
+                #pragma unroll
+                for (int k = 0; k < MAX_K - 1; ++k)
+                    if (k < conv_K - 1) win[k] = os[k + 1];
+                const int last = conv_K > 0 ? conv_K - 1 : 0;
+                for (int s = 0; s < seqlen; ++s)
+                {
+                    const int row = b * seqlen + s;
+                    win[last] = x_in[row];
+                    float a = bias_d;
+                    #pragma unroll
+                    for (int k = 0; k < MAX_K; ++k)
+                        if (k < conv_K) a = fmaf(w[k], win[k], a);
+                    a *= 1.0f / (1.0f + __expf(-a));
+                    out_bf[(size_t) row * conv_dim + d] = __float2bfloat16_rn(a);
+                    #pragma unroll
+                    for (int k = 0; k < MAX_K - 1; ++k)
+                        if (k < conv_K - 1) win[k] = win[k + 1];
+                }
+                if (!conv_history)
+                {
+                    for (int k = 0; k < conv_K; ++k)
+                    {
+                        int src_t = seqlen + k;
+                        float v = (src_t < conv_K) ? os[src_t] : x_in[b * seqlen + src_t - conv_K];
+                        state_d[k] = __float2bfloat16_rn(v);
+                    }
+                }
+                else
+                {
+                    const int total = conv_K + seqlen;
+                    const int write_size = conv_state_size < total ? conv_state_size : total;
+                    const int dst_start = conv_state_size - write_size;
+                    const int src_start = total - write_size;
+                    for (int j = 0; j < write_size; ++j)
+                    {
+                        int src_t = src_start + j;
+                        float v = (src_t < conv_K) ? os[src_t] : x_in[b * seqlen + src_t - conv_K];
+                        state_d[dst_start + j] = __float2bfloat16_rn(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // =============================================================================
 // Kernel 1: input rotation, m rows per slab, and the graph patch sites
 // =============================================================================
@@ -406,7 +695,9 @@ void exl3_gemv_mr_had_in_multi
     const int bszm_in,
     const int bszm,
     const int min_index,
-    const int max_index
+    const int max_index,
+    const int* __restrict__ had_src_list,
+    const int num_had_src
 )
 {
     if (blockIdx.x == 0 && threadIdx.x == 0)
@@ -418,10 +709,21 @@ void exl3_gemv_mr_had_in_multi
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const int lane = threadIdx.x % 32;
     const int k_segs = size_k / 128;
-    if (warp_id >= bszm * size_m * k_segs) return;
+    const int n_slabs = had_src_list ? num_had_src : bszm;
+    if (warp_id >= n_slabs * size_m * k_segs) return;
     const int j   = warp_id / (size_m * k_segs);
     const int row = (warp_id / k_segs) % size_m;
     const int seg = warp_id % k_segs;
+
+    if (had_src_list)
+    {
+        const half* suh = (const half*) suh_list[j];
+        const int a_idx = (bszm_in == 1) ? 0 : had_src_list[bszm + j];
+        const half* A_src = A + ((int64_t) a_idx * size_m + row) * size_k + seg * 128;
+        half* dst = A_had + ((int64_t) j * size_m + row) * size_k + seg * 128;
+        exl3_gemv_had_in_128(A_src, dst, suh + seg * 128, lane);
+        return;
+    }
 
     int orig_pos;
     int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
@@ -432,6 +734,45 @@ void exl3_gemv_mr_had_in_multi
     const half* A_src = (bszm_in == 1 ? A : A + (int64_t) j * size_m * size_k)
                         + (int64_t) row * size_k + seg * 128;
     half* dst = A_had + ((int64_t) j * size_m + row) * size_k + seg * 128;
+    exl3_gemv_had_in_128(A_src, dst, suh + seg * 128, lane);
+}
+
+// Sliced input rotation for fused GDN conv1d: hosts GP_mgemm_A (0), GP_conv1d_state (1), GP_conv1d_slots (2)
+static __global__
+__launch_bounds__(256)
+void exl3_gemv_mr_had_in_conv1d
+(
+    const half* __restrict__ A,          // 0: GP_mgemm_A
+    void* __restrict__ conv_state,       // 1: GP_conv1d_state (patch host)
+    const int* __restrict__ conv_slots,  // 2: GP_conv1d_slots (patch host)
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ suh_list,
+    half* __restrict__ A_had,
+    const int size_k,
+    const int size_m,
+    const int bszm_in,
+    const int bszm,
+    const int* __restrict__ had_src_list,
+    const int num_had_src
+)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        pb->conv_state = conv_state;
+        pb->conv_slots = conv_slots;
+    }
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x % 32;
+    const int k_segs = size_k / 128;
+    if (warp_id >= num_had_src * size_m * k_segs) return;
+    const int src = warp_id / (size_m * k_segs);
+    const int row = (warp_id / k_segs) % size_m;
+    const int seg = warp_id % k_segs;
+
+    const half* suh = (const half*) suh_list[src];
+    const int a_idx = (bszm_in == 1) ? 0 : had_src_list[bszm + src];
+    const half* A_src = A + ((int64_t) a_idx * size_m + row) * size_k + seg * 128;
+    half* dst = A_had + ((int64_t) src * size_m + row) * size_k + seg * 128;
     exl3_gemv_had_in_128(A_src, dst, suh + seg * 128, lane);
 }
 
@@ -622,7 +963,9 @@ void exl3_gemv_mr_dot_multi
     const int min_index,
     const int max_index,
     const int* __restrict__ size_n_list,  // per-matrix widths; size_n is the max
-    void* const* __restrict__ c_list,     // per-matrix output bases (m rows, stride n_j)
+    void* const* __restrict__ c_list,     // per-matrix output bases (m rows, stride n_j or n_stride)
+    const int* __restrict__ n_stride_list,// sliced mode: full source width (B and C row stride)
+    const int* __restrict__ had_src_list, // sliced mode: A_had source index per slice
     const int core,
     const int tpb,
     const int num_tokens,                 // weighted form: reduction groups (0: unweighted)
@@ -660,9 +1003,11 @@ void exl3_gemv_mr_dot_multi
     const int n_tiles_j = n_j / 16;
     if (tile_n >= n_tiles_j) return;   // block-uniform
 
+    const int b_n_tiles = n_stride_list ? (n_stride_list[mat_index] / 16) : n_tiles_j;
     void* Cb = c_list ? c_list[mat_index] : pb->Cm;
     const int64_t row_off = c_list ? 0 : (int64_t) j * size_m * size_n;
-    const int ldc = c_list ? n_j : size_n;
+    const int ldc = n_stride_list ? n_stride_list[mat_index] : (c_list ? n_j : size_n);
+    const int had_slot = had_src_list ? had_src_list[j] : j;
     const int n_segs = size_n / 128;
     if (M == 1 && weighted)   // launch-uniform; size_m == 1, no lists (entry point)
     {
@@ -671,8 +1016,8 @@ void exl3_gemv_mr_dot_multi
         const int red_target = exl3_mgemv_packed_count(pb->indices, bszm, min_index, max_index);
         exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M>
         (
-            A_had + (int64_t) j * size_m * size_k, size_k,
-            (const uint16_t*) B_list[mat_index], size_k, n_tiles_j, tile_n,
+            A_had + (int64_t) had_slot * size_m * size_k, size_k,
+            (const uint16_t*) B_list[mat_index], size_k, b_n_tiles, tile_n,
             Cb, row_off, ldc, size_m, (const half*) svh_list[mat_index],
             pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
             w_scale, pb->red_counters, red_target, size_n, num_tokens
@@ -681,11 +1026,91 @@ void exl3_gemv_mr_dot_multi
     }
     exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M>
     (
-        A_had + (int64_t) j * size_m * size_k, size_k,
-        (const uint16_t*) B_list[mat_index], size_k, n_tiles_j, tile_n,
+        A_had + (int64_t) had_slot * size_m * size_k, size_k,
+        (const uint16_t*) B_list[mat_index], size_k, b_n_tiles, tile_n,
         Cb, row_off, ldc, size_m, (const half*) svh_list[mat_index],
         pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
     );
+}
+
+// Sliced multi-matrix GEMV with fused GDN conv1d + SiLU epilogue (c_fp32=true, cb=2, M in {1,2,4})
+template <int bits, int WARPS_PER_BLOCK, int M>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_gemv_mr_dot_conv1d
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ svh_list,
+    const half* __restrict__ A_had,
+    const int size_k,
+    const int size_n,
+    const int size_m,
+    const int* __restrict__ size_n_list,
+    void* const* __restrict__ c_list,
+    const int* __restrict__ n_stride_list,
+    const int* __restrict__ had_src_list,
+    const int* __restrict__ conv_col_off_list,
+    const void* __restrict__ conv_weight,
+    const void* __restrict__ conv_bias,
+    void* __restrict__ conv_out,
+    const int conv_dim,
+    const int conv_state_size,
+    const int conv_K,
+    const int conv_bsz,
+    const int conv_history,
+    const int core,
+    const int tpb
+)
+{
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int j = blockIdx.y;
+    const int tile_n = blockIdx.x * tpb;
+
+    const int n_j = size_n_list[j];
+    const int n_tiles_j = n_j / 16;
+    if (tile_n >= n_tiles_j) return;
+
+    const int n_stride = n_stride_list[j];
+    const int b_n_tiles = n_stride / 16;
+    const int had_slot = had_src_list[j];
+    const int n_segs = size_n / 128;
+    const half* A_slab = A_had + (int64_t) had_slot * size_m * size_k;
+    const uint16_t* B_mat = (const uint16_t*) B_list[j];
+
+    extern __shared__ char shared_mem[];
+    float* sh_red = (float*) shared_mem;
+
+    constexpr int T = EXL3_GEMV_TILES_TMAX;
+    float acc[T * M];
+    exl3_gemv_dot_tile_splitk_t<bits, 2, WARPS_PER_BLOCK, M, false, T>
+    (
+        core, tpb, A_slab, size_k, B_mat, size_k, b_n_tiles, tile_n, warp_id, lane, sh_red, acc,
+        [&](int tn, int k0, int k1, float* o)
+        {
+            exl3_gemv_dot_tile_direct_mr<bits, 2, M>(A_slab, size_k, B_mat, b_n_tiles, tn, lane, k0, k1, o, size_m);
+        },
+        size_m
+    );
+    if (warp_id != 0) return;
+
+    void* Cb = c_list[j];
+    const half* svh = (const half*) svh_list[j];
+    int* seg_counters = pb->seg_counters + j * n_segs;
+    const int conv_off = conv_col_off_list[j];
+    void* conv_state = pb->conv_state;
+    const int* conv_slots = pb->conv_slots;
+
+    for (int t = 0; t < tpb; ++t)
+        exl3_gemv_fused_epilogue_mr_conv1d<M>
+        (
+            acc + t * M, Cb, 0, n_stride, size_m, tile_n + t, lane, svh,
+            seg_counters + (tile_n + t) / 8, conv_off,
+            conv_state, conv_slots, conv_weight, conv_bias, conv_out,
+            conv_dim, conv_state_size, conv_K, conv_bsz, conv_history
+        );
 }
 
 // =============================================================================
@@ -837,6 +1262,9 @@ bool exl3_mgemv_multirow_try_launch
     int num_tokens,
     const int* size_n_list,
     void** c_list,
+    const int* n_stride_list,
+    const int* had_src_list,
+    int num_had_src,
     int device,
     cudaStream_t stream,
     Graph* graph
@@ -860,8 +1288,10 @@ bool exl3_mgemv_multirow_try_launch
     if (weighted && (!exl3_gemv_fuse_out_enabled() || size_n / 128 > EXL3_MGEMV_RED_COUNTERS)) return false;
     if ((size_n_list != nullptr) != (c_list != nullptr)) return false;
     if (size_n_list && min_index >= 0) return false;
+    if ((had_src_list != nullptr) != (n_stride_list != nullptr)) return false;
+    if (had_src_list && (!size_n_list || num_had_src <= 0 || indices_ptr || weighted || min_index >= 0)) return false;
     if (!suh_ptr_ptr || !A_had_ptr || !svh_ptr_ptr) return false;
-    int bszm = MAX(bszm_in, bszm_out);
+    int bszm = had_src_list ? bszm_out : MAX(bszm_in, bszm_out);
     if (bszm < 1 || bszm > 128) return false;
     if (bszm * (size_n / 128) > EXL3_MGEMV_SEG_COUNTERS) return false;
     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
@@ -869,13 +1299,14 @@ bool exl3_mgemv_multirow_try_launch
 
     // 1. Rotation + patch sites
     {
-        int blocks = CEIL_DIVIDE(bszm * size_m * (size_k / 128) * 32, 256);
+        const int n_slabs = had_src_list ? num_had_src : bszm;
+        int blocks = CEIL_DIVIDE(n_slabs * size_m * (size_k / 128) * 32, 256);
         hipLaunchKernelGGL
         (
             exl3_gemv_mr_had_in_multi,
             dim3(blocks), dim3(256), 0, stream,
             A_ptr, C_ptr, indices_ptr, weights_ptr, pb, suh_ptr_ptr, A_had_ptr,
-            size_k, size_m, bszm_in, bszm, min_index, max_index
+            size_k, size_m, bszm_in, bszm, min_index, max_index, had_src_list, num_had_src
         );
         if (graph)
         {
@@ -903,8 +1334,131 @@ bool exl3_mgemv_multirow_try_launch
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
         LAUNCH_MR(exl3_gemv_mr_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
-                  size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list, core, tpb,
+                  size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list,
+                  n_stride_list, had_src_list, core, tpb,
                   num_tokens, weighted ? 1 : 0)
+    }
+    return true;
+}
+
+bool exl3_mgemv_multirow_conv1d_try_launch
+(
+    const half* A_ptr,
+    const uintptr_t* B_ptr_ptr,
+    void* C_ptr,
+    const uintptr_t* suh_ptr_ptr,
+    half* A_had_ptr,
+    const uintptr_t* svh_ptr_ptr,
+    const int* size_n_list_ptr,
+    void** c_list_ptr,
+    const int* n_stride_list_ptr,
+    const int* had_src_list_ptr,
+    int num_had_src,
+    const int* conv_col_off_list_ptr,
+    void* conv_state_ptr,
+    const int* conv_slots_ptr,
+    const void* conv_weight_ptr,
+    const void* conv_bias_ptr,
+    void* conv_out_ptr,
+    int conv_dim,
+    int conv_state_size,
+    int conv_K,
+    int conv_bsz,
+    bool conv_history,
+    int size_m,
+    int size_k,
+    int size_n,
+    int bszm_in,
+    int bszm_out,
+    int K,
+    int cb,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+)
+{
+    (void) C_ptr;
+    if (size_m < 1 || size_m > 4 || size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    if (cb != 2 || !exl3_gemv_mr_k_ok(K, cb)) return false;
+    if (size_k % 128 || size_n % 128) return false;
+    if (conv_K <= 0 || conv_K > 16 || conv_state_size < conv_K) return false;
+    if (conv_bsz != 1 && conv_bsz != size_m) return false;
+    if (!size_n_list_ptr || !c_list_ptr || !n_stride_list_ptr || !had_src_list_ptr || num_had_src <= 0) return false;
+    if (!conv_col_off_list_ptr || !conv_state_ptr || !conv_weight_ptr || !conv_out_ptr) return false;
+    if (!suh_ptr_ptr || !A_had_ptr || !svh_ptr_ptr) return false;
+    if (bszm_out < 1 || bszm_out > 128) return false;
+    if (bszm_out * (size_n / 128) > EXL3_MGEMV_SEG_COUNTERS) return false;
+    Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
+    if (!pb) return false;
+
+    // 1. Sliced input rotation + graph patch sites (GP_mgemm_A, GP_conv1d_state, GP_conv1d_slots)
+    {
+        int blocks = CEIL_DIVIDE(num_had_src * size_m * (size_k / 128) * 32, 256);
+        hipLaunchKernelGGL
+        (
+            exl3_gemv_mr_had_in_conv1d,
+            dim3(blocks), dim3(256), 0, stream,
+            A_ptr, conv_state_ptr, conv_slots_ptr, pb, suh_ptr_ptr, A_had_ptr,
+            size_k, size_m, bszm_in, bszm_out, had_src_list_ptr, num_had_src
+        );
+        if (graph)
+        {
+            void* k = (void*) exl3_gemv_mr_had_in_conv1d;
+            graph->record_param(k, GP_mgemm_A, 0);
+            graph->record_param(k, GP_conv1d_state, 1);
+            graph->record_param(k, GP_conv1d_slots, 2);
+            graph->record_param(k, GP_end, 0);
+        }
+    }
+
+    // 2. Sliced GEMV with fused output Hadamard + GDN conv1d + SiLU epilogue
+    {
+        const int n_tiles = size_n / 16;
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_out);
+        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int core = exl3_gemv_core_mode();
+        const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm_out, warps);
+        const int conv_hist_i = conv_history ? 1 : 0;
+        dim3 grid(n_tiles / tpb, bszm_out);
+        dim3 block(warps * 32);
+        size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+
+        #define LAUNCH_CONV_M(bits_val, warps_val, m_val) \
+            hipLaunchKernelGGL((exl3_gemv_mr_dot_conv1d<bits_val, warps_val, m_val>), \
+                grid, block, smem, stream, \
+                pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr, size_k, size_n, size_m, \
+                size_n_list_ptr, c_list_ptr, n_stride_list_ptr, had_src_list_ptr, \
+                conv_col_off_list_ptr, conv_weight_ptr, conv_bias_ptr, conv_out_ptr, \
+                conv_dim, conv_state_size, conv_K, conv_bsz, conv_hist_i, core, tpb);
+        #define LAUNCH_CONV_W(bits_val, warps_val) \
+            switch (m_tile) { \
+                case 1: LAUNCH_CONV_M(bits_val, warps_val, 1) break; \
+                case 2: LAUNCH_CONV_M(bits_val, warps_val, 2) break; \
+                default: LAUNCH_CONV_M(bits_val, warps_val, 4) break; \
+            }
+        #define LAUNCH_CONV_K(bits_val) \
+            switch (warps) { \
+                case 4:  LAUNCH_CONV_W(bits_val, 4)  break; \
+                case 8:  LAUNCH_CONV_W(bits_val, 8)  break; \
+                case 16: LAUNCH_CONV_W(bits_val, 16) break; \
+            }
+        switch (K)
+        {
+            case 1: LAUNCH_CONV_K(1); break;
+            case 2: LAUNCH_CONV_K(2); break;
+            case 3: LAUNCH_CONV_K(3); break;
+            case 4: LAUNCH_CONV_K(4); break;
+            case 5: LAUNCH_CONV_K(5); break;
+            case 6: LAUNCH_CONV_K(6); break;
+            case 7: LAUNCH_CONV_K(7); break;
+            case 8: LAUNCH_CONV_K(8); break;
+            case EXL3_HALF_BITS(1): LAUNCH_CONV_K(EXL3_HALF_BITS(1)); break;
+            case EXL3_HALF_BITS(2): LAUNCH_CONV_K(EXL3_HALF_BITS(2)); break;
+            case EXL3_HALF_BITS(3): LAUNCH_CONV_K(EXL3_HALF_BITS(3)); break;
+        }
+        #undef LAUNCH_CONV_K
+        #undef LAUNCH_CONV_W
+        #undef LAUNCH_CONV_M
     }
     return true;
 }
@@ -1239,7 +1793,7 @@ void exl3_rocm_moe_decode
                 && exl3_gemv_mr_k_ok((int) K_gu, (int) cb_gu) && exl3_gemv_mr_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
 
     int device = y.get_device();
-    Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, true);
+    Exl3GemvMrParams* pb = exl3_moe_dec_param_block(device, true);
     TORCH_CHECK(pb, "moe_decode: parameter block allocation failed");
 
     const int64_t* sel_p = (const int64_t*) sel.data_ptr();

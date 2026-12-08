@@ -699,10 +699,9 @@ int exl3_mgemm_gr
     }
 
 #if defined(USE_ROCM)
-    // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_mgemv_rdna.cu, exl3_gemv_multirow_rdna.cu)
-    // take m = 1..8 ahead of the cooperative kernel. Sliced mode is per-source strided, which they do not
-    // handle, so it stays on the cooperative kernel
-    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0 && !had_src_list
+    // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
+    // take m = 1..8 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
+    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
         if (exl3_mgemv_multirow_try_launch
@@ -711,7 +710,7 @@ int exl3_mgemm_gr
             indices_ptr, weights_ptr,
             size_m, size_k, size_n, half_k ? EXL3_HALF_BITS(K) : K, cb, c_fp32,
             bszm_in, bszm_out, min_index, max_index, num_tokens,
-            size_n_list_ptr, c_list_ptr,
+            size_n_list_ptr, c_list_ptr, n_stride_list_ptr, had_src_list_ptr, num_had_src,
             device, stream, graph
         ))
         {

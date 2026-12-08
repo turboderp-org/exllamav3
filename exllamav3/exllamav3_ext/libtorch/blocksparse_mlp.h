@@ -103,7 +103,13 @@ struct BC_BlockSparseMLP
     bool rdna_moe = false;
     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate tables then up tables
     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0;
-    bool run_bszN_rdna(const at::Tensor& y, const at::Tensor& selected_experts, const at::Tensor& routing_weights);
+    bool run_bszN_rdna(
+        const at::Tensor& y,
+        const at::Tensor& selected_experts,
+        const at::Tensor& routing_weights,
+        const c10::optional<at::Tensor>& sh_o,
+        cudaEvent_t sh_ready_ev
+    );
 #endif
 
     int max_experts_per_token;

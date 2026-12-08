@@ -230,11 +230,10 @@ def test_weighted_copy_handoff(device, D, rank):
     assert "gr_weighted" not in params
 
 
-@pytest.mark.cuda_only
 @pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
 @pytest.mark.parametrize("R", [1, 2, 3, 4, 5, 8])
 def test_decode_folded_apply_and_flush(device, y_dtype, R):
-    # Decode rows (R <= DECODE_FOLD_MAX_R, non-TP CUDA): apply_ defers into the next linked GatedResidual's gr_mix,
+    # Decode rows (R <= DECODE_FOLD_MAX_R, non-TP): apply_ defers into the next linked GatedResidual's gr_mix,
     # ping-ponging the static post buffers across chained sites without aliasing, and flushing cleanly
     # before export_state_norm_keys or explicit hc_flush.
     D, rank = 2560, 320

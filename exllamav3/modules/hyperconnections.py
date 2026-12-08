@@ -734,7 +734,7 @@ class GatedResidual(Module):
             y_prev = post_prev = None
             if pend is not None:
                 can_fold = (
-                    not ROCM and _gr_mix_fast_enable
+                    _gr_mix_fast_enable
                     and R <= self.DECODE_FOLD_MAX_R
                     and self.rank > 0 and self.rank % 2 == 0
                     and xw is None and pend[3] is None
@@ -871,7 +871,7 @@ class GatedResidual(Module):
             and nxt._use_fast_mix(params)
         )
         can_defer_decode = (
-            not ROCM and _gr_mix_fast_enable
+            _gr_mix_fast_enable
             and R <= self.DECODE_FOLD_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0
