@@ -4,7 +4,7 @@ import math
 import os
 from ....ext import exllamav3_ext as ext
 from ....util.progress import ProgressBar
-from ....util.memory import free_mem, list_gpu_tensors
+from ....util.memory import free_mem, list_gpu_tensors, device_mem_info
 from ....util.hadamard import get_hadamard_dt
 from .hessian_packed import unpack
 from ....util import cuda_sync_active
@@ -130,6 +130,28 @@ def get_temp_buffers_frac(device, ka: int):
     temp_costs = torch.zeros((128, 2, edges), dtype = torch.half, device = device)
     temp_edges = torch.zeros((128, 256, edges), dtype = torch.short, device = device)
     return temp_costs, temp_edges
+
+
+def clear_temp_buffers():
+    """Release both memoized trellis scratch buffers (integer and half-integer bitrates). A new cached scratch
+    allocator must be cleared here too, or conversion keeps it resident across modules"""
+    get_temp_buffers.cache_clear()
+    get_temp_buffers_frac.cache_clear()
+
+
+def clear_temp_buffers_if_low(device, k: int, numel: int, num_h: int = 1):
+    """Conversion clears the scratch once per module, but within a module a wide tensor can still run short (a
+    21,504-wide down_proj on a 16 GB card). Clear before the tensor too, only when free VRAM is under a rough upper
+    bound of its fp32 peak: four k x k matrices per Hessian (H, L, the scaled-LDL or refit copies) plus three copies
+    of the weight (on device, original, quantized). Cards with room skip it; a clear costs ~70 ms. The caches are
+    process-wide, so this also drops other devices' scratch, which is rebuilt on their next tensor.
+    Free memory comes from device_mem_info, which corrects CUDA's figure on integrated GPUs. PyTorch's cached-but-
+    unused blocks are deliberately not counted as free: in the 16 GB case above ~7 GiB of them sat in the reserve and
+    the wide tensor still spilled, since a fragmented cache cannot serve its multi-GB k x k blocks"""
+    free, _ = device_mem_info(device)
+    if free < 4 * (4 * k * k * num_h + 3 * numel):
+        clear_temp_buffers()
+        free_mem()
 
 
 def quantize_tiles_frac(tiles, quant_args: dict):
@@ -1796,6 +1818,7 @@ def quantize_exl3(
         if weight.device != device:
             weight = weight.to(device)
         k, n = weight.shape
+        clear_temp_buffers_if_low(device, k, weight.numel())
 
         # Get H, LDL decomp. and input/output sign flips
         q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose)
@@ -2091,6 +2114,7 @@ def quantize_exl3_batch(
     size_k = weights[0].shape[0]
     tiles_k = size_k // 16
     results: list = [None] * n_t
+    clear_temp_buffers_if_low(device, size_k, sum(w.numel() for w in weights), 1 if shared_H else n_t)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:
