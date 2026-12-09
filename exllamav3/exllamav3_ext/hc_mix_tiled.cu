@@ -130,6 +130,16 @@ void gr_dots_i8
     }
     float ss_lo = 0.0f, ss_hi = 0.0f;
     float av[16];
+    // RDNA4 (gfx12): with FOLD_APPLY, fetch_a only issues the loads (stream and y_prev chunk into registers),
+    // and the update s += post_prev * y_prev and its store happen in stage_a, where av is consumed anyway.
+    // Applied right after the loads, every wave waits out the full load latency at the prefetch point, which
+    // nothing hides at the one block per WGP these register counts allow. Same operations in the same order
+#if defined(__GFX12__)
+    constexpr bool FOLD_LATE = FOLD_APPLY;
+#else
+    constexpr bool FOLD_LATE = false;
+#endif
+    [[maybe_unused]] float yv_late[FOLD_LATE ? 16 : 1];
     auto fetch_a = [&](int k0)
     {
         const int k = k0 + a_c16;
@@ -153,9 +163,16 @@ void gr_dots_i8
                     }
                     else
                         yv = *(const float4*) (y_prev + (size_t) a_gr * D + d_off);
-                    v.x = __fmaf_rn(ph_val, yv.x, v.x); v.y = __fmaf_rn(ph_val, yv.y, v.y);
-                    v.z = __fmaf_rn(ph_val, yv.z, v.z); v.w = __fmaf_rn(ph_val, yv.w, v.w);
-                    *sp = v;
+                    if constexpr (FOLD_LATE)
+                    {
+                        yv_late[q * 4] = yv.x; yv_late[q * 4 + 1] = yv.y; yv_late[q * 4 + 2] = yv.z; yv_late[q * 4 + 3] = yv.w;
+                    }
+                    else
+                    {
+                        v.x = __fmaf_rn(ph_val, yv.x, v.x); v.y = __fmaf_rn(ph_val, yv.y, v.y);
+                        v.z = __fmaf_rn(ph_val, yv.z, v.z); v.w = __fmaf_rn(ph_val, yv.w, v.w);
+                        *sp = v;
+                    }
                 }
             }
             av[q * 4] = v.x; av[q * 4 + 1] = v.y; av[q * 4 + 2] = v.z; av[q * 4 + 3] = v.w;
@@ -164,6 +181,18 @@ void gr_dots_i8
     auto stage_a = [&](int k0, int st)
     {
         const int k = k0 + a_c16;
+        if constexpr (FOLD_LATE)
+        {
+            if (a_gr < R)
+            {
+                #pragma unroll
+                for (int q = 0; q < 16; ++q) av[q] = __fmaf_rn(ph_val, yv_late[q], av[q]);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    *(float4*) (s + (size_t) a_gr * HD + k + q * 4) =
+                        make_float4(av[q * 4], av[q * 4 + 1], av[q * 4 + 2], av[q * 4 + 3]);
+            }
+        }
         float v[16];
         #pragma unroll
         for (int q = 0; q < 8; ++q) ss_lo = __fmaf_rn(av[q], av[q], ss_lo);
