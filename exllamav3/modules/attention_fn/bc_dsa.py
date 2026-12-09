@@ -80,11 +80,11 @@ class BCDsa:
         self.has_comp = m.compressor is not None
         self.has_idx = m.indexer is not None
         self.kl = kl
+        self.slot = rs.slot
+        slot = rs.slot
         self.pr32 = _dsa_pointer_range_32(kl if self.has_comp else None, rsl.ring[slot])
         self.pool_bits = kl.k_bits if (self.has_comp and kl.quant) else 0
         self.epp = kl.epp if self.has_comp else PAGE_SIZE
-        self.slot = rs.slot
-        slot = rs.slot
 
         # Companions must exist (deferred-safe: built at first fused forward, which has
         # already happened by the time decode reaches here)
