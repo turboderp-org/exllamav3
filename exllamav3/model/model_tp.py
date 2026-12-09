@@ -420,13 +420,14 @@ class Model_TPMixin:
             a, b, _ = self.plan[device]["lm_head"]
             if b > a:
                 ad[device] = a
+        vocab = getattr(self.config, "unpadded_vocab_size", None) or self.config.vocab_size
 
         if len(ad) == 1 and self.tp_output_device in ad:
             self.tp_drain_acks()
             v, i = self.tp_worker_dispatch_single(
                 self.tp_output_device,
                 mp_model_forward_lm_head_argmax,
-                (state, {}, ad[self.tp_output_device], None, None, self.config.vocab_size)
+                (state, {}, ad[self.tp_output_device], None, None, vocab)
             )
             return (i, v) if return_max else i
 
@@ -452,7 +453,7 @@ class Model_TPMixin:
             if device not in gd:
                 continue
             d_in = out_in if device == self.tp_output_device else child_in
-            d_args = (d_in, {}, ad.get(device, -1), gd, ldims, self.config.vocab_size)
+            d_args = (d_in, {}, ad.get(device, -1), gd, ldims, vocab)
             conn = self.mp_parent_conn[device]
             if device != self.tp_output_device:
                 _check_command(mp_model_forward_lm_head_argmax, d_args)
@@ -473,7 +474,14 @@ class Model_TPMixin:
         return argmax
 
 
-    def tp_dispatch_lm_head_topk(self, args, top_k: int, scale: float = 1.0, softcap: float = 0.0):
+    def tp_dispatch_lm_head_topk(
+        self,
+        args,
+        top_k: int,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        vocab_size: int | None = None,
+    ):
         """
         Per-row top-k over a tensor-parallel sharded LM head, for drafters that need more than the argmax
         (DFlash2's selector walks the top-k candidates). Each shard takes its local top-k, scaled and
@@ -490,7 +498,7 @@ class Model_TPMixin:
             a, b, _ = self.plan[device][head_key]
             if b > a:
                 ad[device] = a
-        vocab = self.config.vocab_size
+        vocab = vocab_size or getattr(self.config, "unpadded_vocab_size", None) or self.config.vocab_size
 
         if len(ad) == 1 and self.tp_output_device in ad:
             return self.tp_worker_dispatch_single(
