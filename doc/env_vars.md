@@ -1034,10 +1034,14 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 
 ## Model loading
 
-### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`)
+### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`, ROCm: `0`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
 setting `PYTORCH_CUDA_ALLOC_CONF`.
+
+On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
+allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
+allocator is configured through `PYTORCH_HIP_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 
 ### `EXL3_LOAD_ARENA` (default: `1`)
 

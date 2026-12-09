@@ -34,16 +34,21 @@ def _default_allocator_settings():
     created after it, so hosts that already touched CUDA before importing the library still
     get it for the model.
 
-    Skipped on Windows (virtual-memory API support is uneven there), on ROCm (the HIP allocator
-    accepts the option, but where the driver cannot reserve virtual address ranges every later
-    allocation fails as out of memory) and on torch builds that reject the option.
+    Skipped on Windows (virtual-memory API support is uneven there) and on torch builds that reject
+    the option. Opt-in on ROCm (EXL3_EXPANDABLE_SEGMENTS=1): the HIP allocator accepts the option,
+    but where the driver cannot reserve virtual address ranges every later allocation fails as out
+    of memory, so it stays off there unless asked for, and an allocator configured through
+    PYTORCH_HIP_ALLOC_CONF or PYTORCH_ALLOC_CONF is left alone as well.
     """
     import os, sys
     if "PYTORCH_CUDA_ALLOC_CONF" in os.environ or sys.platform == "win32":
         return
     if torch.version.hip:
-        return
-    if os.environ.get("EXL3_EXPANDABLE_SEGMENTS", "1") == "0":
+        if os.environ.get("EXL3_EXPANDABLE_SEGMENTS") != "1":
+            return
+        if "PYTORCH_HIP_ALLOC_CONF" in os.environ or "PYTORCH_ALLOC_CONF" in os.environ:
+            return
+    elif os.environ.get("EXL3_EXPANDABLE_SEGMENTS", "1") == "0":
         return
     try:
         # torch >= 2.13 exposes the setter on the accelerator API and deprecates the cuda one
