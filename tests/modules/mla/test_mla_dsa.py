@@ -324,8 +324,10 @@ def test_selection_export(tmp_path, device):
     bt = torch.arange(4, dtype = torch.int32, device = device).view(1, 4)
     seqlens = torch.zeros((1,), dtype = torch.int32, device = device)
 
+    # A prefill chunk is cut to its last row when the forward only keeps that one (last_tokens_only)
     params = cached_params(layer, bt, seqlens)
     params["export_mla_selection"] = {0}
+    params["last_tokens_only"] = 1
     module.forward(x[:, :S - tail].contiguous(), params)
     (exported,) = params["export_states"]
     assert exported.shape[:2] == (1, 1)
