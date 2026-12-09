@@ -69,9 +69,15 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
                 f"GDN replay: staged inputs are from a pass of shape {l.spec_shape}, rewind expects {spec_shape}"
             rewind_layers.append(l.rewind_layer())
     if rewind_layers:
-        assert spec_shape is not None and spec_row is not None, \
-            "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
-        ext.rewind_recurrent_layers(rewind_layers, slot, last_history, num_tokens, spec_row, *spec_shape,
+        if num_tokens > 0:
+            assert spec_shape is not None and spec_row is not None, \
+                "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
+            bsz, seqlen, tstride = spec_shape
+            row = spec_row
+        else:
+            bsz, seqlen, tstride = spec_shape if spec_shape is not None else (0, 0, 1)
+            row = spec_row if spec_row is not None else 0
+        ext.rewind_recurrent_layers(rewind_layers, slot, last_history, num_tokens, row, bsz, seqlen, tstride,
                                     base_row, scratch_row)
 
 

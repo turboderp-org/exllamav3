@@ -3086,6 +3086,8 @@ void rewind_recurrent_layers
     std::map<std::array<int, 7>, std::vector<ScanReplayJob>> replay;
     for (const RewindLayer& l : layers)
     {
+        TORCH_CHECK(num_tokens <= l.conv_cols - l.conv_k,
+                    "rewind_recurrent_layers: ", num_tokens, " tokens exceeds conv ring history of ", l.conv_cols - l.conv_k);
         uintptr_t ring = l.conv + (size_t) slot * l.qkv_dim * l.conv_cols * sizeof(bfloat16);
         size_t window = (size_t) (l.conv_cols - num_tokens - l.conv_k) * sizeof(bfloat16);
         conv[l.device_index].emplace_back(ring + window, ring, l.qkv_dim, l.conv_k, l.conv_cols);

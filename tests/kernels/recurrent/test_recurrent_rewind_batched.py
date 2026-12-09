@@ -155,9 +155,19 @@ def test_gdn_layer_state_conv_rewind_matches_reference(device, max_history):
                 _conv_rewind_reference(ref, slot, last_history, num_tokens)
                 assert torch.equal(a.conv_state, ref.conv_state), (slot, last_history, num_tokens)
     a = _layer_state(device, 1, 3, 384, 4, 4, 32, 64)
+    ref = _layer_state(device, 1, 3, 384, 4, 4, 32, 64)
+    ref.conv_state.copy_(a.conv_state)
+    # Full accept (num_tokens == 0) only shifts the conv ring and does not require staged scan inputs
+    _rewind_layers([a], 0, 3, 0, None, None, 0, 1)
+    torch.cuda.synchronize(device)
+    _conv_rewind_reference(ref, 0, 3, 0)
+    assert torch.equal(a.conv_state, ref.conv_state)
     a.spec_shape = (1, 4, 1)
     with pytest.raises(RuntimeError, match = "outside the recorded history"):
         _rewind_layers([a], 0, 3, 4, 0, a.spec_shape, 0, 1)
+    a.spec_shape = (1, 5, 1)
+    with pytest.raises(RuntimeError, match = "exceeds conv ring history"):
+        _rewind_layers([a], 0, 4, 4, 0, a.spec_shape, 0, 1)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float, torch.half], ids = ["fp32_state", "fp16_state"])
