@@ -30,7 +30,7 @@ def get_test_tokens(tokenizer, rows, eval_len = 2048, eval_stride = 2048):
         eval_tokens = tokenizer.encode(get_dataset_text(dataset_spec))
         num_tokens = eval_tokens.shape[-1]
         seqs = []
-        for a in range(0, num_tokens - eval_len, eval_stride):
+        for a in range(0, num_tokens - eval_len + 1, eval_stride):
             b = a + eval_len
             seqs.append(eval_tokens[:, a:b])
             pb.update(len(seqs))
