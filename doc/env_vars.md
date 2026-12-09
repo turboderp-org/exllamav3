@@ -657,7 +657,7 @@ can first occur when packed experts stream to the GPU. This is why fractional pa
 explicit and default-off. Set the flag before starting both parent and worker; changing this
 load-time policy requires fresh processes and a model reload.
 
-### `EXL3_MOE_MEMOPS` (default: `1`)
+### `EXL3_MOE_MEMOPS` (default: `1`, ROCm: `0`)
 
 The parent enqueues its wait/publish handshake with the worker as CUDA stream memory operations
 (`cuStreamWaitValue32`/`WriteValue32`, front-end executed: no SM occupancy, no per-op launch
@@ -665,6 +665,10 @@ cost) rather than the older spin-wait kernels. Set to `0` to force the kernel fa
 around specifically because the memop path is not yet exercised on Windows. The kernel path's
 30-second stall timeout does not apply to the memop path; a dead worker there is instead detected
 by a host-side watchdog that unblocks any pending wait.
+
+On ROCm the default is `0`: with `hipStreamWriteValue64`/`hipStreamWaitValue64` the slot copies are not reliably
+ordered against the flags, so the worker or the GPU can read data from before the handoff (wrong logits under
+whole-layer offload, test_moe_offload `layer`). The flag kernels are exact there and no slower.
 
 ### `EXL3_MOE_STREAM_DEBUG` (default: `0`)
 

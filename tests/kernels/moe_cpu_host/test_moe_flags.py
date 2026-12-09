@@ -29,6 +29,7 @@ import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.util.backend import MOE_MEMOPS
 from testlib.moe_handoff import FLAG_BITS
 from exllamav3.model.model_tp_cuda import (CUDA_HOST_REGISTER_MAPPED, CUDA_HOST_REGISTER_PORTABLE,
                                            cuda_host_get_device_pointer, cuda_host_register, cuda_host_unregister)
@@ -85,7 +86,7 @@ class Region:
 def memops(request):
     ext.exl3_moe_cpu_set_memops(request.param)
     yield request.param
-    ext.exl3_moe_cpu_set_memops(os.environ.get("EXL3_MOE_MEMOPS", "1") != "0")
+    ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
 
 
 @pytest.fixture
@@ -290,4 +291,4 @@ def test_kernel_wait_timeout_sets_abort(device, region):
         assert region.get(7) == 1, "abort flag not set on timeout"
         assert region.get(0) == 0
     finally:
-        ext.exl3_moe_cpu_set_memops(os.environ.get("EXL3_MOE_MEMOPS", "1") != "0")
+        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)

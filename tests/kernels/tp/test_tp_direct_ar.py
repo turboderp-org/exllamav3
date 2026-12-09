@@ -118,9 +118,17 @@ def test_direct_ar_resid_rmsnorm_2gpu():
         assert torch.equal(r0_y.view(torch.uint8), r1_y.view(torch.uint8)), f"{c['id']}: y_norm rank mismatch"
         # 2. Exact residual match and tight norm match against unfused reference
         assert torch.equal(r0_res.view(torch.uint8), r0_res_ref.view(torch.uint8)), f"{c['id']}: residual != unfused"
-        max_err = (r0_y.float() - r0_y_ref.float()).abs().max().item()
-        tol = 2e-3 if c["out_dtype"] == torch.half else 1e-5
-        assert max_err <= tol, f"{c['id']}: max_err={max_err} > {tol}"
+        # The fused kernel and rms_norm_res_in sum the squares in different orders, so rms can differ in its last
+        # fp32 bit and an fp16 output then rounds one ulp apart: allow one ulp of the reference value (0.0039 in
+        # [4, 8)) on top of the absolute floor
+        err = (r0_y.float() - r0_y_ref.float()).abs()
+        if c["out_dtype"] == torch.half:
+            tol = torch.clamp(r0_y_ref.float().abs() * 2.0 ** -10, min = 2e-3)
+        else:
+            tol = torch.full_like(err, 1e-5)
+        worst = (err - tol).argmax()
+        assert (err <= tol).all(), \
+            f"{c['id']}: max_err={err.flatten()[worst].item()} > {tol.flatten()[worst].item()} at |ref| {r0_y_ref.float().abs().flatten()[worst].item()}"
 
 
 @pytest.mark.multi_gpu(3)
