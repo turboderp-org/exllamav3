@@ -133,11 +133,11 @@ void gr_dots_i8
     }
     float ss_lo = 0.0f, ss_hi = 0.0f;
     float av[16];
-    // RDNA4 (gfx12): with FOLD_APPLY, fetch_a only issues the loads (stream and y_prev chunk into registers),
+    // RDNA3/4 (gfx11/gfx12): with FOLD_APPLY, fetch_a only issues the loads (stream and y_prev chunk into registers),
     // and the update s += post_prev * y_prev and its store happen in stage_a, where av is consumed anyway.
     // Applied right after the loads, every wave waits out the full load latency at the prefetch point, which
     // nothing hides at the one block per WGP these register counts allow. Same operations in the same order
-#if defined(__GFX12__)
+#if defined(__GFX11__) || defined(__GFX12__)
     constexpr bool FOLD_LATE = FOLD_APPLY;
 #else
     constexpr bool FOLD_LATE = false;
@@ -592,9 +592,9 @@ void gr_gate_i8
     // L2-swizzled tile order: group row blocks per column sweep so up_i8 stays resident in L2
     const int num_m = (R + GATE_BM - 1) / GATE_BM;
     const int num_d = D / GATE_TD;
-#if defined(__GFX12__)
-    // RDNA4: the grouped order costs ~23 % in gr_gate_i8 (gfx1201), plain row-block-major order is fastest
-    // (group 1 / 2 / 4 / 8 / 16: whole tiled mix 2.28 / 2.27 / 2.29 / 2.32 / 2.52 ms at 4096 rows)
+#if defined(__GFX11__) || defined(__GFX12__)
+    // RDNA3/4: the grouped order costs ~23 % in gr_gate_i8 on gfx1201 and 10-39 % on whole gr_mix_tiled on gfx1100;
+    // plain row-block-major order is fastest (gfx1201 group 1 / 2 / 4 / 8 / 16: 2.28 / 2.27 / 2.29 / 2.32 / 2.52 ms at 4096 rows)
     constexpr int GROUP_M = 1;
 #else
     constexpr int GROUP_M = 16;
