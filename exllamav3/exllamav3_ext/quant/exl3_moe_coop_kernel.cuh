@@ -346,7 +346,7 @@ __device__ __forceinline__ bool read_run(const MoeCoopParams& p, int run_idx, in
 {
     if (!p.a_global)
     {
-        // bsz 1: run = slot (an inactive slot returns false; kernel A checks for empty rows)
+        // bsz 1: run = slot (an inactive slot returns false; kernel B writes empty rows)
         if (run_idx >= p.bsz * p.topk) return false;
         const SlotInfo si = slot_info(p, run_idx);
         if (!si.active) return false;
@@ -654,18 +654,17 @@ __device__ __forceinline__ bool arrive_last(int* counter, int expected, int* sh_
     return last;
 }
 
-// Number of active slots of a token
-__device__ __forceinline__ int token_active_slots(const MoeCoopParams& p, int row)
+// Whether a token has zero active slots on this rank
+__device__ __forceinline__ bool token_is_empty(const MoeCoopParams& p, int row)
 {
-    int n = 0;
     for (int k = 0; k < p.topk; ++k)
-        n += slot_info(p, row * p.topk + k).active ? 1 : 0;
-    return n;
+        if (slot_info(p, row * p.topk + k).active) return false;
+    return true;
 }
 
-// A token with no active slot on this rank (expert-parallel sharding: every pick lives elsewhere)
-// gets no arrival in the down stage, so nobody would write its output row. Writes one 128-chunk of
-// that row: the shared-expert term when there is one, else zeros. Warp-level
+// A token with no active slot on this rank (expert-parallel sharding or CPU split: every pick
+// lives elsewhere) gets no arrival in the down stage, so nobody would write its output row.
+// Writes one 128-chunk of that row: the shared-expert term when there is one, else zeros. Warp-level
 __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, int row, int chunk, int lane)
 {
     const int col = chunk * 128 + lane * 4;
@@ -702,6 +701,24 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
         if (col + 0 < p.H_out) dst[0] = o0;
         if (col + 1 < p.H_out) dst[1] = o1;
         if (col + 2 < p.H_out) dst[2] = o2;
+    }
+}
+
+// Write empty token rows (rows with 0 active slots on this rank) across Kernel B's grid.
+// Must run in Kernel B (after sh_ready_ev has joined on stream) because write_empty_row_chunk
+// reads p.sh_out, which may still be in flight on the shared-expert aux stream during rot / Kernel A.
+__device__ __forceinline__ void write_empty_rows_grid(const MoeCoopParams& p, int warps_per_block, int warp, int lane)
+{
+    if (p.dbg & 2) return;
+    const int nchunks = p.Ho / 128;
+    const int total_warps = gridDim.x * warps_per_block;
+    const int wid = blockIdx.x * warps_per_block + warp;
+    for (int idx = wid; idx < p.bsz * nchunks; idx += total_warps)
+    {
+        const int row = idx / nchunks;
+        const int oc = idx % nchunks;
+        if (token_is_empty(p, row))
+            write_empty_row_chunk(p, row, oc, lane);
     }
 }
 
@@ -748,15 +765,7 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
     const int c = rem / nproj;
     const bool is_gate = p.gated && (rem % nproj) == 0;
     const SlotInfo si = slot_info(p, s);
-    if (!si.active)
-    {
-        // Empty token row (no active slot on this rank): its first slot's warps write the output
-        // chunks c, c + chunks, ... (Hi chunks vs Ho chunks may differ)
-        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
-            for (int oc = c; oc < p.Ho / 128; oc += chunks)
-                write_empty_row_chunk(p, si.row, oc, lane);
-        return;
-    }
+    if (!si.active) return;
     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
     rotate_chunk(p, si.row, suh, c, dst, lane);
@@ -802,19 +811,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     const int run_idx = rem2 / ng;
     const int group = rem2 % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
-    {
-        // bsz 1: an inactive slot's blocks (up projection, split 0) write the output chunks of an
-        // empty token row, one warp per chunk, strided by the number of gate/up groups
-        if (!p.a_global && run_idx < p.bsz * p.topk && !is_gate && ks == 0 && run_idx % p.topk == 0)
-        {
-            const int row = run_idx / p.topk;
-            if (token_active_slots(p, row) == 0)
-                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WARPS)
-                    write_empty_row_chunk(p, row, oc, lane);
-        }
-        return;
-    }
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.Hi / 16;
     const int k_begin = kslices_all * ks / p.ksplit_a;
@@ -936,6 +933,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
     // Reset the gate/up stage's counters for the next call
     for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * NTHR)
         p.ctr_a[i] = 0;
+
+    write_empty_rows_grid(p, WARPS, warp, lane);
 
     const int item = blockIdx.x;
     const int ks = item % p.ksplit_b;

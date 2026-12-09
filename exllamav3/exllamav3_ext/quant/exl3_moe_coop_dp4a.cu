@@ -13,7 +13,7 @@
 #include "exl3_moe_coop_dp4a.cuh"
 
 // Reuse helper functions from exl3_moe_coop_kernel.cuh (SlotInfo, act_gate, had128, read_run,
-// arrive_last, write_empty_row_chunk, rotate_chunk, token_active_slots, load_*/store_*).
+// arrive_last, write_empty_rows_grid, rotate_chunk, load_*/store_*).
 #include "exl3_moe_coop_kernel.cuh"
 
 static int _exl3_moe_dp4a_mode = -1;
@@ -702,17 +702,7 @@ void exl3_moe_coop_dp4a_a_kernel(const MoeCoopParams p)
     const int run_idx = rem2 / ng;
     const int group = rem2 % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
-    {
-        if (!p.a_global && run_idx < p.bsz * p.topk && !is_gate && ks == 0 && run_idx % p.topk == 0)
-        {
-            const int row = run_idx / p.topk;
-            if (token_active_slots(p, row) == 0)
-                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * DP4A_WARPS)
-                    write_empty_row_chunk(p, row, oc, lane);
-        }
-        return;
-    }
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.Hi / 16;
     const int k_begin = kslices_all * ks / p.ksplit_a;
@@ -837,6 +827,8 @@ void exl3_moe_coop_dp4a_b_kernel(const MoeCoopParams p)
 
     for (int i = blockIdx.x * DP4A_THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * DP4A_THREADS)
         p.ctr_a[i] = 0;
+
+    write_empty_rows_grid(p, DP4A_WARPS, warp, lane);
 
     const int item = blockIdx.x;
     const int ks = item % p.ksplit_b;
