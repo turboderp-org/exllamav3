@@ -555,7 +555,7 @@ def qsa_sparse_attend_rows(
 
 
 # ----------------------------------------------------------------------------------------------
-# Exact union-grouped QSA sparse prefill (fp16 and quantized Q4/Q6/Q8 K/V, R >= 256)
+# Exact union-grouped QSA sparse prefill (fp16 and 2..8-bit quantized K/V, R >= 256)
 #
 # Consecutive query tokens select heavily overlapping sets of compressed blocks (~60-75%
 # overlap for G=5 tokens on Qwen3.8). Packing G * group_size query heads into BM=64 and
@@ -833,6 +833,8 @@ def qsa_sparse_attend_union(
     R, H, hd = q.shape
     dev = q.device
     if qc is not None:
+        assert block_table is not None, \
+            "qsa_sparse_attend_union: packed K/V requires a block table"
         k_scales, v_scales, k_bits, v_bits = qc
         h32 = _get_h32(dev)
         kvh = n_kv_heads if n_kv_heads is not None else (k_scales.shape[-1] * 32) // hd
@@ -864,7 +866,7 @@ def qsa_sparse_attend_union(
     is_quant = k_bits > 0 or v_bits > 0
     split_d = (hd >= 256) and not is_quant
     if ROCM:
-        bn_cands = [(64, 4, 1), (32, 4, 1)]
+        bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)] if is_quant else [(64, 4, 1), (32, 4, 1)]
     elif split_d and device_capability(dev) == (12, 1):
         # GB10: the narrow kv tile at 4 warps is the fastest at every context length
         bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
