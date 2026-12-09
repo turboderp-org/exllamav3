@@ -589,7 +589,13 @@ void gr_gate_i8
     // L2-swizzled tile order: group row blocks per column sweep so up_i8 stays resident in L2
     const int num_m = (R + GATE_BM - 1) / GATE_BM;
     const int num_d = D / GATE_TD;
+#if defined(__GFX12__)
+    // RDNA4: the grouped order costs ~23 % in gr_gate_i8 (gfx1201), plain row-block-major order is fastest
+    // (group 1 / 2 / 4 / 8 / 16: whole tiled mix 2.28 / 2.27 / 2.29 / 2.32 / 2.52 ms at 4096 rows)
+    constexpr int GROUP_M = 1;
+#else
     constexpr int GROUP_M = 16;
+#endif
     const int pid = blockIdx.x;
     const int num_pid_in_group = GROUP_M * num_d;
     const int group_id = pid / num_pid_in_group;
