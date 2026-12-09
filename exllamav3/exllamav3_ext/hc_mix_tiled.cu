@@ -104,6 +104,9 @@ void gr_dots_i8
     const int g = lane / 4, tg = lane % 4;
     const int r0 = blockIdx.x * DOTS_BM;
     const int slice = blockIdx.y;
+    // First of this block's NB N-tiles: grid z is 1 when one block owns all N-tiles (as the folded apply
+    // requires), else one block per group of NB tiles
+    const int nt0 = blockIdx.z * NB;
     const int k_beg = slice * kslice;
     const int h_slice = k_beg / D;
     const int n_stages = kslice / DOTS_KCH;
@@ -323,7 +326,7 @@ void gr_dots_i8
         for (int q = 0; q < 2; ++q)
         {
             const int i = t + q * DOTS_THREADS, row = i / 8, cc = i % 8;
-            const int gn = ib * DOTS_BN + row;
+            const int gn = (nt0 + ib) * DOTS_BN + row;
             const int bytes = (gn < Mpad) ? 16 : 0;
             const size_t off = bytes ? (size_t) gn * HD + k0 + cc * 16 : 0;
             det_cp_async16(det_smem_u32(st_bhi(st) + det_swz8(row, cc)), phi + off, bytes);
@@ -434,7 +437,7 @@ void gr_dots_i8
     #pragma unroll
     for (int ib = 0; ib < NB; ++ib)
     {
-        const int n0 = ib * DOTS_BN;
+        const int n0 = (nt0 + ib) * DOTS_BN;
 #if defined(USE_ROCM)
         #pragma unroll
         for (int i = 0; i < 2; ++i)
@@ -464,13 +467,13 @@ void gr_dots_i8
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 1));
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 2));
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 4));
-    if (a_t8 == 0) ss_part[(size_t) slice * Rpad + r0 + a_row] = ss;
+    if (a_t8 == 0 && blockIdx.z == 0) ss_part[(size_t) slice * Rpad + r0 + a_row] = ss;
 #else
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 1));
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 2));
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 4));
     ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 8));
-    if (a_t16 == 0) ss_part[(size_t) slice * Rpad + r0 + a_row] = ss;
+    if (a_t16 == 0 && blockIdx.z == 0) ss_part[(size_t) slice * Rpad + r0 + a_row] = ss;
 #endif
 }
 
@@ -933,6 +936,18 @@ void gr_mix_tiled
         else
             launch_gr_dots_i8<NB, true, float>(dev, grid_a, stream, s_p, w_p, phi, plo, psb_p, (const float*) y_prev->data_ptr(), (const float*) post_prev->data_ptr(), dm_p, ss_p, R, D, Mpad, kslice, Rpad);
     };
+#if defined(USE_ROCM)
+    // RDNA4 without the folded apply: one block per N-tile (grid z), as before ee02bf8. One block owning all NB
+    // tiles needs 211-246 VGPRs (NB 2-4) against 168, which halves the occupancy on gfx12 and costs more than the
+    // reread stream tiles save
+    // (HIP reports the gfx generation as the major version)
+    if (!fold && nb > 1 && at::cuda::getDeviceProperties(dev)->major == 12)
+    {
+        dim3 grid_n(grid_a.x, grid_a.y, nb);
+        launch_gr_dots_i8<1, false, half>(dev, grid_n, stream, s_p, w_p, phi, plo, psb_p, nullptr, nullptr, dm_p, ss_p, R, D, Mpad, kslice, Rpad);
+    }
+    else
+#endif
     switch (nb)
     {
         case 1: dispatch_dots(std::integral_constant<int, 1>{}); break;
