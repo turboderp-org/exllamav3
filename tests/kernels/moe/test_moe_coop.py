@@ -275,3 +275,80 @@ def test_wide_batches(device):
     run_case(device, 44, 2, 2, 5, 2, E = 12, topk = 4, bsz = 17, min_e = 3, max_e = 9)
     run_case(device, 45, 3, 3, 3, 2, E = 40, topk = 8, bsz = 24, act = "swiglu_softcap", limit = 4.0, limit2 = 25.0)
     run_case(device, 46, 3, 3, 3, 2, E = 16, topk = 8, bsz = 32, shared = "gated", H = 200, H_out = 200)
+
+
+@pytest.mark.parametrize("bsz", [1, 2, 4])
+def test_empty_rows_async_shared_stream(device, bsz):
+    """Regression for EXL3_MOE_SHARED_STREAM=1 + expert-range empty rows: aux-stream shared_experts must be synchronized before write_empty_row_chunk reads sh_out."""
+    from exllamav3.modules.mlp import MAX_BSZN
+    gen = torch.Generator().manual_seed(100 + bsz)
+    H, I, K, cb, E, topk, min_e, max_e = 256, 256, 3, 2, 4, 4, 0, 4
+    gate = Proj(H, I, K, cb, False, gen, E, device)
+    up = Proj(H, I, K, cb, False, gen, E, device)
+    down = Proj(I, H, K, cb, False, gen, E, device)
+    sh = (Proj(H, I, K, cb, False, gen, 1, device),
+          Proj(H, I, K, cb, False, gen, 1, device),
+          Proj(I, H, K, cb, False, gen, 1, device))
+
+    xh = torch.empty((1, H), dtype = torch.half, device = device)
+    mk_bc = lambda p, e: ext.BC_LinearEXL3(p.trellis[e], p.suh[e], p.svh[e], K, None, False, True, xh)
+    g_bcs = [mk_bc(gate, e) for e in range(E)]
+    u_bcs = [mk_bc(up, e) for e in range(E)]
+    d_bcs = [mk_bc(down, e) for e in range(E)]
+
+    max_bszn = MAX_BSZN
+    sh_bc = ext.BC_GatedMLP(
+        torch.empty((2, max_bszn, H), dtype = torch.half, device = device),
+        torch.empty((2, max_bszn, I), dtype = torch.half, device = device),
+        torch.empty((1, max_bszn, I), dtype = torch.half, device = device),
+        torch.empty((1, max_bszn, I), dtype = torch.half, device = device),
+        None, None, None, 0, False, False, True, False, False,
+        mk_bc(sh[0], 0), mk_bc(sh[1], 0), mk_bc(sh[2], 0), 0.0,
+    )
+
+    smax = max_bszn * topk
+    gu_t = torch.empty((1,), dtype = torch.long, device = device)
+    out_bszn = torch.empty((max_bszn, H), dtype = torch.float, device = device)
+    out_d_sh = torch.empty((1, max_bszn, H), dtype = torch.float, device = device)
+    bc = ext.BC_BlockSparseMLP(
+        torch.empty((2 * smax, H), dtype = torch.half, device = device),
+        torch.empty((smax, H), dtype = torch.half, device = device),
+        torch.empty((2 * smax, 1, I), dtype = torch.half, device = device),
+        torch.empty((smax, 1, I), dtype = torch.half, device = device),
+        torch.empty((smax, 1, I), dtype = torch.half, device = device),
+        torch.empty((smax, 1, I), dtype = torch.half, device = device),
+        torch.empty((smax, 1, I), dtype = torch.half, device = device),
+        torch.empty((smax, 1, H), dtype = torch.float, device = device),
+        torch.empty((smax, 1, H), dtype = torch.float, device = device),
+        out_d_sh,
+        torch.zeros((4 * smax * (I // 128) + max_bszn * (H // 128) + 8 * smax + 16,), dtype = torch.int, device = device),
+        torch.empty((smax, H), dtype = torch.half, device = device),
+        torch.empty((1,), dtype = torch.half, device = device),
+        torch.empty((1,), dtype = torch.half, device = device),
+        min_e, max_e,
+        *gate.tabs, K, False, True, *up.tabs, K, False, True, *down.tabs, K, False, True,
+        True, False, False, sh_bc, None, 0.0,
+        g_bcs, u_bcs, d_bcs, gu_t, gu_t, gu_t, out_bszn,
+        None, None, None, act_relu2 = False, sh_coop = False,
+    )
+
+    x_prev = (torch.randn((bsz, H), generator = gen) * 0.05).half().to(device)
+    x_cur = (torch.randn((bsz, H), generator = gen) * 0.05).half().to(device)
+    sel_active = torch.arange(topk, dtype = torch.long, device = device).unsqueeze(0).expand(bsz, topk).contiguous()
+    sel_empty = torch.full((bsz, topk), E + 1, dtype = torch.long, device = device)
+    rw = torch.full((bsz, topk), 0.25, dtype = torch.half, device = device)
+
+    # First call primes out_d_sh / out_bszn with x_prev; second call has empty local slots on GPU
+    bc.run_bszN(x_prev, sel_active, rw)
+    prev_out = out_bszn[:bsz].clone()
+    bc.run_bszN(x_cur, sel_empty, rw)
+    got1 = out_bszn[:bsz].clone()
+    bc.run_bszN(x_cur, sel_empty, rw)
+    got2 = out_bszn[:bsz].clone()
+
+    sh_sync = torch.empty((1, bsz, H), dtype = torch.float, device = device)
+    sh_bc.run_bszN(x_cur.unsqueeze(0), sh_sync)
+    torch.cuda.synchronize(device)
+    assert (prev_out - sh_sync.squeeze(0)).abs().max().item() > 1.0, "Test setup error: x_prev and x_cur produced indistinguishable outputs"
+    assert torch.allclose(got1, got2, rtol = 0, atol = 0), f"Non-deterministic empty-row output: max diff={(got1 - got2).abs().max().item()}"
+    assert torch.allclose(got1, sh_sync.squeeze(0), rtol = 0, atol = 0), f"Stale sh_out read on empty row vs sync BC_GatedMLP: max diff={(got1 - sh_sync.squeeze(0)).abs().max().item()}"

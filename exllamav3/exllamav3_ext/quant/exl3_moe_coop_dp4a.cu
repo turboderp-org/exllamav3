@@ -702,17 +702,7 @@ void exl3_moe_coop_dp4a_a_kernel(const MoeCoopParams p)
     const int run_idx = rem2 / ng;
     const int group = rem2 % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
-    {
-        if (!p.a_global && run_idx < p.bsz * p.topk && !is_gate && ks == 0 && run_idx % p.topk == 0)
-        {
-            const int row = run_idx / p.topk;
-            if (token_active_slots(p, row) == 0)
-                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * DP4A_WARPS)
-                    write_empty_row_chunk(p, row, oc, lane);
-        }
-        return;
-    }
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.Hi / 16;
     const int k_begin = kslices_all * ks / p.ksplit_a;
@@ -844,7 +834,16 @@ void exl3_moe_coop_dp4a_b_kernel(const MoeCoopParams p)
     const int run_idx = rem / ng;
     const int group = rem % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+    {
+        if constexpr (BSZ1)
+        {
+            if (!p.a_global && run_idx == 0 && ks == 0 && !(p.dbg & 2) && token_active_slots(p, 0) == 0)
+                for (int oc = group + warp * ng; oc < CEIL_DIVIDE(p.H_out, 128); oc += ng * DP4A_WARPS)
+                    write_empty_row_chunk(p, 0, oc, lane);
+        }
+        return;
+    }
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.I / 16;
     const int k_begin = kslices_all * ks / p.ksplit_b;

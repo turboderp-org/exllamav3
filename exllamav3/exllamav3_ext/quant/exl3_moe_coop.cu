@@ -29,6 +29,15 @@ void exl3_moe_coop_empty_kernel(const MoeCoopParams p)
     exl3_moe_coop_ns::write_empty_row_chunk(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
+// bsz > 1 (p.a_global): write rows whose tokens have zero active local slots after waiting on sh_ready_ev
+__global__ __launch_bounds__(32)
+void exl3_moe_coop_empty_rows_kernel(const MoeCoopParams p)
+{
+    const int row = blockIdx.x;
+    if (exl3_moe_coop_ns::token_active_slots(p, row) == 0)
+        exl3_moe_coop_ns::write_empty_row_chunk(p, row, blockIdx.y, threadIdx.x);
+}
+
 static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool a_global)
 {
     const BitsK bk = bits_from_K(K_);
@@ -233,8 +242,11 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
     }
     cuda_check(cudaLaunchKernel(fn_a, dim3(grid_a), dim3(threads_a), args, smem_a, stream));
-    // Shared expert runs concurrently on an aux stream when EXL3_MOE_SHARED_STREAM=1; only fn_b reads p.sh_out
+    // Shared expert runs concurrently on an aux stream when EXL3_MOE_SHARED_STREAM=1; both fn_b and
+    // empty_rows read p.sh_out, so sync the aux stream event before launching either
     if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
+    if (p.a_global && !(p.dbg & 2) && p.H_out)
+        exl3_moe_coop_empty_rows_kernel<<<dim3(p.bsz, CEIL_DIVIDE(p.H_out, 128)), 32, 0, stream>>>(p);
     cuda_check(cudaLaunchKernel(fn_b, dim3(grid_b), dim3(threads_b), args, smem_b, stream));
     cuda_check(cudaPeekAtLastError());
 }
