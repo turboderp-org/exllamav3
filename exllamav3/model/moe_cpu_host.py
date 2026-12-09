@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from ..ext import exllamav3_ext as ext
+from ..util.backend import MOE_MEMOPS
 from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
@@ -190,7 +191,7 @@ class MoeCpuTuning:
         # --- debug / kill switches ---
         self.stream_debug = bool(os.environ.get("EXL3_MOE_STREAM_DEBUG"))
         self.cpu_prof = bool(os.environ.get("EXL3_MOE_CPU_PROF"))
-        self.memops = os.environ.get("EXL3_MOE_MEMOPS", "1") != "0"
+        self.memops = MOE_MEMOPS
 
 
 TUNING = MoeCpuTuning()

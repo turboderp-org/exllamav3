@@ -53,6 +53,12 @@ MOE_FUSED_ROWS = int(_env("EXL3_MOE_FUSED_ROWS", 128, 512))
 MOE_BATCH_RECON = _env("EXL3_MOE_BATCH_RECON", 1, 0) != "0"
 MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
 
+# CPU MoE handoff (model/moe_cpu_host.py, cpu/moe_handoff.cu): stream memory operations for the flag waits and
+# writes on CUDA. On ROCm, hipStreamWriteValue64 / hipStreamWaitValue64 do not reliably order the slot copies
+# against the flags (the worker or the GPU can read data from before the handoff), so ROCm uses the flag
+# kernels (system-scope release / acquire), which are exact there and no slower
+MOE_MEMOPS = _env("EXL3_MOE_MEMOPS", 1, 0) != "0"
+
 # mHC launch-count folds at decode row counts (hc_mix_fused, hc_fuse.cuh): apply_ deferred into the next
 # site's mix, the following RMSNorm run inside its finalize. Bit-identical to the unfused launches; wins on
 # CUDA for R <= 8 (+6-11% at R = 1, neutral/slower past R = 8 due to 1-block/row norm) and up to R <= 32 on
