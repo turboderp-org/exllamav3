@@ -700,14 +700,22 @@ class BlockSparseMLP_CPU:
                 self.cpu_layer_idx, y, sel_cpu, routing_weights)
         sel_cpu = self._split_translate(selected_experts)
         # Single unified histogram over all physical slots [0..first+E_cpu) so both the GPU-resident
-        # path and the streamed CPU path share one host sync instead of two.
+        # path and the streamed CPU path share one host sync instead of two. Under dynamic placement,
+        # _split_translate has already rewritten selected_experts to physical slot ids in place
+        # (including any spare promote-on-miss slots: total_bins == num_experts + _split_spares).
         overlap_opt = os.environ.get("EXL3_MOE_PREFILL_OVERLAP", "1") != "0"
         pre_cpu_counts = None
         self._split_prefill_gpu_counts = None
-        if overlap_opt and self._split_map is None and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
-            E_cpu = self.cpu_host.specs[self.cpu_layer_idx]["num_experts"]
+        spec = self.cpu_host.specs[self.cpu_layer_idx]
+        stream_eligible = (
+            spec.get("expert_bytes") is not None
+            and spec["expert_bytes"] <= self.cpu_host.wslot_size
+            and self.cpu_layer_idx in self.cpu_host.aux
+        )
+        if overlap_opt and stream_eligible and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
+            E_cpu = spec["num_experts"]
             total_bins = self.cpu_split_first + E_cpu
-            if total_bins == self.num_experts:
+            if total_bins == self.num_experts + self._split_spares:
                 all_flat = selected_experts.reshape(-1)
                 all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
                 all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
