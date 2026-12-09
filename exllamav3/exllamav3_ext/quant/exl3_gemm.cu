@@ -188,6 +188,11 @@ int exl3_gemm_gr
     int device;
     cudaGetDevice(&device);
     int num_sms = force_num_sms ? force_num_sms : DevCtx::instance().get_num_sms(device);
+#if defined(USE_ROCM)
+    // ROCm launches the grid-synchronizing kernels as plain kernels (coop_autotune.cuh), so a forced grid larger
+    // than one block per multiprocessor would wait at the device barrier for blocks that never become resident
+    if (force_num_sms) num_sms = MIN(num_sms, DevCtx::instance().get_num_sms(device));
+#endif
     int cc = DevCtx::instance().get_cc(device);
     int* locks = DevCtx::instance().get_locks(device);
     // Turing allows only 64 KB of dynamic shared memory per block, so the fixed SMEM_MAX
@@ -686,6 +691,10 @@ int exl3_mgemm_gr
     int total_sms = DevCtx::instance().get_num_sms(device);
     int smem_max = DevCtx::instance().get_smem_request(device);
     int num_sms = force_num_sms ? force_num_sms : total_sms;
+#if defined(USE_ROCM)
+    // Plain launch with a device barrier on ROCm (see exl3_gemm_gr): never more blocks than can be resident
+    num_sms = MIN(num_sms, total_sms);
+#endif
     int cc = DevCtx::instance().get_cc(device);
     int* locks = DevCtx::instance().get_locks(device);
 
