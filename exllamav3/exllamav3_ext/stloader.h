@@ -30,7 +30,8 @@ void stloader_read
 );
 
 std::vector<uintptr_t> stloader_open_file(const char* filename);
-void stloader_close_file(std::vector<uintptr_t> handles);
+void stloader_close_file(std::vector<uintptr_t> handles, bool drop_cache = true);
+void stloader_drop_file_cache(const char* filename);
 
 // A job writes bytesize bytes to a raw destination pointer, so the tensor it was allocated
 // against is not visible from here and its extent cannot be recovered. dest_size is the caller's

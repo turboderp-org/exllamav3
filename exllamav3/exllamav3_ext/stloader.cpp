@@ -14,15 +14,26 @@
 #include <cstring>
 #ifdef __linux__
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #endif
 
 // A run is one contiguous file read covering one or more jobs. Small gaps between jobs (tensors
 // in the same region that load elsewhere, e.g. to a different device) are read through and
-// discarded rather than breaking the run: a few KB of dead read is much cheaper than losing
-// sequential access. Batches with cross-tensor parallelism (deferred loads) use slot-size runs;
-// single-tensor reads use smaller runs so one tensor still spreads across all workers.
-#define STLOADER_MAX_MERGE_GAP (512*1024)
+// discarded rather than breaking the run. Keep the default small (16 KiB) so tiny contiguous
+// metadata/scale gaps still coalesce while skipped CPU/ColdPool .trellis payloads (>= 128 KiB)
+// are never read through and discarded. Override with EXL3_STLOADER_MERGE_GAP.
+static size_t stloader_max_merge_gap()
+{
+    static const size_t gap = []() {
+        const char* e = std::getenv("EXL3_STLOADER_MERGE_GAP");
+        if (!e || !e[0]) return size_t(16 * 1024);
+        long long v = std::strtoll(e, nullptr, 10);
+        return v >= 0 ? static_cast<size_t>(v) : size_t(16 * 1024);
+    }();
+    return gap;
+}
 #define STLOADER_DIRECT_RUN (1024*1024)
 
 struct LoadRun
@@ -151,8 +162,63 @@ static void stloader_drop_page_cache(FILE* file, size_t offset, size_t bytesize)
     if (end > start)
         posix_fadvise(fd, (off_t) start, (off_t) (end - start), POSIX_FADV_DONTNEED);
 }
+
+struct InodeKey
+{
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const InodeKey& o) const { return dev == o.dev && ino == o.ino; }
+};
+
+struct InodeKeyHash
+{
+    size_t operator()(const InodeKey& k) const
+    {
+        return std::hash<uint64_t>()(static_cast<uint64_t>(k.dev)) ^
+               (std::hash<uint64_t>()(static_cast<uint64_t>(k.ino)) * 0x9e3779b97f4a7c15ULL);
+    }
+};
+
+static std::mutex& stloader_ref_mtx = *(new std::mutex());
+static std::unordered_map<InodeKey, int, InodeKeyHash>& stloader_inode_refs =
+    *(new std::unordered_map<InodeKey, int, InodeKeyHash>());
+
+static void stloader_ref_inc(FILE* file)
+{
+    if (!file) return;
+    struct stat st {};
+    if (fstat(fileno(file), &st) != 0) return;
+    std::lock_guard<std::mutex> lk(stloader_ref_mtx);
+    stloader_inode_refs[{st.st_dev, st.st_ino}]++;
+}
+
+static int stloader_ref_dec(FILE* file)
+{
+    if (!file) return 0;
+    struct stat st {};
+    if (fstat(fileno(file), &st) != 0) return 0;
+    InodeKey k { st.st_dev, st.st_ino };
+    std::lock_guard<std::mutex> lk(stloader_ref_mtx);
+    auto it = stloader_inode_refs.find(k);
+    if (it == stloader_inode_refs.end()) return 0;
+    if (--it->second <= 0)
+    {
+        stloader_inode_refs.erase(it);
+        return 0;
+    }
+    return it->second;
+}
+
+static bool stloader_inode_busy(const struct stat& st)
+{
+    std::lock_guard<std::mutex> lk(stloader_ref_mtx);
+    auto it = stloader_inode_refs.find({st.st_dev, st.st_ino});
+    return it != stloader_inode_refs.end() && it->second > 0;
+}
 #else
 static inline void stloader_drop_page_cache(FILE*, size_t, size_t) {}
+static inline void stloader_ref_inc(FILE*) {}
+static inline int stloader_ref_dec(FILE*) { return 0; }
 #endif
 
 // Message for a failed read_range(), distinguishing a real I/O error from a range that runs past
@@ -391,6 +457,7 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
     }
 
     // Coalesce jobs into runs
+    const size_t max_merge_gap = stloader_max_merge_gap();
     std::vector<LoadRun> runs;
     for (size_t i = 0; i < jobs.size(); ++i)
     {
@@ -406,7 +473,7 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
             merge = prev.handles[0] == job.handles[0]
                 && prev.device_id == job.device_id
                 && job.file_offset >= prev_end
-                && job.file_offset - prev_end <= STLOADER_MAX_MERGE_GAP
+                && job.file_offset - prev_end <= max_merge_gap
                 && job.file_offset + job.bytesize - r.file_base <= max_run_bytes;
         }
         if (merge)
@@ -479,11 +546,6 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
     {
         std::lock_guard<std::mutex> lock(batch_err_mtx);
         return batch_err.empty() ? "stloader: unknown error" : batch_err;
-    }
-    for (const LoadRun& r : runs)
-    {
-        FILE* f = reinterpret_cast<FILE*>(jobs[r.first_job].handles[0]);
-        stloader_drop_page_cache(f, r.file_base, r.span);
     }
     return "";
 }
@@ -573,7 +635,6 @@ void stloader_read
     Py_END_ALLOW_THREADS
 
     TORCH_CHECK(!error.is_failed(), error.msg);
-    stloader_drop_page_cache(reinterpret_cast<FILE*>(handles[0]), offset, size);
 }
 
 // One stream per worker thread, since the workers seek and fread concurrently. On Linux the
@@ -605,17 +666,20 @@ std::vector<uintptr_t> stloader_open_file(const char* filename)
             );
         }
         handles.push_back(reinterpret_cast<uintptr_t>(file));
+        if (i == 0) stloader_ref_inc(file);
     }
     return handles;
 }
 
-void stloader_close_file(std::vector<uintptr_t> handles)
+void stloader_close_file(std::vector<uintptr_t> handles, bool drop_cache)
 {
     for (size_t i = 0; i < handles.size(); ++i)
     {
         if (i > 0 && handles[i] == handles[0]) continue;   // shared stream, closed once
         FILE* file = reinterpret_cast<FILE*>(handles[i]);
-        stloader_drop_page_cache(file, 0, 0);
+        int rem = (i == 0) ? stloader_ref_dec(file) : 0;
+        if (drop_cache && i == 0 && rem == 0)
+            stloader_drop_page_cache(file, 0, 0);
         fclose(file);
     }
 
@@ -627,6 +691,22 @@ void stloader_close_file(std::vector<uintptr_t> handles)
         cudaFreeHost(pinned_pool);
         pinned_pool = nullptr;
     }
+}
+
+void stloader_drop_file_cache(const char* filename)
+{
+#ifdef __linux__
+    if (!filename || !filename[0] || !stloader_dontneed_enabled()) return;
+    struct stat st {};
+    if (stat(filename, &st) != 0) return;
+    if (stloader_inode_busy(st)) return;
+    int fd = ::open(filename, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+#else
+    (void) filename;
+#endif
 }
 
 void stloader_deferred_cpu(std::vector<TensorLoadJob> const& jobs)
@@ -670,8 +750,6 @@ void stloader_deferred_cpu(std::vector<TensorLoadJob> const& jobs)
     Py_END_ALLOW_THREADS
 
     TORCH_CHECK(!error.is_failed(), error.msg);
-    for (TensorLoadJob const& job : jobs)
-        stloader_drop_page_cache(reinterpret_cast<FILE*>(job.handles[0]), job.file_offset, job.bytesize);
 }
 
 // Batch front end: the caller describes a whole deferred pass as one int64 tensor, one row per

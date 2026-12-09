@@ -1294,6 +1294,7 @@ class MoeCpuHost:
         self._inproc_views = []
         self._inproc_stc = None
         self._inproc_loaded = False
+        self._stc_retained = False
         self._sealed_ack = False
         self.layer_handles = []
         self.layer_ram_counts = []
@@ -1441,10 +1442,25 @@ class MoeCpuHost:
         except Exception:
             self._inproc_outbox.put(("err", traceback.format_exc()))
 
+    def _retain_stc(self):
+        if not self._stc_retained:
+            stc = getattr(self.config, "stc", None)
+            if stc is not None and hasattr(stc, "retain"):
+                stc.retain()
+                self._stc_retained = True
+
+    def _release_stc_retain(self):
+        if self._stc_retained:
+            self._stc_retained = False
+            stc = getattr(self.config, "stc", None)
+            if stc is not None and hasattr(stc, "release_retain"):
+                stc.release_retain()
+
     def _spawn(self):
         if self.inprocess:
             if self._loader_thread is not None:
                 return
+            self._retain_stc()
             self._inproc_inbox = queue.Queue()
             self._inproc_outbox = queue.Queue()
             self._loader_thread = threading.Thread(target = self._inprocess_loader_main, daemon = True)
@@ -1453,6 +1469,7 @@ class MoeCpuHost:
             return
         if self.proc is not None:
             return
+        self._retain_stc()
         ctx = multiprocessing.get_context("spawn")
         self.conn, child_conn = ctx.Pipe(duplex = True)
         self.proc = ctx.Process(
@@ -1864,6 +1881,7 @@ class MoeCpuHost:
                 while not self._sealed_ack:
                     self._pump(1.0)
             self._pin_pending_chunk()
+        self._release_stc_retain()
 
         max_hi = max(s["hi"] for s in self.specs)
         max_ho = max(s["ho"] for s in self.specs)
@@ -3178,6 +3196,7 @@ class MoeCpuHost:
             self.shutdown()
 
     def shutdown(self):
+        self._release_stc_retain()
         if self.inprocess:
             try:
                 if self.v_quit is not None:

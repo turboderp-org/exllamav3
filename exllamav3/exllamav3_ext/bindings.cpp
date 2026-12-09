@@ -100,7 +100,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("stloader_read", &stloader_read, "stloader_read");
     m.def("stloader_open_file", &stloader_open_file, "stloader_open_file");
-    m.def("stloader_close_file", &stloader_close_file, "stloader_close_file");
+    m.def("stloader_close_file", &stloader_close_file, "stloader_close_file",
+          py::arg("handles"), py::arg("drop_cache") = true);
+    m.def("stloader_drop_file_cache", &stloader_drop_file_cache, "stloader_drop_file_cache");
     py::class_<TensorLoadJob>(m, "TensorLoadJob")
         .def(py::init<std::vector<uintptr_t>, size_t, size_t, uintptr_t, size_t, bool, bool, bool, int>());
     m.def("stloader_deferred_cpu", &stloader_deferred_cpu, py::arg("jobs"));

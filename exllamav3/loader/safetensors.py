@@ -5,6 +5,7 @@ import math
 from dataclasses import dataclass
 import torch
 import os, glob
+import threading
 import numpy as np
 import json
 import itertools
@@ -25,6 +26,16 @@ _FLAG_CUDA = 4
 
 # Shared EXL3 codebook marker tensors, by value (see SafetensorsCollection.get_codebook_marker)
 _codebook_markers = {}
+
+
+class _SharedReaderState:
+    """Coordinates page-cache eviction across a SafetensorsCollection and its cloned/offload readers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.live_clones = 0
+        self.retains = 0
+        self.pending_drops: set[str] = set()
 if MAX_DEFERRED_LOAD_CHUNK % 2:
     raise ValueError("MAX_DEFERRED_LOAD_CHUNK must be even")
 
@@ -439,6 +450,9 @@ class SafetensorsCollection:
         self.arena = {}                    # device index -> [block (uint8), fill offset]
         self.arena_enable = os.environ.get("EXL3_LOAD_ARENA", "1") != "0"
         self.deferred_arena = True
+        self._shared_state = _SharedReaderState()
+        self._is_clone = False
+        self._clone_closed = False
 
 
     def clone_reader(self) -> "SafetensorsCollection":
@@ -461,9 +475,36 @@ class SafetensorsCollection:
         cloned.arena = {}
         cloned.arena_enable = False
         cloned.deferred_arena = False
+        cloned._shared_state = self._shared_state
+        cloned._is_clone = True
+        cloned._clone_closed = False
+        with self._shared_state.lock:
+            self._shared_state.live_clones += 1
         if "_get_tensor_file_map_trie" in self.__dict__:
             cloned.__dict__["_get_tensor_file_map_trie"] = self.__dict__["_get_tensor_file_map_trie"]
         return cloned
+
+
+    def retain(self):
+        """Defer POSIX_FADV_DONTNEED page-cache eviction while an external loader (e.g. CPU MoE) reads shards."""
+        with self._shared_state.lock:
+            self._shared_state.retains += 1
+
+
+    def release_retain(self):
+        """Release a retain() hold and flush any deferred page-cache drops once no active readers remain."""
+        to_drop = []
+        with self._shared_state.lock:
+            self._shared_state.retains = max(0, self._shared_state.retains - 1)
+            if (
+                self._shared_state.retains == 0
+                and self._shared_state.live_clones == 0
+                and self._shared_state.pending_drops
+            ):
+                to_drop = [fn for fn in sorted(self._shared_state.pending_drops) if not self.handles.get(fn)]
+                self._shared_state.pending_drops.difference_update(to_drop)
+        for fn in to_drop:
+            ext.stloader_drop_file_cache(fn)
 
 
     def add_tensor_files(
@@ -1005,25 +1046,57 @@ class SafetensorsCollection:
     def release_file(self, filename: str):
         """
         Close the loader's persistent handle for one file (reopened on demand if a later load
-        needs it). Modules that stream a file with unbuffered reads call this after their
-        buffered loads from it: on Windows, a file object that has done cached reads keeps a
-        live cache map on the file, and noncached reads coherency-check against it at ~QD 1
-        until it dies with the file object (see ngram_gather_win.cpp).
+        needs it). Page-cache eviction is deferred if cloned or retained readers are still active.
         """
-        h = self.handles.get(filename)
-        if h:
-            ext.stloader_close_file(h)
-            self.handles[filename] = None
+        state = getattr(self, "_shared_state", None)
+        if state is None:
+            h = self.handles.get(filename)
+            if h:
+                ext.stloader_close_file(h, True)
+                self.handles[filename] = None
+            return
+        with state.lock:
+            h = self.handles.get(filename)
+            if h:
+                can_drop = (state.live_clones == 0 and state.retains == 0)
+                ext.stloader_close_file(h, can_drop)
+                self.handles[filename] = None
+                if can_drop:
+                    state.pending_drops.discard(filename)
+                else:
+                    state.pending_drops.add(filename)
 
     def close(self):
         assert self.new_tensors is None
         if self.first_open_time is not None:
             self.metrics.total_open_elapsed += time.time() - self.first_open_time
             self.first_open_time = None
-        for filename, h in self.handles.items():
-            if h:
-                ext.stloader_close_file(h)
-                self.handles[filename] = None
+        state = getattr(self, "_shared_state", None)
+        if state is None:
+            for filename, h in self.handles.items():
+                if h:
+                    ext.stloader_close_file(h, True)
+                    self.handles[filename] = None
+        else:
+            to_drop = []
+            with state.lock:
+                if getattr(self, "_is_clone", False) and not getattr(self, "_clone_closed", False):
+                    state.live_clones = max(0, state.live_clones - 1)
+                    self._clone_closed = True
+                can_drop = (state.live_clones == 0 and state.retains == 0)
+                for filename, h in self.handles.items():
+                    if h:
+                        ext.stloader_close_file(h, can_drop)
+                        self.handles[filename] = None
+                        if can_drop:
+                            state.pending_drops.discard(filename)
+                        else:
+                            state.pending_drops.add(filename)
+                if can_drop and state.pending_drops:
+                    to_drop = [fn for fn in sorted(state.pending_drops) if not self.handles.get(fn)]
+                    state.pending_drops.difference_update(to_drop)
+            for fn in to_drop:
+                ext.stloader_drop_file_cache(fn)
         for h in self.disk_handles:
             h.close()
         self.disk_handles = []
@@ -1188,6 +1261,14 @@ class VariantSafetensorsCollection(SafetensorsCollection):
     def release_file(self, filename: str):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
             stc.release_file(filename)
+
+    def retain(self):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.retain()
+
+    def release_retain(self):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.release_retain()
 
 
     def has_tensor(

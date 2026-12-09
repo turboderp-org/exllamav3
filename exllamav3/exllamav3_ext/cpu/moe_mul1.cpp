@@ -872,6 +872,7 @@ int cold_get_fd(const std::string& path)
     if (it != g_cold_fds.end()) return it->second;
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     TORCH_CHECK(fd >= 0, "cold pool: failed to open ", path, " (errno=", errno, ")");
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     g_cold_fds.emplace(path, fd);
     return fd;
 #else
