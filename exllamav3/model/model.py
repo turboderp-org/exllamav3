@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Callable
 import gc
+import os
 import torch
 from .config import Config
 from ..util import parse_int_list
@@ -503,6 +504,15 @@ class Model(Model_TPMixin, Model_LSMixin):
             cache = ref()
             if cache is not None:
                 cache.initialized = False
+        from ..ext import exllamav3_ext as ext
+        env_mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB")
+        env_explicit = False
+        if env_mcr is not None and env_mcr.strip() and env_mcr.strip().lower() != "auto":
+            try:
+                env_explicit = int(env_mcr.strip()) > 0
+            except ValueError:
+                env_explicit = False
+        ext.ngram_set_explicit_ram_budget(env_explicit)
 
     def lend_vram(self, target_bytes: int, min_keep_experts_per_layer: int = 8) -> int:
         """
@@ -750,6 +760,14 @@ class Model(Model_TPMixin, Model_LSMixin):
             cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
             if cpu_layers or cpu_split:
                 from .moe_cpu_host import MoeCpuHost
+                from ..ext import exllamav3_ext as ext
+                env_mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB")
+                if env_mcr is not None and env_mcr.strip():
+                    s = env_mcr.strip().lower()
+                    ram_mb = -1 if s == "auto" else int(s)
+                else:
+                    ram_mb = int(getattr(self.config.infer_params, "moe_cpu_ram_mb", 0) or 0)
+                ext.ngram_set_explicit_ram_budget(ram_mb > 0)
                 MoeCpuHost.for_config(self.config)._spawn()
 
             assert not (bool(reserve_per_device) and bool(use_per_device)), \

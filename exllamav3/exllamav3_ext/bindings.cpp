@@ -151,6 +151,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
+    m.def("ngram_set_explicit_ram_budget", &ngram_set_explicit_ram_budget, "ngram_set_explicit_ram_budget");
+    m.def("ngram_gather_dontneed_for_rows", &ngram_gather_dontneed_for_rows, "ngram_gather_dontneed_for_rows");
+    m.def("ngram_eval_dontneed", &ngram_eval_dontneed, "ngram_eval_dontneed");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
     m.def("hc_head", &hc_head, "hc_head");
     m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused");
