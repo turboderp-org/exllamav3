@@ -100,7 +100,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("stloader_read", &stloader_read, "stloader_read");
     m.def("stloader_open_file", &stloader_open_file, "stloader_open_file");
-    m.def("stloader_close_file", &stloader_close_file, "stloader_close_file");
+    m.def("stloader_close_file", &stloader_close_file, "stloader_close_file",
+          py::arg("handles"), py::arg("drop_cache") = true);
+    m.def("stloader_drop_file_cache", &stloader_drop_file_cache, "stloader_drop_file_cache");
     py::class_<TensorLoadJob>(m, "TensorLoadJob")
         .def(py::init<std::vector<uintptr_t>, size_t, size_t, uintptr_t, size_t, bool, bool, bool, int>());
     m.def("stloader_deferred_cpu", &stloader_deferred_cpu, py::arg("jobs"));
@@ -151,6 +153,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
+    m.def("ngram_set_explicit_ram_budget", &ngram_set_explicit_ram_budget, "ngram_set_explicit_ram_budget");
+    m.def("ngram_gather_dontneed_for_rows", &ngram_gather_dontneed_for_rows, "ngram_gather_dontneed_for_rows");
+    m.def("ngram_eval_dontneed", &ngram_eval_dontneed, "ngram_eval_dontneed");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
     m.def("hc_head", &hc_head, "hc_head");
     m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused");
@@ -221,6 +226,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_gemv_int8_max_k", &exl3_gemv_int8_max_k, "exl3_gemv_int8_max_k");
     m.def("exl3_moe_cpu_make_layer", &exl3_moe_cpu_make_layer, "exl3_moe_cpu_make_layer");
     m.def("exl3_moe_cpu_free_layer", &exl3_moe_cpu_free_layer, "exl3_moe_cpu_free_layer");
+    m.def("exl3_moe_cpu_repack_trellis", &exl3_moe_cpu_repack_trellis, "exl3_moe_cpu_repack_trellis");
+    m.def("exl3_moe_cpu_attach_cold", &exl3_moe_cpu_attach_cold, "exl3_moe_cpu_attach_cold");
+    m.def("exl3_moe_cpu_deactivate_cold", &exl3_moe_cpu_deactivate_cold, "exl3_moe_cpu_deactivate_cold");
+    m.def("exl3_moe_cpu_close_cold_fds", &exl3_moe_cpu_close_cold_fds, "exl3_moe_cpu_close_cold_fds");
     m.def("exl3_moe_cpu_forward", &exl3_moe_cpu_forward, "exl3_moe_cpu_forward",
           py::call_guard<py::gil_scoped_release>());
     m.def("exl3_moe_cpu_has_avx2", &exl3_moe_cpu_has_avx2, "exl3_moe_cpu_has_avx2");

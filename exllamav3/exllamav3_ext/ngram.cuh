@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <string>
 
 int64_t ngram_hash_cpu
 (
@@ -51,3 +52,7 @@ void ngram_dequant
     at::Tensor out,
     bool rotate
 );
+
+void ngram_set_explicit_ram_budget(bool active);
+bool ngram_gather_dontneed_for_rows(int64_t U);
+bool ngram_eval_dontneed(int64_t U, const std::string& mode_str, int64_t mem_avail_mb, int64_t min_free_mb, bool explicit_mcr);

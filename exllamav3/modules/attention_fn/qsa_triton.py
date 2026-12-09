@@ -374,7 +374,7 @@ def _qsa_sparse_split_kernel(
         return
 
     q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask = valid_row[:, None], other = 0.0)
-    if QCK > 0:
+    if QCK > 0 and QCK < 10:
         # Packed keys live in the H32-rotated domain: rotate q once, scores stay exact
         q_tile = _rot_h32(q_tile, h32, BLOCK_H, head_dim)
 
@@ -429,7 +429,7 @@ def _qsa_sparse_split_kernel(
     if FINAL:
         denom = tl.where(l == 0.0, 1.0, l)
         o_tile = (acc / denom[:, None]).to(tl.float16)
-        if QCV > 0:
+        if QCV > 0 and QCV < 10:
             o_tile = _rot_h32(o_tile, h32, BLOCK_H, head_dim)
         tl.store(partial_o + q_base[:, None] + offs_d[None, :], o_tile, mask = valid_row[:, None])
     else:

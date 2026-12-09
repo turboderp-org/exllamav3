@@ -1,8 +1,13 @@
 from __future__ import annotations
+import ctypes
+import mmap
 import os
+import queue
+import threading
 import time
 import multiprocessing
 from multiprocessing import shared_memory
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
@@ -11,7 +16,7 @@ from ..util.backend import MOE_MEMOPS
 from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
-from ..util.memory import check_host_memory, windows_memory_status
+from ..util.memory import check_host_memory, windows_memory_status, host_memory_available
 from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
                               apply_process_affinity, process_cpus)
 from .model_tp_cuda import (
@@ -192,6 +197,13 @@ class MoeCpuTuning:
         self.stream_debug = bool(os.environ.get("EXL3_MOE_STREAM_DEBUG"))
         self.cpu_prof = bool(os.environ.get("EXL3_MOE_CPU_PROF"))
         self.memops = MOE_MEMOPS
+
+        # --- in-process worker / bounded pinning & cold-tail tier ---
+        self.inprocess = (os.name != "nt") and (os.environ.get("EXL3_MOE_INPROCESS", "1") != "0")
+        self.pinned_max_mib = max(0, int(os.environ.get("EXL3_MOE_PINNED_MAX_MIB", 0)))
+        self.arena_chunk_mb = max(4, int(os.environ.get("EXL3_MOE_ARENA_CHUNK_MB", 256)))
+        self.ram_budget_mb = os.environ.get("EXL3_MOE_RAM_BUDGET_MB", "").strip()
+        self.cold_slots = max(1, int(os.environ.get("EXL3_MOE_COLD_SLOTS", 16)))
 
 
 TUNING = MoeCpuTuning()
@@ -549,15 +561,17 @@ def _copy_unpacked(dst, packed, group, planar):
 
 class _HugeArena:
     """
-    Growable pool of large (default 1 GiB) anonymous mmap chunks that expert weights are copied
-    into, so hugepage promotion (see promote_hugepages) has few, large regions to work with
-    instead of thousands of separate small (sub-2MB) loader allocations
+    Growable pool of large mmap chunks that expert weights are copied into, so hugepage
+    promotion (see promote_hugepages) has few, large regions to work with instead of
+    thousands of separate small (sub-2MB) loader allocations
     """
+    _DEFAULT_CHUNK_BYTES = 1 << 30   # sentinel for un-overridden CHUNK_BYTES
     CHUNK_BYTES = 1 << 30   # 1 GiB
+    SHARED_CHUNK_BYTES = max(4, int(os.environ.get("EXL3_MOE_ARENA_CHUNK_MB", 256))) << 20
     WIN32_LARGE_FLOOR = 64 << 20   # smallest MEM_LARGE_PAGES chunk worth having (Windows)
     CHECK_STEP = 256 << 20   # host-memory guard granularity for lazily committed chunks
 
-    def __init__(self, shared = False, huge = "", conn = None):
+    def __init__(self, shared = False, huge = "", conn = None, chunk_bytes = None, on_chunk_sealed = None):
         """shared: back each chunk with shared memory and publish it over `conn` as
         ("chunk", index, size, name) so the parent can map the same pages and page-lock them
         for DMA: Linux sends a memfd descriptor after the message (SCM_RIGHTS, name = None),
@@ -565,7 +579,11 @@ class _HugeArena:
         self.shared = shared
         self.huge = huge
         self.conn = conn
+        self._chunk_bytes_override = chunk_bytes
+        self.on_chunk_sealed = on_chunk_sealed
         self.chunks = []
+        self.used_bytes = []
+        self._cur_fd = None
         self.cur = None
         self.cur_off = 0
         # A private anonymous chunk (Linux, not shared) only takes RAM for the pages rehome()
@@ -580,9 +598,58 @@ class _HugeArena:
         # attempt: the size the last chunk was served at, or below the smallest size that failed
         self.win32_large_ceiling = None
 
+    def _effective_chunk_bytes(self):
+        if self.CHUNK_BYTES != _HugeArena._DEFAULT_CHUNK_BYTES:
+            return self.CHUNK_BYTES
+        if self._chunk_bytes_override is not None:
+            return self._chunk_bytes_override
+        if self.shared and not self.huge and os.name != "nt":
+            return self.SHARED_CHUNK_BYTES
+        return self.CHUNK_BYTES
+
+    def _seal_current_chunk(self):
+        if self.cur is None:
+            return None
+        idx = len(self.chunks) - 1
+        # Round used tail up to 2 MiB to preserve hugepage alignment while freeing/skipping
+        # pinning on unused chunk tails
+        used = (min(len(self.cur), (self.cur_off + (2 << 20) - 1) & ~((2 << 20) - 1))
+                if self.cur_off else min(len(self.cur), 4096))
+        while len(self.used_bytes) <= idx:
+            self.used_bytes.append(used)
+        self.used_bytes[idx] = used
+        if self._cur_fd is not None:
+            if not self.huge and used < len(self.cur):
+                try:
+                    os.ftruncate(self._cur_fd, used)
+                except OSError:
+                    pass
+            try:
+                os.close(self._cur_fd)
+            except OSError:
+                pass
+            self._cur_fd = None
+        if self.on_chunk_sealed is not None:
+            self.on_chunk_sealed(idx, used)
+        return idx, used
+
+    def seal_last_chunk(self):
+        return self._seal_current_chunk()
+
+    def release(self):
+        if self._cur_fd is not None:
+            try:
+                os.close(self._cur_fd)
+            except OSError:
+                pass
+            self._cur_fd = None
+        self.cur = None
+        chunks, self.chunks = self.chunks, []
+        return chunks
+
     def _new_chunk(self, min_bytes):
-        import mmap, os
-        size = max(self.CHUNK_BYTES, (min_bytes + (2 << 20) - 1) & ~((2 << 20) - 1))
+        self._seal_current_chunk()
+        size = max(self._effective_chunk_bytes(), (min_bytes + (2 << 20) - 1) & ~((2 << 20) - 1))
         if not self.lazy:
             check_host_memory(size, f"CPU MoE expert arena chunk {len(self.chunks)} "
                                     f"({(sum(len(c) for c in self.chunks) + size) >> 20} MiB in total)")
@@ -615,9 +682,12 @@ class _HugeArena:
                 flags = MFD_HUGETLB | MFD_HUGE_2MB
             fd = _memfd_create(f"exl3_moe_arena_{len(self.chunks)}", flags)
             try:
-                # Preallocate: a hugetlb memfd without enough reserved pages fails here with
-                # ENOMEM instead of SIGBUS on first touch
-                os.posix_fallocate(fd, 0, size)
+                if self.huge:
+                    # Preallocate hugetlbfs pages up front to fail cleanly on insufficient reservation
+                    os.posix_fallocate(fd, 0, size)
+                else:
+                    # Sparse size for non-hugetlb memfd; trimmed to exact used tail on seal
+                    os.ftruncate(fd, size)
                 m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             except OSError as e:
                 os.close(fd)
@@ -642,7 +712,10 @@ class _HugeArena:
                 self.conn.send(("chunk", len(self.chunks), size, None))
                 with socket.socket(fileno = os.dup(self.conn.fileno())) as sock:
                     socket.send_fds(sock, [b"F"], [fd])
-            os.close(fd)   # the mapping keeps the pages alive
+            if self.conn is not None and not self.huge:
+                self._cur_fd = fd
+            else:
+                os.close(fd)
         elif os.name == "nt":
             # mmap.MAP_PRIVATE / mmap.PROT_* don't exist on Windows; an anonymous mapping is
             # writable by default there. Windows has no post-hoc hugepage promotion, so the
@@ -667,6 +740,7 @@ class _HugeArena:
         else:
             m = mmap.mmap(-1, size, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_WRITE)
         self.chunks.append(m)
+        self.used_bytes.append(size)
         self.cur = m
         self.cur_off = 0
         if os.environ.get("EXL3_MOE_ARENA_DEBUG"):
@@ -754,6 +828,177 @@ class _HugeArena:
         return dst.view(tensor.dtype).view(tensor.shape)
 
 
+def _trim_glibc():
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _install_in_arena(stc, views, keys, cext, swz, handle = None, ei = None, is_cold = False, cold_slots = 16):
+    """Replace one expert's projections in-place inside arena `views` (or ColdPool if `is_cold`) using `stc`."""
+    cpu = torch.device("cpu")
+    projs = views if len(keys) == 3 else views[1:]
+    gated = len(keys) == 3
+    if is_cold:
+        locs = []
+        for key, plist in zip(keys, projs):
+            v_tr, v_suh, v_svh, v_bias = plist
+            locs.append(stc.get_tensor_location(key + ".trellis")[:3])
+            v_suh.copy_(stc.get_tensor(key + ".suh", cpu, float2half = True))
+            v_svh.copy_(stc.get_tensor(key + ".svh", cpu, float2half = True))
+            if v_bias is not None:
+                v_bias.copy_(stc.get_tensor(key + ".bias", cpu, float2half = True))
+        if gated:
+            gp, go, gb = [locs[0][0]], [locs[0][1]], [locs[0][2]]
+            up, uo, ub = [locs[1][0]], [locs[1][1]], [locs[1][2]]
+            dp, do, db = [locs[2][0]], [locs[2][1]], [locs[2][2]]
+        else:
+            gp, go, gb = [], [], []
+            up, uo, ub = [locs[0][0]], [locs[0][1]], [locs[0][2]]
+            dp, do, db = [locs[1][0]], [locs[1][1]], [locs[1][2]]
+        cext.exl3_moe_cpu_attach_cold(
+            handle, [ei], gp, go, gb, up, uo, ub, dp, do, db,
+            [], [], [], [], [], [], [], [], [], cold_slots
+        )
+        return
+    for key, plist in zip(keys, projs):
+        v_tr, v_suh, v_svh, v_bias = plist
+        new = stc.get_tensor(key + ".trellis", cpu)
+        assert new.shape == v_tr.shape, f"install shape mismatch: {key}"
+        grp = cext.exl3_moe_cpu_swizzle_group(new.shape[2] / 16.0) if swz else 0
+        if grp:
+            _copy_repacked(v_tr, new, grp, cext.exl3_moe_cpu_planar_layout(new.shape[2] / 16.0))
+        else:
+            v_tr.copy_(new)
+        v_suh.copy_(stc.get_tensor(key + ".suh", cpu, float2half = True))
+        v_svh.copy_(stc.get_tensor(key + ".svh", cpu, float2half = True))
+        if v_bias is not None:
+            v_bias.copy_(stc.get_tensor(key + ".bias", cpu, float2half = True))
+
+
+def _load_layer_into_arena(stc, arena, spec, cext, swz, rehome_pool):
+    """Load one MoE layer's experts into `arena` (and attach ColdPool for tail beyond `ram_experts`) and return the C++ handle."""
+    cpu = torch.device("cpu")
+
+    def fetch(keys, load_trellis: bool):
+        out = []
+        for k in keys:
+            if load_trellis:
+                trellis = stc.get_tensor(k + ".trellis", cpu)
+            else:
+                _, _, _, shp, _ = stc.get_tensor_location(k + ".trellis")
+                trellis = torch.empty((0, shp[0], shp[1], shp[2]), dtype = torch.int16)
+            suh = stc.get_tensor(k + ".suh", cpu, float2half = True)
+            svh = stc.get_tensor(k + ".svh", cpu, float2half = True)
+            bias = stc.get_tensor(k + ".bias", cpu, optional = True, float2half = True)
+            out.append((trellis, suh, svh, bias))
+        return out
+
+    def rehome_trellis(t):
+        grp = cext.exl3_moe_cpu_swizzle_group(t.shape[2] / 16.0) if swz else 0
+        pln = grp and cext.exl3_moe_cpu_planar_layout(t.shape[2] / 16.0)
+        return arena.rehome(t, band_swizzle = grp, planar = pln)
+
+    def nbytes(t):
+        return t.numel() * t.element_size()
+
+    def rehome_experts(g, u, d, is_ram: bool):
+        gs, us, ds, blocks, auxlocs = [], [], [], [], []
+        for e in range(len(u)):
+            projs = ([g[e]] if g else []) + [u[e], d[e]]
+            if is_ram:
+                total = sum(nbytes(t[0]) for t in projs)
+                assert all(nbytes(t[0]) % 64 == 0 for t in projs), "trellis size not 64-byte aligned"
+                blocks.append(arena.reserve(total))
+                trellis = [rehome_trellis(t[0]) for t in projs]
+            else:
+                blocks.append(None)
+                trellis = [t[0] for t in projs]
+            aux, locs = [], []
+            for t in projs:
+                pa, pl = [], []
+                for a in (t[1], t[2], t[3]):
+                    if a is None or a.numel() == 0:
+                        pl.append(None)
+                    else:
+                        pl.append(arena.reserve(nbytes(a)) + (nbytes(a),))
+                    pa.append(arena.rehome(a))
+                aux.append(tuple(pa))
+                locs.append(pl)
+            auxlocs.append(locs)
+            if g:
+                gs.append((trellis[0],) + aux[0])
+            us.append((trellis[-2],) + aux[-2])
+            ds.append((trellis[-1],) + aux[-1])
+        return gs, us, ds, blocks, auxlocs
+
+    def biases(ts):
+        return [t[3] for t in ts] if ts and ts[0][3] is not None else []
+
+    num_experts = len(spec["up_keys"])
+    ram_count = min(num_experts, max(0, int(spec.get("ram_experts", num_experts))))
+    cold_slots = max(1, int(spec.get("cold_slots", TUNING.cold_slots)))
+    batch = TUNING.load_batch_experts or num_experts
+    g, u, d, blocks, auxlocs = [], [], [], [], []
+    pending = None
+
+    def collect(fut):
+        bg_, bu_, bd_, bb, ba = fut.result()
+        g.extend(bg_)
+        u.extend(bu_)
+        d.extend(bd_)
+        blocks.extend(bb)
+        auxlocs.extend(ba)
+
+    def load_range(start_e, end_e, load_trellis: bool):
+        nonlocal pending
+        for e0 in range(start_e, end_e, batch):
+            sl = slice(e0, min(end_e, e0 + batch))
+            stc.begin_deferred_load()
+            bg = fetch(spec["gate_keys"][sl], load_trellis) if spec["gate_keys"] else []
+            bu = fetch(spec["up_keys"][sl], load_trellis)
+            bd = fetch(spec["down_keys"][sl], load_trellis)
+            stc.end_deferred_load()
+            if pending is not None:
+                collect(pending)
+            pending = rehome_pool.submit(rehome_experts, bg, bu, bd, load_trellis)
+
+    if ram_count > 0:
+        load_range(0, ram_count, True)
+    if ram_count < num_experts:
+        load_range(ram_count, num_experts, False)
+    if pending is not None:
+        collect(pending)
+
+    handle = cext.exl3_moe_cpu_make_layer(
+        [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
+        [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
+        [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
+        biases(g), biases(u), biases(d),
+        spec["activation"], spec["act_limit"], spec["act_limit2"],
+        1 if swz else 0,
+    )
+    if ram_count < num_experts:
+        cold_ids = list(range(ram_count, num_experts))
+        def loc_lists(keys):
+            paths, offs, bsz = [], [], []
+            for k in keys:
+                p, o, b, _, _ = stc.get_tensor_location(k + ".trellis")
+                paths.append(p); offs.append(o); bsz.append(b)
+            return paths, offs, bsz
+        gp, go, gb = loc_lists(spec["gate_keys"][ram_count:]) if spec["gate_keys"] else ([], [], [])
+        up, uo, ub = loc_lists(spec["up_keys"][ram_count:])
+        dp, do, db = loc_lists(spec["down_keys"][ram_count:])
+        cext.exl3_moe_cpu_attach_cold(
+            handle, cold_ids,
+            gp, go, gb, up, uo, ub, dp, do, db,
+            [], [], [], [], [], [], [], [], [],
+            cold_slots,
+        )
+    return handle, (g, u, d), blocks, auxlocs, ram_count
+
+
 def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None,
                         pin_siblings = False):
     """
@@ -761,7 +1006,6 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
     (deferred, multithreaded) and acking, until ("start", shm_name, layout) switches it into the
     worker loop. Errors are reported over the pipe before exiting.
     """
-    import ctypes
     import signal
     import traceback
     import torch  # noqa: F401
@@ -794,74 +1038,17 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             pass
 
     shm = None
+    arena = None
+    layer_handles = []
     t_entry = time.time()
     try:
         stc = SafetensorsCollection(model_dir)
         if os.environ.get("EXL3_MOE_ARENA_DEBUG"):
             print(f" -- worker: entered main at {t_entry:.3f}, checkpoint index ready at {time.time():.3f} "
                   f"({time.time() - t_entry:.2f} s)", flush = True)
-        cpu = torch.device("cpu")
         # Pinned mode: memfd-backed chunks, published to the parent as they are created
         arena = _HugeArena(shared = pinned, huge = huge, conn = conn if pinned else None)
-
-        def fetch(keys):
-            out = []
-            for k in keys:
-                trellis = stc.get_tensor(k + ".trellis", cpu)
-                suh = stc.get_tensor(k + ".suh", cpu, float2half = True)
-                svh = stc.get_tensor(k + ".svh", cpu, float2half = True)
-                bias = stc.get_tensor(k + ".bias", cpu, optional = True, float2half = True)
-                out.append((trellis, suh, svh, bias))
-            return out
-
-        # Repack the trellis copies into the packed layout the kernel tier wants for each
-        # matrix's bitrate (exl3_moe_cpu_swizzle_group / exl3_moe_cpu_planar_layout; group 0
-        # keeps native order: scalar tier, half rates on AVX2 unless explicitly enabled,
-        # K8 on the AVX-512 tiers)
         swz = TUNING.swizzle
-
-        def rehome_trellis(t):
-            grp = cext.exl3_moe_cpu_swizzle_group(t.shape[2] / 16.0) if swz else 0
-            pln = grp and cext.exl3_moe_cpu_planar_layout(t.shape[2] / 16.0)
-            return arena.rehome(t, band_swizzle = grp, planar = pln)
-
-        def nbytes(t):
-            return t.numel() * t.element_size()
-
-        def rehome_experts(g, u, d):
-            """Per expert: the gate/up/down trellis tensors back to back (one contiguous
-            expert block in (g, u, d) order, the layout the stager produces and the DMA unit
-            of the pinned-arena streamed path), then the small aux tensors. Returns the
-            per-projection lists and the per-expert (chunk, byte offset) of each block."""
-            gs, us, ds, blocks, auxlocs = [], [], [], [], []
-            for e in range(len(u)):
-                projs = ([g[e]] if g else []) + [u[e], d[e]]
-                total = sum(nbytes(t[0]) for t in projs)
-                assert all(nbytes(t[0]) % 64 == 0 for t in projs), "trellis size not 64-byte aligned"
-                blocks.append(arena.reserve(total))
-                trellis = [rehome_trellis(t[0]) for t in projs]
-                # The aux tensors' (chunk, offset, bytes) go to the parent with the block: a demotion
-                # (promote-on-miss) writes an expert's suh/svh/bias into the arena from the GPU
-                aux, locs = [], []
-                for t in projs:
-                    pa, pl = [], []
-                    for a in (t[1], t[2], t[3]):
-                        if a is None or a.numel() == 0:
-                            pl.append(None)
-                        else:
-                            pl.append(arena.reserve(nbytes(a)) + (nbytes(a),))
-                        pa.append(arena.rehome(a))
-                    aux.append(tuple(pa))
-                    locs.append(pl)
-                auxlocs.append(locs)
-                if g:
-                    gs.append((trellis[0],) + aux[0])
-                us.append((trellis[-2],) + aux[-2])
-                ds.append((trellis[-1],) + aux[-1])
-            return gs, us, ds, blocks, auxlocs
-
-        def biases(ts):
-            return [t[3] for t in ts] if ts and ts[0][3] is not None else []
 
         # Per-layer, per-expert arena views retained for runtime expert installs (dynamic
         # placement): the arena memory is what the compute kernels read, so an in-place copy
@@ -869,12 +1056,12 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # expert's weights. The parent quiesces (full sync, ring drained) before sending an
         # install, so the workers never observe a torn write
         layer_views = []
+        layer_ram_counts = []
+        layer_cold_slots = []
 
         # The pipe is drained by its own thread into a queue: the parent registers layers as
         # fast as it loads its own, and a send that had to wait for a child busy rehoming the
         # previous layer would couple the two loads through the socket buffer
-        import queue
-        import threading
         inbox = queue.Queue()
         def receive():
             while True:
@@ -886,9 +1073,6 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 if m[0] == "quit":
                     return
         threading.Thread(target = receive, daemon = True).start()
-        # Rehoming one batch overlaps the deferred fetch of the next (the loader releases the
-        # GIL while its engine runs); a single worker thread keeps the arena writes in order
-        from concurrent.futures import ThreadPoolExecutor
         rehome_pool = ThreadPoolExecutor(max_workers = 1)
         debug = bool(os.environ.get("EXL3_MOE_ARENA_DEBUG"))
         if debug:
@@ -914,89 +1098,49 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             if msg[0] == "layer":
                 t_layer = time.perf_counter()
                 spec = msg[1]
-                num_experts = len(spec["up_keys"])
-                batch = TUNING.load_batch_experts or num_experts
-                g, u, d, blocks, auxlocs = [], [], [], [], []
-                pending = None
-                def collect(fut):
-                    bg_, bu_, bd_, bb, ba = fut.result()
-                    g.extend(bg_)
-                    u.extend(bu_)
-                    d.extend(bd_)
-                    blocks.extend(bb)
-                    auxlocs.extend(ba)
-                for e0 in range(0, num_experts, batch):
-                    sl = slice(e0, e0 + batch)
-                    stc.begin_deferred_load()
-                    bg = fetch(spec["gate_keys"][sl])
-                    bu = fetch(spec["up_keys"][sl])
-                    bd = fetch(spec["down_keys"][sl])
-                    stc.end_deferred_load()
-                    # Copy into the hugepage-backed arena now that the deferred reads have
-                    # actually populated these tensors; the loader tensors die with this batch.
-                    # The copy runs on the rehome thread while the next batch is fetched
-                    if pending is not None:
-                        collect(pending)
-                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd)
-                if pending is not None:
-                    collect(pending)
-                cext.exl3_moe_cpu_make_layer(
-                    [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
-                    [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
-                    [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
-                    biases(g), biases(u), biases(d),
-                    spec["activation"], spec["act_limit"], spec["act_limit2"],
-                    1 if swz else 0,
+                h, views, blocks, auxlocs, ram_count = _load_layer_into_arena(
+                    stc, arena, spec, cext, swz, rehome_pool
                 )
-                layer_views.append((g, u, d))
+                layer_handles.append(h)
+                layer_views.append(views)
+                layer_ram_counts.append(ram_count)
+                layer_cold_slots.append(max(1, int(spec.get("cold_slots", TUNING.cold_slots))))
                 if debug:
                     print(f" -- worker: layer {len(layer_views) - 1}: waited {t_wait * 1000:.0f} ms for the spec, "
                           f"loaded in {(time.perf_counter() - t_layer) * 1000:.0f} ms, done at {time.time():.3f}", flush = True)
-                # Reclaim the discarded loader tensors (rehome_experts copied everything into the
-                # arena); every few layers rather than every layer, the trim itself takes a
-                # noticeable slice of a layer's load
                 if len(layer_views) % 4 == 3:
-                    try:
-                        ctypes.CDLL(None).malloc_trim(0)
-                    except Exception:
-                        pass
-                # The ack carries the expert block locations (only meaningful to a parent that
-                # maps the arena)
-                conn.send(("ok", blocks if pinned else None, auxlocs if pinned else None))
+                    _trim_glibc()
+                # The ack carries the expert block locations and C++ layer handle
+                conn.send(("ok", blocks if pinned else None, auxlocs if pinned else None, h))
+            elif msg[0] == "seal":
+                arena.seal_last_chunk()
+                conn.send(("sealed",))
             elif msg[0] == "start":
                 shm_name, layout = msg[1], msg[2]
                 break
             elif msg[0] == "quit":
                 return
 
+        arena.seal_last_chunk()
+        rehome_pool.shutdown(wait = True)
         stc.close()
+        _trim_glibc()
         shm = shared_memory.SharedMemory(name = shm_name)
         base = np.frombuffer(shm.buf, dtype = np.uint8).ctypes.data
         cext.exl3_moe_cpu_set_prof(layout.get("cpu_prof", False))
 
         def install(li, ei, keys):
-            """Replace expert ei of layer li with the checkpoint tensors at `keys` (one key
-            per projection, gate omitted for gateless layers), in place in the arena using
-            the same packed representation as the initial rehome."""
+            """Replace expert ei of layer li with the checkpoint tensors at `keys`."""
             views = layer_views[li]
-            projs = views if len(keys) == 3 else views[1:]
-            for key, plist in zip(keys, projs):
-                v_tr, v_suh, v_svh, v_bias = plist[ei]
-                new = stc.get_tensor(key + ".trellis", cpu)
-                assert new.shape == v_tr.shape, f"install shape mismatch: {key}"
-                grp = cext.exl3_moe_cpu_swizzle_group(new.shape[2] / 16.0) if swz else 0
-                if grp:
-                    _copy_repacked(v_tr, new, grp, cext.exl3_moe_cpu_planar_layout(new.shape[2] / 16.0))
-                else:
-                    v_tr.copy_(new)
-                v_suh.copy_(stc.get_tensor(key + ".suh", cpu, float2half = True))
-                v_svh.copy_(stc.get_tensor(key + ".svh", cpu, float2half = True))
-                if v_bias is not None:
-                    v_bias.copy_(stc.get_tensor(key + ".bias", cpu, float2half = True))
+            _install_in_arena(
+                stc, [p[ei] for p in views], keys, cext, swz,
+                handle = layer_handles[li], ei = ei,
+                is_cold = (ei >= layer_ram_counts[li]),
+                cold_slots = layer_cold_slots[li],
+            )
 
         # The compute loop runs on its own thread (worker_run releases the GIL); the main
         # thread keeps serving the pipe for runtime installs
-        import threading
         worker = threading.Thread(
             target = cext.exl3_moe_cpu_worker_run,
             args = (
@@ -1010,11 +1154,6 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         )
         worker.start()
 
-        # Hugepage promotion runs off the startup path: MADV_COLLAPSE is synchronous and copies
-        # the whole arena into 2 MiB pages (tens of seconds for a 50+ GiB arena, minutes when
-        # free memory is fragmented and the kernel has to compact first), and the parent's
-        # startup wait must not depend on it. Page migration is transparent to the compute
-        # threads, so the worker serves requests on 4K pages until each chunk lands
         threading.Thread(target = arena.promote_hugepages, daemon = True).start()
 
         while True:
@@ -1022,6 +1161,20 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             if msg[0] == "install":
                 try:
                     install(msg[1], msg[2], msg[3])
+                    conn.send(("ok",))
+                except Exception:
+                    conn.send(("err", traceback.format_exc()))
+            elif msg[0] == "attach_cold":
+                try:
+                    li = msg[1]
+                    cext.exl3_moe_cpu_attach_cold(layer_handles[li], *msg[2:])
+                    conn.send(("ok",))
+                except Exception:
+                    conn.send(("err", traceback.format_exc()))
+            elif msg[0] == "deactivate_cold":
+                try:
+                    li = msg[1]
+                    cext.exl3_moe_cpu_deactivate_cold(layer_handles[li], msg[2])
                     conn.send(("ok",))
                 except Exception:
                     conn.send(("err", traceback.format_exc()))
@@ -1035,6 +1188,17 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             pass
         raise
     finally:
+        for h in layer_handles:
+            try:
+                cext.exl3_moe_cpu_free_layer(h)
+            except Exception:
+                pass
+        try:
+            cext.exl3_moe_cpu_close_cold_fds()
+        except Exception:
+            pass
+        if arena is not None:
+            arena.release()
         if shm is not None:
             shm.close()
 
@@ -1119,9 +1283,24 @@ class MoeCpuHost:
         self.started = False
         self._affinity_counted = False
         self.shm = None
+        self.shm_mmap = None
         self.proc = None
         self.conn = None
         self._tier_synced = False
+        self._loader_thread = None
+        self._worker_thread = None
+        self._inproc_inbox = None
+        self._inproc_outbox = None
+        self._inproc_arena = None
+        self._inproc_views = []
+        self._inproc_stc = None
+        self._inproc_loaded = False
+        self._stc_retained = False
+        self._sealed_ack = False
+        self.layer_handles = []
+        self.layer_ram_counts = []
+        self.cold_slots = TUNING.cold_slots
+        self._auto_ram_mb = None
         self.seq = 0
         self.next_slot = 0
         self.slot_last_seq = [0] * MOE_MAX_SLOTS
@@ -1132,6 +1311,7 @@ class MoeCpuHost:
         # tuning default (EXL3_MOE_CPU_THREADS env, else physical cores minus EXL3_MOE_HOST_CORES)
         comp = getattr(config.infer_params, "moe_cpu_component", "text")
         self.component = comp
+        self.inprocess = (os.name != "nt") and (comp == "text") and TUNING.inprocess
         cfg_threads = getattr(config.infer_params,
             "moe_cpu_threads" if comp == "text" else "draft_moe_cpu_threads", None)
         self.threads = cfg_threads or TUNING.threads
@@ -1149,18 +1329,18 @@ class MoeCpuHost:
         self.aux = {}
         self._dev_bufs = {}      # per device: persistent streamed-prefill buffers (see _device_buffers)
         # Pinned arena (config.infer_params.moe_cpu_pinned_arena, EXL3_MOE_PINNED_ARENA its
-        # default): parent-side mappings of the worker's memfd chunks (mmap, int16 view) indexed
-        # like the worker's chunk list, and per layer the per-expert (chunk, byte offset) of its
-        # contiguous [gate | up | down] trellis block
+        # default): parent-side mappings of the worker's memfd chunks (or in-process mmap chunks),
+        # and per layer the per-expert (chunk, byte offset) of its contiguous [gate | up | down] block
         self.pinned = bool(getattr(config.infer_params, "moe_cpu_pinned_arena", TUNING.pinned_arena))
+        self.pinned_max_bytes = (max(0, int(os.environ.get("EXL3_MOE_PINNED_MAX_MIB", TUNING.pinned_max_mib))) << 20)
+        self.pinned_bytes = 0
         self.arena_maps = []
         self.arena_views = []
         # Chunks are registered in order; the first one the driver refuses for lack of page-locked
-        # memory (WDDM and WSL2 budget the pinnable memory at about half of RAM) ends the pinning,
-        # and experts in it and every later chunk stream through the staged path instead
+        # memory (or EXL3_MOE_PINNED_MAX_MIB cap) ends the pinning, and experts in it and later
+        # chunks stream through the staged path instead
         self.arena_registered = None
-        # The chunk the worker may still be writing: (index, size, name, mapping), page-locked
-        # once the next chunk appears or loading is done (see _attach_chunk)
+        # Pending chunk in out-of-process mode: (index, size, name, mapping, fd)
         self._arena_pending = None
         self.layer_blocks = []
         self.layer_auxloc = []
@@ -1169,9 +1349,128 @@ class MoeCpuHost:
         self._promo = {}
         self.batch_recon = TUNING.stream_batch_recon
 
+    def _worker_alive(self):
+        if self.inprocess:
+            if self.started:
+                return self._worker_thread is not None and self._worker_thread.is_alive()
+            return self._loader_thread is not None and self._loader_thread.is_alive()
+        return self.proc is not None and self.proc.is_alive()
+
+    def _inprocess_on_chunk_sealed(self, idx, used):
+        if self._inproc_outbox is not None:
+            self._inproc_outbox.put(("pin_chunk", idx, used))
+
+    def _inprocess_pin_chunk(self, idx, used):
+        assert idx == len(self.arena_views), "in-process arena chunk sealed out of order"
+        m = self._inproc_arena.chunks[idx]
+        if self.arena_registered is not None or (
+            self.pinned_max_bytes > 0 and self.pinned_bytes + used > self.pinned_max_bytes
+        ):
+            if self.arena_registered is None:
+                self.arena_registered = idx
+                print(f" !! CPU MoE pinned arena: reached budget ({self.pinned_bytes >> 20} MiB registered) "
+                      f"at chunk {idx}; experts in the remaining chunks use the staged path", flush = True)
+            self.arena_views.append(None)
+            return
+        view = None
+        try:
+            view = torch.frombuffer(m, dtype = torch.int16, count = used // 2)
+            cuda_host_register(view.data_ptr(), used, flags = CUDA_HOST_REGISTER_PORTABLE)
+        except Exception as e:
+            view = None
+            if _pinning_exhausted(e):
+                self.arena_registered = idx
+                self.arena_views.append(None)
+                print(f" !! CPU MoE pinned arena: no page-locked memory left for chunk {idx} "
+                      f"({self.pinned_bytes >> 20} MiB registered); experts in the remaining chunks "
+                      f"use the staged path", flush = True)
+                return
+            raise RuntimeError(
+                f"CPU MoE pinned arena: in-process chunk {idx} ({used >> 20} MiB) could not be "
+                f"registered ({e}). Unset EXL3_MOE_PINNED_ARENA to use the staged path.") from e
+        self.pinned_bytes += used
+        self.arena_views.append(view)
+        if os.environ.get("EXL3_MOE_ARENA_DEBUG"):
+            print(f" -- pinned arena: registered in-process chunk {idx} ({used >> 20} MiB)", flush = True)
+
+    def _inprocess_loader_main(self):
+        import traceback
+        from ..loader.safetensors import SafetensorsCollection
+        try:
+            cfg_stc = getattr(self.config, "stc", None)
+            if cfg_stc is not None and hasattr(cfg_stc, "clone_reader"):
+                stc = cfg_stc.clone_reader()
+            else:
+                stc = SafetensorsCollection(self.model_dir)
+            self._inproc_stc = stc
+            arena = _HugeArena(
+                shared = False,
+                huge = "",
+                conn = None,
+                chunk_bytes = _HugeArena.SHARED_CHUNK_BYTES if self.pinned else None,
+                on_chunk_sealed = self._inprocess_on_chunk_sealed if self.pinned else None,
+            )
+            self._inproc_arena = arena
+            swz = TUNING.swizzle
+            rehome_pool = ThreadPoolExecutor(max_workers = 1)
+            debug = bool(os.environ.get("EXL3_MOE_ARENA_DEBUG"))
+            try:
+                while True:
+                    msg = self._inproc_inbox.get()
+                    if msg[0] == "layer":
+                        t_layer = time.perf_counter()
+                        h, views, blocks, auxlocs, ram_count = _load_layer_into_arena(
+                            stc, arena, msg[1], ext, swz, rehome_pool
+                        )
+                        self._inproc_views.append(views)
+                        self._inproc_outbox.put(("ok", blocks if self.pinned else None, auxlocs if self.pinned else None, h, ram_count))
+                        if debug:
+                            print(f" -- worker(inproc): layer {len(self._inproc_views) - 1} loaded in "
+                                  f"{(time.perf_counter() - t_layer) * 1000:.0f} ms", flush = True)
+                        if len(self._inproc_views) % 4 == 3:
+                            _trim_glibc()
+                    elif msg[0] == "finish_load":
+                        arena.seal_last_chunk()
+                        rehome_pool.shutdown(wait = True)
+                        stc.close()
+                        _trim_glibc()
+                        self._inproc_outbox.put(("loaded",))
+                        return
+                    elif msg[0] == "quit":
+                        return
+            finally:
+                rehome_pool.shutdown(wait = False)
+        except Exception:
+            self._inproc_outbox.put(("err", traceback.format_exc()))
+
+    def _retain_stc(self):
+        if not self._stc_retained:
+            stc = getattr(self.config, "stc", None)
+            if stc is not None and hasattr(stc, "retain"):
+                stc.retain()
+                self._stc_retained = True
+
+    def _release_stc_retain(self):
+        if self._stc_retained:
+            self._stc_retained = False
+            stc = getattr(self.config, "stc", None)
+            if stc is not None and hasattr(stc, "release_retain"):
+                stc.release_retain()
+
     def _spawn(self):
+        if self.inprocess:
+            if self._loader_thread is not None:
+                return
+            self._retain_stc()
+            self._inproc_inbox = queue.Queue()
+            self._inproc_outbox = queue.Queue()
+            self._loader_thread = threading.Thread(target = self._inprocess_loader_main, daemon = True)
+            self._loader_thread.start()
+            cleanupper.register_atexit(self.shutdown)
+            return
         if self.proc is not None:
             return
+        self._retain_stc()
         ctx = multiprocessing.get_context("spawn")
         self.conn, child_conn = ctx.Pipe(duplex = True)
         self.proc = ctx.Process(
@@ -1186,8 +1485,6 @@ class MoeCpuHost:
         # Parent -> child messages go through a queue and a sender thread: a layer spec is tens
         # of KB, and a direct send would block the loading thread until the child's receiver
         # takes it, which it only gets to do between its own loader calls
-        import queue
-        import threading
         self._send_queue = queue.Queue()
         def sender():
             while True:
@@ -1233,8 +1530,31 @@ class MoeCpuHost:
                 tier_arg = ext.exl3_moe_cpu_active_tier()
                 _RESOLVED_TIER = tier_arg
 
+        if self.inprocess:
+            if tier_arg == "auto":
+                bk, bn, bK = bench_spec if bench_spec is not None else (2048, 1024, 4.0)
+                tb0 = time.perf_counter()
+                best, timings = ext.exl3_moe_cpu_benchmark_tiers(
+                    self.threads, int(bk), int(bn), float(bK), TUNING.swizzle, True
+                )
+                tb_ms = (time.perf_counter() - tb0) * 1000.0
+                _RESOLVED_TIER = best
+                _RESOLVED_TIER_TIMINGS = list(timings)
+                if _RESOLVED_TIER_TIMINGS:
+                    k_str = f"{float(bK):g}"
+                    summary = ", ".join(f"{name} {gbps:.1f}" for name, gbps in _RESOLVED_TIER_TIMINGS)
+                    disp = ext.exl3_moe_cpu_active_tier_display()
+                    print(f" -- CPU MoE tier benchmark ({int(bk)}x{int(bn)}, K={k_str}, {self.threads} threads, "
+                          f"{tb_ms:.0f} ms): {summary} GB/s -> {disp}", flush = True)
+            elif tier_arg:
+                try:
+                    ext.exl3_moe_cpu_select_tier(tier_arg)
+                except RuntimeError:
+                    pass
+            self._tier_synced = True
+            return
+
         if tier_arg == "auto":
-            import time
             self._send_queue.put(("tier", "auto", bench_spec))
             timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
             t0 = time.time()
@@ -1267,7 +1587,27 @@ class MoeCpuHost:
         self._tier_synced = True
 
     def _pump(self, timeout):
-        """Receive one message from the child, surfacing errors and death"""
+        """Receive one message from the worker/loader, surfacing errors and death"""
+        if self.inprocess:
+            try:
+                msg = self._inproc_outbox.get(timeout = timeout if timeout > 0 else 0.0)
+            except queue.Empty:
+                if not self._inproc_loaded and not self._worker_alive():
+                    raise RuntimeError("CPU MoE in-process loader thread died")
+                return False
+            if msg[0] == "err":
+                raise RuntimeError(f"CPU MoE in-process worker failed:\n{msg[1]}")
+            if msg[0] == "ok":
+                self.layer_blocks.append(msg[1])
+                self.layer_auxloc.append(msg[2])
+                self.layer_handles.append(msg[3])
+                self.layer_ram_counts.append(msg[4] if len(msg) > 4 else self.specs[self.acked].get("ram_experts", self.specs[self.acked]["num_experts"]))
+                self.acked += 1
+            elif msg[0] == "pin_chunk":
+                self._inprocess_pin_chunk(msg[1], msg[2])
+            elif msg[0] == "loaded":
+                self._inproc_loaded = True
+            return True
         if self.conn.poll(timeout):
             msg = self.conn.recv()
             if msg[0] == "err":
@@ -1276,9 +1616,13 @@ class MoeCpuHost:
                 # Layer acks arrive in registration order: entry i describes specs[i]
                 self.layer_blocks.append(msg[1] if len(msg) > 1 else None)
                 self.layer_auxloc.append(msg[2] if len(msg) > 2 else None)
+                self.layer_handles.append(msg[3] if len(msg) > 3 else self.acked)
+                self.layer_ram_counts.append(self.specs[self.acked].get("ram_experts", self.specs[self.acked]["num_experts"]))
                 self.acked += 1
             elif msg[0] == "chunk":
                 self._attach_chunk(msg[1], msg[2], msg[3])
+            elif msg[0] == "sealed":
+                self._sealed_ack = True
             return True
         if not self.proc.is_alive():
             raise RuntimeError("CPU MoE worker process died")
@@ -1298,10 +1642,12 @@ class MoeCpuHost:
                 last = max((i for i, v in enumerate(self.arena_views) if v is not None), default = None)
                 if not _pinning_exhausted(e) or last is None:
                     raise
+                self.pinned_bytes = max(0, self.pinned_bytes - self.arena_views[last].numel() * 2)
                 cuda_host_unregister(self.arena_views[last].data_ptr())
                 self.arena_views[last] = None
-                self.arena_maps[last].close()
-                self.arena_maps[last] = None
+                if last < len(self.arena_maps) and self.arena_maps[last] is not None:
+                    self.arena_maps[last].close()
+                    self.arena_maps[last] = None
                 self.arena_registered = last
                 print(f" !! CPU MoE pinned arena: chunk {last} released to page-lock the handoff "
                       f"segment; experts in it and the remaining chunks use the staged path", flush = True)
@@ -1316,10 +1662,10 @@ class MoeCpuHost:
         rewrites each page's first byte, and a concurrent write there is lost. Registration still
         overlaps the rest of the load. Any failure closes the mapping before the error leaves
         this frame."""
-        import mmap
         import socket
         self._pin_pending_chunk()
         assert index == len(self.arena_maps), "arena chunk published out of order"
+        fd_keep = None
         if name is not None:
             # Opening by name fails loudly if the worker already dropped the section
             m = shared_memory.SharedMemory(name = name)
@@ -1327,33 +1673,54 @@ class MoeCpuHost:
             with socket.socket(fileno = os.dup(self.conn.fileno())) as sock:
                 _, fds, _, _ = socket.recv_fds(sock, 1, 1)
             assert len(fds) == 1, "arena chunk descriptor missing"
-            fd = fds[0]
+            fd_keep = fds[0]
             try:
-                m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-            finally:
-                os.close(fd)
+                m = mmap.mmap(fd_keep, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            except Exception:
+                os.close(fd_keep)
+                raise
         if self.arena_registered is not None:
             # Page-locked memory ran out at an earlier chunk: nothing past it is pinned, and the
             # mapping is not needed either (the staged path reads the arena in the worker)
             m.close()
+            if fd_keep is not None:
+                os.close(fd_keep)
             self.arena_maps.append(None)
             self.arena_views.append(None)
             return
-        self._arena_pending = (index, size, name, m)
+        self._arena_pending = (index, size, name, m, fd_keep)
 
     def _pin_pending_chunk(self):
         """Page-lock the chunk published last (see _attach_chunk), once the worker has finished it"""
         if self._arena_pending is None:
             return
-        index, size, name, m = self._arena_pending
+        index, size, name, m, fd = self._arena_pending
         self._arena_pending = None
+        pin_size = size
+        if fd is not None:
+            try:
+                pin_size = min(size, os.fstat(fd).st_size)
+            except OSError:
+                pin_size = size
+            finally:
+                os.close(fd)
+        if self.pinned_max_bytes > 0 and self.pinned_bytes + pin_size > self.pinned_max_bytes:
+            m.close()
+            self.arena_registered = index
+            self.arena_maps.append(None)
+            self.arena_views.append(None)
+            print(f" !! CPU MoE pinned arena: reached budget ({self.pinned_bytes >> 20} MiB registered) "
+                  f"at chunk {index}; experts in the remaining chunks use the staged path", flush = True)
+            return
         view = None
         try:
-            # count = size // 2: a section opened by name reports its page-rounded size, and
+            if pin_size < size and name is None:
+                m.resize(pin_size)
+            # count = pin_size // 2: a section opened by name reports its page-rounded size, and
             # frombuffer rejects a buffer shorter than the advertised chunk
             view = torch.frombuffer(m.buf if name is not None else m, dtype = torch.int16,
-                                    count = size // 2)
-            cuda_host_register(view.data_ptr(), size, flags = CUDA_HOST_REGISTER_PORTABLE)
+                                    count = pin_size // 2)
+            cuda_host_register(view.data_ptr(), pin_size, flags = CUDA_HOST_REGISTER_PORTABLE)
         except Exception as e:
             view = None   # no tensor over an unmapped region may survive in the traceback's frame
             m.close()
@@ -1365,20 +1732,54 @@ class MoeCpuHost:
                 self.arena_maps.append(None)
                 self.arena_views.append(None)
                 print(f" !! CPU MoE pinned arena: no page-locked memory left for chunk {index} "
-                      f"({index * (size >> 20)} MiB registered); experts in the remaining chunks "
+                      f"({self.pinned_bytes >> 20} MiB registered); experts in the remaining chunks "
                       f"use the staged path", flush = True)
                 return
             raise RuntimeError(
-                f"CPU MoE pinned arena: chunk {index} ({size >> 20} MiB) could not be attached "
+                f"CPU MoE pinned arena: chunk {index} ({pin_size >> 20} MiB) could not be attached "
                 f"({e}). Unset EXL3_MOE_PINNED_ARENA to use the staged path.") from e
+        self.pinned_bytes += pin_size
         self.arena_maps.append(m)
         self.arena_views.append(view)
         if os.environ.get("EXL3_MOE_ARENA_DEBUG"):
-            print(f" -- pinned arena: mapped + registered chunk {index} ({size >> 20} MiB)",
+            print(f" -- pinned arena: mapped + registered chunk {index} ({pin_size >> 20} MiB)",
                   flush = True)
 
+    def compute_ram_experts(self, num_experts: int, expert_bytes: int) -> int:
+        """Compute how many experts of a layer fit inside the configured CPU RAM budget."""
+        if num_experts <= 0 or expert_bytes <= 0:
+            return num_experts
+        env_mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB")
+        if env_mcr is not None and env_mcr.strip():
+            s = env_mcr.strip().lower()
+            ram_mb = -1 if s == "auto" else int(s)
+        else:
+            ram_mb = int(getattr(self.config.infer_params, "moe_cpu_ram_mb", 0) or 0)
+        if ram_mb == 0:
+            return num_experts
+        if ram_mb < 0:
+            if self._auto_ram_mb is None:
+                avail = host_memory_available()
+                reserve = max(2048 << 20, int(os.environ.get("EXL3_HOST_MEM_RESERVE_MB", 2048)) << 20)
+                if avail is None:
+                    self._auto_ram_mb = 0
+                else:
+                    usable = max(0, avail - reserve)
+                    self._auto_ram_mb = max(0, int((usable * 0.75)) >> 20)
+            ram_mb = self._auto_ram_mb
+            if ram_mb == 0:
+                return 0
+        total_map = getattr(self.config.infer_params, "moe_cpu_total_layers", None)
+        if isinstance(total_map, dict) and self.component in total_map:
+            total_layers = max(1, int(total_map[self.component]))
+        else:
+            total_layers = max(1, int(getattr(self.config, "num_hidden_layers", len(self.specs) + 1) or 1))
+        per_layer_bytes = (ram_mb << 20) // total_layers
+        return min(num_experts, max(0, per_layer_bytes // expert_bytes))
+
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0):
+                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0,
+                       ram_experts = None, cold_slots = None):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -1410,6 +1811,7 @@ class MoeCpuHost:
             num_experts = len(up_keys),
             proj_dims = proj_dims,
             interm_fp32 = interm_fp32,      # resident experts' gate/up output dtype (BlockSparseMLP interm_dtype)
+            cold_slots = int(cold_slots) if cold_slots is not None else self.cold_slots,
         )
         if proj_dims is not None:
             # Deterministic per-expert byte layout (gate, up, down), mirrored by the worker's
@@ -1421,23 +1823,39 @@ class MoeCpuHost:
             ub, db = tb(proj_dims["u"]), tb(proj_dims["d"])
             spec["proj_bytes"] = (gb, ub, db)
             spec["expert_bytes"] = gb + ub + db
+        if ram_experts is None and spec.get("expert_bytes"):
+            ram_experts = self.compute_ram_experts(len(up_keys), spec["expert_bytes"])
+        elif ram_experts is None:
+            ram_experts = len(up_keys)
+        spec["ram_experts"] = min(len(up_keys), max(0, int(ram_experts)))
         self.specs.append(spec)
         self.live_layers += 1
         idx = len(self.specs) - 1
         self.by_key[key] = idx
         if aux is not None:
             self.aux[idx] = aux
-        self._send_queue.put(("layer", {k: v for k, v in spec.items() if k != "proj_dims"}))
+        msg = ("layer", {k: v for k, v in spec.items() if k != "proj_dims"})
+        if self.inprocess:
+            self._inproc_inbox.put(msg)
+        else:
+            self._send_queue.put(msg)
         return idx
 
     def commit_module(self, module_key):
         """
         Called by the loader after a top-level module has committed on the GPU side: take whatever
-        the child has sent so far (acks, pinned-arena chunks, errors) without waiting for it. The
-        child loads behind the parent at its own pace and the parent only waits for it in
-        ensure_started, before the first forward; an error in the child still surfaces within a
+        the worker has sent so far (acks, pinned-arena chunks, errors) without waiting for it. The
+        worker loads behind the parent at its own pace and the parent only waits for it in
+        ensure_started, before the first forward; an error in the worker still surfaces within a
         module of happening
         """
+        if self.inprocess:
+            if self._inproc_outbox is None:
+                return
+            while not self._inproc_outbox.empty():
+                if not self._pump(0):
+                    break
+            return
         if self.proc is None or self.conn is None:
             return
         while self.conn.poll(0):
@@ -1448,7 +1866,23 @@ class MoeCpuHost:
             return
         while self.acked < len(self.specs):
             self._pump(1.0)
-        self._pin_pending_chunk()
+        if self.inprocess:
+            self._inproc_inbox.put(("finish_load",))
+            while not self._inproc_loaded:
+                self._pump(1.0)
+            if self._loader_thread is not None:
+                self._loader_thread.join(timeout = 5)
+            # Drain any remaining pin_chunk messages posted right before loaded
+            while not self._inproc_outbox.empty():
+                self._pump(0)
+        else:
+            if self._arena_pending is not None and self._arena_pending[4] is not None:
+                self._sealed_ack = False
+                self._send_queue.put(("seal",))
+                while not self._sealed_ack:
+                    self._pump(1.0)
+            self._pin_pending_chunk()
+        self._release_stc_retain()
 
         max_hi = max(s["hi"] for s in self.specs)
         max_ho = max(s["ho"] for s in self.specs)
@@ -1475,9 +1909,14 @@ class MoeCpuHost:
         self.layout["wslot_size"] = self.wslot_size
         self.layout["cpu_prof"] = TUNING.cpu_prof
         size = MOE_CTRL_SIZE + self.num_slots * slot_size + self.num_wslots * self.wslot_size
-        check_shm_capacity(size, "The CPU MoE offload handoff segment")
-        self.shm = shared_memory.SharedMemory(create = True, size = size)
-        buf = np.frombuffer(self.shm.buf, dtype = np.uint8)
+        if self.inprocess:
+            self.shm_mmap = mmap.mmap(-1, size, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_WRITE)
+            raw_buf = self.shm_mmap
+        else:
+            check_shm_capacity(size, "The CPU MoE offload handoff segment")
+            self.shm = shared_memory.SharedMemory(create = True, size = size)
+            raw_buf = self.shm.buf
+        buf = np.frombuffer(raw_buf, dtype = np.uint8)
         buf[:MOE_CTRL_SIZE] = 0
         self.base_ptr = buf.ctypes.data
         self._register_handoff(size)
@@ -1486,7 +1925,7 @@ class MoeCpuHost:
         # valid device pointer
         self.gpu_base_ptr = cuda_host_get_device_pointer(self.base_ptr)
 
-        u32 = np.frombuffer(self.shm.buf, dtype = np.uint32)
+        u32 = np.frombuffer(raw_buf, dtype = np.uint32)
         self.v_quit = u32[0:1]
         self.v_pass_wake = u32[16:17]
         self.v_hot = u32[17:18]
@@ -1495,14 +1934,14 @@ class MoeCpuHost:
         self.v_jobs_tail = u32[64:65]
         self.v_jobs_head = u32[80:81]
         self.v_jobs = np.frombuffer(
-            self.shm.buf, dtype = np.uint32,
+            raw_buf, dtype = np.uint32,
             offset = MOE_CTRL_JOBS_OFFSET, count = MOE_JOB_RING * (MOE_JOB_BYTES // 4)).reshape(MOE_JOB_RING, MOE_JOB_BYTES // 4)
 
         self.slots = []
         for s in range(self.num_slots):
             sbase = MOE_CTRL_SIZE + s * slot_size
             def view(off, count, dtype):
-                return torch.frombuffer(self.shm.buf, dtype = dtype, count = count,
+                return torch.frombuffer(raw_buf, dtype = dtype, count = count,
                                         offset = sbase + off)
             # Device-visible aliases of the slot's data sections, for the fused issue/collect
             # kernels' zero-copy accesses (same mapped registration as the flag words)
@@ -1527,7 +1966,7 @@ class MoeCpuHost:
         self.wviews = []
         for s in range(self.num_wslots):
             self.wviews.append(torch.frombuffer(
-                self.shm.buf, dtype = torch.int16, count = self.wslot_size // 2,
+                raw_buf, dtype = torch.int16, count = self.wslot_size // 2,
                 offset = self.layout["wstage_off"] + s * self.wslot_size))
         # Wslot flag banks sit after data_ready/done/consumed (keep in sync with
         # moe_handoff.h's layout comment and the watchdog unblock above)
@@ -1537,33 +1976,60 @@ class MoeCpuHost:
         self.v_stage_tail = u32[MOE_STAGE_TAIL_OFFSET // 4 : MOE_STAGE_TAIL_OFFSET // 4 + 1]
         self.v_stage_head = u32[MOE_STAGE_HEAD_OFFSET // 4 : MOE_STAGE_HEAD_OFFSET // 4 + 1]
         self.v_stage_jobs = np.frombuffer(
-            self.shm.buf, dtype = np.uint32,
+            raw_buf, dtype = np.uint32,
             offset = MOE_STAGE_JOBS_OFFSET, count = MOE_STAGE_RING * (MOE_JOB_BYTES // 4)).reshape(MOE_STAGE_RING, MOE_JOB_BYTES // 4)
         # Per-device CUDA state for the streamed-prefill path (copy stream, VRAM ring, events)
         self.sstate = {}
 
-        self._send_queue.put(("start", self.shm.name, self.layout))
+        if self.inprocess:
+            # Confine host/CUDA threads before starting the in-process worker so the C++ pool's
+            # pthread_setaffinity_np worker pins (and worker 0) are not overwritten onto host_cpus.
+            self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
+            ext.exl3_moe_cpu_set_prof(self.layout.get("cpu_prof", False))
+            self._worker_thread = threading.Thread(
+                target = ext.exl3_moe_cpu_worker_run,
+                args = (
+                    self.base_ptr,
+                    self.layout["num_slots"], self.layout["slot_size"], self.layout["cap_rows"],
+                    self.layout["max_hi"], self.layout["max_ho"], self.layout["max_topk"],
+                    self.layout["wstage_off"], self.layout["num_wslots"], self.layout["wslot_size"],
+                    self.threads, self.stage_threads,
+                ),
+                daemon = True,
+            )
+            self._worker_thread.start()
+        else:
+            self._send_queue.put(("start", self.shm.name, self.layout))
 
-        import time
         t0 = time.time()
         # Startup is now just the shared-memory attach, layer registration and thread spawn
         # (hugepage promotion runs in the worker's background); the limit stays generous for
         # slow hosts and is overridable
         timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
+        self.started = True
         while not self.v_ready[0]:
-            if not self.proc.is_alive():
-                raise RuntimeError("CPU MoE worker process died during startup")
+            if not self._worker_alive():
+                self.started = False
+                raise RuntimeError("CPU MoE worker died during startup")
             if time.time() - t0 > timeout:
+                self.started = False
                 raise RuntimeError(
                     f"CPU MoE worker startup timeout ({timeout:.0f} s; EXL3_MOE_CPU_START_TIMEOUT overrides)")
             time.sleep(0.005)
-        self.started = True
         self._flags_u32 = u32
         self._start_watchdog()
+        if self.inprocess and self._inproc_arena is not None:
+            threading.Thread(target = self._inproc_arena.promote_hugepages, daemon = True).start()
         kern = ext.exl3_moe_cpu_active_tier_display()
-        print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
-        # The worker was spawned before this and pins its own threads; keep the host off them
-        self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
+        mode_tag = "in-process" if self.inprocess else "worker"
+        total_cpu_exp = sum(len(s["up_keys"]) for s in self.specs)
+        ram_cpu_exp = sum(self.layer_ram_counts) if self.layer_ram_counts else total_cpu_exp
+        cold_info = f", {ram_cpu_exp}/{total_cpu_exp} experts in RAM ({total_cpu_exp - ram_cpu_exp} cold disk LRU/{self.cold_slots}s)" \
+            if ram_cpu_exp < total_cpu_exp else ""
+        print(f" -- CPU MoE {mode_tag} started: {len(self.specs)} layers, {kern}, {self.threads} threads{cold_info}")
+        if not self.inprocess:
+            # The worker was spawned before this and pins its own threads; keep the host off them
+            self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
 
     def _start_watchdog(self):
         """
@@ -1572,13 +2038,11 @@ class MoeCpuHost:
         and unblock every pending GEQ wait by writing satisfying values into the flags, then set
         the abort flag so the next begin_pass raises.
         """
-        import threading, time
-
         def wd():
             while True:
-                if not self.started or self.proc is None:
+                if not self.started or (not self.inprocess and self.proc is None) or (self.inprocess and self._worker_thread is None):
                     return
-                if not self.proc.is_alive():
+                if not self._worker_alive():
                     try:
                         u32 = self._flags_u32
                         seq, wseq = self.seq + 1, self.wseq + 1
@@ -1700,14 +2164,14 @@ class MoeCpuHost:
         # the issue kernel and the data_ready flag, all on the stream of y's device. It declines
         # (touching nothing) only when the job ring is near overflow, which a long prefill can
         # reach; then throttle on the worker's progress and retry
-        args = (self.base_ptr, seq, layer_idx, rows, spec["topk"], slot_idx, self.slot_last_seq[slot_idx],
+        cpp_layer = self.layer_handles[layer_idx]
+        args = (self.base_ptr, seq, cpp_layer, rows, spec["topk"], slot_idx, self.slot_last_seq[slot_idx],
                 selected_experts.view(-1), split_map, split_hist, y, routing_weights,
                 slot["sel_dev"], slot["x_dev"], slot["w_dev"], counts, spec["hi"], first_cpu,
                 slot["data_ready"], slot["consumed"], self.gpu_base_ptr + 128)
         if not ext.exl3_moe_split_issue_fused(*args):
-            import time
             while int(self.v_jobs_tail[0]) - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
-                if self.v_abort[0] or not self.proc.is_alive():
+                if self.v_abort[0] or not self._worker_alive():
                     raise RuntimeError("CPU MoE worker failed (ring stall)")
                 time.sleep(0.0002)
             ext.exl3_moe_split_issue_fused(*args)
@@ -1763,14 +2227,13 @@ class MoeCpuHost:
             # sync, and overwriting unconsumed descriptors corrupts the whole stream
             tail = int(self.v_jobs_tail[0])
             if tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
-                import time
                 while tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
-                    if self.v_abort[0] or not self.proc.is_alive():
+                    if self.v_abort[0] or not self._worker_alive():
                         raise RuntimeError("CPU MoE worker failed (ring stall)")
                     time.sleep(0.0002)
             job = self.v_jobs[tail % MOE_JOB_RING]
             _set_job_seq(job, seq)
-            job[1] = layer_idx
+            job[1] = self.layer_handles[layer_idx]
             job[2] = n
             job[3] = spec["topk"]
             job[4] = slot_idx
@@ -1996,6 +2459,8 @@ class MoeCpuHost:
         mapped here and the expert's chunks were page-locked (the pinning may have stopped short)"""
         if not self.pinned or layer_idx >= len(self.layer_blocks) or self.layer_blocks[layer_idx] is None:
             return False
+        if self.layer_blocks[layer_idx][cpu_local] is None:
+            return False
         if layer_idx not in self.aux or self.specs[layer_idx].get("expert_bytes") is None:
             return False
         chunks = {self.layer_blocks[layer_idx][cpu_local][0]}
@@ -2131,7 +2596,18 @@ class MoeCpuHost:
         """Dynamic placement: replace worker expert `local_idx` of `layer_idx` with the
         checkpoint tensors at `keys` (per-projection prefixes, gate first when gated). The
         caller must have quiesced (full stream sync => job ring drained, worker idle) before
-        calling; blocks until the child acks the in-place arena copy."""
+        calling; blocks until complete."""
+        if self.inprocess:
+            views = self._inproc_views[layer_idx]
+            ram_cnt = self.layer_ram_counts[layer_idx] if layer_idx < len(self.layer_ram_counts) else len(views[1])
+            _install_in_arena(
+                self._inproc_stc, [p[local_idx] for p in views], keys, ext, TUNING.swizzle,
+                handle = self.layer_handles[layer_idx], ei = local_idx,
+                is_cold = (local_idx >= ram_cnt),
+                cold_slots = self.specs[layer_idx].get("cold_slots", self.cold_slots),
+            )
+            self._inproc_stc.close()
+            return
         self._send_queue.put(("install", layer_idx, local_idx, keys))
         msg = self.conn.recv()
         if msg[0] != "ok":
@@ -2193,7 +2669,9 @@ class MoeCpuHost:
         self.wseq += 1
         seq = self.wseq
 
-        if blocks is not None and (pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)):
+        if blocks is not None and all(blocks[e] is not None for e in batch) and (
+            pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)
+        ):
             with torch.cuda.stream(copy_stream):
                 if st["wslot_used"][ws]:
                     copy_stream.wait_event(st["wconsumed_ev"][ws])
@@ -2202,13 +2680,12 @@ class MoeCpuHost:
         else:
             stail = int(self.v_stage_tail[0])
             while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
-                import time
-                if self.v_abort[0] or not self.proc.is_alive():
+                if self.v_abort[0] or not self._worker_alive():
                     raise RuntimeError("CPU MoE worker failed (stage ring stall)")
                 time.sleep(0.0002)
             job = self.v_stage_jobs[stail % MOE_STAGE_RING]
             _set_job_seq(job, seq)
-            job[1] = layer_idx
+            job[1] = self.layer_handles[layer_idx]
             job[2] = len(batch)
             job[3] = 0
             job[4] = ws
@@ -2242,6 +2719,60 @@ class MoeCpuHost:
             st["wready_ev"][ws].record(copy_stream)
         st["wslot_used"][ws] = True
         return ws
+
+    def attach_cold_slots(self, layer_idx, slot_ids, gp, go, gb, up, uo, ub, dp, do, db, aux_cpu, aux_dev):
+        """Attach disk-backed cold experts (e.g. lent GPU slots) onto a running worker layer."""
+        if not slot_ids:
+            return
+        spec = self.specs[layer_idx]
+        need_len = max(slot_ids) + 1
+        if need_len > spec["num_experts"]:
+            spec["num_experts"] = need_len
+        if layer_idx < len(self.layer_blocks) and self.layer_blocks[layer_idx] is not None:
+            while len(self.layer_blocks[layer_idx]) < need_len:
+                self.layer_blocks[layer_idx].append(None)
+        if layer_idx < len(self.layer_auxloc) and self.layer_auxloc[layer_idx] is not None:
+            while len(self.layer_auxloc[layer_idx]) < need_len:
+                self.layer_auxloc[layer_idx].append(None)
+        aux = self.aux.get(layer_idx)
+        if aux is not None and aux_dev:
+            for k, new_list in aux_dev.items():
+                lst = aux.get(k)
+                if lst is None and new_list is not None:
+                    lst = [None] * need_len
+                    aux[k] = lst
+                if lst is not None and new_list is not None:
+                    while len(lst) < need_len:
+                        lst.append(None)
+                    for sid, val in zip(slot_ids, new_list):
+                        lst[sid] = val
+        cslots = spec.get("cold_slots", self.cold_slots)
+        args = (
+            slot_ids, gp, go, gb, up, uo, ub, dp, do, db,
+            aux_cpu.get("suh_g", []), aux_cpu.get("svh_g", []), aux_cpu.get("bias_g", []),
+            aux_cpu.get("suh_u", []), aux_cpu.get("svh_u", []), aux_cpu.get("bias_u", []),
+            aux_cpu.get("suh_d", []), aux_cpu.get("svh_d", []), aux_cpu.get("bias_d", []),
+            cslots,
+        )
+        if self.inprocess:
+            ext.exl3_moe_cpu_attach_cold(self.layer_handles[layer_idx], *args)
+            return
+        self._send_queue.put(("attach_cold", layer_idx, *args))
+        msg = self.conn.recv()
+        if msg[0] != "ok":
+            raise RuntimeError(f"CPU MoE attach_cold failed: {msg[1] if len(msg) > 1 else msg}")
+
+    def deactivate_cold_slots(self, layer_idx, slot_ids):
+        """Mark previously attached lent GPU slots inactive on CPU ColdPool after reclaim."""
+        if not slot_ids:
+            return
+        if self.inprocess:
+            ext.exl3_moe_cpu_deactivate_cold(self.layer_handles[layer_idx], slot_ids)
+            return
+        self._send_queue.put(("deactivate_cold", layer_idx, slot_ids))
+        msg = self.conn.recv()
+        if msg[0] != "ok":
+            raise RuntimeError(f"CPU MoE deactivate_cold failed: {msg[1] if len(msg) > 1 else msg}")
 
     def submit_prefill(self, layer_idx, y, selected_experts, routing_weights, precomputed_counts = None):
         """
@@ -2666,6 +3197,39 @@ class MoeCpuHost:
             self.shutdown()
 
     def shutdown(self):
+        self._release_stc_retain()
+        if self.inprocess:
+            try:
+                if self.v_quit is not None:
+                    self.v_quit[0] = 1
+                if self._inproc_inbox is not None:
+                    self._inproc_inbox.put(("quit",))
+                if self._worker_thread is not None:
+                    self._worker_thread.join(timeout = 5)
+                    self._worker_thread = None
+                if self._loader_thread is not None:
+                    self._loader_thread.join(timeout = 5)
+                    self._loader_thread = None
+            except Exception:
+                pass
+            for h in self.layer_handles:
+                try:
+                    ext.exl3_moe_cpu_free_layer(h)
+                except Exception:
+                    pass
+            self.layer_handles = []
+            self.layer_ram_counts = []
+            self._inproc_views = []
+            try:
+                ext.exl3_moe_cpu_close_cold_fds()
+            except Exception:
+                pass
+            if self._inproc_stc is not None:
+                try:
+                    self._inproc_stc.close()
+                except Exception:
+                    pass
+                self._inproc_stc = None
         if self.proc is not None:
             try:
                 if self.started and self.shm is not None:
@@ -2688,17 +3252,22 @@ class MoeCpuHost:
                 pass
             self.proc = None
         self._tier_synced = False
-        # Full reset: a later re-registration must not resolve stale indices against a child
+        # Full reset: a later re-registration must not resolve stale indices against a worker
         # that no longer exists
         self.specs = []
         self.by_key = {}
         self.aux = {}
         self.acked = 0
         self.live_layers = 0
+        self.layer_handles = []
+        self.layer_ram_counts = []
         self.seq = self.wseq = 0
         self.next_slot = self.next_wslot = 0
         self.slot_last_seq = [0] * MOE_MAX_SLOTS
         self.wslot_prev_seq = [0] * MOE_MAX_WSLOTS
+        self.pinned_bytes = 0
+        self._sealed_ack = False
+        self._inproc_loaded = False
         cleanupper.unregister_atexit(self.shutdown)
         if self.conn is not None:
             try:
@@ -2706,7 +3275,7 @@ class MoeCpuHost:
             except Exception:
                 pass
             self.conn = None
-        if self.shm is not None:
+        if self.shm is not None or self.shm_mmap is not None:
             try:
                 cuda_host_unregister(self.base_ptr)
             except Exception:
@@ -2722,8 +3291,7 @@ class MoeCpuHost:
             self._flags_u32 = None
             import gc
             gc.collect()
-        # Pinned arena mappings: unpin, drop the views, unmap. The pages themselves die with
-        # the worker (memfd, no name to unlink; a Windows section goes with its last handle)
+        # Pinned arena mappings: unpin, drop the views, unmap.
         for view in self.arena_views:
             if view is None:
                 continue
@@ -2736,8 +3304,16 @@ class MoeCpuHost:
         self.layer_auxloc = []
         self._promo = {}
         maps, self.arena_maps = self.arena_maps, []
+        if self._inproc_arena is not None:
+            maps.extend(self._inproc_arena.release())
+            self._inproc_arena = None
         if self._arena_pending is not None:
             maps.append(self._arena_pending[3])
+            if len(self._arena_pending) > 4 and self._arena_pending[4] is not None:
+                try:
+                    os.close(self._arena_pending[4])
+                except OSError:
+                    pass
             self._arena_pending = None
         if maps:
             import gc
@@ -2756,6 +3332,12 @@ class MoeCpuHost:
             except Exception:
                 pass
             self.shm = None
+        if self.shm_mmap is not None:
+            try:
+                self.shm_mmap.close()
+            except Exception:
+                pass
+            self.shm_mmap = None
         self.started = False
         self.by_key = {}
         # Last counted host out releases the process-wide placement: restore the mask

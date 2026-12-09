@@ -146,6 +146,8 @@ def run_pending_swap_sweeps(infer_params):
     for m in reg:
         if budget <= 0:
             break
+        if getattr(m, "_lent_active", False):
+            continue
         n = m._split_sweep_layer(budget)
         budget -= n
         total += n
@@ -365,7 +367,7 @@ def _split_promote_decide(ps, rows):
                     break
                 i, r = divmod(flat, ps.mp.shape[1])
                 m = ps.modules[i]
-                if i in seen or not m._split_free_gpu:
+                if i in seen or getattr(m, "_lent_active", False) or not m._split_free_gpu:
                     continue
                 host, first = m.cpu_host, m.cpu_split_first
                 c = m._split_mp[r] - first
@@ -381,6 +383,8 @@ def _split_promote_decide(ps, rows):
                 seen.add(i)
         # (4) demotions into the worker slots promotions freed: the least-used unrouted residents
         for i, m in enumerate(ps.modules):
+            if getattr(m, "_lent_active", False):
+                continue
             k = len(m._split_free_cpu)
             if not k:
                 continue
@@ -525,6 +529,8 @@ class BlockSparseMLP_CPU:
         self._split_spares = 0
         self._split_pending = None
         self._split_submit_rows = 0
+        self._lent_state = None
+        self._lent_active = False
         self.cpu_offload = False
         self.cpu_split_first = None   # split offload: first CPU-resident (tail) expert index
         self._split_map = None        # dynamic placement: router id -> physical slot
@@ -630,6 +636,8 @@ class BlockSparseMLP_CPU:
 
     def cpu_unload(self):
         if self.cpu_split_first is not None:
+            self._lent_state = None
+            self._lent_active = False
             host = getattr(self, "cpu_host", None)
             if host is not None:
                 # The generator waits on the compute stream only: a pass's transfers can still be running
@@ -1001,6 +1009,31 @@ class BlockSparseMLP_CPU:
         if self._split_dynamic and getattr(self.config.infer_params, "moe_cpu_pinned_arena", False):
             spares = max(0, int(os.environ.get("EXL3_MOE_CPU_PROMOTE", 4)))
         spares = min(spares, max(0, first - 1))
+
+        self.device = torch.device(device)
+
+        from ..model.moe_cpu_host import MoeCpuHost
+        comp = getattr(self.config.infer_params, "moe_cpu_component", "text")
+        host = MoeCpuHost.for_config(self.config)
+        self.cpu_host = host
+        self.cpu_component = comp
+
+        def dims_of(l):
+            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
+            return (s[0] * 16, s[1] * 16, trellis_rate(s[2]))
+        gd = dims_of(self.gates[first]) if self.gated else None
+        ud = dims_of(self.ups[first])
+        dd = dims_of(self.downs[first])
+        hi, ho = ud[0], dd[1]
+        def _tb(d):
+            k, n, K = d
+            return (k // 16) * (n // 16) * int(16 * K) * 2
+        exp_bytes = (_tb(gd) if gd else 0) + _tb(ud) + _tb(dd)
+        ram_experts = host.compute_ram_experts((self.num_experts - first) + spares, exp_bytes)
+        if ram_experts < spares:
+            spares = max(0, ram_experts)
+        ram_experts = host.compute_ram_experts((self.num_experts - first) + spares, exp_bytes)
+
         self._split_spares = spares
         wfirst = first - spares
         # Hot/cold placement: an explicit stats file (EXL3_MOE_CPU_SPLIT_STATS) or, failing
@@ -1025,22 +1058,6 @@ class BlockSparseMLP_CPU:
             self.ups = [self.ups[e] for e in perm]
             self.downs = [self.downs[e] for e in perm]
             self._split_seeded = True
-
-        self.device = torch.device(device)
-
-        from ..model.moe_cpu_host import MoeCpuHost
-        comp = getattr(self.config.infer_params, "moe_cpu_component", "text")
-        host = MoeCpuHost.for_config(self.config)
-        self.cpu_host = host
-        self.cpu_component = comp
-
-        def dims_of(l):
-            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
-            return (s[0] * 16, s[1] * 16, trellis_rate(s[2]))
-        gd = dims_of(self.gates[first]) if self.gated else None
-        ud = dims_of(self.ups[first])
-        dd = dims_of(self.downs[first])
-        hi, ho = ud[0], dd[1]
 
         def fetch_aux(ls, suffix, optional = False):
             out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
@@ -1069,6 +1086,7 @@ class BlockSparseMLP_CPU:
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
             act_limit2 = float(self.act_limit2 or 0.0),
+            ram_experts = ram_experts,
         )
 
         self._split_wfirst = wfirst
@@ -1087,11 +1105,227 @@ class BlockSparseMLP_CPU:
         self.routing_last = first
         self.cpu_split_first = first
         mode = ("promote-on-miss" if spares else "dynamic") if self._split_dynamic else "static"
+        total_cpu = self.num_experts - wfirst
+        cold_tag = f", {ram_experts}/{total_cpu} RAM+{total_cpu - ram_experts} cold-LRU" if ram_experts < total_cpu else ""
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"
               + (f", {spares} spare slots" if spares else "")
+              + cold_tag
               + (", placement from saved profile" if getattr(self, "_split_seeded", False) else ""))
         return True
+
+    def _swap_gpu_slots_inplace(self, a: int, b: int, mp: list[int], gpu_owner: list):
+        """Swap contents between GPU slots a and b in place so all tensor pointers remain valid."""
+        projs = (
+            ((self.gates[a], self.gates[b]) if self.gated else None),
+            (self.ups[a], self.ups[b]),
+            (self.downs[a], self.downs[b]),
+        )
+        for pair in projs:
+            if pair is None:
+                continue
+            la, lb = pair[0].inner, pair[1].inner
+            for attr in ("trellis", "suh", "svh", "bias"):
+                ta = getattr(la, attr, None)
+                tb = getattr(lb, attr, None)
+                if ta is not None and tb is not None:
+                    tmp = ta.clone()
+                    ta.copy_(tb)
+                    tb.copy_(tmp)
+        ra, rb = gpu_owner[a], gpu_owner[b]
+        gpu_owner[a], gpu_owner[b] = rb, ra
+        if ra is not None:
+            mp[ra] = b
+        if rb is not None:
+            mp[rb] = a
+
+    @torch.inference_mode()
+    def lend_gpu_slots(self, count: int) -> int:
+        """
+        Temporarily lend `count` GPU expert slots (after compacting hottest residents into
+        [0..keep)) to ColdPool disk streaming, dropping their GPU trellis storage (~0 extra host
+        RAM). Returns released trellis byte count. Caller synchronizes streams first.
+        """
+        if self.cpu_split_first is None or self._split_map is None or count <= 0:
+            return 0
+        if getattr(self, "_lent_state", None):
+            return 0
+        first = self.cpu_split_first
+        grp_sz = max(1, int(getattr(self, "_lend_group_size", 1)))
+        raw_keep = max(1, first - count)
+        keep = max(grp_sz, (raw_keep // grp_sz) * grp_sz) if (first > grp_sz and raw_keep >= grp_sz) else raw_keep
+        if keep >= first:
+            return 0
+        ip = self.config.infer_params
+        host = self.cpu_host
+        host.promo_drain()
+        if getattr(self, "_split_pending", None):
+            for t in self._split_pending:
+                r = t["r"]
+                if t["kind"] == "p":
+                    self._split_mp[r] = t["gpu"]
+                    self._split_free_cpu.append(t["cpu"])
+                else:
+                    self._split_mp[r] = first + t["cpu"]
+                    self._split_free_gpu.append(t["gpu"])
+            self._split_pending = []
+            self._split_map.copy_(torch.tensor(self._split_mp, dtype = torch.long, device = self.device))
+            ip.moe_cpu_promote_state = None
+            ip.moe_cpu_swap_pending = False
+
+        mp = self._split_map.cpu().tolist()
+        hist = self._split_hist.cpu().tolist() if self._split_hist is not None else [0.0] * self.num_experts
+        gpu_owner = [None] * first
+        for r, p in enumerate(mp):
+            if 0 <= p < first:
+                gpu_owner[p] = r
+
+        ranked = sorted(range(first), key = lambda g: hist[gpu_owner[g]] if gpu_owner[g] is not None else -1.0, reverse = True)
+        want_keep = set(ranked[:keep])
+        leave_low = [g for g in range(keep) if g not in want_keep]
+        stay_high = [g for g in range(keep, first) if g in want_keep]
+        for a, b in zip(leave_low, stay_high):
+            self._swap_gpu_slots_inplace(a, b, mp, gpu_owner)
+
+        stc = self.config.stc
+        full_g, full_u, full_d = self._split_saved_lists_ref()
+        E_cpu = self.num_experts - self._split_wfirst
+        slot_ids = []
+        gp, go, gb = [], [], []
+        up, uo, ub = [], [], []
+        dp, do, db = [], [], []
+        aux_cpu = {k: [] for k in (("suh_g", "svh_g", "bias_g") if self.gated else ()) + ("suh_u", "svh_u", "bias_u", "suh_d", "svh_d", "bias_d")}
+        aux_dev = {k: [] for k in aux_cpu}
+        lent_entries = []
+        freed_bytes = 0
+        empty_cpu = torch.empty(0, dtype = torch.int16)
+
+        for g in range(keep, first):
+            r = gpu_owner[g]
+            ui, di = self.ups[g].inner, self.downs[g].inner
+            gi = self.gates[g].inner if self.gated else None
+            shp_g = tuple(gi.trellis.shape) if (gi is not None and gi.trellis is not None) else None
+            shp_u = tuple(ui.trellis.shape)
+            shp_d = tuple(di.trellis.shape)
+            lent_entries.append((g, r, shp_g, shp_u, shp_d))
+            if r is not None:
+                cpu_lent = E_cpu + g
+                slot_ids.append(cpu_lent)
+                if self.gated:
+                    p, o, b = stc.get_tensor_location(full_g[r].key + ".trellis")[:3]
+                    gp.append(p); go.append(o); gb.append(b)
+                p, o, b = stc.get_tensor_location(full_u[r].key + ".trellis")[:3]
+                up.append(p); uo.append(o); ub.append(b)
+                p, o, b = stc.get_tensor_location(full_d[r].key + ".trellis")[:3]
+                dp.append(p); do.append(o); db.append(b)
+                proj_pairs = ((("g", gi),) if self.gated else ()) + (("u", ui), ("d", di))
+                for pn, lin in proj_pairs:
+                    for attr in ("suh", "svh", "bias"):
+                        k = f"{attr}_{pn}"
+                        t = getattr(lin, attr, None)
+                        if t is not None:
+                            aux_cpu[k].append(t.detach().cpu().contiguous())
+                            aux_dev[k].append(t)
+                        else:
+                            aux_cpu[k].append(torch.empty(0, dtype = torch.half) if attr == "bias" else t)
+                            aux_dev[k].append(None)
+                mp[r] = first + cpu_lent
+
+            for lin in ((gi,) if gi is not None else ()) + (ui, di):
+                if lin.trellis is not None:
+                    freed_bytes += lin.trellis.numel() * lin.trellis.element_size()
+            if self.bc is not None:
+                self.bc.update_slot_trellis(g, empty_cpu, empty_cpu, empty_cpu)
+            if gi is not None:
+                gi.trellis = None
+            ui.trellis = None
+            di.trellis = None
+
+        # Trim bias aux lists when layer has no per-expert biases
+        for k in list(aux_cpu.keys()):
+            if k.startswith("bias_") and all(x is None or x.numel() == 0 for x in aux_cpu[k]):
+                aux_cpu[k] = []
+                aux_dev[k] = None
+        if slot_ids:
+            host.attach_cold_slots(self.cpu_layer_idx, slot_ids, gp, go, gb, up, uo, ub, dp, do, db, aux_cpu, aux_dev)
+        self._split_map.copy_(torch.tensor(mp, dtype = torch.long, device = self.device))
+        if self._split_spares:
+            self._split_mp = mp
+            self._split_free_gpu = []
+            ip.moe_cpu_promote_state = None
+        self._lent_state = lent_entries
+        self._lent_active = True
+        return freed_bytes
+
+    @torch.inference_mode()
+    def reclaim_gpu_slots(self) -> int:
+        """Restore lent GPU slots from disk back into VRAM after GPU vision unloads."""
+        lent = getattr(self, "_lent_state", None)
+        if not lent:
+            return 0
+        first = self.cpu_split_first
+        ip = self.config.infer_params
+        host = self.cpu_host
+        stc = self.config.stc
+        full_g, full_u, full_d = self._split_saved_lists_ref()
+        mp = self._split_map.cpu().tolist()
+        E_cpu = self.num_experts - self._split_wfirst
+        deactivate_ids = []
+        restored_bytes = 0
+        grp_sz = max(1, int(getattr(self, "_lend_group_size", 4)))
+        align = 256
+        empty_cpu = torch.empty(0, dtype = torch.int16)
+
+        for l0 in range(0, len(lent), grp_sz):
+            batch = lent[l0 : l0 + grp_sz]
+            def _esize(shp):
+                nb = (shp[0] * shp[1] * shp[2]) * 2
+                return ((nb + align - 1) // align) * align
+            total_b = 0
+            for g, r, shp_g, shp_u, shp_d in batch:
+                if shp_g is not None: total_b += _esize(shp_g)
+                total_b += _esize(shp_u) + _esize(shp_d)
+            slab = torch.empty(total_b, dtype = torch.uint8, device = self.device)
+            st = slab.untyped_storage()
+            off = 0
+
+            def _alloc_slice(shp):
+                nonlocal off
+                t = torch.empty(0, dtype = torch.int16, device = self.device).set_(st, off // 2, shp)
+                off += _esize(shp)
+                return t
+
+            for g, r, shp_g, shp_u, shp_d in batch:
+                g_tr = _alloc_slice(shp_g) if self.gated else empty_cpu
+                u_tr = _alloc_slice(shp_u)
+                d_tr = _alloc_slice(shp_d)
+                if r is not None:
+                    if self.gated:
+                        g_tr.copy_(stc.get_tensor(full_g[r].key + ".trellis", "cpu"))
+                    u_tr.copy_(stc.get_tensor(full_u[r].key + ".trellis", "cpu"))
+                    d_tr.copy_(stc.get_tensor(full_d[r].key + ".trellis", "cpu"))
+                    mp[r] = g
+                    deactivate_ids.append(E_cpu + g)
+                if self.gated:
+                    self.gates[g].inner.trellis = g_tr
+                    restored_bytes += g_tr.numel() * g_tr.element_size()
+                self.ups[g].inner.trellis = u_tr
+                self.downs[g].inner.trellis = d_tr
+                restored_bytes += u_tr.numel() * u_tr.element_size() + d_tr.numel() * d_tr.element_size()
+                if self.bc is not None:
+                    self.bc.update_slot_trellis(g, g_tr, u_tr, d_tr)
+
+        if deactivate_ids:
+            host.deactivate_cold_slots(self.cpu_layer_idx, deactivate_ids)
+        self._split_map.copy_(torch.tensor(mp, dtype = torch.long, device = self.device))
+        if self._split_spares:
+            self._split_mp = mp
+            used_gpu = {v for v in mp if 0 <= v < first}
+            self._split_free_gpu = [g for g in range(first) if g not in used_gpu]
+            ip.moe_cpu_promote_state = None
+        self._lent_state = None
+        self._lent_active = False
+        return restored_bytes
 
 
     def _split_swap_tick(self):
@@ -1103,6 +1337,8 @@ class BlockSparseMLP_CPU:
         ip = self.config.infer_params
         reg = ip.moe_cpu_swap_modules
         if reg[0] is not self:
+            return
+        if any(getattr(m, "_lent_active", False) for m in reg):
             return
         self._swap_tick_count += 1
         self._split_step_count += 1

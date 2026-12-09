@@ -554,7 +554,12 @@ class Linear(Module):
         suh = opt(".suh", self.device)
         sv = opt(".sv", self.device, no_defer = True)
         svh = opt(".svh", self.device)
-        trellis = stc.get_tensor(key + ".trellis", self.device)
+        trellis = stc.get_tensor(
+            key + ".trellis",
+            self.device,
+            arena = not getattr(self, "_no_trellis_arena", False),
+            arena_block = getattr(self, "_trellis_arena", None),
+        )
         mcg = stc.get_codebook_marker(key + ".mcg", codebook_mcg_mult)
         mul1 = stc.get_codebook_marker(key + ".mul1", codebook_mul1_mult)
         bias = opt(".bias", self.device)

@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import os
 from ..constants import PAGE_SIZE
 import torch
 from ..util.memory import malloc_trim
@@ -29,8 +30,13 @@ class HostPool:
     checkpoint occupancy and the allocator sees no churn at all.
     """
 
-    def __init__(self):
+    def __init__(self, max_free_bytes: int | None = None):
         self.free = {}
+        self.free_bytes = 0
+        if max_free_bytes is None:
+            env_mb = os.environ.get("EXL3_RECURRENT_POOL_FREE_MB", "64")
+            max_free_bytes = max(0, int(env_mb)) << 20
+        self.max_free_bytes = max_free_bytes
         self.allocated = 0
         self.reused = 0
         # The workers of a pipelined prefill take buffers for their devices' layers
@@ -42,7 +48,9 @@ class HostPool:
             lst = self.free.get(key)
             if lst:
                 self.reused += 1
-                return lst.pop()
+                t = lst.pop()
+                self.free_bytes -= t.numel() * t.element_size()
+                return t
             self.allocated += 1
         # Zero-filled, not empty: a device-to-host copy into host pages nothing has touched yet runs through the
         # driver's pageable path one fault at a time, which on unified-memory parts (GB10) stalls a job's first
@@ -53,8 +61,18 @@ class HostPool:
         """Return every tensor inside a stashed structure (dict / list / tuple of tensors) to the pool"""
         if isinstance(obj, torch.Tensor):
             if obj.device.type == "cpu":
+                nbytes = obj.numel() * obj.element_size()
+                dropped = False
                 with self.lock:
-                    self.free.setdefault((tuple(obj.shape), obj.dtype), []).append(obj)
+                    if not self.free:
+                        self.free_bytes = 0
+                    if self.max_free_bytes > 0 and self.free_bytes + nbytes <= self.max_free_bytes:
+                        self.free.setdefault((tuple(obj.shape), obj.dtype), []).append(obj)
+                        self.free_bytes += nbytes
+                    else:
+                        dropped = True
+                if dropped:
+                    note_freed(nbytes)
         elif isinstance(obj, (list, tuple)):
             for o in obj:
                 self.give(o)
@@ -67,7 +85,11 @@ class HostPool:
         """Drop the idle buffers (idle-transition housekeeping: the ones pruning stranded checkpoints
         just returned would otherwise hold their RAM for the whole idle period)"""
         with self.lock:
+            freed = self.free_bytes
             self.free.clear()
+            self.free_bytes = 0
+        if freed:
+            note_freed(freed)
 
 
 host_pool = HostPool()

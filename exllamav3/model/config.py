@@ -59,6 +59,8 @@ class InferParams:
         # straight out of the arena and the per-layer split can promote experts into spare GPU
         # slots on the fly (see moe_cpu_host.MoeCpuTuning). EXL3_MOE_PINNED_ARENA is the default
         self.moe_cpu_pinned_arena = os.environ.get("EXL3_MOE_PINNED_ARENA", "0") != "0"
+        _mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB", "0").strip().lower()
+        self.moe_cpu_ram_mb = -1 if _mcr == "auto" else int(_mcr or 0)
         self.moe_cpu_component = "text"
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)

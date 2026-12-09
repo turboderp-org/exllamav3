@@ -5,6 +5,7 @@
 #include <pybind11/pybind11.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -15,8 +16,11 @@
 #include <unordered_map>
 #endif
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -212,6 +216,95 @@ int64_t ngram_hash_cpu
 namespace
 {
 
+static std::atomic<bool>& ngram_explicit_ram_budget_flag()
+{
+    static std::atomic<bool> flag { []() {
+        const char* e = std::getenv("EXL3_MOE_RAM_BUDGET_MB");
+        if (!e || !e[0]) return false;
+        return std::atoi(e) > 0;
+    }() };
+    return flag;
+}
+
+static int parse_dontneed_mode(const char* e)
+{
+    if (!e || !e[0]) return 3;   // default: auto
+    std::string s(e);
+    for (char& ch : s)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "0" || s == "off" || s == "false") return 0;
+    if (s == "1" || s == "all" || s == "always") return 1;
+    if (s == "2" || s == "prefill") return 2;
+    if (s == "auto") return 3;
+    return 3;
+}
+
+static inline bool eval_dontneed_mode(
+    int64_t U,
+    int mode,
+    int64_t mem_avail_mb,
+    int64_t min_free_mb,
+    bool explicit_mcr
+)
+{
+    if (mode == 0) return false;
+    if (mode == 1) return true;
+    if (U < 512) return false;
+    if (mode == 2) return true;
+    if (explicit_mcr) return true;
+    return mem_avail_mb >= 0 && mem_avail_mb < min_free_mb;
+}
+
+static int64_t linux_mem_available_mb()
+{
+    static std::mutex mx;
+    static int64_t cached_mb = -1;
+    static auto last_read = std::chrono::steady_clock::time_point::min();
+
+    std::lock_guard<std::mutex> lk(mx);
+    const auto now = std::chrono::steady_clock::now();
+    if (last_read != std::chrono::steady_clock::time_point::min() &&
+        (now - last_read) < std::chrono::milliseconds(1000))
+    {
+        return cached_mb;
+    }
+    last_read = now;
+
+    int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        cached_mb = -1;
+        return cached_mb;
+    }
+    char buf[2048];
+    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0)
+    {
+        cached_mb = -1;
+        return cached_mb;
+    }
+    buf[n] = '\0';
+
+    const char* p = std::strstr(buf, "MemAvailable:");
+    if (!p)
+    {
+        cached_mb = -1;
+        return cached_mb;
+    }
+    p += 13;
+    while (*p == ' ' || *p == '\t') ++p;
+    char* endp = nullptr;
+    long long kb = std::strtoll(p, &endp, 10);
+    if (endp == p || kb < 0)
+    {
+        cached_mb = -1;
+        return cached_mb;
+    }
+    cached_mb = static_cast<int64_t>(kb / 1024);
+    return cached_mb;
+}
+
 // Gathers of up to this many runs try the page cache on the calling thread first
 constexpr size_t GATHER_INLINE_MAX_RUNS = 64;
 
@@ -282,6 +375,12 @@ struct MmapCache
         slot = reg;
         return reg;
     }
+
+    void drop(int fd)
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        by_fd.erase(fd);
+    }
 };
 
 MmapCache* mmap_cache()
@@ -332,12 +431,37 @@ static bool probe_runs_warm(
 #endif
 }
 
+// Page-cache eviction mode for Linux disk-streamed tables:
+//   "auto" (default): evict large prefill gathers (U >= 512) only when MemAvailable < 4096 MiB
+//       (EXL3_NGRAM_DONTNEED_MIN_FREE_MB) or an explicit numeric -mcr RAM budget is active
+//   "2" / "prefill": evict all large prefill-sized gathers (U >= 512) unconditionally
+//   "1": evict read pages after every gather
+//   "0": disable fadvise eviction
+static inline bool gather_dontneed_for_rows(int64_t U)
+{
+    static const int mode = parse_dontneed_mode(std::getenv("EXL3_NGRAM_DONTNEED"));
+    static const int64_t min_free_mb = []() {
+        const char* e = std::getenv("EXL3_NGRAM_DONTNEED_MIN_FREE_MB");
+        if (!e || !e[0]) return int64_t(4096);
+        long long v = std::strtoll(e, nullptr, 10);
+        return v > 0 ? static_cast<int64_t>(v) : int64_t(0);
+    }();
+    if (mode == 0) return false;
+    if (mode == 1) return true;
+    if (U < 512) return false;
+    if (mode == 2) return true;
+    if (ngram_explicit_ram_budget_flag().load(std::memory_order_relaxed))
+        return true;
+    return eval_dontneed_mode(U, mode, linux_mem_available_mb(), min_free_mb, false);
+}
+
 struct GatherJob
 {
     int fd;
     int64_t base_offset;
     int64_t row_bytes;
     int64_t uid_base;
+    bool dontneed = false;
     const int64_t* up;
     uint8_t* op;
     std::shared_ptr<MmapRegion> mmap_reg;
@@ -389,6 +513,14 @@ struct GatherPool
                                     (size_t) (nbytes - pos), (off_t) (off + pos));
                 if (got <= 0) { c->failed.store(true); return; }
                 pos += got;
+            }
+            if (c->dontneed && nbytes > 0)
+            {
+                const int64_t ps = 4096;
+                int64_t a0 = off & ~(ps - 1);
+                int64_t a1 = (off + nbytes + ps - 1) & ~(ps - 1);
+                if (a1 > a0)
+                    posix_fadvise(c->fd, (off_t) a0, (off_t) (a1 - a0), POSIX_FADV_DONTNEED);
             }
             i = j;
         }
@@ -510,15 +642,23 @@ static size_t prepare_large_gather(
     size_t max_workers = (size_t) GATHER_POOL_THREADS;
     if (runs.size() > GATHER_INLINE_MAX_RUNS)
     {
-        auto reg = mmap_cache()->get(job->fd);
-        if (reg)
+        if (job->dontneed)
         {
-            int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
-            int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
-            if (min_off >= 0 && max_end <= (int64_t) reg->size)
+            // Drop any private mmap before pread + POSIX_FADV_DONTNEED so PTEs don't pin clean pages
+            mmap_cache()->drop(job->fd);
+        }
+        else
+        {
+            auto reg = mmap_cache()->get(job->fd);
+            if (reg)
             {
-                job->mmap_reg = std::move(reg);
-                job->mmap_base = job->mmap_reg->base;
+                int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
+                int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
+                if (min_off >= 0 && max_end <= (int64_t) reg->size)
+                {
+                    job->mmap_reg = std::move(reg);
+                    job->mmap_base = job->mmap_reg->base;
+                }
             }
         }
         if (probe_runs_warm(job->fd, job->base_offset, job->row_bytes, job->uid_base, job->up, runs))
@@ -561,6 +701,7 @@ void ngram_gather_cpu
     job.base_offset = base_offset;
     job.row_bytes = row_bytes;
     job.uid_base = uid_base;
+    job.dontneed = gather_dontneed_for_rows(U);
     job.up = up;
     job.op = op;
 
@@ -675,6 +816,7 @@ int64_t ngram_gather_start_cpu
     job->base_offset = base_offset;
     job->row_bytes = row_bytes;
     job->uid_base = uid_base;
+    job->dontneed = gather_dontneed_for_rows(U);
     job->uids_owned.assign(up, up + U);
     job->up = job->uids_owned.data();
     job->op = op;
@@ -696,6 +838,27 @@ void ngram_gather_wait_cpu(int64_t handle)
     }
     TORCH_CHECK(!failed, "ngram_gather_wait_cpu: short read");
 }
+
+void ngram_set_explicit_ram_budget(bool active)
+{
+    ngram_explicit_ram_budget_flag().store(active, std::memory_order_relaxed);
+}
+
+bool ngram_gather_dontneed_for_rows(int64_t U)
+{
+    return gather_dontneed_for_rows(U);
+}
+
+bool ngram_eval_dontneed(int64_t U, const std::string& mode_str, int64_t mem_avail_mb, int64_t min_free_mb, bool explicit_mcr)
+{
+    return eval_dontneed_mode(U, parse_dontneed_mode(mode_str.c_str()), mem_avail_mb, min_free_mb, explicit_mcr);
+}
+
+#else
+
+void ngram_set_explicit_ram_budget(bool) {}
+bool ngram_gather_dontneed_for_rows(int64_t) { return false; }
+bool ngram_eval_dontneed(int64_t, const std::string&, int64_t, int64_t, bool) { return false; }
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
 

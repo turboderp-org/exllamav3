@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Callable
 import gc
+import os
 import torch
 from .config import Config
 from ..util import parse_int_list
@@ -491,6 +492,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             self.pipeline.flush()
         for module in self.modules:
             module.unload()
+        g_tensor_cache.drop_tag("fp16_pin_stage")
         # The loader's open slab blocks must not outlive the tensors sliced from them
         self.config.stc.release_arena()
         self.active_devices = []
@@ -501,6 +503,83 @@ class Model(Model_TPMixin, Model_LSMixin):
             cache = ref()
             if cache is not None:
                 cache.initialized = False
+        from ..ext import exllamav3_ext as ext
+        env_mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB")
+        env_explicit = False
+        if env_mcr is not None and env_mcr.strip() and env_mcr.strip().lower() != "auto":
+            try:
+                env_explicit = int(env_mcr.strip()) > 0
+            except ValueError:
+                env_explicit = False
+        ext.ngram_set_explicit_ram_budget(env_explicit)
+
+    def lend_vram(self, target_bytes: int, min_keep_experts_per_layer: int = 8) -> int:
+        """
+        Temporarily lend GPU MoE expert slots back to CPU ColdPool disk streaming so transient
+        workloads (e.g. GPU vision encoding) can reclaim VRAM without unloading layers or caches.
+        Returns estimated trellis bytes released from VRAM.
+        """
+        if target_bytes <= 0:
+            return 0
+        from ..modules import BlockSparseMLP
+        cands = [
+            m for m in self
+            if isinstance(m, BlockSparseMLP)
+            and m.cpu_split_first is not None
+            and m._split_map is not None
+            and not getattr(m, "_lent_state", None)
+            and m.device is not None
+            and torch.device(m.device).type == "cuda"
+        ]
+        if not cands:
+            return 0
+        # Compute trellis bytes per expert slot on GPU (assume uniform per layer; take max if mixed)
+        slot_bytes = sum(
+            (t.numel() * t.element_size())
+            for lin in ((cands[0].gates[0],) if cands[0].gated else ()) + (cands[0].ups[0], cands[0].downs[0])
+            for t in (getattr(getattr(lin, "inner", None), "trellis", None),)
+            if t is not None
+        )
+        if slot_bytes <= 0:
+            return 0
+        max_lend = min(max(0, m.cpu_split_first - min_keep_experts_per_layer) for m in cands)
+        if max_lend <= 0:
+            return 0
+        per_slot_all_layers = slot_bytes * len(cands)
+        need_slots = min(max_lend, max(1, (target_bytes + per_slot_all_layers - 1) // per_slot_all_layers))
+        devs = sorted({torch.device(m.device).index or 0 for m in cands})
+        for d in devs:
+            torch.cuda.synchronize(d)
+        freed = 0
+        for m in cands:
+            freed += m.lend_gpu_slots(need_slots)
+        self.config.stc.close()
+        gc.collect()
+        free_mem()
+        return freed
+
+    def reclaim_vram(self) -> int:
+        """
+        Restore previously lent GPU MoE expert slots from disk back to VRAM after the transient
+        VRAM consumer unloads, returning the restored trellis byte count.
+        """
+        from ..modules import BlockSparseMLP
+        lent = [
+            m for m in self
+            if isinstance(m, BlockSparseMLP) and getattr(m, "_lent_state", None)
+        ]
+        if not lent:
+            return 0
+        devs = sorted({torch.device(m.device).index or 0 for m in lent if m.device is not None})
+        for d in devs:
+            torch.cuda.synchronize(d)
+        restored = 0
+        for m in lent:
+            restored += m.reclaim_gpu_slots()
+        self.config.stc.close()
+        gc.collect()
+        free_mem()
+        return restored
 
 
     def load_gen(
@@ -666,10 +745,28 @@ class Model(Model_TPMixin, Model_LSMixin):
             # interpreter, torch, the checkpoint index) overlaps the first modules' loading
             # instead of holding up the first offloaded layer. It idles if no layer ends up
             # offloaded; unload shuts it down either way
-            from ..modules.block_sparse_mlp_cpu import cpu_budget
+            from ..modules.block_sparse_mlp import BlockSparseMLP
+            from ..modules.block_sparse_mlp_cpu import cpu_budget, _CPU_GATED_ACTS
+            comp = self.config.infer_params.moe_cpu_component
+            moe_count = sum(
+                1 for m in self
+                if isinstance(m, BlockSparseMLP)
+                and (m.activation_fn in _CPU_GATED_ACTS if m.gated else m.activation_fn == "relu2")
+            )
+            if not hasattr(self.config.infer_params, "moe_cpu_total_layers") or not isinstance(self.config.infer_params.moe_cpu_total_layers, dict):
+                self.config.infer_params.moe_cpu_total_layers = {}
+            self.config.infer_params.moe_cpu_total_layers[comp] = max(1, moe_count)
             cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
             if cpu_layers or cpu_split:
                 from .moe_cpu_host import MoeCpuHost
+                from ..ext import exllamav3_ext as ext
+                env_mcr = os.environ.get("EXL3_MOE_RAM_BUDGET_MB")
+                if env_mcr is not None and env_mcr.strip():
+                    s = env_mcr.strip().lower()
+                    ram_mb = -1 if s == "auto" else int(s)
+                else:
+                    ram_mb = int(getattr(self.config.infer_params, "moe_cpu_ram_mb", 0) or 0)
+                ext.ngram_set_explicit_ram_budget(ram_mb > 0)
                 MoeCpuHost.for_config(self.config)._spawn()
 
             assert not (bool(reserve_per_device) and bool(use_per_device)), \

@@ -845,6 +845,24 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if self.cpu_maybe_offload_load(device, **kwargs):
             return
         self.cpu_maybe_split_load(device, **kwargs)
+        if self.cpu_split_first is not None and os.environ.get("EXL3_MOE_ELASTIC_VRAM", "1") != "0":
+            # Pack GPU expert trellises into dedicated >=2 MiB large-pool slabs (4 experts per
+            # slab) so lend_gpu_slots() returns complete CUDA blocks cleanly via empty_cache().
+            stc = self.config.stc
+            est_exp_b = sum(
+                stc.get_tensor_size(l.key + ".trellis")
+                for l in ((self.gates[0],) if self.gated else ()) + (self.ups[0], self.downs[0])
+            )
+            chunk_experts = max(4, (2 << 20) // max(1, est_exp_b) + 1) if est_exp_b < (512 << 10) else 4
+            self._lend_group_size = chunk_experts
+            align = stc.ARENA_ALIGN
+            for g0 in range(0, len(self.ups), chunk_experts):
+                g1 = min(len(self.ups), g0 + chunk_experts)
+                projs = (self.gates[g0:g1] if self.gated else []) + self.ups[g0:g1] + self.downs[g0:g1]
+                grp_bytes = sum(((stc.get_tensor_size(l.key + ".trellis") + align - 1) // align) * align for l in projs)
+                spec = ((self.key, g0 // chunk_experts), grp_bytes)
+                for l in projs:
+                    l._trellis_arena = spec
         if self.cpu_split_permuted():
             # cpu_post_load below permutes the router gate before a deferred fill would land
             # in it, so the gate alone loads eagerly
@@ -857,6 +875,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     module.load(device, **kwargs)
         else:
             super().load(device, **kwargs)
+        if self.cpu_split_first is not None and hasattr(self, "_lend_group_size"):
+            self.config.stc.release_arena_tag_prefix(self.key)
 
         if self.e_score_correction_bias_key:
             for k in [self.e_score_correction_bias_key, "gate.e_score_correction_bias"]:

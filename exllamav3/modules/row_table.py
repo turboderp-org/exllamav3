@@ -51,6 +51,16 @@ class _PinSet:
             self.heads = torch.empty(n, dtype = torch.int32, pin_memory = True)
             self.uids = torch.empty(n, dtype = torch.int64, pin_memory = True)
 
+    def shrink(self, target_n: int, row_words: int, row_dtype: torch.dtype):
+        if self.held or self.uids is None or self.uids.numel() <= target_n:
+            return
+        if self.event is not None and not self.event.query():
+            return
+        self.packed = torch.empty((target_n, row_words), dtype = row_dtype, pin_memory = True)
+        self.inverse = torch.empty(target_n, dtype = torch.int64, pin_memory = True)
+        self.heads = torch.empty(target_n, dtype = torch.int32, pin_memory = True)
+        self.uids = torch.empty(target_n, dtype = torch.int64, pin_memory = True)
+
 
 class RowTable:
 
@@ -72,6 +82,7 @@ class RowTable:
         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
         self._decode_pending = None # single in-flight C++ async decode prefetch
         self._decode_warm_streak = 0
+        self._small_lookup_streak = 0
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
@@ -516,4 +527,12 @@ class RowTable:
                 pin.held = False
             raise
         pin.held = False
+        if n <= 256:
+            self._small_lookup_streak += 1
+            if self._small_lookup_streak >= 8:
+                for p in self._pins:
+                    if not p.held and p.uids is not None and p.uids.numel() > 4096:
+                        p.shrink(256, self.row_words, self.row_dtype)
+        else:
+            self._small_lookup_streak = 0
         return out

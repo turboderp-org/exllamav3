@@ -963,82 +963,107 @@ def _qc_extract_v(all_w, pbase, W: tl.constexpr, BITS: tl.constexpr,
 
 
 @triton.jit
+def _decode_e2m1_nibbles(nib):
+    s = (nib & 8) << 28
+    u = nib & 7
+    mag_bits = tl.where(u <= 1, u * 0x3F000000, ((126 + (u >> 1)) << 23) | ((u & 1) << 22))
+    return (s | mag_bits).to(tl.float32, bitcast = True)
+
+
+@triton.jit
 def _qc_load_kt(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
                 BITS: tl.constexpr, n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
                 MASKED: tl.constexpr = True):
-    """(HD_PAD, BLOCK_N) fp16 tile from the packed cache, linear midpoint grid, values stay
-    in the rotated domain. The cache packs each group into power-of-two bit planes (BITS = sum
-    of its set bits), so every width expands with vectorized shifts; no gathers, no straddling.
-    head_dim must be a multiple of 32; HD_PAD (power of two >= head_dim) zero-pads the rest."""
+    """(HD_PAD, BLOCK_N) fp16 tile from the packed cache. BITS=2..8 uses linear midpoint
+    grid in the H32-rotated domain; BITS=14 decodes NVFP4 (e2m1 + block-16 fp8 scales)."""
     GPT: tl.constexpr = n_kv_heads * head_dim // 32
     G: tl.constexpr = head_dim // 32
     G_PAD: tl.constexpr = HD_PAD // 32
-    base = kv_head * (G * BITS)
-    row_words = tok_rows * (GPT * BITS)
-    qh = qwords + base
-    raw = tl.zeros((1, 1), tl.int32)  # replaced by first plane
-    pbase = 0
-    first = True
-    if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
-        TOT_W: tl.constexpr = G * BITS
-        TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+    if BITS == 14:
+        TOT_W: tl.constexpr = G * 4
+        TOT_PAD: tl.constexpr = G_PAD * 4
+        base = kv_head * TOT_W
+        row_words = tok_rows * (GPT * 4)
         c = tl.arange(0, TOT_PAD)
-        if MASKED:
-            all_w = tl.load(qh + row_words[None, :] + c[:, None],
-                            mask = mask_n[None, :] & (c < TOT_W)[:, None], other = 0)
-        else:
-            all_w = tl.load(qh + row_words[None, :] + c[:, None],
-                            mask = (c < TOT_W)[:, None], other = 0)
-        if BITS & 4:
-            p = _qc_extract_kt(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 4) | p
-            pbase += 4
-            first = False
-        if BITS & 2:
-            p = _qc_extract_kt(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 2) | p
-            pbase += 2
-            first = False
-        if BITS & 1:
-            p = _qc_extract_kt(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 1) | p
+        wmask = mask_n[None, :] & (c < TOT_W)[:, None] if MASKED else (c < TOT_W)[:, None]
+        all_w = tl.load(qwords + base + row_words[None, :] + c[:, None], mask = wmask, other = 0).to(tl.uint32)
+        nib = (all_w[:, None, :] >> (tl.arange(0, 8)[None, :, None] * 4)) & 0xF
+        val = _decode_e2m1_nibbles(tl.reshape(nib, (HD_PAD, mask_n.shape[0])))
+        G2: tl.constexpr = G * 2
+        G2_PAD: tl.constexpr = G_PAD * 2
+        garr = tl.arange(0, G2_PAD)
+        smask = mask_n[None, :] & (garr < G2)[:, None] if MASKED else (garr < G2)[:, None]
+        sc = tl.load(scales + tok_rows[None, :] * (GPT * 2) + (kv_head * G2 + garr)[:, None],
+                     mask = smask, other = 0.0).to(tl.float32)
+        scx = tl.reshape(tl.broadcast_to(sc[:, None, :], (G2_PAD, 16, sc.shape[1])), (HD_PAD, sc.shape[1]))
+        return (val * scx).to(tl.float16)
     else:
-        if BITS & 8:
-            raw = _qc_plane_kt(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
-            pbase += 8
-            first = False
-        if BITS & 4:
-            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 4) | p
-            pbase += 4
-            first = False
-        if BITS & 2:
-            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 2) | p
-            pbase += 2
-            first = False
-        if BITS & 1:
-            p = _qc_plane_kt(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 1) | p
-    sgb = kv_head * G
-    garr = tl.arange(0, G_PAD)
-    if G_PAD > G:
-        if MASKED:
-            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
-                         mask = mask_n[None, :] & (garr < G)[:, None], other = 0.0)
+        base = kv_head * (G * BITS)
+        row_words = tok_rows * (GPT * BITS)
+        qh = qwords + base
+        raw = tl.zeros((1, 1), tl.int32)  # replaced by first plane
+        pbase = 0
+        first = True
+        if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
+            TOT_W: tl.constexpr = G * BITS
+            TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+            c = tl.arange(0, TOT_PAD)
+            if MASKED:
+                all_w = tl.load(qh + row_words[None, :] + c[:, None],
+                                mask = mask_n[None, :] & (c < TOT_W)[:, None], other = 0)
+            else:
+                all_w = tl.load(qh + row_words[None, :] + c[:, None],
+                                mask = (c < TOT_W)[:, None], other = 0)
+            if BITS & 4:
+                p = _qc_extract_kt(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 4) | p
+                pbase += 4
+                first = False
+            if BITS & 2:
+                p = _qc_extract_kt(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 2) | p
+                pbase += 2
+                first = False
+            if BITS & 1:
+                p = _qc_extract_kt(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 1) | p
         else:
-            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
-                         mask = (garr < G)[:, None], other = 0.0)
-    else:
-        if MASKED:
-            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None], mask = mask_n[None, :], other = 0.0)
+            if BITS & 8:
+                raw = _qc_plane_kt(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
+                pbase += 8
+                first = False
+            if BITS & 4:
+                p = _qc_plane_kt(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 4) | p
+                pbase += 4
+                first = False
+            if BITS & 2:
+                p = _qc_plane_kt(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 2) | p
+                pbase += 2
+                first = False
+            if BITS & 1:
+                p = _qc_plane_kt(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 1) | p
+        sgb = kv_head * G
+        garr = tl.arange(0, G_PAD)
+        if G_PAD > G:
+            if MASKED:
+                sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
+                             mask = mask_n[None, :] & (garr < G)[:, None], other = 0.0)
+            else:
+                sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None],
+                             mask = (garr < G)[:, None], other = 0.0)
         else:
-            sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None])
-    mh = (1 << (BITS - 1)) - 0.5
-    inv_m = 1.0 / (1 << (BITS - 1))
-    sc_f = sc.to(tl.float32) * inv_m
-    scx = tl.reshape(tl.broadcast_to(sc_f[:, None, :], (G_PAD, 32, sc_f.shape[1])), (HD_PAD, sc_f.shape[1]))
-    return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
+            if MASKED:
+                sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None], mask = mask_n[None, :], other = 0.0)
+            else:
+                sc = tl.load(scales + tok_rows[None, :] * GPT + (sgb + garr)[:, None])
+        mh = (1 << (BITS - 1)) - 0.5
+        inv_m = 1.0 / (1 << (BITS - 1))
+        sc_f = sc.to(tl.float32) * inv_m
+        scx = tl.reshape(tl.broadcast_to(sc_f[:, None, :], (G_PAD, 32, sc_f.shape[1])), (HD_PAD, sc_f.shape[1]))
+        return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
 
 
 @triton.jit
@@ -1049,72 +1074,91 @@ def _qc_load_v(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
     GPT: tl.constexpr = n_kv_heads * head_dim // 32
     G: tl.constexpr = head_dim // 32
     G_PAD: tl.constexpr = HD_PAD // 32
-    base = kv_head * (G * BITS)
-    row_words = tok_rows * (GPT * BITS)
-    qh = qwords + base
-    raw = tl.zeros((1, 1), tl.int32)
-    pbase = 0
-    first = True
-    if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
-        TOT_W: tl.constexpr = G * BITS
-        TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+    if BITS == 14:
+        TOT_W: tl.constexpr = G * 4
+        TOT_PAD: tl.constexpr = G_PAD * 4
+        base = kv_head * TOT_W
+        row_words = tok_rows * (GPT * 4)
         c = tl.arange(0, TOT_PAD)
-        if MASKED:
-            all_w = tl.load(qh + row_words[:, None] + c[None, :],
-                            mask = mask_n[:, None] & (c < TOT_W)[None, :], other = 0)
-        else:
-            all_w = tl.load(qh + row_words[:, None] + c[None, :],
-                            mask = (c < TOT_W)[None, :], other = 0)
-        if BITS & 4:
-            p = _qc_extract_v(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 4) | p
-            pbase += 4
-            first = False
-        if BITS & 2:
-            p = _qc_extract_v(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 2) | p
-            pbase += 2
-            first = False
-        if BITS & 1:
-            p = _qc_extract_v(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
-            raw = p if first else (raw << 1) | p
+        wmask = mask_n[:, None] & (c < TOT_W)[None, :] if MASKED else (c < TOT_W)[None, :]
+        all_w = tl.load(qwords + base + row_words[:, None] + c[None, :], mask = wmask, other = 0).to(tl.uint32)
+        nib = (all_w[:, :, None] >> (tl.arange(0, 8)[None, None, :] * 4)) & 0xF
+        val = _decode_e2m1_nibbles(tl.reshape(nib, (mask_n.shape[0], HD_PAD)))
+        G2: tl.constexpr = G * 2
+        G2_PAD: tl.constexpr = G_PAD * 2
+        garr = tl.arange(0, G2_PAD)
+        smask = mask_n[:, None] & (garr < G2)[None, :] if MASKED else (garr < G2)[None, :]
+        sc = tl.load(scales + tok_rows[:, None] * (GPT * 2) + (kv_head * G2 + garr)[None, :],
+                     mask = smask, other = 0.0).to(tl.float32)
+        scx = tl.reshape(tl.broadcast_to(sc[:, :, None], (sc.shape[0], G2_PAD, 16)), (sc.shape[0], HD_PAD))
+        return (val * scx).to(tl.float16)
     else:
-        if BITS & 8:
-            raw = _qc_plane_v(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
-            pbase += 8
-            first = False
-        if BITS & 4:
-            p = _qc_plane_v(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 4) | p
-            pbase += 4
-            first = False
-        if BITS & 2:
-            p = _qc_plane_v(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 2) | p
-            pbase += 2
-            first = False
-        if BITS & 1:
-            p = _qc_plane_v(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
-            raw = p if first else (raw << 1) | p
-    sgb = kv_head * G
-    garr = tl.arange(0, G_PAD)
-    if G_PAD > G:
-        if MASKED:
-            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
-                         mask = mask_n[:, None] & (garr < G)[None, :], other = 0.0)
+        base = kv_head * (G * BITS)
+        row_words = tok_rows * (GPT * BITS)
+        qh = qwords + base
+        raw = tl.zeros((1, 1), tl.int32)
+        pbase = 0
+        first = True
+        if _QC_HAS_GATHER and (BITS == 3 or BITS == 5 or BITS == 6 or BITS == 7):
+            TOT_W: tl.constexpr = G * BITS
+            TOT_PAD: tl.constexpr = 1 << (TOT_W - 1).bit_length()
+            c = tl.arange(0, TOT_PAD)
+            if MASKED:
+                all_w = tl.load(qh + row_words[:, None] + c[None, :],
+                                mask = mask_n[:, None] & (c < TOT_W)[None, :], other = 0)
+            else:
+                all_w = tl.load(qh + row_words[:, None] + c[None, :],
+                                mask = (c < TOT_W)[None, :], other = 0)
+            if BITS & 4:
+                p = _qc_extract_v(all_w, pbase, 4, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 4) | p
+                pbase += 4
+                first = False
+            if BITS & 2:
+                p = _qc_extract_v(all_w, pbase, 2, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 2) | p
+                pbase += 2
+                first = False
+            if BITS & 1:
+                p = _qc_extract_v(all_w, pbase, 1, BITS, head_dim, HD_PAD, TOT_PAD)
+                raw = p if first else (raw << 1) | p
         else:
-            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
-                         mask = (garr < G)[None, :], other = 0.0)
-    else:
-        if MASKED:
-            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :], mask = mask_n[:, None], other = 0.0)
+            if BITS & 8:
+                raw = _qc_plane_v(qh, row_words, mask_n, pbase, 8, BITS, head_dim, HD_PAD, MASKED)
+                pbase += 8
+                first = False
+            if BITS & 4:
+                p = _qc_plane_v(qh, row_words, mask_n, pbase, 4, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 4) | p
+                pbase += 4
+                first = False
+            if BITS & 2:
+                p = _qc_plane_v(qh, row_words, mask_n, pbase, 2, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 2) | p
+                pbase += 2
+                first = False
+            if BITS & 1:
+                p = _qc_plane_v(qh, row_words, mask_n, pbase, 1, BITS, head_dim, HD_PAD, MASKED)
+                raw = p if first else (raw << 1) | p
+        sgb = kv_head * G
+        garr = tl.arange(0, G_PAD)
+        if G_PAD > G:
+            if MASKED:
+                sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
+                             mask = mask_n[:, None] & (garr < G)[None, :], other = 0.0)
+            else:
+                sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :],
+                             mask = (garr < G)[None, :], other = 0.0)
         else:
-            sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :])
-    mh = (1 << (BITS - 1)) - 0.5
-    inv_m = 1.0 / (1 << (BITS - 1))
-    sc_f = sc.to(tl.float32) * inv_m
-    scx = tl.reshape(tl.broadcast_to(sc_f[:, :, None], (sc_f.shape[0], G_PAD, 32)), (sc_f.shape[0], HD_PAD))
-    return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
+            if MASKED:
+                sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :], mask = mask_n[:, None], other = 0.0)
+            else:
+                sc = tl.load(scales + tok_rows[:, None] * GPT + (sgb + garr)[None, :])
+        mh = (1 << (BITS - 1)) - 0.5
+        inv_m = 1.0 / (1 << (BITS - 1))
+        sc_f = sc.to(tl.float32) * inv_m
+        scx = tl.reshape(tl.broadcast_to(sc_f[:, :, None], (sc_f.shape[0], G_PAD, 32)), (sc_f.shape[0], HD_PAD))
+        return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
 
 
 @triton.jit
@@ -1212,7 +1256,7 @@ def _decode_split_body(
     d_mask = offs_d < head_dim
     q_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
     q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask=valid_row[:, None] & d_mask[None, :], other=0.0)
-    if QCK > 0:
+    if QCK > 0 and QCK < 10:
         q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
 
     q_abs_0 = total_k_len - q_len
@@ -1241,6 +1285,11 @@ def _decode_split_body(
     # BLOCK_ROWS == 16 (q_len=1..2), HD_PAD <= 128, and CUDA benefit from it
     SCALAR_PAGE: tl.constexpr = (page_size % BLOCK_N == 0) and not (_ROCM and HD_PAD >= 256 and BLOCK_ROWS >= 32)
 
+    K_PBITS: tl.constexpr = 4 if QCK == 14 else QCK
+    K_SMUL: tl.constexpr = 2 if QCK == 14 else 1
+    V_PBITS: tl.constexpr = 4 if QCV == 14 else QCV
+    V_SMUL: tl.constexpr = 2 if QCV == 14 else 1
+
     for n0 in range(n_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
         if SCALAR_PAGE:
@@ -1248,8 +1297,8 @@ def _decode_split_body(
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
             if QCK > 0:
                 k_tile = _qc_load_kt(
-                    k_cache + base_row * (gpt * QCK),
-                    k_scales + base_row * gpt,
+                    k_cache + base_row * (gpt * K_PBITS),
+                    k_scales + base_row * (gpt * K_SMUL),
                     offs_n_base, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD,
                 )
             else:
@@ -1328,8 +1377,8 @@ def _decode_split_body(
         if SCALAR_PAGE:
             if QCV > 0:
                 v_tile = _qc_load_v(
-                    v_cache + base_row * (gpt * QCV),
-                    v_scales + base_row * gpt,
+                    v_cache + base_row * (gpt * V_PBITS),
+                    v_scales + base_row * (gpt * V_SMUL),
                     offs_n_base, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD,
                 )
             else:
@@ -1364,7 +1413,7 @@ def _decode_split_body(
             acc = acc * alpha_s[:, None]
             l = l * alpha_s + tl.exp2(sink - m_top)
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
-        if QCV > 0:
+        if QCV > 0 and QCV < 10:
             out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, HD_PAD)
         out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
         tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None] & d_mask[None, :])
@@ -1562,7 +1611,7 @@ def _decode_combine_body(
     if HAS_SINKS:
         l_sum += tl.exp2(sink - m_safe)
     out_tile = acc / tl.where(l_sum[:, None] == 0.0, 1.0, l_sum[:, None])
-    if QCV > 0:
+    if QCV > 0 and QCV < 10:
         out_tile = _rot_h32(out_tile, h32, ROWS_SUB, D_SUB)   # 32-wide groups: D_SUB % 32 == 0
     out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * V_DIM
     out_mask = valid_row[:, None] & (offs_d < V_DIM)[None, :]
@@ -1923,7 +1972,8 @@ def _paged_attn_prefill_inner(
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
             if QCK > 0:
                 k_tile = _qc_load_kt(
-                    k_cache + base_row * (gpt * QCK), k_scales + base_row * gpt,
+                    k_cache + base_row * (gpt * (4 if QCK == 14 else QCK)),
+                    k_scales + base_row * (gpt * (2 if QCK == 14 else 1)),
                     offs_n_base, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD, MASKED,
                 )
             else:
@@ -2008,7 +2058,8 @@ def _paged_attn_prefill_inner(
         elif SCALAR_PAGE:
             if QCV > 0:
                 v_tile = _qc_load_v(
-                    v_cache + base_row * (gpt * QCV), v_scales + base_row * gpt,
+                    v_cache + base_row * (gpt * (4 if QCV == 14 else QCV)),
+                    v_scales + base_row * (gpt * (2 if QCV == 14 else 1)),
                     offs_n_base, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD, MASKED,
                 )
             else:
@@ -2160,7 +2211,7 @@ def _paged_attn_prefill_kernel(
         row64 = batch * q_len + offs_m[:, None]
     q_ptrs = q + ((row64 * n_q_heads + q_head) * head_dim + offs_d[None, :])
     q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
-    if QCK > 0:
+    if QCK > 0 and QCK < 10:
         q_tile = _rot_h32(q_tile, h32, BLOCK_M, HD_PAD)
 
     q_abs = total_k_len - q_len + offs_m
@@ -2407,7 +2458,7 @@ def _paged_attn_prefill_kernel(
             acc = acc * alpha_s[:, None]
             l = l * alpha_s + tl.exp2(sink - m_top)
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
-        if QCV > 0:
+        if QCV > 0 and QCV < 10:
             out_tile = _rot_h32(out_tile, h32, BLOCK_M, HD_PAD)
         out_ptrs = out + ((row64 * n_q_heads + q_head) * head_dim + offs_d[None, :])
         tl.store(out_ptrs, out_tile, mask = valid_row[:, None] & d_mask[None, :])
@@ -2477,7 +2528,7 @@ def _paged_attn_prefill_combine_kernel(
     if HAS_SINKS:
         l_sum += tl.exp2(sink - m_safe)
     out_tile = acc / tl.where(l_sum[:, None] == 0.0, 1.0, l_sum[:, None])
-    if QCV > 0:
+    if QCV > 0 and QCV < 10:
         out_tile = _rot_h32(out_tile, h32, BLOCK_M, HD_PAD)
     if WIDE_INDEX:
         row64 = (batch * q_len + offs_m[:, None]).to(tl.int64)
@@ -3247,7 +3298,8 @@ def paged_attn_triton_prefill(
         # structure (measured boundary: head_dim >= 256 with k_bits + v_bits >= 13), so halve
         # the kv tile there. num_stages is picked per family below
         bn = max(16, min(128, 16384 // hd_pad))
-        if hd_pad >= 256 and qck + qcv >= 13 and bn > 16:
+        pbits_sum = (4 if qck == 14 else qck) + (4 if qcv == 14 else qcv)
+        if hd_pad >= 256 and pbits_sum >= 13 and bn > 16:
             bn //= 2
         # A kv tile of 64 or wider leaves four warps holding a 128-row fp32 accumulator plus the
         # k and v tiles: that spills on every architecture, and on sm_120 ptxas's register

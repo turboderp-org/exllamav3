@@ -748,15 +748,7 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
     const int c = rem / nproj;
     const bool is_gate = p.gated && (rem % nproj) == 0;
     const SlotInfo si = slot_info(p, s);
-    if (!si.active)
-    {
-        // Empty token row (no active slot on this rank): its first slot's warps write the output
-        // chunks c, c + chunks, ... (Hi chunks vs Ho chunks may differ)
-        if (rem % nproj == 0 && s % p.topk == 0 && token_active_slots(p, si.row) == 0)
-            for (int oc = c; oc < p.Ho / 128; oc += chunks)
-                write_empty_row_chunk(p, si.row, oc, lane);
-        return;
-    }
+    if (!si.active) return;
     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
     rotate_chunk(p, si.row, suh, c, dst, lane);
@@ -802,19 +794,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     const int run_idx = rem2 / ng;
     const int group = rem2 % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
-    {
-        // bsz 1: an inactive slot's blocks (up projection, split 0) write the output chunks of an
-        // empty token row, one warp per chunk, strided by the number of gate/up groups
-        if (!p.a_global && run_idx < p.bsz * p.topk && !is_gate && ks == 0 && run_idx % p.topk == 0)
-        {
-            const int row = run_idx / p.topk;
-            if (token_active_slots(p, row) == 0)
-                for (int oc = group + warp * ng; oc < p.Ho / 128; oc += ng * WARPS)
-                    write_empty_row_chunk(p, row, oc, lane);
-        }
-        return;
-    }
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.Hi / 16;
     const int k_begin = kslices_all * ks / p.ksplit_a;
@@ -943,7 +923,14 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
     const int run_idx = rem / ng;
     const int group = rem % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+    {
+        // bsz 1 empty token row (no active slot on this rank): handle in B after waiting on sh_ready_ev
+        if (!p.a_global && run_idx == 0 && ks == 0 && !(p.dbg & 2) && token_active_slots(p, 0) == 0)
+            for (int oc = group + warp * ng; oc < CEIL_DIVIDE(p.H_out, 128); oc += ng * WARPS)
+                write_empty_row_chunk(p, 0, oc, lane);
+        return;
+    }
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.I / 16;
     const int k_begin = kslices_all * ks / p.ksplit_b;

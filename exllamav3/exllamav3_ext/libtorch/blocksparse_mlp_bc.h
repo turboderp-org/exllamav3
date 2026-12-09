@@ -130,5 +130,6 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("per_expert_scale") = py::none()
 )
 .def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed)
+.def("update_slot_trellis", &BC_BlockSparseMLP::update_slot_trellis)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
 .def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);

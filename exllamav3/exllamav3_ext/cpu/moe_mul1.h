@@ -1,7 +1,10 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +39,44 @@ struct MoeCpuMatrix
     int swz = 0;
 };
 
+struct ColdProjSrc
+{
+    int fd = -1;
+    int64_t offset = 0;
+    size_t bytes = 0;
+};
+
+struct ColdExpertEntry
+{
+    bool active = false;
+    bool gated = false;
+    ColdProjSrc g;
+    ColdProjSrc u;
+    ColdProjSrc d;
+};
+
+struct ColdSlot
+{
+    int expert_id = -1;
+    int pin_count = 0;
+    uint64_t lru_tick = 0;
+    std::vector<uint8_t> buf;
+    size_t off_g = 0;
+    size_t off_u = 0;
+    size_t off_d = 0;
+};
+
+struct ColdPool
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    int num_slots = 16;
+    uint64_t tick = 0;
+    bool dontneed = true;
+    std::vector<ColdExpertEntry> entries;
+    std::vector<ColdSlot> slots;
+};
+
 struct MoeCpuLayer
 {
     std::vector<MoeCpuMatrix> gates;
@@ -49,6 +90,8 @@ struct MoeCpuLayer
     int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai, 5 = swiglu_softcap
     float act_limit;      // silu/gelu/swiglu_oai clamp; swiglu_softcap: cap of the gate's linear factor
     float act_limit2;     // swiglu_softcap: cap of the up projection
+    std::vector<uint8_t> is_cold;
+    std::unique_ptr<ColdPool> cold;
 };
 
 // Register a layer: per-expert tensor lists (CPU, contiguous). Returns a handle.
@@ -73,6 +116,47 @@ int64_t exl3_moe_cpu_make_layer
 );
 
 void exl3_moe_cpu_free_layer(int64_t handle);
+
+// Repack a native [k/16, n/16, ps] uint16 trellis into `dst` using the C++ equivalent of _copy_repacked.
+void exl3_moe_cpu_repack_trellis
+(
+    at::Tensor& dst,
+    const at::Tensor& src,
+    int64_t group,
+    int64_t planar
+);
+
+// Attach or update disk-backed cold experts (bounded CPU RAM tail or lent GPU slots) on an existing layer.
+// When an expert_id >= layer->num_experts, the layer vectors expand dynamically using supplied aux tensors.
+void exl3_moe_cpu_attach_cold
+(
+    int64_t handle,
+    const std::vector<int64_t>& expert_ids,
+    const std::vector<std::string>& gate_paths,
+    const std::vector<int64_t>& gate_offs,
+    const std::vector<int64_t>& gate_bytes,
+    const std::vector<std::string>& up_paths,
+    const std::vector<int64_t>& up_offs,
+    const std::vector<int64_t>& up_bytes,
+    const std::vector<std::string>& down_paths,
+    const std::vector<int64_t>& down_offs,
+    const std::vector<int64_t>& down_bytes,
+    const std::vector<at::Tensor>& gate_suh,
+    const std::vector<at::Tensor>& gate_svh,
+    const std::vector<at::Tensor>& gate_bias,
+    const std::vector<at::Tensor>& up_suh,
+    const std::vector<at::Tensor>& up_svh,
+    const std::vector<at::Tensor>& up_bias,
+    const std::vector<at::Tensor>& down_suh,
+    const std::vector<at::Tensor>& down_svh,
+    const std::vector<at::Tensor>& down_bias,
+    int64_t cold_slots
+);
+
+// Clear cold-expert active status (e.g. after reclaiming lent GPU slots) and evict matching cache slots.
+void exl3_moe_cpu_deactivate_cold(int64_t handle, const std::vector<int64_t>& expert_ids);
+// Close cached read-only file descriptors held for cold-disk experts.
+void exl3_moe_cpu_close_cold_fds();
 
 // Run the routed experts for one forward:
 //   x:        [m, hidden] fp16, CPU
