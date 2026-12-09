@@ -137,14 +137,3 @@ def l2norm_fwd(
             STORE_RSTD=return_rstd,
         )
     return y.view(x_shape_og), (rstd.view(x_shape_og[:-1]) if return_rstd else None)
-
-
-def l2norm(
-    x: torch.Tensor,
-    eps: float = 1e-6,
-    output_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    return L2NormFunction.apply(x, eps, output_dtype)
-
-
-l2_norm = l2norm

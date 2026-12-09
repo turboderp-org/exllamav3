@@ -565,7 +565,6 @@ int64_t gen_mrope_pos_ids
             {
                 int64_t span_start = std::get<0>(spans[j]);
                 int64_t span_end = std::get<1>(spans[j]);
-                int64_t span = span_end - span_start;
                 if (id >= span_start && id < span_end)
                 {
                     is_emb = true;

@@ -15,7 +15,6 @@ __device__ inline float reduce(float sum, int warp_id, int lane_id)
     if constexpr (num_threads <= 32)
     {
         // Shuffle to sum across lanes
-        __shared__ float sums[num_threads / 32];
         for(int offset = warpSize / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffff, sum, offset);
         return sum;
     }

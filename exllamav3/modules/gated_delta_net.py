@@ -1228,7 +1228,6 @@ class GatedDeltaNet(Module):
         if self.conv1d_weight_flat is None:
             self.conv1d_weight_flat = self.conv1d_weight.squeeze(1).contiguous()
 
-        conv_token_major = False   # set where the conv reads the projection output in place
 
         # Previous state
         rsg = params.get("recurrent_states")
@@ -1655,7 +1654,6 @@ class GatedDeltaNet(Module):
         v_head_dim = exported["kwargs"]["v_head_dim"]
         G = exported["num_kv_group"]
         global_num_k_heads = exported["num_k_heads"]
-        global_num_v_heads = exported["num_v_heads"]
         device = local_context["device"]
         first, last, unit = plan[key]
         assert unit == "K-heads"

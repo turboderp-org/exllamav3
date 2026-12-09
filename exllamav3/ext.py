@@ -77,7 +77,7 @@ else:
 
         # If not, try to find an installation of Visual Studio and append the compiler dir to the path
 
-        except subprocess.CalledProcessError as e:
+        except subprocess.CalledProcessError:
 
             cl_path = find_msvc()
             if cl_path:

@@ -651,6 +651,7 @@ def prepare_host_lock(nbytes: int, what: str):
     if os.name == "nt":
         raise RuntimeError(f"{what}: locking host memory is not supported on Windows")
     import resource
+    locked = 0
     try:
         with open("/proc/self/status") as f:
             for line in f:
@@ -659,7 +660,7 @@ def prepare_host_lock(nbytes: int, what: str):
                 if line.startswith("VmLck:"):
                     locked = int(line.split()[1]) * 1024
     except OSError:
-        locked = 0
+        pass
     soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
     inf = resource.RLIM_INFINITY
     want = nbytes + locked + (64 << 20)

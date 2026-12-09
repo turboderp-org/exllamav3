@@ -363,7 +363,6 @@ class ShortConv(Module):
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             (conv_state,) = rsl.get_state_tensors()
-            save_history = save_history
         else:
             recurrent_slots = None
             conv_state = None

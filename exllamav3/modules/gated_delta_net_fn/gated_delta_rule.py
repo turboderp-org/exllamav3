@@ -28,7 +28,6 @@ def torch_recurrent_gated_delta_rule(
 
     v_head_dim = value.shape[-1]
     scale = 1 / (query.shape[-1] ** 0.5)
-    query = query
 
     core_attn_out = torch.zeros(batch_size, sequence_length, num_heads, v_head_dim).to(value)
 

@@ -263,7 +263,6 @@ void pg_gather_small_kernel
     int t = threadIdx.x;
 
     int this_rank = __popc(device_mask & ((1 << this_device) - 1));
-    int this_ldim = all_offsets[this_device + 1] - all_offsets[this_device];
     size_t this_shbuf_offset = (size_t) all_offsets[this_device] * (size_t) batch;
 
     // Producer: copy this rank's full small tensor into its packed shared-buffer region.

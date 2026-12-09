@@ -68,7 +68,7 @@ class BCDsa:
     def __init__(self, module, rs, rsl, kl):
         m = module
         self.module = m
-        self.device = torch.device(m.device) if isinstance(m.device, int) else torch.device(m.device)
+        self.device = torch.device(m.device)
         self.hidden = m.hidden_size
         self.head_dim = m.head_dim
         self.rd = m.rope_head_dim
@@ -400,7 +400,7 @@ class BCDsaBatch:
     def __init__(self, module, rsl, kl):
         m = module
         self.module = m
-        self.device = torch.device(m.device) if isinstance(m.device, int) else torch.device(m.device)
+        self.device = torch.device(m.device)
         self.hidden = m.hidden_size
         self.head_dim = m.head_dim
         self.rd = m.rope_head_dim

@@ -847,7 +847,6 @@ class MLAttention(Module):
             slab = 256
             t_tile = max(epp, _score_tile // epp * epp)
             for b in range(bsz):
-                pools_b = (host_seqlens[b] + seqlen) // P
                 base_cols = 0
                 for r0 in range(0, seqlen, slab):
                     r1 = min(r0 + slab, seqlen)

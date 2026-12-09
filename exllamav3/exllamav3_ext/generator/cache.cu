@@ -178,7 +178,6 @@ __global__ void paged_kv_update_vec8_kernel
 {
     const int64_t vecs_per_row = (int64_t) D >> 3;  // 8 halfs = 16 bytes = uint4
     const int64_t row_vecs = (int64_t) H * vecs_per_row;
-    const int64_t seq_vecs = (int64_t) S * row_vecs;
     const int64_t stride = (int64_t) blockDim.x * (int64_t) gridDim.x;
 
     for (int64_t linear = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; linear < total_vecs; linear += stride)

@@ -471,7 +471,6 @@ void reconstruct_had_slice
     if (unpacked.numel() == 0)
         return;
 
-    dim3 blockDim(256);
     dim3 gridDim(unpacked.size(1) / 128, unpacked.size(0) / 128);
 
     int cbi = K - 1;

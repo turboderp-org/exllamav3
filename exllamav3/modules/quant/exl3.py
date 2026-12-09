@@ -416,7 +416,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split(local_context, exported, plan, split):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]
@@ -470,7 +469,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]

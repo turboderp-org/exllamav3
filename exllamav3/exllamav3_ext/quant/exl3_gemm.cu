@@ -582,7 +582,6 @@ int exl3_mgemm_gr
     if (!had_src_list) TORCH_CHECK_SHAPES(B, 0, suh, 0, 1);   // sliced mode: suh is per source
     TORCH_CHECK_SHAPES(B, 0, svh, 0, 1);
 
-    int bsz = A.size(1);
     int bszm_in = A.size(0);
     int bszm_out = C.size(0);
 

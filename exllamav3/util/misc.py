@@ -169,7 +169,7 @@ def set_process_priority_and_affinity():
         p.nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS if os.name == "nt" else -5)
     except PermissionError:
         pass
-    except Exception as e:
+    except Exception:
         pass
 
     # Pin to a core
@@ -178,7 +178,7 @@ def set_process_priority_and_affinity():
         p.cpu_affinity([0])  # pick an isolated/quiet core if possible
     except AttributeError:
         pass
-    except Exception as e:
+    except Exception:
         pass
 
 

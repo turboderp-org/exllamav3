@@ -217,7 +217,7 @@ def routing_ds3(bsz, cfg, y, params):
     (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params)
-    E, K = cfg.num_experts, cfg.num_experts_per_tok
+    E = cfg.num_experts
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
     if bsz == 1:

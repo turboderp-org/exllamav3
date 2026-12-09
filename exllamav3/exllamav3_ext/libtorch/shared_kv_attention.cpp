@@ -285,7 +285,6 @@ void BC_SharedKVAttention::run
         s.runs = 2;
     }
 
-    int R = bsz * q_len;
     bool padded = hidden_size_padded != hidden_size;
     void* xptr = padded ? s.xp.data_ptr() : (void*) x.data_ptr();
     std::vector<PPTR> params;

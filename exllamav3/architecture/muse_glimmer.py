@@ -561,7 +561,6 @@ class MuseGlimmerVisionModel(Model):
             assert text_alias is None, "Cannot apply a single alias to a list of images"
             return [self.get_image_embeddings(tokenizer, i) for i in image]
 
-        pp = self.config.vision_pp
         image_tensor, prep_image_size, grid_thw = self.preprocess(image)
         params = self.make_vision_params(grid_thw)
 
