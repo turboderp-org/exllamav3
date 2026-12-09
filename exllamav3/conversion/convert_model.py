@@ -1963,13 +1963,16 @@ def main(args, job_state):
             ckpt_dir = os.path.join(args["work_dir"], "ckpt")
             ckpt_dir_old = os.path.join(args["work_dir"], "ckpt_old")
             ckpt_dir_new = os.path.join(args["work_dir"], "ckpt_new")
-            os.makedirs(ckpt_dir_new, exist_ok = True)
+            if os.path.exists(ckpt_dir_new):
+                shutil.rmtree(ckpt_dir_new)
+            os.makedirs(ckpt_dir_new)
             job_state["bad_rows"] = sorted(bad_rows)
-            save_dict("ckpt_new/job.json", job_state, args)
             save_tensor(state, "ckpt_new/state.safetensors", args)
             save_tensor(original_input_ids, "ckpt_new/original_input_ids.safetensors", args)
             save_preserves(quant_preserves, step, "ckpt_new/preserve.pt", args)
             save_pending_captures(pending_H, "ckpt_new/pending_h.pt", args)
+            # Written last so recover_checkpoint() can treat job.json as the completion marker
+            save_dict("ckpt_new/job.json", job_state, args)
             if os.path.exists(ckpt_dir_old):
                 shutil.rmtree(ckpt_dir_old)
             os.rename(ckpt_dir, ckpt_dir_old)
