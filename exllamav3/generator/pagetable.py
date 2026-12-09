@@ -195,6 +195,7 @@ class CachePage:
                 self.phash = _randomhash()
                 self.prev_hash = None
                 self.salt_hash = None
+                self.kv_position = 0
             assert self.phash not in self.pagetable.unreferenced_pages
             self.pagetable.unreferenced_pages[self.phash] = self
 
@@ -645,6 +646,7 @@ class PageTable:
                 else:
                     op = next_evictable()
                     op.add_ref_clear(self.access_serial, h)
+                    op.salt_hash = salt_hash if lp == 0 else None
                     tier = self.cpu_tier
                     if tier is not None and (restore_limit is None or lp < restore_limit):
                         entry = None
@@ -657,7 +659,6 @@ class PageTable:
                         if entry is not None:
                             op.sequence.copy_(entry["tokens"])
                             op.prev_hash = page_hashes[lp - 1] if lp > 0 else None
-                            op.salt_hash = salt_hash if lp == 0 else None
                             op.kv_position = PAGE_SIZE
                             self.metrics["alloc_tier_pages"] += 1
                             # A promotion is attributed to the disk the first time it is restored, whether
@@ -676,7 +677,9 @@ class PageTable:
             # preceding page completes during generation, but when a requeued job resumes on a fully cached
             # prompt that moment lies in the previous round, and without the link every requeue round would
             # start a new root, fragmenting the sequence's chain for eviction and defragmentation purposes.
-            if prev is not None and prev.kv_position == PAGE_SIZE:
+            if prev is None:
+                op.salt_hash = salt_hash
+            elif prev.kv_position == PAGE_SIZE:
                 op.prev_hash = prev.phash
             allocated_pages.append(op)
             prev = op
@@ -877,8 +880,10 @@ class PageTable:
             hashes.add(page.phash)
         p_assert(len(hashes) == self.max_pages)
 
-        # Check individual hashes
+        # Check individual hashes and salt_hash invariants
         for page in self.all_pages:
+            if page.prev_hash is not None:
+                p_assert(page.salt_hash is None)
             if page.kv_position == PAGE_SIZE and page.phash[:8] != b'\x00\x00\x00\x00\x00\x00\x00\x00':
                 h = tensor_hash_checksum(page.sequence, page.prev_hash, page.salt_hash)
                 p_assert(page.phash == h)
@@ -886,6 +891,10 @@ class PageTable:
         # Check job sequences
         for job in active_jobs:
             for seq in job.sequences:
+                if seq.allocated_pages:
+                    p_assert(seq.allocated_pages[0].salt_hash == seq.salt_hash)
+                    for page in seq.allocated_pages[1:]:
+                        p_assert(page.salt_hash is None)
                 k, j = 0, 0
                 while j < seq.kv_position:
                     i, j = j, min(j + PAGE_SIZE, seq.kv_position)

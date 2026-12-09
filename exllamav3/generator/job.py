@@ -695,6 +695,7 @@ class Job:
                         c.copy_page(c, page.page_index, other.page_index, PAGE_SIZE)
                 other.sequence.copy_(page_ids)
                 other.prev_hash = last_hash
+                other.salt_hash = seq.salt_hash if page_idx == 0 else None
                 other.kv_position = PAGE_SIZE
                 other.can_revert = False
             page.sub_ref()
@@ -1541,6 +1542,7 @@ class Job:
                             best_match,
                         )
                     page.prev_hash = best_match_page.prev_hash
+                    page.salt_hash = best_match_page.salt_hash
                     page.sequence[:, :best_match].copy_(prefill_ids[:, :best_match])
                     prefill_ids = prefill_ids[:, best_match:]
                     prefill_start += best_match
