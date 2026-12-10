@@ -288,16 +288,28 @@ def mp_model_forward(
         if prefill:
             params["prefill"] = (idx == last_kv_module_idx)
         nxt = modules[idx + 1] if idx + 1 < n_mods else None
+        patched = "forward" in module.__dict__
         # Fold a block's final MLP residual add (and eligible direct all_reduce) into the next block's
         # input RMSNorm, matching forward_ls. Disabled under stream_hash so per-block digests stay exact
         params["resid_defer"] = (
             not stream_hash and
+            not patched and
             not (prefill and idx == last_kv_module_idx) and
             type(module) is TransformerBlock and
             type(nxt) is TransformerBlock and
-            nxt.device == module.device
+            nxt.device == module.device and
+            "forward" not in nxt.__dict__
         )
         x = module.prepare_for_device(x, params)
+        if patched:
+            pending = params.pop("resid_pending", None)
+            pending_ar = params.pop("resid_pending_ar", None)
+            if pending is not None:
+                if pending_ar is not None:
+                    backend.all_reduce(pending, pending_ar)
+                x += pending
+            if "hc_pending" in params:
+                hc_flush(params)
         x = module.forward(x, params)
         if stream_hash and x is not None:
             hc_flush(params)

@@ -275,7 +275,8 @@ class TransformerBlock(Module):
                 not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
                 getattr(self.mlp, "routed_post_norm", None) is None and
                 getattr(self.mlp, "shared_experts_post_norm", None) is None and
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
             deferred_mlp = None
@@ -304,7 +305,8 @@ class TransformerBlock(Module):
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             ):
                 params["resid_pending"] = y
@@ -349,6 +351,11 @@ class TransformerBlock(Module):
         if self.layer_scalar_f is not None:
             hc_flush(params)
             x *= self.layer_scalar_f
+
+        # A monkey-patched Module.forward (steering, activation capture) expects the returned
+        # tensor to carry this block's completed residual, not an unapplied params["hc_pending"]
+        if "forward" in self.__dict__ and "hc_pending" in params:
+            hc_flush(params)
 
         return to2(x, out_dtype, self.out_dtype)
 

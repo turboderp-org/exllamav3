@@ -515,3 +515,148 @@ def test_load_exl3_projections(device, tmp_path, deferred):
             m_cpu.unload()
     finally:
         config.stc.close()
+
+
+@pytest.mark.parametrize("R", [4, 128], ids = ["decode", "prefill"])
+def test_monkeypatched_forward_flushes_hc_pending(device, R, recwarn):
+    # Issue #723: monkey-patching Module.forward (steering via out-of-place `o + delta`, or read-only
+    # activation capture) must flush params["hc_pending"] at the patched boundary so neither the
+    # inspected tensor nor the next site's mix loses a sublayer residual, while unpatched blocks keep
+    # full cross-layer deferral.
+    from exllamav3.modules.module import Module
+    from exllamav3.modules.transformer import TransformerBlock
+    from exllamav3.modules.hyperconnections import hc_flush
+    from exllamav3.model.model_ls import Model_LSMixin
+
+    class _DummySub(Module):
+        def __init__(self, key, scale):
+            super().__init__(config = None, key = key, qmap = None)
+            self.scale = scale
+            self.tp_reduce = False
+            self.tp_owner = None
+
+        def optimizer_targets(self):
+            return []
+
+        def forward(self, y, params):
+            return (y * self.scale).half()
+
+    def make_block(layer_idx, s_attn, s_mlp):
+        blk = TransformerBlock(
+            config = None, key = f"layers.{layer_idx}",
+            attn_hc = s_attn, attn = _DummySub(f"layers.{layer_idx}.attn", 0.25 + 0.1 * layer_idx),
+            mlp_hc = s_mlp, mlp = _DummySub(f"layers.{layer_idx}.mlp", -0.35 + 0.1 * layer_idx),
+        )
+        blk.device = device
+        blk.layer_idx = layer_idx
+        return blk
+
+    D, rank = 256, 64
+    sites = [make_site(device, D, rank, True, seed = 40 + i) for i in range(4)]
+    GatedResidual.link_sites(sites)
+    b0 = make_block(0, sites[0], sites[1])
+    b1 = make_block(1, sites[2], sites[3])
+
+    torch.manual_seed(R + 7)
+    x0 = torch.randn(1, R, 4, D, device = device)
+    delta = torch.randn_like(x0) * 0.2
+
+    # 1. Unpatched path keeps hc_pending deferred across blocks
+    x_unp = x0.clone()
+    p_unp = {}
+    x_unp = b0.forward(x_unp, p_unp)
+    assert "hc_pending" in p_unp
+    x_unp = b1.forward(x_unp, p_unp)
+    hc_flush(p_unp)
+
+    # Reference with explicit flush + out-of-place `o + delta` between b0 and b1
+    x_ref = x0.clone()
+    p_ref = {}
+    x_ref = b0.forward(x_ref, p_ref)
+    hc_flush(p_ref)
+    mid_ref = x_ref.clone()
+    x_ref = b1.forward(x_ref + delta, p_ref)
+    hc_flush(p_ref)
+
+    # 2. Monkey-patched b0.forward returning out-of-place `out + delta` (and reading `out`)
+    seen_post = []
+    orig_b0 = b0.forward
+
+    def post_hook(x, params, *a, **k):
+        out = orig_b0(x, params, *a, **k)
+        assert "hc_pending" not in params
+        seen_post.append(out.clone())
+        return out + delta
+
+    b0.forward = post_hook
+    try:
+        x_hook = x0.clone()
+        p_hook = {}
+        x_hook = b0.forward(x_hook, p_hook)
+        x_hook = b1.forward(x_hook, p_hook)
+        hc_flush(p_hook)
+    finally:
+        del b0.forward
+
+    assert rel(seen_post[0], mid_ref) < 1e-6
+    assert rel(x_hook, x_ref) < 1e-5
+    assert not [w for w in recwarn.list if issubclass(w.category, RuntimeWarning)]
+
+    # 3. Pre-hook on b1.forward via Model_LS.run_section sees b0's already-flushed residual
+    seen_pre = []
+    orig_b1 = b1.forward
+
+    def pre_hook(x, params, *a, **k):
+        assert "hc_pending" not in params
+        seen_pre.append(x.clone())
+        return orig_b1(x, params, *a, **k)
+
+    from types import SimpleNamespace
+    b1.forward = pre_hook
+    try:
+        stub = SimpleNamespace(
+            fwd_modules = [(b0, 0, 0), (b1, 0, 1)],
+            last_kv_module_idx_instance = (1, 0),
+        )
+        p_pre = {}
+        x_pre = Model_LSMixin.run_section(stub, x0.clone(), p_pre, 0, 2, prefill = False)
+        hc_flush(p_pre)
+    finally:
+        del b1.forward
+
+    assert rel(seen_pre[0], mid_ref) < 1e-6
+    assert rel(x_pre, x_unp) < 1e-5
+
+
+@pytest.mark.parametrize("R", [4, 128], ids = ["decode", "prefill"])
+def test_hc_pending_pointer_mismatch_warns_once(device, R, monkeypatch):
+    # Outside a monkey-patched Module.forward (e.g. a custom loop that does `x = x + delta`),
+    # replacing the stream tensor while hc_pending is live emits a one-shot RuntimeWarning.
+    import warnings
+    from exllamav3.modules import hyperconnections as hc_mod
+
+    monkeypatch.setattr(hc_mod, "_hc_mismatch_warned", False)
+    D, rank = 256, 64
+    a = make_site(device, D, rank, True, seed = 60)
+    b = make_site(device, D, rank, True, seed = 61)
+    GatedResidual.link_sites([a, b])
+
+    torch.manual_seed(R + 99)
+    x = torch.randn(1, R, 4, D, device = device)
+    y = torch.randn(1, R, D, device = device, dtype = torch.half)
+    post = torch.rand(1, R, 4, device = device)
+    delta = torch.randn_like(x) * 0.1
+
+    with warnings.catch_warnings(record = True) as caught:
+        warnings.simplefilter("always")
+        params = {}
+        a.apply_(x, y, post, None, params)
+        assert "hc_pending" in params
+        b.mix(x + delta, params)
+        # Second mismatch must not spam
+        a.apply_(x, y, post, None, params)
+        b.mix(x + delta, params)
+
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(rt_warns) == 1
+    assert "hc_pending" in str(rt_warns[0].message)

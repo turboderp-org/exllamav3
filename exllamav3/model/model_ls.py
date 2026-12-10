@@ -523,10 +523,19 @@ class Model_LSMixin(ABC):
                 params["layer_instance"] = instance
                 params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
                 x = module.prepare_for_device(x, params)
+                patched = "forward" in module.__dict__
+                if patched:
+                    pending = params.pop("resid_pending", None)
+                    if pending is not None:
+                        x += pending
+                    if "hc_pending" in params:
+                        hc_flush(params)
                 # Fold this block's MLP residual add into the next block's input norm (same section & device)
                 nxt = mods[i + 1][0] if i + 1 < b else None
                 params["resid_defer"] = (
-                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                    not patched and type(module) is TransformerBlock and
+                    type(nxt) is TransformerBlock and nxt.device == module.device and
+                    "forward" not in nxt.__dict__
                 )
                 x = module.forward(x, params)
             params.pop("resid_defer", None)
@@ -541,10 +550,19 @@ class Model_LSMixin(ABC):
             if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
                 x = x[..., -num:, :].contiguous()
             x = module.prepare_for_device(x, params)
+            patched = "forward" in module.__dict__
+            if patched:
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                if "hc_pending" in params:
+                    hc_flush(params)
             # A block may leave its final residual add to the next block's input norm (same device)
             nxt = mods[i + 1][0] if i + 1 < b else None
             params["resid_defer"] = (
-                type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                not patched and type(module) is TransformerBlock and
+                type(nxt) is TransformerBlock and nxt.device == module.device and
+                "forward" not in nxt.__dict__
             )
             x = module.forward(x, params)
         return x

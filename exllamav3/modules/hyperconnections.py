@@ -12,6 +12,7 @@ from ..util.device_copy import to_device
 from .attention_fn.smem import NoFittingConfig
 import os
 import math
+import warnings
 
 # Prefill-sized GatedResidual mixes run the tiled deterministic kernel (rank-consistent under
 # TP, see hc_mix_tiled.cu); 0 falls back to the cuBLAS GEMM path
@@ -30,6 +31,28 @@ _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
 _hc_fold = HC_FOLD
 _HC_FOLD_MAX_R = HC_FOLD_MAX_R
+
+
+_hc_mismatch_warned = False
+
+
+def _warn_hc_pending_mismatch(pend, streams: torch.Tensor):
+    global _hc_mismatch_warned
+    if (
+        not _hc_mismatch_warned
+        and pend[0].device == streams.device
+        and pend[0].shape == streams.shape
+        and pend[0].data_ptr() != streams.data_ptr()
+    ):
+        _hc_mismatch_warned = True
+        warnings.warn(
+            "Deferred hyperconnection residual update (params['hc_pending']) did not match the "
+            "incoming stream tensor's storage and was flushed into the replaced buffer; its "
+            "sublayer contribution will be lost on the new tensor. Call hc_flush(params) before "
+            "replacing or inspecting streams outside a Module.forward override.",
+            RuntimeWarning,
+            stacklevel = 3,
+        )
 
 
 def hc_flush(params: dict):
@@ -230,6 +253,7 @@ class HyperConnection(Module):
             return post, comb, y, False
         pend = params.get("hc_pending")
         if pend is not None and pend[0] is not streams:
+            _warn_hc_pending_mismatch(pend, streams)
             hc_flush(params)
             pend = None
         if _hc_fold and hc == 4 and b * s <= _HC_FOLD_MAX_R and streams.dtype == torch.float and D % 4 == 0 \
@@ -706,6 +730,8 @@ class GatedResidual(Module):
             if can_fold:
                 y_prev, post_prev = pend[1], pend[2]
             elif pend is not None:
+                if pend[0].data_ptr() != s3.data_ptr():
+                    _warn_hc_pending_mismatch(pend, streams)
                 hc_flush(params)
             try:
                 post, mixed = gr_mix_triton(
@@ -743,6 +769,8 @@ class GatedResidual(Module):
                     y_prev, post_prev = pend[1], pend[2]
                     params.pop("hc_pending", None)
                 else:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
             M = self.proj_m + 1
             if cached:
@@ -784,6 +812,8 @@ class GatedResidual(Module):
                     y_prev, post_prev = pend[1], pend[2]
                     params.pop("hc_pending", None)
                 elif pend is not None:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
                 # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
                 # reuses segments across chunk sizes), never statics
@@ -810,6 +840,8 @@ class GatedResidual(Module):
                     )
             else:
                 if pend is not None:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
                 self._require_source_weights("the cuBLAS path")
                 post = torch.empty((R, H), dtype = torch.float, device = dev) \
