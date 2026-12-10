@@ -59,7 +59,7 @@ def _serial_job(**overrides):
     job = SimpleNamespace(
         sequences = [seq], embeddings = [], new_tokens = 5, min_new_tokens = 0, filters = [], filter_futures = [],
         logit_masks = [], checkpoint = None, forced_ids = None, time_first_token = 0.0,
-        sampler = SimpleNamespace(reqs_past_ids = False),
+        sampler = SimpleNamespace(reqs_past_ids = False, is_stateful = False),
         is_prefill_done = lambda: True, get_max_seq_len = lambda: 10,
         prepare_logit_mask = lambda: None, prepare_sampling_past_ids = lambda: None,
         get_input_ids_list = lambda draft_tokens, idx, add_to_cache: [torch.zeros(1, 3, dtype = torch.long)],
@@ -73,9 +73,10 @@ def _serial_job(**overrides):
 # still gets its tick and hot handoff ahead of the serial walk
 @pytest.mark.parametrize("overrides", [
     dict(checkpoint = object()),
-    dict(sampler = SimpleNamespace(reqs_past_ids = True)),
+    dict(sampler = SimpleNamespace(reqs_past_ids = True, is_stateful = False)),
+    dict(sampler = SimpleNamespace(reqs_past_ids = False, is_stateful = True)),
     dict(min_new_tokens = 10),
-], ids = ["banned_strings", "past_ids", "min_new_tokens"])
+], ids = ["banned_strings", "past_ids", "stateful", "min_new_tokens"])
 def test_serial_readback_still_syncs_the_verify_pass(monkeypatch, overrides):
     g = _speculative_generator(monkeypatch, _serial_job(**overrides))
     with pytest.raises(_Reached):
