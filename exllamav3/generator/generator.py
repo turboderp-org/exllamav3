@@ -1231,7 +1231,6 @@ class Generator:
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1932,10 +1931,18 @@ class Generator:
                 else:
                     job.logit_masks.append(f.get_next_logit_mask())
 
-        # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed
-        for job in batch_jobs:
-            job.prepare_logit_mask()
-            job.prepare_sampling_past_ids()
+        # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed.
+        # In the single-token non-draft fast path, eligible fused-only jobs defer mask upload to the batched
+        # sampler below so all bitmasks transfer in one H2D copy and sample in one fused CUDA kernel per config.
+        _use_batch_sample = (
+            draft_tokens is None
+            and batch_logits.shape[1] == 1
+            and os.environ.get("EXL3_BATCH_SAMPLE", "1") != "0"
+        )
+        if not _use_batch_sample:
+            for job in batch_jobs:
+                job.prepare_logit_mask()
+                job.prepare_sampling_past_ids()
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -1985,20 +1992,206 @@ class Generator:
                     (max(batch_size, 32), 1), dtype = torch.long, pin_memory = True
                 )
             launched = []
-            for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
-                if a == b: continue
-                token_logits = batch_logits[a:b, :, :]
-                sampled = job.receive_logits(token_logits)
-                next_token = sampled[0]
-                if next_token.is_cuda and next_token.numel() == 1:
-                    k = len(launched)
-                    pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
-                    sampled = (pinned[k:k + 1],) + sampled[1:]
-                launched.append((job, token_logits, sampled))
-            if launched:
-                self._sync_verify_pass(batch_logits.device)
-                # The sampled tokens are the next forward's inputs
-                self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
+            if _use_batch_sample:
+                from .sampler.custom import CustomSampler, SS_Fused
+                from ..ext import exllamav3_ext as _ext
+                from .job import NonFiniteLogits as _NonFiniteLogits
+                dev = batch_logits.device
+                dim = batch_logits.shape[-1]
+                actual_vocab = self.tokenizer.actual_vocab_size if self.tokenizer is not None else dim
+                groups = {}
+                fallbacks = []
+                first_tok_rows = []
+                slot_idx = 0
+                for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                    if a == b: continue
+                    tok_logits = batch_logits[a:b, :, :]
+                    smp = job.sampler
+                    eligible = (
+                        (b - a == 1)
+                        and len(job.sequences) == 1
+                        and job.forced_ids is None
+                        and not job.return_probs
+                        and job.return_top_tokens <= 0
+                        and job.new_tokens >= 0
+                        and not job.checkpoint
+                        and job.new_tokens >= job.min_new_tokens
+                        and isinstance(smp, CustomSampler)
+                        and smp.fused_only
+                    )
+                    if eligible:
+                        ss = smp.steps[0]
+                        if job.seed is not None and ss.mode != SS_Fused.MODE_GREEDY:
+                            eligible = False
+                    if eligible:
+                        f_idx = 0
+                        f_masks = []
+                        for f in job.filters:
+                            if not f.is_active:
+                                continue
+                            if f.use_background_worker():
+                                f_masks.append(job.filter_futures[f_idx].result())
+                            else:
+                                f_masks.append(job.logit_masks[f_idx])
+                            f_idx += 1
+                        if f_masks and not all(m.dtype == torch.int32 for m in f_masks):
+                            job.filter_futures.clear()
+                            job.logit_masks = f_masks
+                            job.prepare_logit_mask()
+                            job.prepare_sampling_past_ids()
+                            fallbacks.append((slot_idx, job, tok_logits))
+                        else:
+                            job.filter_futures.clear()
+                            job.logit_masks.clear()
+                            job.device_logit_mask = None
+                            gkey = (ss.mode, ss.inv_temp, ss.minp_log, ss.filters, ss.top_k, ss.top_p, ss.inv_temp_filter)
+                            groups.setdefault(gkey, []).append((slot_idx, job, a, tok_logits, f_masks, ss))
+                            if job.new_tokens < 1:
+                                first_tok_rows.append(a)
+                    else:
+                        job.prepare_logit_mask()
+                        job.prepare_sampling_past_ids()
+                        fallbacks.append((slot_idx, job, tok_logits))
+                    slot_idx += 1
+
+                launched = [None] * slot_idx
+                p_off = 0
+                bm_off = 0
+
+                for gkey, items in groups.items():
+                    G = len(items)
+                    ss = items[0][5]
+                    rows = [it[2] for it in items]
+                    has_bm = any(it[4] for it in items)
+                    fused_mask = None
+                    fused_dim = min(dim, actual_vocab)
+                    if has_bm:
+                        W = max(m.shape[-1] for it in items for m in it[4])
+                        bm_cpu = getattr(self, "_bs_bm_cpu", None)
+                        bm_gpu = getattr(self, "_bs_bm_gpu", None)
+                        need_rows = bm_off + G
+                        if bm_cpu is None or bm_cpu.shape[0] < need_rows or bm_cpu.shape[1] < W or bm_gpu.device != dev:
+                            cap = max(need_rows, batch_size, 32)
+                            self._bs_bm_cpu = bm_cpu = torch.empty((cap, W), dtype = torch.int32, pin_memory = True)
+                            self._bs_bm_gpu = bm_gpu = torch.empty((cap, W), dtype = torch.int32, device = dev)
+                        for i, it in enumerate(items):
+                            fm = it[4]
+                            row_cpu = bm_cpu[bm_off + i]
+                            if not fm:
+                                row_cpu[:W].fill_(-1)
+                            else:
+                                w0 = fm[0].shape[-1]
+                                row_cpu[:w0].copy_(fm[0][0, :w0])
+                                if w0 < W:
+                                    row_cpu[w0:W].zero_()
+                                for m in fm[1:]:
+                                    wm = m.shape[-1]
+                                    row_cpu[:wm] &= m[0, :wm]
+                                    if wm < W:
+                                        row_cpu[wm:W].zero_()
+                        bm_gpu[bm_off:bm_off + G, :W].copy_(bm_cpu[bm_off:bm_off + G, :W], non_blocking = True)
+                        fused_mask = bm_gpu[bm_off:bm_off + G, :W]
+                        if not fused_mask.is_contiguous():
+                            fused_mask = fused_mask.contiguous()
+                        if W * 32 < fused_dim:
+                            fused_dim = W * 32
+                        bm_off += G
+
+                    if rows[-1] - rows[0] == G - 1 and all(rows[i] == rows[0] + i for i in range(G)):
+                        g_logits = batch_logits[rows[0]:rows[-1] + 1, 0, :]
+                    else:
+                        rows_t = torch.tensor(rows, dtype = torch.long, device = dev)
+                        g_logits = batch_logits[:, 0, :].index_select(0, rows_t)
+                    if g_logits.dtype not in (torch.half, torch.float):
+                        g_logits = g_logits.float()
+                    if not g_logits.is_contiguous():
+                        g_logits = g_logits.contiguous()
+
+                    ws_map = getattr(self, "_bs_ws", None)
+                    if ws_map is None:
+                        self._bs_ws = ws_map = {}
+                    ws_key = (dev, G)
+                    ws = ws_map.get(ws_key)
+                    if ws is None:
+                        ws = torch.empty((G * _ext.FUSED_SAMPLER_MAX_BLOCKS * 3,), dtype = torch.float, device = dev)
+                        ws_map[ws_key] = ws
+
+                    hist = None
+                    if ss.mode == SS_Fused.MODE_SAMPLE_FILTERS:
+                        h_map = getattr(self, "_bs_hist", None)
+                        if h_map is None:
+                            self._bs_hist = h_map = {}
+                        hist = h_map.get(ws_key)
+                        if hist is None:
+                            hist = torch.empty((G * _ext.FUSED_SAMPLER_HIST_STRIDE,), dtype = torch.uint8, device = dev)
+                            h_map[ws_key] = hist
+
+                    out_buf = getattr(self, "_bs_out", None)
+                    if out_buf is None or out_buf.shape[0] < p_off + G or out_buf.device != dev:
+                        self._bs_out = out_buf = torch.empty((max(p_off + G, 64), 1), dtype = torch.long, device = dev)
+                    out_slice = out_buf[p_off:p_off + G]
+
+                    rand_u32 = items[0][1].rng.randint(0, (1 << 32) - 1)
+                    _ext.fused_sampler(
+                        g_logits,
+                        None,
+                        fused_mask,
+                        out_slice,
+                        ws,
+                        fused_dim,
+                        ss.inv_temp,
+                        ss.minp_log,
+                        rand_u32,
+                        ss.mode,
+                        ss.filters,
+                        ss.top_k,
+                        ss.top_p,
+                        ss.inv_temp_filter,
+                        hist,
+                    )
+                    pinned[p_off:p_off + G].copy_(out_slice, non_blocking = True)
+                    for i, (s_idx, job, _a, tok_logits, _fm, _ss) in enumerate(items):
+                        launched[s_idx] = (job, tok_logits, (pinned[p_off + i:p_off + i + 1], None, None, None))
+                    p_off += G
+
+                for s_idx, job, tok_logits in fallbacks:
+                    sampled = job.receive_logits(tok_logits)
+                    next_token = sampled[0]
+                    if next_token.is_cuda and next_token.numel() == 1:
+                        pinned[p_off:p_off + 1].copy_(next_token.view(1, 1), non_blocking = True)
+                        sampled = (pinned[p_off:p_off + 1],) + sampled[1:]
+                        p_off += 1
+                    launched[s_idx] = (job, tok_logits, sampled)
+
+                finite_cpu = None
+                if first_tok_rows:
+                    ft_t = torch.tensor(first_tok_rows, dtype = torch.long, device = dev)
+                    ok_gpu = torch.isfinite(batch_logits[:, 0, :].index_select(0, ft_t)).all()
+                    finite_cpu = getattr(self, "_bs_finite_cpu", None)
+                    if finite_cpu is None:
+                        self._bs_finite_cpu = finite_cpu = torch.empty((1,), dtype = torch.bool, pin_memory = True)
+                    finite_cpu[0].copy_(ok_gpu, non_blocking = True)
+
+                if launched:
+                    self._sync_verify_pass(dev)
+                    if finite_cpu is not None and not bool(finite_cpu[0].item()):
+                        raise _NonFiniteLogits("Non-finite logits detected on first token in batched sampler")
+                    self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
+            else:
+                for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                    if a == b: continue
+                    token_logits = batch_logits[a:b, :, :]
+                    sampled = job.receive_logits(token_logits)
+                    next_token = sampled[0]
+                    if next_token.is_cuda and next_token.numel() == 1:
+                        k = len(launched)
+                        pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
+                        sampled = (pinned[k:k + 1],) + sampled[1:]
+                    launched.append((job, token_logits, sampled))
+                if launched:
+                    self._sync_verify_pass(batch_logits.device)
+                    # The sampled tokens are the next forward's inputs
+                    self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
             for job, token_logits, (next_token, next_k_tokens, next_k_probs, next_prob) in launched:
                 eos, sampled_token, rq = job.receive_sample(
