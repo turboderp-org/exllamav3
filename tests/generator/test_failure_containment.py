@@ -194,6 +194,8 @@ def test_async_deliver_error_as_raw_exception():
 def test_sync_generate_raises_on_error_result():
     generator = Generator.__new__(Generator)
     generator.pipeline = None
+    generator.active_jobs = []
+    generator.pending_jobs = []
 
     def fake_enqueue(job):
         job.serial_number = 0
