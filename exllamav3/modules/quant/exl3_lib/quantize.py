@@ -2112,7 +2112,7 @@ def quantize_exl3_batch(
     size_k = weights[0].shape[0]
     tiles_k = size_k // 16
     results: list = [None] * n_t
-    clear_temp_buffers_if_low(device, size_k, sum(w.numel() for w in weights), 1 if shared_H else n_t)
+    clear_temp_buffers_if_low(device, size_k, sum(w.shape.numel() for w in weights), 1 if shared_H else n_t)
 
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:
