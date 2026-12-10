@@ -232,7 +232,10 @@ class Embedding(Module):
             if standard_mask.any():
                 for i in range(bsz):
                     standard_ids_row = input_ids[i][standard_mask[i]]
-                    standard_emb_row = self.embedding(standard_ids_row)
+                    if isinstance(self.embedding, TableEmbedding):
+                        standard_emb_row = self.embedding.forward(standard_ids_row, out_dtype = out_dtype)
+                    else:
+                        standard_emb_row = self.embedding(standard_ids_row)
                     combined_emb[i][standard_mask[i]] = standard_emb_row.to(out_dtype)
 
             # Only normalize standard embeddings
