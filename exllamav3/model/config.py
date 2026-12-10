@@ -76,6 +76,10 @@ class InferParams:
         # can neither swap it out nor reclaim it (a swapped row costs a page-in inside the forward). Linux; needs
         # RLIMIT_MEMLOCK to cover the table or CAP_IPC_LOCK. Set before loading the model
         self.ngram_lock = os.environ.get("EXL3_NGRAM_LOCK", "0") != "0"
+        # Bounded RAM cache (MiB) for a disk-streamed n-gram table (0 = disabled; defaults to 256 on Windows where
+        # unbuffered streaming bypasses the OS file cache, and 0 on Linux where the OS page cache handles warm reads).
+        # Clamped to the table's size and available host RAM (keeping EXL3_HOST_MEM_RESERVE_MB free). Set before loading
+        self.ngram_cache_mb = max(0, int(os.environ.get("EXL3_NGRAM_CACHE_MB") or ("256" if os.name == "nt" else "0")))
         # Stream the token embedding table from disk with per-forward row gathers instead of
         # holding it in system RAM. Works for quantized and unquantized tables. Set before
         # loading the model

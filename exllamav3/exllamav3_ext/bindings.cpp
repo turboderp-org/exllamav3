@@ -152,6 +152,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
+    py::class_<NgramRowCache>(m, "NgramRowCache")
+        .def(py::init<int64_t, int64_t, int64_t>(),
+             py::arg("num_rows"), py::arg("row_bytes"), py::arg("budget_bytes"))
+        .def("lookup", &NgramRowCache::lookup, py::arg("uids"), py::arg("out"))
+        .def("commit", &NgramRowCache::commit,
+             py::arg("miss_idx"), py::arg("miss_uids"), py::arg("miss_out"), py::arg("out") = c10::nullopt)
+        .def("filter_uncached", &NgramRowCache::filter_uncached, py::arg("uids"))
+        .def("clear", &NgramRowCache::clear)
+        .def_property_readonly("cap", &NgramRowCache::cap)
+        .def_property_readonly("row_bytes", &NgramRowCache::row_bytes)
+        .def_property_readonly("direct", &NgramRowCache::direct)
+        .def_property_readonly("cms_bytes", &NgramRowCache::cms_bytes)
+        .def_property_readonly("total_bytes", &NgramRowCache::total_bytes)
+        .def_property_readonly("hits", &NgramRowCache::hits)
+        .def_property_readonly("misses", &NgramRowCache::misses);
     m.def("hc_head", &hc_head, "hc_head");
     m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused");
     m.def("dequant_blocks", &dequant_blocks, "dequant_blocks");

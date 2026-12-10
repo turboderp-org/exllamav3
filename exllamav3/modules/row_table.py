@@ -1,11 +1,11 @@
 from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
-import numpy as np
-import threading
 import torch
 from ..loader.safetensors import DiskTensorHandle
 from ..ext import exllamav3_ext as ext
+
+_NgramRowCache = getattr(ext, "NgramRowCache", None)
 
 """
 Row-addressable table behind an embedding module (token embeddings, hashed n-gram embeddings),
@@ -90,12 +90,7 @@ class RowTable:
         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
         self._decode_pending = None # single in-flight C++ async decode prefetch
         self._decode_warm_streak = 0
-        self._rc_lock = threading.Lock()
-        self._rc_keys = None
-        self._rc_vals = None
-        self._rc_key_dtype = np.int32
-        self._rc_cap = 0
-        self._rc_row_bytes = 0
+        self._rc = None             # optional C++ NgramRowCache (4-way TinyLFU or direct-indexed)
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
@@ -110,6 +105,55 @@ class RowTable:
             keys = [f"{key}.{suffix}"]
         return RowTable(key, keys) if keys else None
 
+    @property
+    def _rc_cap(self) -> int:
+        return self._rc.cap if self._rc is not None else 0
+
+    @property
+    def _rc_row_bytes(self) -> int:
+        return self._rc.row_bytes if self._rc is not None else 0
+
+    @property
+    def _rc_direct(self) -> bool:
+        return self._rc.direct if self._rc is not None else False
+
+    @property
+    def cache_stats(self) -> dict[str, int]:
+        rc = self._rc
+        return {"hit": rc.hits, "miss": rc.misses} if rc is not None else {"hit": 0, "miss": 0}
+
+    def _clear_cache(self):
+        rc = self._rc
+        self._rc = None
+        if rc is not None:
+            rc.clear()
+
+    def enable_cache(self, cache_mb: int = 0, budget_bytes: int | None = None) -> int:
+        """Allocate a bounded C++ RAM cache for an on-disk RowTable (4-way set-associative LFU-victim
+        with 4-bit decayed TinyLFU admission, or direct-indexed when the whole table fits). Clamped to
+        available host memory minus EXL3_HOST_MEM_RESERVE_MB so enabling a cache cannot OOM a tight-RAM
+        host. Returns slot capacity."""
+        self._clear_cache()
+        if _NgramRowCache is None or not self.on_disk or self.stores is None or self.num_rows <= 0:
+            return 0
+        budget = int(budget_bytes) if budget_bytes is not None else int(cache_mb) * 1024 * 1024
+        if budget <= 0:
+            return 0
+        from ..util.memory import host_memory_available
+        reserve_mb = int(os.environ.get("EXL3_HOST_MEM_RESERVE_MB", 2048))
+        if reserve_mb > 0:
+            avail = host_memory_available()
+            if avail is not None:
+                budget = min(budget, max(0, avail - (reserve_mb << 20)))
+        row_bytes = self.stores[0].row_bytes
+        if row_bytes <= 0 or budget <= 0:
+            return 0
+        rc = _NgramRowCache(self.num_rows, row_bytes, budget)
+        if rc.cap <= 0:
+            return 0
+        self._rc = rc
+        return rc.cap
+
     def _set_stores(self, stores: list):
         # all shards but the last must hold the same row count (row -> shard routing is a plain
         # division); the last may be short
@@ -123,27 +167,10 @@ class RowTable:
         self.num_rows = sum(s[0] for s in shapes)
         self.row_words = shapes[0][1]
         self.row_dtype = stores[0].dtype
-        self._rc_keys = None
-        self._rc_vals = None
-        self._rc_cap = 0
-        self._rc_row_bytes = 0
-        rc_mb = int(os.environ.get("EXL3_NGRAM_CACHE_MB", "0"))
-        if self.on_disk and rc_mb > 0 and self.num_rows > 0:
-            row_bytes = self.row_words * torch.empty((), dtype = self.row_dtype).element_size()
-            use_i32 = self.num_rows < (1 << 31) - 1
-            key_bytes = 4 if use_i32 else 8
-            cap = (rc_mb * 1024 * 1024) // (row_bytes + key_bytes)
-            if cap >= 1024:
-                self._rc_key_dtype = np.int32 if use_i32 else np.int64
-                self._rc_keys = np.full((cap,), -1, dtype = self._rc_key_dtype)
-                self._rc_vals = np.empty((cap, row_bytes), dtype = np.uint8)
-                self._rc_cap = int(cap)
-                self._rc_row_bytes = int(row_bytes)
-                actual_mb = cap * (row_bytes + key_bytes) / (1024 * 1024)
-                print(f" -- NGram RAM cache ({self.key}): {cap:,} rows ({actual_mb:.0f} MiB, row={row_bytes}B, key={key_bytes}B)")
+        self._clear_cache()
 
     def open(self, stc, stream_from_disk: bool, allow_bf16: bool = False, what: str | None = None,
-             lock: bool = False):
+             lock: bool = False, cache_mb: int = 0):
         """lock: hold the table in RAM and mlock() it there (stream_from_disk must be False); the locked-memory
         limit is checked before anything loads"""
         keys = self.keys
@@ -174,6 +201,8 @@ class RowTable:
                 for f in set(h.filename for h in handles):
                     stc.release_file(f)
             self._set_stores(handles)
+            if cache_mb > 0:
+                self.enable_cache(cache_mb = cache_mb)
         elif len(keys) == 1:
             # no file entry: the tensor is already in host memory (conversion)
             meta = stc.find_stc(keys[0]).get_tensor_meta(keys[0])
@@ -207,10 +236,7 @@ class RowTable:
             self._locked = []
         self.stores = None
         self._pins = []
-        self._rc_keys = None
-        self._rc_vals = None
-        self._rc_cap = 0
-        self._rc_row_bytes = 0
+        self._clear_cache()
 
     def export(self, stc) -> dict:
         """
@@ -226,7 +252,7 @@ class RowTable:
         }
 
     @staticmethod
-    def from_export(exported: dict, ram: bool = False, lock: bool = False) -> RowTable:
+    def from_export(exported: dict, ram: bool = False, lock: bool = False, cache_mb: int = 0) -> RowTable:
         """ram: read the table into this process's RAM instead of streaming it; lock: also mlock() it"""
         table = RowTable(exported["key"], exported["keys"])
         table._set_stores([
@@ -236,6 +262,8 @@ class RowTable:
         ])
         if ram or lock:
             table._load_ram(lock)
+        elif cache_mb > 0:
+            table.enable_cache(cache_mb = cache_mb)
         return table
 
     def _load_ram(self, lock: bool, chunk: int = 256 << 20):
@@ -292,6 +320,9 @@ class RowTable:
         if not self.on_disk or not hasattr(os, "posix_fadvise"):
             return
         self.hinted = True
+        rc = self._rc
+        if rc is not None and uids:
+            uids = rc.filter_uncached(uids)
         for uid in uids:
             if not 0 <= uid < self.num_rows:
                 continue            # (multimodal placeholder ids have no row)
@@ -385,55 +416,17 @@ class RowTable:
         handles is a list of non-zero C++ async gather handles (empty when all reads completed
         inline or came from RAM) and commit_cb, if not None, must be called once all handles have
         been waited on to copy missed rows into `out` and populate the RAM cache."""
-        if self._rc_keys is not None and uids.numel() > 0:
-            n_u = uids.numel()
-            uids_np = uids.numpy()
-            # Explicit bounds check before cache lookup so negative/out-of-range row IDs (e.g. -1,
-            # which equals the empty-slot sentinel) raise instead of returning uninitialized memory.
-            lo = int(uids_np.min())
-            hi = int(uids_np.max())
-            if lo < 0 or hi >= self.num_rows:
-                raise IndexError(
-                    f"Row index out of range for {self.key}: [{lo}, {hi}] not in [0, {self.num_rows})"
-                )
-            out_u8 = out.view(torch.uint8).reshape(n_u, self._rc_row_bytes).numpy()
-            # Fibonacci multiplicative mix + Lemire fastrange: uniform across arbitrary cap without power-of-2 waste
-            h32 = uids_np.astype(np.uint32) * np.uint32(2654435761)
-            slots = ((h32.astype(np.uint64) * np.uint64(self._rc_cap)) >> np.uint64(32)).astype(np.intp)
-            keys_cmp = uids_np.astype(self._rc_key_dtype, copy = False)
-            with self._rc_lock:
-                hit = self._rc_keys[slots] == keys_cmp
-                if hit.all():
-                    out_u8[:] = self._rc_vals[slots]
-                    return [], None
-                if hit.any():
-                    out_u8[hit] = self._rc_vals[slots[hit]]
-            miss_idx = np.flatnonzero(~hit)
-            miss_uids = torch.from_numpy(np.ascontiguousarray(uids_np[miss_idx], dtype = np.int64))
-            miss_out = torch.empty((len(miss_idx), self.row_words), dtype = self.row_dtype)
+        rc = self._rc
+        if rc is not None and uids.numel() > 0:
+            miss_idx, miss_uids = rc.lookup(uids, out)
+            n_miss = miss_uids.numel()
+            if n_miss == 0:
+                return [], None
+            miss_out = torch.empty((n_miss, *self.stores[0].row_shape), dtype = self.row_dtype)
             handles = self._gather_rows_uncached(miss_uids, miss_out)
-            miss_slots = slots[miss_idx]
-            miss_keys = keys_cmp[miss_idx]
 
             def _commit(copy_out: bool = True):
-                miss_u8 = miss_out.view(torch.uint8).reshape(len(miss_idx), self._rc_row_bytes).numpy()
-                if copy_out:
-                    out_u8[miss_idx] = miss_u8
-                # Deduplicate colliding slots within the batch before writing so keys and vals are
-                # strictly paired to the same row even under high slot contention.
-                if len(miss_slots) > 1:
-                    _, uniq_pos = np.unique(miss_slots, return_index = True)
-                    u_slots = miss_slots[uniq_pos]
-                    u_keys = miss_keys[uniq_pos]
-                    u_vals = miss_u8[uniq_pos]
-                else:
-                    u_slots = miss_slots
-                    u_keys = miss_keys
-                    u_vals = miss_u8
-                with self._rc_lock:
-                    if self._rc_keys is not None:
-                        self._rc_vals[u_slots] = u_vals
-                        self._rc_keys[u_slots] = u_keys
+                rc.commit(miss_idx, miss_uids, miss_out, out if copy_out else None)
 
             if not handles:
                 _commit(copy_out = True)

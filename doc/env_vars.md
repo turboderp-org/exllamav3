@@ -1070,6 +1070,26 @@ hard limit when that suffices; `ulimit -l unlimited`, `LimitMEMLOCK=infinity` fo
 services) or the interpreter needs `CAP_IPC_LOCK`; this is checked before the table loads. Also
 `--ngram_lock` / `-ngl` in `model_init`-based scripts.
 
+### `EXL3_NGRAM_CACHE_MB` (default: `0` on Linux/POSIX, `256` on Windows)
+
+Default for `Config.infer_params.ngram_cache_mb`: bounded C++ RAM cache (in MiB) for a
+disk-streamed n-gram embedding table (`EXL3_NGRAM_STREAM=1`). Uses a 4-way set-associative
+LFU-victim cache with 4-bit decayed Count-Min Sketch (TinyLFU) admission so frequently used
+n-grams stay resident and resist eviction during one-off prefill scans.
+
+Defaults to `256` on Windows, where unbuffered streaming (`FILE_FLAG_NO_BUFFERING`) bypasses the
+OS file cache so every cache hit avoids a direct random NVMe read, and to `0` on Linux/POSIX,
+where warm `preadv2(RWF_NOWAIT)` / `mmap` reads from the OS page cache already match or beat the
+cache at typical steady-state hit rates (set e.g. `256` or `512` on Linux if host RAM is too
+tight to keep active table pages warm in the OS page cache).
+
+Clamped to the table's row count (switching automatically to collision-free direct indexing when
+the full table fits) and to available host memory minus `EXL3_HOST_MEM_RESERVE_MB` so it cannot
+OOM a memory-constrained host. When an auxiliary `scale` table is present, the budget is split
+proportionally between the two tables. Forwarded to the owning rank under tensor parallelism (and
+skipped on the TP coordinator during export, or when `--ngram_ram` / `--ngram_lock` holds the
+table in RAM). Set to `0` to disable explicitly on any platform.
+
 ### `EXL3_EMBED_STREAM` (default: `0`)
 
 Default for `Config.infer_params.embed_stream_from_disk`: stream the token embedding table from
