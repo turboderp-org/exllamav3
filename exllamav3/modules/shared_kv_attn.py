@@ -27,6 +27,7 @@ from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
 from ..constants import PAGE_SIZE
+from ..cache import CacheLayer_quant
 from .attention_fn.triton_paged import paged_attn_triton_decode
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
 from .attention_fn.bc_shared_kv import build_bc_shared_kv
@@ -202,7 +203,7 @@ class SharedKVAttention(Module):
                 layer = self.source_shard().tp_cache_lookup[id(cache)]
             else:
                 layer = cache.layers[self.source_layer_idx, params.get("layer_instance") or 0]
-            if getattr(layer, "qk", None) is not None and getattr(layer, "compand_a", 0.0) == 0.0 and self.head_dim % 32 == 0:
+            if isinstance(layer, CacheLayer_quant) and layer.compand_a == 0.0 and self.head_dim % 32 == 0:
                 k_cache, sk, v_cache, sv, k_bits, v_bits = layer.get_qkv()
                 qc = (sk, sv, k_bits, v_bits)
             else:

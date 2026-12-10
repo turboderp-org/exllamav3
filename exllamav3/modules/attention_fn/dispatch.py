@@ -1,5 +1,5 @@
 import torch
-from ...cache import CacheLayer, Cache, CacheLayer_quant
+from ...cache import CacheLayer, Cache, CacheLayer_quant, CacheLayer_nvfp4
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
 from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
@@ -129,6 +129,7 @@ def attn_dispatch(
     # kernels when possible: new K/V are quantized into the cache up front and never
     # materialized as full fp16 cache-sized temporaries
     q_cache = None
+    nvfp4_written = False
     if cache is not None:
         assert block_table is not None
         assert cache_seqlens is not None
@@ -145,6 +146,11 @@ def attn_dispatch(
             q_cache = layer.get_qkv()
             k_cache, v_cache = None, None
         else:
+            if isinstance(layer, CacheLayer_nvfp4) and cu_seqlens is None:
+                # store the new rows quantized once (as vLLM), attend over their NVFP4 values
+                layer.update_kv_direct(cache_seqlens, block_table, k, v, q_len)
+                k, v = layer.round_trip(k, v)
+                nvfp4_written = True
             k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, window_size if window_size is not None else -1)
     else:
         k_cache, v_cache = None, None
@@ -200,7 +206,7 @@ def attn_dispatch(
             dispatch_cache[hint_key] = fn
 
     # Update cache (quant-direct mode already wrote the new K/V before the attention call)
-    if cache is not None and q_cache is None:
+    if cache is not None and q_cache is None and not nvfp4_written:
         if isinstance(cache, CacheLayer):
             cache.update_kv(cache_seqlens, block_table, k_cache, v_cache, q_len)
         elif isinstance(cache, Cache):

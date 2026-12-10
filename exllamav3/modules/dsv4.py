@@ -648,7 +648,9 @@ class DSV4Attention(Module):
         """DSA pools are always CacheLayer_dsa; a quantized Cache request packs the pool's
         nope part at k_bits (the rope part and indexer keys stay fp16). Falls back to fp16
         pools when the nope width is not a multiple of 32."""
-        from ..cache import CacheLayer_quant
+        from ..cache import CacheLayer_quant, CacheLayer_nvfp4
+        if issubclass(default, CacheLayer_nvfp4):
+            raise NotImplementedError("CacheLayer_nvfp4 is not supported for DeepSeek V4 layers")
         if issubclass(default, CacheLayer_quant) and (self.head_dim - self.rope_head_dim) % 32 == 0:
             return CacheLayer_dsa, {"k_bits": kwargs["k_bits"], "v_bits": kwargs.get("v_bits")}
         return CacheLayer_dsa, {}

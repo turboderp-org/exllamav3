@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "eval"))
 import torch
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
-from exllamav3.cache import CacheLayer_quant
+from exllamav3.model_init import cache_quant_kwargs
 from exllamav3.generator.sampler import ArgmaxSampler
 from ppl import get_dataset_text
 
@@ -20,7 +20,7 @@ p = argparse.ArgumentParser()
 p.add_argument("-m", "--model_dir", required = True)
 p.add_argument("-p", "--prompt_len", type = int, default = 5000)
 p.add_argument("-n", "--new_tokens", type = int, default = 8)
-p.add_argument("-b", "--bits", default = "8")
+p.add_argument("-b", "--bits", default = "8", help = "comma-separated cache bitrates and/or nvfp4, e.g. 8,4,nvfp4")
 p.add_argument("-j", "--jobs", type = int, default = 3)
 p.add_argument("-d", "--device", default = "cuda:0")
 args = p.parse_args()
@@ -30,9 +30,9 @@ model = Model.from_config(config)
 tok = Tokenizer.from_config(config)
 per_job = ((args.prompt_len + args.new_tokens + 255) // 256 + 1) * 256
 caches = {"fp16": Cache(model, max_num_tokens = per_job * args.jobs, max_batch_size = args.jobs)}
-for b in [int(x) for x in args.bits.split(",")]:
-    caches[f"q{b}"] = Cache(model, max_num_tokens = per_job * args.jobs, max_batch_size = args.jobs,
-                            layer_type = CacheLayer_quant, k_bits = b, v_bits = b)
+for b in args.bits.split(","):
+    caches[b if b == "nvfp4" else f"q{b}"] = Cache(model, max_num_tokens = per_job * args.jobs,
+                                                 max_batch_size = args.jobs, **cache_quant_kwargs(b))
 model.load(args.device, progressbar = True)
 text = get_dataset_text({"dataset": "wiki2"})
 ids = tok.encode(text, add_bos = True)[:, :args.prompt_len]

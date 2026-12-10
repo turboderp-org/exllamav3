@@ -18,7 +18,6 @@ def test_cache_quant_two_bitrates():
     assert cache_quant_kwargs("4,6") == {"layer_type": CacheLayer_quant, "k_bits": 4, "v_bits": 6}
 
 
-@pytest.mark.skip(reason = "CacheLayer_nvfp4 lands in Task 3")
 def test_cache_quant_nvfp4():
     from exllamav3.cache import CacheLayer_nvfp4
     assert cache_quant_kwargs("nvfp4") == {"layer_type": CacheLayer_nvfp4}
