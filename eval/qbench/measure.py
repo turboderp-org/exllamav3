@@ -96,6 +96,7 @@ class DiffStats:
                     "kld_p25": klf.quantile(0.25).item(),
                     "kld_p75": klf.quantile(0.75).item(),
                     "kld_p90": klf.quantile(0.9).item(),
+                    "kld_p99": klf.quantile(0.99).item(),
                     "kld_buckets": [
                         {
                             "conf_range": [lo, min(hi, 1.0)],
@@ -133,7 +134,7 @@ def print_stats(label: str, res: dict):
         return
     line = f" -- {label:24}   ppl {res['ppl']:9.4f}"
     if "kld" in res:
-        line += f"   kld {res['kld']:.6f}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}"
+        line += f"   kld {res['kld']:.6f}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}   p99 {res['kld_p99']:.6f}"
     if res.get("nonfinite_share"):
         line += f"   !! {100 * res['nonfinite_share']:.1f}% non-finite tokens excluded"
     print(line)
