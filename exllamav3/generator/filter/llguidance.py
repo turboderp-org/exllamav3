@@ -29,6 +29,15 @@ def create_ll_tokenizer(tokenizer: Tokenizer) -> LLTokenizer:
     return LLTokenizer(tokenizer.tokenizer.to_str(), eos_token = eos)
 
 
+@lru_cache(128)
+def _get_compiled_matcher(ll_tokenizer: LLTokenizer, g_format: str, g_text: str):
+    grammar = grammar_from(g_format, g_text)
+    err = LLMatcher.validate_grammar(grammar, ll_tokenizer)
+    if err:
+        raise ValueError(f"Invalid grammar: {err}")
+    return grammar, LLMatcher(ll_tokenizer, grammar)
+
+
 class LLGuidanceFilter(Filter):
 
     def __init__(
@@ -89,12 +98,8 @@ class LLGuidanceFilter(Filter):
             g_text = json.dumps(g_text)
 
         self._ll_tokenizer = create_ll_tokenizer(tokenizer)
-        self._grammar = grammar_from(g_format, g_text)
-        err = LLMatcher.validate_grammar(self._grammar, self._ll_tokenizer)
-        if err:
-            raise ValueError(f"Invalid grammar: {err}")
-
-        self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
+        self._grammar, base_matcher = _get_compiled_matcher(self._ll_tokenizer, g_format, g_text)
+        self._matcher = base_matcher.deep_copy()
         self._consume_prefix = consume_prefix
         self._consumed = 0
         self._bitmask = np.empty(((self._ll_tokenizer.vocab_size + 31) // 32,), dtype = np.int32)
