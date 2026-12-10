@@ -94,7 +94,8 @@ class Job:
             In the event that the job is too large to fit in the cache at any given moment but there are
             smaller jobs pending that would fit, those smaller jobs are started instead. This number
             specifies the maximum number of times a job can be skipped over in favor of a smaller job before it
-            stalls the queue. After this, the job is guaranteed to be the next job started.
+            stalls the queue. After this, the job is guaranteed to be the next job started. None allows
+            unlimited skips.
 
         :param sampler:
             Sampler
@@ -1284,6 +1285,7 @@ class Job:
             input_ids = new_input,
             max_new_tokens = self.max_new_tokens - last_completed_tokens,
             min_new_tokens = max(self.min_new_tokens - last_completed_tokens, 0),
+            max_skips = self.max_skips,
             sampler = self.sampler,
             decode_special_tokens = self.decode_special_tokens,
             return_top_tokens = self.return_top_tokens,

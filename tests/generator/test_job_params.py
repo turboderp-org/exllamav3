@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from exllamav3.generator.generator import Generator
 from exllamav3.generator.job import Job
 from exllamav3.generator.pagetable import PAGE_SIZE
 
@@ -105,3 +106,95 @@ def test_final_segment_fits_the_cache(mtp_draft):
     assert _reserved(job) == generator.max_total_tokens
     job.new_tokens = job.max_new_tokens
     assert not job.requeue_due()
+
+
+class _SkipStubPagetable:
+    def __init__(self, unreferenced: int):
+        self.unreferenced = unreferenced
+
+    def num_unreferenced_pages(self):
+        return self.unreferenced
+
+
+class _SkipStubJob:
+    def __init__(self, serial: int, pages_needed: int, max_skips: int | None):
+        self.serial_number = serial
+        self.identifier = None
+        self.sequences = [object()]
+        self.pages_needed = pages_needed
+        self.max_skips = max_skips
+        self.skips = 0
+
+    def current_new_pages_required(self):
+        return self.pages_needed
+
+    def activate(self):
+        pass
+
+    def allocate_pages(self):
+        pass
+
+
+def _make_skip_generator(pending, unreferenced_pages: int, max_batch_size: int = 8):
+    gen = Generator.__new__(Generator)
+    gen.pagetable = _SkipStubPagetable(unreferenced_pages)
+    gen.pending_jobs = list(pending)
+    gen.active_jobs = []
+    gen.max_batch_size = max_batch_size
+    return gen
+
+
+def test_max_skips_none_allows_unlimited_skips():
+    large = _SkipStubJob(serial = 0, pages_needed = 10, max_skips = None)
+    smalls = [_SkipStubJob(serial = i + 1, pages_needed = 1, max_skips = 4) for i in range(6)]
+    gen = _make_skip_generator([large] + smalls, unreferenced_pages = 5, max_batch_size = 8)
+
+    results = []
+    gen.iterate_start_jobs(results)
+
+    assert [j.serial_number for j in gen.active_jobs] == [1, 2, 3, 4, 5, 6]
+    assert gen.pending_jobs == [large]
+    assert large.skips == 6
+
+    gen.active_jobs.clear()
+    gen.pagetable.unreferenced = 10
+    gen.iterate_start_jobs(results)
+    assert gen.active_jobs == [large]
+    assert gen.pending_jobs == []
+
+
+def test_max_skips_int_limits_still_stall_queue():
+    large = _SkipStubJob(serial = 0, pages_needed = 10, max_skips = 2)
+    smalls = [_SkipStubJob(serial = i + 1, pages_needed = 1, max_skips = 4) for i in range(4)]
+    gen = _make_skip_generator([large] + smalls, unreferenced_pages = 5, max_batch_size = 8)
+
+    gen.iterate_start_jobs([])
+    assert [j.serial_number for j in gen.active_jobs] == [1, 2]
+    assert [j.serial_number for j in gen.pending_jobs] == [0, 3, 4]
+    assert large.skips == 2
+
+    no_skip = _SkipStubJob(serial = 10, pages_needed = 10, max_skips = 0)
+    small = _SkipStubJob(serial = 11, pages_needed = 1, max_skips = 4)
+    gen0 = _make_skip_generator([no_skip, small], unreferenced_pages = 5, max_batch_size = 8)
+    gen0.iterate_start_jobs([])
+    assert gen0.active_jobs == []
+    assert gen0.pending_jobs == [no_skip, small]
+    assert no_skip.skips == 0
+
+
+@pytest.mark.parametrize("max_skips", [None, 0, 12])
+def test_prepare_for_requeue_preserves_max_skips(max_skips):
+    job = Job(
+        input_ids = torch.tensor([[1, 2, 3]]),
+        max_new_tokens = 1000,
+        max_skips = max_skips,
+        max_rq_tokens = 256,
+    )
+    job.cached_pages, job.cached_tokens = 0, 0
+    job.new_tokens = 32
+    job.sequences[0].sequence_ids.append(torch.zeros((1, 32), dtype = torch.long))
+
+    with patch.object(Job, "prepare_for_queue"):
+        requeued = job.prepare_for_requeue()
+
+    assert requeued.max_skips == max_skips

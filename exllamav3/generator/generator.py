@@ -2570,7 +2570,7 @@ class Generator:
 
                 # Make sure the job we're about to add doesn't skip a job that's been skipped too many times
                 for j in skipped_jobs:
-                    if j.skips >= j.max_skips:
+                    if j.max_skips is not None and j.skips >= j.max_skips:
                         return
                 for j in skipped_jobs:
                     j.skips += 1
