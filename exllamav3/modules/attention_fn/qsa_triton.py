@@ -700,6 +700,9 @@ def _qsa_union_attn_kernel(
         od1 = HD2 + od0
         q0 = tl.load(q_base + od0[None, :], mask = valid_m[:, None], other = 0.0)
         q1 = tl.load(q_base + od1[None, :], mask = valid_m[:, None], other = 0.0)
+        if QCK > 0:
+            q0 = _rot_h32(q0, h32, BM, HD2)
+            q1 = _rot_h32(q1, h32, BM, HD2)
         acc0 = tl.zeros((BM, HD2), tl.float32)
         acc1 = tl.zeros((BM, HD2), tl.float32)
     else:
@@ -728,7 +731,14 @@ def _qsa_union_attn_kernel(
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
         kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
 
-        if QCK > 0:
+        if SPLIT_D and QCK > 0:
+            # Each half of a packed head is a run of whole 32-value groups, so it loads as a head of
+            # its own (head_dim / 2, twice the heads per row)
+            k0 = _qc_load_kt(k_cache, k_scales, ptok, kv_head * 2, od0, kv_valid, QCK, n_kv_heads * 2, HD2, HD2)
+            scores = tl.dot(q0, k0)
+            k1 = _qc_load_kt(k_cache, k_scales, ptok, kv_head * 2 + 1, od0, kv_valid, QCK, n_kv_heads * 2, HD2, HD2)
+            scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+        elif QCK > 0:
             k_tile = _qc_load_kt(
                 k_cache, k_scales, ptok, kv_head, offs_d, kv_valid,
                 QCK, n_kv_heads, head_dim, head_dim,
@@ -756,7 +766,12 @@ def _qsa_union_attn_kernel(
         l = l * alpha + tl.sum(p, axis = 1)
         ph = p.to(tl.float16)
 
-        if QCV > 0:
+        if SPLIT_D and QCV > 0:
+            v0 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
+            acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+            v1 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2 + 1, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
+            acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+        elif QCV > 0:
             v_tile = _qc_load_v(
                 v_cache, v_scales, ptok, kv_head, offs_d, kv_valid,
                 QCV, n_kv_heads, head_dim, head_dim,
@@ -775,8 +790,13 @@ def _qsa_union_attn_kernel(
     denom = tl.where(l == 0.0, 1.0, l)
     o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
     if SPLIT_D:
-        tl.store(o_base + od0[None, :], (acc0 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
-        tl.store(o_base + od1[None, :], (acc1 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
+        o0 = (acc0 / denom[:, None]).to(tl.float16)
+        o1 = (acc1 / denom[:, None]).to(tl.float16)
+        if QCV > 0:
+            o0 = _rot_h32(o0, h32, BM, HD2)
+            o1 = _rot_h32(o1, h32, BM, HD2)
+        tl.store(o_base + od0[None, :], o0, mask = valid_m[:, None])
+        tl.store(o_base + od1[None, :], o1, mask = valid_m[:, None])
     else:
         o_tile = (acc / denom[:, None]).to(tl.float16)
         if QCV > 0:
@@ -864,9 +884,14 @@ def qsa_sparse_attend_union(
     union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
     is_quant = k_bits > 0 or v_bits > 0
-    split_d = (hd >= 256) and not is_quant
+    # Quantized K/V take the split-head path as well (bit-identical to the full-head one) with the narrowest
+    # kv tile first. On gfx1201 (R9700, head_dim 256, 8192-row chunk at 57k context) the full-head path with
+    # the 64-wide tile took 78 ms per layer against 13 ms for FP16 K/V; split + 16 takes 15 ms
+    split_d = hd >= 256
     if ROCM:
-        bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)] if is_quant else [(64, 4, 1), (32, 4, 1)]
+        bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1)] if is_quant else [(64, 4, 1), (32, 4, 1)]
+    elif split_d and is_quant:
+        bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1), (32, 4, 2)]
     elif split_d and device_capability(dev) == (12, 1):
         # GB10: the narrow kv tile at 4 warps is the fastest at every context length
         bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
