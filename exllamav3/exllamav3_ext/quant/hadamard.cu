@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <atomic>
+#include <cstring>
 #include <type_traits>
 #include "quantize.cuh"
 #include "hadamard.cuh"
@@ -262,6 +263,389 @@ void had_hf_r_128_batch_mma_kernel
             res = had_mul_u4_h2(res, sc);
         if (valid)
             out[off] = res;
+    }
+#endif
+}
+#else
+// RDNA3 (gfx11) / RDNA4 (gfx12) wave32 16x16x16 WMMA Hadamard kernels.
+// Reshapes 2x128 elements (256 halves) as 16x16 (rows 0..7 = block 0, rows 8..15 = block 1):
+//   Stage 1: 1 WMMA applies H_16 / 4 along columns into FP32 accumulators.
+//   Stage 2: 3 DPP/shfl_xor stages (d = 1, 2, 4) apply H_8 along rows 0..7 and 8..15 in full FP32.
+static bool had_device_supports_rdna_wmma(int dev)
+{
+    static std::atomic<int> cached[64];
+    if (dev < 0 || dev >= 64) return false;
+    int v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0)
+    {
+        auto* prop = at::cuda::getDeviceProperties(dev);
+        bool ok = prop && (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0 ||
+                           std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
+        v = ok ? 1 : -1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0;
+}
+
+#if defined(__GFX11__) || defined(__GFX12__)
+typedef _Float16 had_rdna_half8_t  __attribute__((ext_vector_type(8)));
+typedef _Float16 had_rdna_half16_t __attribute__((ext_vector_type(16)));
+typedef float    had_rdna_float8_t __attribute__((ext_vector_type(8)));
+
+#if defined(__GFX12__)
+using had_rdna_frag_t = had_rdna_half8_t;
+#else
+using had_rdna_frag_t = had_rdna_half16_t;
+#endif
+
+__device__ __forceinline__ uint32_t had_rdna_pack_h2(float a, float b)
+{
+    __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint4 had_rdna_mul_u4_h2(uint4 v, uint4 sc)
+{
+    __half2 a0 = __hmul2(*reinterpret_cast<const __half2*>(&v.x), *reinterpret_cast<const __half2*>(&sc.x));
+    __half2 a1 = __hmul2(*reinterpret_cast<const __half2*>(&v.y), *reinterpret_cast<const __half2*>(&sc.y));
+    __half2 a2 = __hmul2(*reinterpret_cast<const __half2*>(&v.z), *reinterpret_cast<const __half2*>(&sc.z));
+    __half2 a3 = __hmul2(*reinterpret_cast<const __half2*>(&v.w), *reinterpret_cast<const __half2*>(&sc.w));
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&a0),
+        *reinterpret_cast<const uint32_t*>(&a1),
+        *reinterpret_cast<const uint32_t*>(&a2),
+        *reinterpret_cast<const uint32_t*>(&a3));
+}
+
+__device__ __forceinline__ had_rdna_frag_t had_rdna_make_h16_b(int lane)
+{
+    const unsigned col = unsigned(lane) & 15u;
+    had_rdna_frag_t b;
+#if defined(__GFX12__)
+    const unsigned k0 = (unsigned(lane) & 16u) >> 1;
+    #pragma unroll
+    for (unsigned k = 0; k < 8u; ++k)
+        b[k] = (__popc(col & (k0 + k)) & 1u) ? (_Float16)(-0.25f) : (_Float16)(0.25f);
+#else
+    #pragma unroll
+    for (unsigned k = 0; k < 16u; ++k)
+        b[k] = (__popc(col & k) & 1u) ? (_Float16)(-0.25f) : (_Float16)(0.25f);
+#endif
+    return b;
+}
+
+template <bool TrackAmax>
+__device__ __forceinline__ uint4 had_rdna_wmma_128_finish(
+    had_rdna_float8_t c, float mma_scale, int lane, float& amax, bool valid)
+{
+    #pragma unroll
+    for (int d = 1; d < 8; d <<= 1)
+    {
+        const float sign = (lane & d) ? -1.0f : 1.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            c[i] = fmaf(c[i], sign, __shfl_xor_sync(0xffffffffu, c[i], d));
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] *= mma_scale;
+
+    if constexpr (TrackAmax)
+    {
+        if (valid)
+        {
+            const float m0 = fmaxf(fmaxf(fabsf(c[0]), fabsf(c[1])), fmaxf(fabsf(c[2]), fabsf(c[3])));
+            const float m1 = fmaxf(fmaxf(fabsf(c[4]), fabsf(c[5])), fmaxf(fabsf(c[6]), fabsf(c[7])));
+            amax = fmaxf(amax, fmaxf(m0, m1));
+        }
+    }
+
+    const uint32_t p0 = had_rdna_pack_h2(c[0], c[1]);
+    const uint32_t p1 = had_rdna_pack_h2(c[2], c[3]);
+    const uint32_t p2 = had_rdna_pack_h2(c[4], c[5]);
+    const uint32_t p3 = had_rdna_pack_h2(c[6], c[7]);
+#if defined(__GFX12__)
+    return make_uint4(p0, p1, p2, p3);
+#else
+    const bool hi = (lane >= 16);
+    const uint32_t keep0 = hi ? p2 : p0;
+    const uint32_t keep1 = hi ? p3 : p1;
+    const uint32_t send0 = hi ? p0 : p2;
+    const uint32_t send1 = hi ? p1 : p3;
+    const uint32_t peer0 = __shfl_xor_sync(0xffffffffu, send0, 16);
+    const uint32_t peer1 = __shfl_xor_sync(0xffffffffu, send1, 16);
+    const uint32_t ev0 = hi ? peer0 : keep0;
+    const uint32_t ev1 = hi ? peer1 : keep1;
+    const uint32_t od0 = hi ? keep0 : peer0;
+    const uint32_t od1 = hi ? keep1 : peer1;
+    return make_uint4(
+        __byte_perm(ev0, od0, 0x5410u),
+        __byte_perm(ev0, od0, 0x7632u),
+        __byte_perm(ev1, od1, 0x5410u),
+        __byte_perm(ev1, od1, 0x7632u));
+#endif
+}
+
+template <bool TrackAmax>
+__device__ __forceinline__ uint4 had_rdna_wmma_128_step(
+    uint4 raw0, uint4 raw1, had_rdna_frag_t h16_b, float mma_scale, int lane, float& amax, bool valid)
+{
+    had_rdna_float8_t c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(__GFX12__)
+    had_rdna_half8_t a;
+    *reinterpret_cast<uint4*>(&a) = raw0;
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(h16_b, a, c);
+#else
+    had_rdna_half16_t a;
+    uint4* ap = reinterpret_cast<uint4*>(&a);
+    ap[0] = raw0;
+    ap[1] = raw1;
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h16_b, a, c);
+#endif
+    return had_rdna_wmma_128_finish<TrackAmax>(c, mma_scale, lane, amax, valid);
+}
+#endif
+
+template <bool pre_scale, bool post_scale, bool even_blocks, int Warps>
+__global__ __launch_bounds__(Warps * 32)
+void had_hf_r_128_rdna_wmma_kernel
+(
+    const uint4* __restrict__ x,
+    uint4* __restrict__ out,
+    const uint4* __restrict__ scale_u4,
+    const int64_t num_vecs,
+    const int blocks,
+    const float mma_scale
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    const int warp = (Warps == 1) ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const had_rdna_frag_t h16_b = had_rdna_make_h16_b(lane);
+
+    constexpr int kILP = (Warps > 1) ? 2 : 1;
+    const int64_t base_tile = (int64_t) blockIdx.x * (Warps * kILP) + warp * kILP;
+    const int64_t total_tiles = (num_vecs + 1) >> 1;
+    const int row16 = lane & 15;
+    const int row8 = lane & 7;
+    const int sub = (lane >> 3) & 1;
+    const int col_half = lane >> 4;
+    const int u4_lane = row16 * 2 + col_half;
+    float dummy_amax = 0.0f;
+
+    #pragma unroll
+    for (int t = 0; t < kILP; ++t)
+    {
+        const int64_t tile = base_tile + t;
+        if (tile >= total_tiles) break;
+        const int64_t vec_idx = tile * 2 + sub;
+        const bool valid = vec_idx < num_vecs;
+        const int64_t tile_base = tile * 32;
+
+        uint4 raw0, raw1;
+#if defined(__GFX12__)
+        raw0 = valid ? x[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = make_uint4(0u, 0u, 0u, 0u);
+#else
+        raw0 = valid ? x[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = valid ? x[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+#endif
+        int b_col = 0;
+        if constexpr (pre_scale || post_scale)
+        {
+            if (valid)
+            {
+                if constexpr (even_blocks)
+                    b_col = (int) ((tile % (blocks >> 1)) * 2 + sub);
+                else
+                    b_col = (int) (vec_idx % blocks);
+            }
+        }
+        if constexpr (pre_scale)
+        {
+            if (valid)
+            {
+#if defined(__GFX12__)
+                raw0 = had_rdna_mul_u4_h2(raw0, scale_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+#else
+                raw0 = had_rdna_mul_u4_h2(raw0, scale_u4[(size_t) b_col * 16 + row8 * 2 + 0]);
+                raw1 = had_rdna_mul_u4_h2(raw1, scale_u4[(size_t) b_col * 16 + row8 * 2 + 1]);
+#endif
+            }
+        }
+        uint4 res = had_rdna_wmma_128_step<false>(raw0, raw1, h16_b, mma_scale, lane, dummy_amax, valid);
+        if constexpr (post_scale)
+        {
+            if (valid)
+                res = had_rdna_mul_u4_h2(res, scale_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+        }
+        if (valid)
+            out[tile_base + u4_lane] = res;
+    }
+#endif
+}
+
+template <bool pre_scale, bool post_scale, bool even_blocks, int Warps>
+__global__ __launch_bounds__(Warps * 32)
+void had_hf_r_128_dual_rdna_wmma_kernel
+(
+    const uint4* __restrict__ x1,
+    uint4* __restrict__ out1,
+    const uint4* __restrict__ scale1_u4,
+    const uint4* __restrict__ x2,
+    uint4* __restrict__ out2,
+    const uint4* __restrict__ scale2_u4,
+    const int64_t num_vecs,
+    const int blocks,
+    const float mma_scale
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    const int warp = (Warps == 1) ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int64_t tile = (int64_t) blockIdx.x * Warps + warp;
+    const int64_t total_tiles = (num_vecs + 1) >> 1;
+    if (tile >= total_tiles) return;
+
+    const had_rdna_frag_t h16_b = had_rdna_make_h16_b(lane);
+    const int row16 = lane & 15;
+    const int row8 = lane & 7;
+    const int sub = (lane >> 3) & 1;
+    const int col_half = lane >> 4;
+    const int u4_lane = row16 * 2 + col_half;
+    const int64_t vec_idx = tile * 2 + sub;
+    const bool valid = vec_idx < num_vecs;
+    const int64_t tile_base = tile * 32;
+    float dummy_amax = 0.0f;
+
+    uint4 r10, r11, r20, r21;
+#if defined(__GFX12__)
+    r10 = valid ? x1[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+    r20 = valid ? x2[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+    r11 = r21 = make_uint4(0u, 0u, 0u, 0u);
+#else
+    r10 = valid ? x1[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+    r11 = valid ? x1[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+    r20 = valid ? x2[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+    r21 = valid ? x2[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+#endif
+    int b_col = 0;
+    if constexpr (pre_scale || post_scale)
+    {
+        if (valid)
+        {
+            if constexpr (even_blocks)
+                b_col = (int) ((tile % (blocks >> 1)) * 2 + sub);
+            else
+                b_col = (int) (vec_idx % blocks);
+        }
+    }
+    if constexpr (pre_scale)
+    {
+        if (valid)
+        {
+#if defined(__GFX12__)
+            r10 = had_rdna_mul_u4_h2(r10, scale1_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+            r20 = had_rdna_mul_u4_h2(r20, scale2_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+#else
+            r10 = had_rdna_mul_u4_h2(r10, scale1_u4[(size_t) b_col * 16 + row8 * 2 + 0]);
+            r11 = had_rdna_mul_u4_h2(r11, scale1_u4[(size_t) b_col * 16 + row8 * 2 + 1]);
+            r20 = had_rdna_mul_u4_h2(r20, scale2_u4[(size_t) b_col * 16 + row8 * 2 + 0]);
+            r21 = had_rdna_mul_u4_h2(r21, scale2_u4[(size_t) b_col * 16 + row8 * 2 + 1]);
+#endif
+        }
+    }
+    uint4 y1 = had_rdna_wmma_128_step<false>(r10, r11, h16_b, mma_scale, lane, dummy_amax, valid);
+    uint4 y2 = had_rdna_wmma_128_step<false>(r20, r21, h16_b, mma_scale, lane, dummy_amax, valid);
+    if constexpr (post_scale)
+    {
+        if (valid)
+        {
+            y1 = had_rdna_mul_u4_h2(y1, scale1_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+            y2 = had_rdna_mul_u4_h2(y2, scale2_u4[(size_t) b_col * 16 + row8 * 2 + col_half]);
+        }
+    }
+    if (valid)
+    {
+        out1[tile_base + u4_lane] = y1;
+        out2[tile_base + u4_lane] = y2;
+    }
+#endif
+}
+
+template <bool pre_scale, bool post_scale, int Warps>
+__global__ __launch_bounds__(Warps * 32)
+void had_hf_r_128_batch_rdna_wmma_kernel
+(
+    const uint4* __restrict__ x,
+    uint4* __restrict__ out,
+    const uint4* __restrict__ table_u4,
+    const int64_t* __restrict__ ids,
+    const int64_t num_vecs,
+    const int blocks,
+    const int rows_per_expert,
+    const float mma_scale
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    const int warp = (Warps == 1) ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const had_rdna_frag_t h16_b = had_rdna_make_h16_b(lane);
+
+    constexpr int kILP = (Warps > 1) ? 2 : 1;
+    const int64_t base_tile = (int64_t) blockIdx.x * (Warps * kILP) + warp * kILP;
+    const int64_t total_tiles = (num_vecs + 1) >> 1;
+    const int row16 = lane & 15;
+    const int row8 = lane & 7;
+    const int sub = (lane >> 3) & 1;
+    const int col_half = lane >> 4;
+    const int u4_lane = row16 * 2 + col_half;
+    float dummy_amax = 0.0f;
+
+    #pragma unroll
+    for (int t = 0; t < kILP; ++t)
+    {
+        const int64_t tile = base_tile + t;
+        if (tile >= total_tiles) break;
+        const int64_t vec_idx = tile * 2 + sub;
+        const bool valid = vec_idx < num_vecs;
+        const int64_t tile_base = tile * 32;
+
+        uint4 raw0, raw1;
+#if defined(__GFX12__)
+        raw0 = valid ? x[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = make_uint4(0u, 0u, 0u, 0u);
+#else
+        raw0 = valid ? x[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = valid ? x[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+#endif
+        size_t sc_blk = 0;
+        if (valid)
+        {
+            const int64_t row = vec_idx / blocks;
+            const int col_blk = (int) (vec_idx - row * blocks);
+            const int64_t eid = ids[row / rows_per_expert];
+            sc_blk = (size_t) (eid * blocks + col_blk) * 16;
+        }
+        if constexpr (pre_scale)
+        {
+            if (valid)
+            {
+#if defined(__GFX12__)
+                raw0 = had_rdna_mul_u4_h2(raw0, table_u4[sc_blk + row8 * 2 + col_half]);
+#else
+                raw0 = had_rdna_mul_u4_h2(raw0, table_u4[sc_blk + row8 * 2 + 0]);
+                raw1 = had_rdna_mul_u4_h2(raw1, table_u4[sc_blk + row8 * 2 + 1]);
+#endif
+            }
+        }
+        uint4 res = had_rdna_wmma_128_step<false>(raw0, raw1, h16_b, mma_scale, lane, dummy_amax, valid);
+        if constexpr (post_scale)
+        {
+            if (valid)
+                res = had_rdna_mul_u4_h2(res, table_u4[sc_blk + row8 * 2 + col_half]);
+        }
+        if (valid)
+            out[tile_base + u4_lane] = res;
     }
 #endif
 }
@@ -560,6 +944,44 @@ void had_r_128
             cuda_check(cudaPeekAtLastError());
             return;
         }
+#else
+        const bool aligned16 = (((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) sc_ptr) & 15u) == 0u;
+        if (aligned16 && had_device_supports_rdna_wmma(input.get_device()))
+        {
+            const int64_t total_tiles = (num_vecs + 1) >> 1;
+            const bool even_blocks = (blocks & 1) == 0;
+            const float mma_scale = r_scale * 4.0f;
+            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+            {
+                constexpr bool Pre = decltype(pre_tag)::value;
+                constexpr bool Post = decltype(post_tag)::value;
+                if (total_tiles >= 64)
+                {
+                    int grid = (int) ((total_tiles + 15) >> 4);
+                    if (even_blocks)
+                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+                    else
+                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+                }
+                else
+                {
+                    int grid = (int) total_tiles;
+                    if (even_blocks)
+                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+                    else
+                        had_hf_r_128_rdna_wmma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+                        ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) sc_ptr, num_vecs, blocks, mma_scale);
+                }
+            };
+            if (has_pre)       launch_wmma(std::true_type{}, std::false_type{});
+            else if (has_post) launch_wmma(std::false_type{}, std::true_type{});
+            else               launch_wmma(std::false_type{}, std::false_type{});
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
 #endif
         auto launch_simt = [&](auto pre_tag, auto post_tag)
         {
@@ -700,6 +1122,56 @@ void had_r_128_dual
             cuda_check(cudaPeekAtLastError());
             return;
         }
+#else
+        const bool aligned16 = (
+            ((uintptr_t) input1.data_ptr() | (uintptr_t) output1.data_ptr() |
+             (uintptr_t) input2.data_ptr() | (uintptr_t) output2.data_ptr() |
+             (uintptr_t) sc1 | (uintptr_t) sc2) & 15u
+        ) == 0u;
+        if (aligned16 && had_device_supports_rdna_wmma(input1.get_device()))
+        {
+            const int64_t total_tiles = (num_vecs + 1) >> 1;
+            const bool even_blocks = (blocks & 1) == 0;
+            const float mma_scale = r_scale * 4.0f;
+            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+            {
+                constexpr bool Pre = decltype(pre_tag)::value;
+                constexpr bool Post = decltype(post_tag)::value;
+                if (total_tiles >= 64)
+                {
+                    int grid = (int) ((total_tiles + 7) >> 3);
+                    if (even_blocks)
+                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, true, 8><<<grid, 256, 0, stream>>>
+                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+                         num_vecs, blocks, mma_scale);
+                    else
+                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, false, 8><<<grid, 256, 0, stream>>>
+                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+                         num_vecs, blocks, mma_scale);
+                }
+                else
+                {
+                    int grid = (int) total_tiles;
+                    if (even_blocks)
+                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, true, 1><<<grid, 32, 0, stream>>>
+                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+                         num_vecs, blocks, mma_scale);
+                    else
+                        had_hf_r_128_dual_rdna_wmma_kernel<Pre, Post, false, 1><<<grid, 32, 0, stream>>>
+                        ((const uint4*) input1.data_ptr(), (uint4*) output1.data_ptr(), (const uint4*) sc1,
+                         (const uint4*) input2.data_ptr(), (uint4*) output2.data_ptr(), (const uint4*) sc2,
+                         num_vecs, blocks, mma_scale);
+                }
+            };
+            if (has_pre)       launch_wmma(std::true_type{}, std::false_type{});
+            else if (has_post) launch_wmma(std::false_type{}, std::true_type{});
+            else               launch_wmma(std::false_type{}, std::false_type{});
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
 #endif
         auto launch_simt = [&](auto pre_tag, auto post_tag)
         {
@@ -822,6 +1294,32 @@ void had_r_128_batch
             cuda_check(cudaPeekAtLastError());
             return;
         }
+#else
+        const bool aligned16 = (
+            ((uintptr_t) input.data_ptr() | (uintptr_t) output.data_ptr() | (uintptr_t) table.data_ptr()) & 15u
+        ) == 0u;
+        if (aligned16 && had_device_supports_rdna_wmma(input.get_device()))
+        {
+            const int64_t total_tiles = (num_vecs + 1) >> 1;
+            const float mma_scale = r_scale * 4.0f;
+            auto launch_wmma = [&](auto pre_tag, auto post_tag)
+            {
+                constexpr bool Pre = decltype(pre_tag)::value;
+                constexpr bool Post = decltype(post_tag)::value;
+                if (total_tiles >= 64)
+                    had_hf_r_128_batch_rdna_wmma_kernel<Pre, Post, 8><<<(int) ((total_tiles + 15) >> 4), 256, 0, stream>>>
+                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+                else
+                    had_hf_r_128_batch_rdna_wmma_kernel<Pre, Post, 1><<<(int) total_tiles, 32, 0, stream>>>
+                    ((const uint4*) input.data_ptr(), (uint4*) output.data_ptr(), (const uint4*) table.data_ptr(),
+                     (const int64_t*) ids.data_ptr(), num_vecs, blocks, rows_per_expert, mma_scale);
+            };
+            if (pre) launch_wmma(std::true_type{}, std::false_type{});
+            else     launch_wmma(std::false_type{}, std::true_type{});
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
 #endif
         auto launch_simt = [&](auto pre_tag, auto post_tag)
         {
@@ -910,6 +1408,115 @@ void had_r_128_quant_int8_smem_mma_kernel
         uint4 out = had_mma_128_tile_amax(raw, h0_ps, h1_ps, mma_scale, local_amax, valid);
         if (valid)
             s_u4[u4_off] = out;
+    }
+
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1)
+        local_amax = fmaxf(local_amax, __shfl_xor_sync(0xFFFFFFFFu, local_amax, d));
+    if (lane == 0) s_amax[warp] = local_amax;
+    __syncthreads();
+
+    if (t == 0)
+    {
+        float am = s_amax[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) am = fmaxf(am, s_amax[w]);
+        row_scales[row] = am * (1.0f / 127.0f);
+        s_inv_scale = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    }
+    __syncthreads();
+
+    const float inv_scale = s_inv_scale;
+    const int vecs8 = cols >> 3;
+    auto pack4 = [&](const __half2 h01, const __half2 h23) -> uint32_t
+    {
+        int q0 = __float2int_rn(__half2float(__low2half(h01))  * inv_scale);
+        int q1 = __float2int_rn(__half2float(__high2half(h01)) * inv_scale);
+        int q2 = __float2int_rn(__half2float(__low2half(h23))  * inv_scale);
+        int q3 = __float2int_rn(__half2float(__high2half(h23)) * inv_scale);
+        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+        q2 = q2 < -127 ? -127 : (q2 > 127 ? 127 : q2);
+        q3 = q3 < -127 ? -127 : (q3 > 127 ? 127 : q3);
+        uint32_t p01 = __byte_perm((uint32_t) q0, (uint32_t) q1, 0x0040u);
+        uint32_t p23 = __byte_perm((uint32_t) q2, (uint32_t) q3, 0x0040u);
+        return __byte_perm(p01, p23, 0x5410u);
+    };
+    for (int i = t; i < vecs8; i += 256)
+    {
+        uint4 v = s_u4[i];
+        uint2 packed;
+        packed.x = pack4(*reinterpret_cast<const __half2*>(&v.x), *reinterpret_cast<const __half2*>(&v.y));
+        packed.y = pack4(*reinterpret_cast<const __half2*>(&v.z), *reinterpret_cast<const __half2*>(&v.w));
+        ((uint2*) xq_row)[i] = packed;
+    }
+#endif
+}
+#else
+template <bool pre_scale>
+__global__ __launch_bounds__(256)
+void had_r_128_quant_int8_smem_rdna_wmma_kernel
+(
+    const uint4* __restrict__ input_ptr,
+    int8_t* __restrict__ output_ptr,
+    float* __restrict__ row_scales,
+    const uint4* __restrict__ scale_ptr,
+    const int cols,
+    const float mma_scale
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    extern __shared__ half s_row[];
+    __shared__ float s_amax[8];
+    __shared__ float s_inv_scale;
+
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int blocks = cols >> 7;
+    const int num_tiles = (blocks + 1) >> 1;
+
+    const had_rdna_frag_t h16_b = had_rdna_make_h16_b(lane);
+    const int row16 = lane & 15;
+    const int sub = (lane >> 3) & 1;
+    const int col_half = lane >> 4;
+    const int u4_lane = row16 * 2 + col_half;
+
+    const uint4* x_row = input_ptr + (size_t) row * (cols >> 3);
+    uint4* s_u4 = (uint4*) s_row;
+    int8_t* xq_row = output_ptr + (size_t) row * cols;
+
+    float local_amax = 0.0f;
+    for (int tile = warp; tile < num_tiles; tile += 8)
+    {
+        const int blk = tile * 2 + sub;
+        const bool valid = blk < blocks;
+        const int tile_base = tile * 32;
+        uint4 raw0, raw1;
+#if defined(__GFX12__)
+        raw0 = valid ? x_row[tile_base + u4_lane] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (pre_scale)
+        {
+            if (valid)
+                raw0 = had_rdna_mul_u4_h2(raw0, scale_ptr[tile_base + u4_lane]);
+        }
+#else
+        raw0 = valid ? x_row[tile_base + row16 * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+        raw1 = valid ? x_row[tile_base + row16 * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (pre_scale)
+        {
+            if (valid)
+            {
+                raw0 = had_rdna_mul_u4_h2(raw0, scale_ptr[tile_base + row16 * 2 + 0]);
+                raw1 = had_rdna_mul_u4_h2(raw1, scale_ptr[tile_base + row16 * 2 + 1]);
+            }
+        }
+#endif
+        uint4 out = had_rdna_wmma_128_step<true>(raw0, raw1, h16_b, mma_scale, lane, local_amax, valid);
+        if (valid)
+            s_u4[tile_base + u4_lane] = out;
     }
 
     #pragma unroll
@@ -1157,6 +1764,39 @@ void had_r_128_quant_int8
             else
             {
                 had_r_128_quant_int8_smem_mma_kernel<false><<<rows, 256, smem, stream>>>
+                (
+                    (const uint4*) input.data_ptr(),
+                    (int8_t*) output.data_ptr(),
+                    (float*) row_scales.data_ptr(),
+                    nullptr,
+                    cols,
+                    mma_scale
+                );
+            }
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
+#else
+        const bool aligned = ((((uintptr_t) input.data_ptr() | (uintptr_t) sc) & 15u) == 0u) &&
+                             (((uintptr_t) output.data_ptr() & 7u) == 0u);
+        if (aligned && had_device_supports_rdna_wmma(input.get_device()))
+        {
+            const float mma_scale = r_scale * 4.0f;
+            if (pre_scale.has_value())
+            {
+                had_r_128_quant_int8_smem_rdna_wmma_kernel<true><<<rows, 256, smem, stream>>>
+                (
+                    (const uint4*) input.data_ptr(),
+                    (int8_t*) output.data_ptr(),
+                    (float*) row_scales.data_ptr(),
+                    (const uint4*) sc,
+                    cols,
+                    mma_scale
+                );
+            }
+            else
+            {
+                had_r_128_quant_int8_smem_rdna_wmma_kernel<false><<<rows, 256, smem, stream>>>
                 (
                     (const uint4*) input.data_ptr(),
                     (int8_t*) output.data_ptr(),
