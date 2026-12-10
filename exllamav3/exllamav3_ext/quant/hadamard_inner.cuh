@@ -22,27 +22,11 @@ __device__ inline void shuffle_had_f4x32(float& h0, float& h1, float& h2, float&
     #pragma unroll
     for (int i = 1; i < 32; i <<= 1)
     {
-        uint32_t i0 = __float_as_uint(h0);
-        uint32_t i1 = __float_as_uint(h1);
-        uint32_t i2 = __float_as_uint(h2);
-        uint32_t i3 = __float_as_uint(h3);
-        uint64_t h01 =  (uint64_t) i0 | (((uint64_t) i1) << 32);
-        uint64_t h23 =  (uint64_t) i2 | (((uint64_t) i3) << 32);
-        uint64_t ph01 = __shfl_xor_sync(0xffffffff, h01, i);
-        uint64_t ph23 = __shfl_xor_sync(0xffffffff, h23, i);
-        float ph0 = __uint_as_float((uint32_t) (ph01 & 0xffffffff));
-        float ph1 = __uint_as_float((uint32_t) (ph01 >> 32));
-        float ph2 = __uint_as_float((uint32_t) (ph23 & 0xffffffff));
-        float ph3 = __uint_as_float((uint32_t) (ph23 >> 32));
-        int32_t sfm = -static_cast<int32_t>(lane_id & i) >> 31;
-        i0 ^= sfm & 0x80000000;
-        i1 ^= sfm & 0x80000000;
-        i2 ^= sfm & 0x80000000;
-        i3 ^= sfm & 0x80000000;
-        h0 = __uint_as_float(i0) + ph0;
-        h1 = __uint_as_float(i1) + ph1;
-        h2 = __uint_as_float(i2) + ph2;
-        h3 = __uint_as_float(i3) + ph3;
+        const float sign = (lane_id & i) ? -1.0f : 1.0f;
+        h0 = fmaf(h0, sign, __shfl_xor_sync(0xffffffffu, h0, i));
+        h1 = fmaf(h1, sign, __shfl_xor_sync(0xffffffffu, h1, i));
+        h2 = fmaf(h2, sign, __shfl_xor_sync(0xffffffffu, h2, i));
+        h3 = fmaf(h3, sign, __shfl_xor_sync(0xffffffffu, h3, i));
     }
 }
 
@@ -51,32 +35,129 @@ __device__ inline void shuffle_had_f2x32(float& v, float& w, const int lane_id)
     #pragma unroll
     for (int i = 1; i < 32; i <<= 1)
     {
-        uint64_t vw = ((uint64_t) __float_as_uint(v)) | (((uint64_t) __float_as_uint(w)) << 32);
-        uint64_t pvw = __shfl_xor_sync(0xffffffff, vw, i);
-        float pv = __uint_as_float((uint32_t) (pvw & 0xffffffff));
-        float pw = __uint_as_float((uint32_t) (pvw >> 32));
-        uint32_t vi = __float_as_uint(v);
-        uint32_t wi = __float_as_uint(w);
-        int32_t sfm = -static_cast<int16_t>(lane_id & i) >> 31;
-        vi ^= (sfm & 0x80000000);
-        wi ^= (sfm & 0x80000000);
-        v = __uint_as_float(vi) + pv;
-        w = __uint_as_float(wi) + pw;
+        const float sign = (lane_id & i) ? -1.0f : 1.0f;
+        v = fmaf(v, sign, __shfl_xor_sync(0xffffffffu, v, i));
+        w = fmaf(w, sign, __shfl_xor_sync(0xffffffffu, w, i));
     }
 }
 
 __device__ inline float shuffle_had_fx32(float v, const int lane_id)
 {
+    #pragma unroll
     for (int i = 1; i < 32; i <<= 1)
     {
-        float pv = __shfl_xor_sync(0xffffffff, v, i);
-        uint32_t* vi = reinterpret_cast<uint32_t*>(&v);
-        int32_t sfm = -static_cast<int16_t>(lane_id & i) >> 31;
-        *vi ^= (sfm & 0x80000000);
-        v = v + pv;
+        const float sign = (lane_id & i) ? -1.0f : 1.0f;
+        v = fmaf(v, sign, __shfl_xor_sync(0xffffffffu, v, i));
     }
     return v;
 }
+
+#if !defined(USE_ROCM) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+__device__ __forceinline__ uint32_t had_pack_h2(float a, float b)
+{
+    __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ float4 had_mma_m16n8k16_zero(uint2 a_ps, uint32_t b0, uint32_t b1)
+{
+    float4 d;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+        : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+        : "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.y),
+          "r"(b0), "r"(b1),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    return d;
+}
+
+__device__ __forceinline__ float4 had_mma_m16n8k16_ab_zero(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
+{
+    float4 d;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+        : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    return d;
+}
+
+// Zero-shuffle warp Tensor Core Sylvester H_128 (2 independent H_128 blocks per 256-elem warp tile).
+// Stage 1 applies H_16/4 (mag = 0.25f, exact power-of-2 -> orthonormal, no fp16 overflow);
+// Stage 2 applies H_8 (mag = 1.0f) into fp32 accumulators (total factor = 0.25 * H_128).
+template <bool First>
+__device__ __forceinline__ uint2 had_sylvester_mma_ps_128(int lane)
+{
+    constexpr float mag = First ? 0.25f : 1.0f;
+    constexpr unsigned keep = First ? 0u : 4u;
+    const unsigned m = unsigned(lane) >> 2;
+    const unsigned k = (unsigned(lane) & 3u) << 1;
+    const unsigned neg = (__popc(m & k & ~keep) & 1u) * 0x80008000u;
+    unsigned p = had_pack_h2(mag, mag) ^ neg ^ ((m & 1u) << 31);
+    unsigned s = p ^ 0x80008000u;
+    if constexpr (keep != 0u)
+    {
+        if ((m ^ k) & keep) p = s = 0u;
+    }
+    return make_uint2(p, s);
+}
+
+__device__ __forceinline__ uint4 had_mul_u4_h2(uint4 v, uint4 sc)
+{
+    __half2 a0 = __hmul2(*reinterpret_cast<const __half2*>(&v.x), *reinterpret_cast<const __half2*>(&sc.x));
+    __half2 a1 = __hmul2(*reinterpret_cast<const __half2*>(&v.y), *reinterpret_cast<const __half2*>(&sc.y));
+    __half2 a2 = __hmul2(*reinterpret_cast<const __half2*>(&v.z), *reinterpret_cast<const __half2*>(&sc.z));
+    __half2 a3 = __hmul2(*reinterpret_cast<const __half2*>(&v.w), *reinterpret_cast<const __half2*>(&sc.w));
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&a0),
+        *reinterpret_cast<const uint32_t*>(&a1),
+        *reinterpret_cast<const uint32_t*>(&a2),
+        *reinterpret_cast<const uint32_t*>(&a3));
+}
+
+__device__ __forceinline__ uint4 had_mma_128_tile(uint4 raw, uint2 h0_ps, uint2 h1_ps, float mma_scale)
+{
+    const float4 u = had_mma_m16n8k16_zero(h0_ps, raw.x, raw.y);
+    const float4 w = had_mma_m16n8k16_zero(h0_ps, raw.z, raw.w);
+    const float4 a = had_mma_m16n8k16_zero(h1_ps, had_pack_h2(u.x, u.y), had_pack_h2(w.x, w.y));
+    const float4 b = had_mma_m16n8k16_zero(h1_ps, had_pack_h2(u.z, u.w), had_pack_h2(w.z, w.w));
+    return make_uint4(
+        had_pack_h2(a.x * mma_scale, a.y * mma_scale),
+        had_pack_h2(b.x * mma_scale, b.y * mma_scale),
+        had_pack_h2(a.z * mma_scale, a.w * mma_scale),
+        had_pack_h2(b.z * mma_scale, b.w * mma_scale));
+}
+
+__device__ __forceinline__ uint4 had_mma_128_tile_amax(
+    uint4 raw, uint2 h0_ps, uint2 h1_ps, float mma_scale, float& amax, bool valid)
+{
+    const float4 u = had_mma_m16n8k16_zero(h0_ps, raw.x, raw.y);
+    const float4 w = had_mma_m16n8k16_zero(h0_ps, raw.z, raw.w);
+    const float4 a = had_mma_m16n8k16_zero(h1_ps, had_pack_h2(u.x, u.y), had_pack_h2(w.x, w.y));
+    const float4 b = had_mma_m16n8k16_zero(h1_ps, had_pack_h2(u.z, u.w), had_pack_h2(w.z, w.w));
+    const float a0 = a.x * mma_scale;
+    const float a1 = a.y * mma_scale;
+    const float a2 = a.z * mma_scale;
+    const float a3 = a.w * mma_scale;
+    const float b0 = b.x * mma_scale;
+    const float b1 = b.y * mma_scale;
+    const float b2 = b.z * mma_scale;
+    const float b3 = b.w * mma_scale;
+    if (valid)
+    {
+        const float m0 = fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3)));
+        const float m1 = fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3)));
+        amax = fmaxf(amax, fmaxf(m0, m1));
+    }
+    return make_uint4(
+        had_pack_h2(a0, a1),
+        had_pack_h2(b0, b1),
+        had_pack_h2(a2, a3),
+        had_pack_h2(b2, b3));
+}
+#endif
 
 __device__ inline half2 shuffle_had_h2x32(half2 v, int lane_id)
 {
@@ -192,8 +273,7 @@ void had_ff_r_128_inner
     v.w = d0 - d1;
 
     // 32 element had, warp shuffle
-    shuffle_had_f2x32(v.x, v.y, t);
-    shuffle_had_f2x32(v.z, v.w, t);
+    shuffle_had_f4x32(v.x, v.y, v.z, v.w, t);
     v.x *= r_scale;
     v.y *= r_scale;
     v.z *= r_scale;
@@ -257,8 +337,7 @@ void had_fh_r_128_inner
     v.w = d0 - d1;
 
     // 32 element had, warp shuffle
-    shuffle_had_f2x32(v.x, v.y, t);
-    shuffle_had_f2x32(v.z, v.w, t);
+    shuffle_had_f4x32(v.x, v.y, v.z, v.w, t);
     v.x *= r_scale;
     v.y *= r_scale;
     v.z *= r_scale;
