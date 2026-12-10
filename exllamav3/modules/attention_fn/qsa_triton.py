@@ -884,14 +884,21 @@ def qsa_sparse_attend_union(
     union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
     is_quant = k_bits > 0 or v_bits > 0
-    # Quantized K/V take the split-head path as well (bit-identical to the full-head one) with the narrowest
-    # kv tile first. On gfx1201 (R9700, head_dim 256, 8192-row chunk at 57k context) the full-head path with
-    # the 64-wide tile took 78 ms per layer against 13 ms for FP16 K/V; split + 16 takes 15 ms
+    # Quantized K/V take the split-head path as well (bit-identical to the full-head one). Tile order
+    # differs by architecture: gfx12 (RDNA4) needs BN=16 to avoid register spilling (78 ms -> 15 ms on
+    # R9700), gfx11 (RDNA3, 7900 XTX) is fastest at BN=64 (23-27 ms -> 10.8 ms), and CUDA (RTX 3090 /
+    # PRO 6000) regresses at BN=16 and wins cleanly at BN=32 (+37-60% over full-head).
     split_d = hd >= 256
     if ROCM:
-        bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1)] if is_quant else [(64, 4, 1), (32, 4, 1)]
+        if is_quant:
+            if device_capability(dev)[0] >= 12:
+                bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1)]
+            else:
+                bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)]
+        else:
+            bn_cands = [(64, 4, 1), (32, 4, 1)]
     elif split_d and is_quant:
-        bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1), (32, 4, 2)]
+        bn_cands = [(32, 4, 1), (64, 4, 1), (32, 4, 2), (16, 4, 1)]
     elif split_d and device_capability(dev) == (12, 1):
         # GB10: the narrow kv tile at 4 warps is the fastest at every context length
         bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
