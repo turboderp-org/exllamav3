@@ -250,13 +250,13 @@ def test_check_batches_the_first_candidate_alone(param, check_batches, monkeypat
     one check batch per encode"""
     tok = _make_tok(_make_backend(param))
     calls = []
-    encode_batch = tok.tokenizer.encode_batch
+    encode_batch_fast = tok.tokenizer.encode_batch_fast
 
     def counting(batch, *args, **kwargs):
         calls.append(len(batch))
-        return encode_batch(batch, *args, **kwargs)
+        return encode_batch_fast(batch, *args, **kwargs)
 
-    monkeypatch.setattr(tok.tokenizer, "encode_batch", counting)
+    monkeypatch.setattr(tok.tokenizer, "encode_batch_fast", counting)
     tok._verified_cuts(CUT_TEXT, [[RUN_NEWS, RUN_START, RUN_END]])
     assert calls == check_batches
 
