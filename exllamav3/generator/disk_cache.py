@@ -118,7 +118,7 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
 
 def _raw(t: torch.Tensor) -> memoryview:
     """The bytes of a host tensor of any dtype (bf16 included) without a copy"""
-    return memoryview(t.contiguous().view(torch.uint8).numpy())
+    return memoryview(t.contiguous().reshape(-1).view(torch.uint8).numpy())
 
 
 def _itemsize(dtype_name: str) -> int:
@@ -188,9 +188,13 @@ def _set_writer_bg_priority():
 def _write_bg(f, file_offset: int, buf, pace: bool):
     """Write buf at file_offset; when pace=True on Linux, initiate chunked async writeback and drop
     cleaned pages from the OS page cache so write-behind does not burst the NVMe or evict hot read caches."""
-    mv = memoryview(buf).cast("B")
+    mv = memoryview(buf)
+    if mv.nbytes == 0:
+        return
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
     n = len(mv)
-    if not pace or not sys.platform.startswith("linux") or n == 0:
+    if not pace or not sys.platform.startswith("linux"):
         f.seek(file_offset)
         f.write(mv)
         return

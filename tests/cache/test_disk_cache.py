@@ -889,3 +889,36 @@ def test_adopt_does_not_take_back_an_entry_whose_delete_is_queued(device, tmp_pa
     assert not disk.has_state(h) and disk.total_size == index_size() == size
     disk.close()
     tier.close()
+
+
+def test_state_roundtrip_with_zero_sized_multidim_and_scalar_tensors(device, tmp_path):
+    # A stashed recurrent/sliding-window/DSA checkpoint can include >=2D zero-length slices (e.g.
+    # (0, kv_heads, head_dim) at position 0 or (rows, 0, head_dim) on an empty TP shard) or 0-D scalars.
+    # Previously _raw() preserved the multi-dim shape and _write_bg()'s memoryview.cast("B") failed with
+    # TypeError("memoryview: cannot cast view with zeros in shape or strides").
+    tier, disk, _ = build(4, device, tmp_path)
+    try:
+        h = phash(1)
+        stashed = {
+            "position": 0,
+            "checkpoint_size": 4096,
+            "layer.swa": (
+                torch.empty((0, 8, 128), dtype = torch.bfloat16),
+                torch.empty((4, 0, 128), dtype = torch.float16),
+            ),
+            "layer.scalar": torch.tensor(3.5, dtype = torch.float32),
+            "layer.live": torch.arange(64, dtype = torch.float32).reshape(2, 4, 8).to(torch.bfloat16),
+        }
+        assert disk.write_state(h, stashed)
+        disk.flush()
+        assert disk.has_state(h)
+
+        restored = disk.read_state(h)
+        assert restored is not None
+        assert restored["layer.swa"][0].shape == (0, 8, 128) and restored["layer.swa"][0].dtype == torch.bfloat16
+        assert restored["layer.swa"][1].shape == (4, 0, 128) and restored["layer.swa"][1].dtype == torch.float16
+        assert restored["layer.scalar"].shape == () and restored["layer.scalar"].item() == 3.5
+        assert torch.equal(restored["layer.live"], stashed["layer.live"])
+    finally:
+        disk.close()
+        tier.close()
