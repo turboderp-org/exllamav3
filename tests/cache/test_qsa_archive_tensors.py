@@ -1,6 +1,6 @@
 import torch
 from exllamav3.constants import PAGE_SIZE
-from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant, CacheLayer_qsa_nvfp4
 
 
 class _DummyIdx:
@@ -23,6 +23,7 @@ def test_qsa_archive_tensors_excludes_raw_k():
     for layer in (
         CacheLayer_qsa(_DummyCfg(), _DummyAttn(), 0, PAGE_SIZE * 4),
         CacheLayer_qsa_quant(_DummyCfg(), _DummyAttn(), 0, PAGE_SIZE * 4, k_bits = 8, v_bits = 8),
+        CacheLayer_qsa_nvfp4(_DummyCfg(), _DummyAttn(), 0, PAGE_SIZE * 4),
     ):
         layer.alloc(torch.device("cpu"))
         all_t = layer.get_tensors()

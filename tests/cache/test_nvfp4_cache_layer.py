@@ -128,3 +128,9 @@ def test_nvfp4_copy_page_and_sizes():
 def test_nvfp4_rejects_bad_head_dim():
     with pytest.raises(AssertionError, match = "multiple of 16"):
         CacheLayer_nvfp4(None, _attn(head_dim = 8), 0, MAX_TOKENS)
+
+
+def test_mla_rejects_nvfp4():
+    from exllamav3.modules.mla_attn import MLAttention
+    with pytest.raises(NotImplementedError, match = "not supported for MLA"):
+        MLAttention.cache_layer_type(None, CacheLayer_nvfp4, {})

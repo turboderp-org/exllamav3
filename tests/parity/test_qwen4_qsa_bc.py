@@ -1,7 +1,8 @@
 """
 Qwen3.8-Flash-Next QSA attention: the BC_Attention graph path (captured sparse decode) against the eager Python path,
 on the quantized 4-layer stub's real QSA attention module (registry role qwen4-exp-stub), over an fp16 cache
-(CacheLayer_qsa) and an 8-bit quantized one (CacheLayer_qsa_quant).
+(CacheLayer_qsa), an 8-bit quantized one (CacheLayer_qsa_quant) and an NVFP4 one (CacheLayer_qsa_nvfp4, which BC
+declines, so it runs eager against eager: no crash plus the pooled-plane audit).
 
 One attention module is driven through chunked prefill (eager dispatch), then single-token decode steps crossing the
 sparse threshold. Every step runs twice on identical pre-step state, eager first (BC disabled) then BC, which is
@@ -44,18 +45,22 @@ def qsa_attn(model_registry, device):
 
 
 def _cache_layer(config, attn, cache, device):
-    from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+    from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant, CacheLayer_qsa_nvfp4
     if cache == "fp16":
         layer = CacheLayer_qsa(config, attn, cache_id = 0, max_num_tokens = MAX_TOKENS)
+    elif cache == "nvfp4":
+        layer = CacheLayer_qsa_nvfp4(config, attn, cache_id = 0, max_num_tokens = MAX_TOKENS)
     else:
         bits = int(cache[1:])
         layer = CacheLayer_qsa_quant(config, attn, cache_id = 0, max_num_tokens = MAX_TOKENS, k_bits = bits,
                                      v_bits = bits)
     layer.alloc(device)
+    # graphs are keyed by id(layer); a freed layer from an earlier test can leave one under a reused id
+    attn.bc_attn.pop(id(layer), None)
     return layer
 
 
-@pytest.mark.parametrize("cache", ["fp16", "q8"])
+@pytest.mark.parametrize("cache", ["fp16", "q8", "nvfp4"])
 @torch.inference_mode()
 def test_bc_vs_eager(qsa_attn, cache, device):
     import exllamav3.modules.attn as attn_mod
@@ -119,7 +124,8 @@ def test_bc_vs_eager(qsa_attn, cache, device):
         o_bc = attn.forward(xt, params(pos))
         assert o_bc is not None
         (sparse if is_sparse else dense).append(rfn(o_bc, o_eager))
-        if is_sparse and step % 20 == 0:
+        # BC declines nvfp4, so its sparse index static is never written
+        if is_sparse and step % 20 == 0 and cache != "nvfp4":
             q_idx, _ = idx.project(xt, attn.rope, {}, position = pos)
             got = bc_indices()[0]
             got = set(got[got >= 0].tolist())
@@ -161,7 +167,45 @@ def test_bc_vs_eager(qsa_attn, cache, device):
     gate.gt("min selection overlap", overlap_min, 0.98)
     gate.lt("pooled plane rfn", pool_rfn, 1e-3)
     gate.lt("multi-token steps max rfn", max(mt), 0.05)
+    # a freed layer's id can be reused by a later test's layer; don't leave it this one's graph (or nvfp4's False)
+    attn.bc_attn.pop(id(layer), None)
     gate.assert_passes()
+
+
+@torch.inference_mode()
+def test_qsa_nvfp4_close_to_fp16(qsa_attn, device):
+    """The same chunked prefill and decode steps (dense, then sparse) on fp16, q4 and nvfp4 caches: nvfp4's worst
+    step error vs fp16 stays within 1.5x q4's. On Qwen4-35B-A3B (H100) both peak near 0.12 rel; q8 is 0.007."""
+    from exllamav3.constants import PAGE_SIZE
+    from testlib.compare import rel_err
+    config, attn = qsa_attn
+    bt = torch.arange(MAX_TOKENS // PAGE_SIZE, dtype = torch.int32, device = device).unsqueeze(0)
+    x_all = (torch.randn(1, T0 + STEPS, attn.hidden_size, generator = torch.Generator().manual_seed(3))
+             .half().to(device))
+    outs = {}
+    for cache in ("fp16", "q4", "nvfp4"):
+        layer = _cache_layer(config, attn, cache, device)
+
+        def params(pos):
+            return {
+                "attn_mode": "flash_attn",
+                "cache": layer,
+                "block_table": bt,
+                "cache_seqlens": torch.tensor([pos], dtype = torch.int32),
+                "positions": torch.tensor([pos], dtype = torch.int32),
+                "causal": True,
+                "batch_shape": (1, MAX_TOKENS),
+            }
+
+        for t in range(0, T0, CHUNK):
+            attn.forward(x_all[:, t:t + CHUNK].contiguous(), params(t))
+        outs[cache] = [attn.forward(x_all[:, pos:pos + 1].contiguous(), params(pos)).clone()
+                       for pos in range(T0, T0 + STEPS)]
+        attn.bc_attn.pop(id(layer), None)
+        layer.free()
+    worst = {c: max(rel_err(got, ref) for got, ref in zip(outs[c], outs["fp16"])) for c in ("q4", "nvfp4")}
+    assert all(torch.isfinite(o).all() for o in outs["nvfp4"])
+    assert worst["nvfp4"] < 1.5 * worst["q4"], worst
 
 
 @pytest.mark.parametrize("cache", ["fp16", "q8"])

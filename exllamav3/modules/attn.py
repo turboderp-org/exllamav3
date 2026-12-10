@@ -1088,16 +1088,20 @@ class Attention(Module):
 
     def cache_layer_type(self, default, kwargs: dict):
         """QSA modules need the indexer side planes on their cache layer: map the requested
-        K/V layer type to its planes-carrying variant (fp16 or quantized)."""
+        K/V layer type to its planes-carrying variant (fp16, quantized or nvfp4)."""
         if self.qsa_indexer is None:
             return default, kwargs
         from ..cache.fp16 import CacheLayer_fp16
         from ..cache.quant import CacheLayer_quant
-        from ..cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+        from ..cache.nvfp4 import CacheLayer_nvfp4
+        from ..cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant, CacheLayer_qsa_nvfp4
         if issubclass(default, CacheLayer_quant):
             return CacheLayer_qsa_quant, kwargs
+        if issubclass(default, CacheLayer_nvfp4):
+            return CacheLayer_qsa_nvfp4, kwargs
         assert issubclass(default, CacheLayer_fp16), \
-            f"{default.__name__} is not supported for QSA layers; use CacheLayer_fp16 or CacheLayer_quant"
+            f"{default.__name__} is not supported for QSA layers; use CacheLayer_fp16, CacheLayer_quant or " \
+            f"CacheLayer_nvfp4"
         return CacheLayer_qsa, kwargs
 
 
@@ -1180,14 +1184,13 @@ class Attention(Module):
         chunk = params["batch_shape"][1]
         # Sparse prefill at maximum context. Synthetic state: every block-table entry aliases
         # page 0, zeroed so the math stays finite
-        num_pages = (layer.qk if quant else layer.k).shape[0]
+        ts = layer.get_tensors()
+        num_pages = ts[0].shape[0]
         t_syn = num_pages * PAGE_SIZE - chunk
         if t_syn + chunk <= self.qsa_indexer.sparse_threshold():
             return   # cache too small to ever reach the sparse regime
-        for t in ((layer.qk, layer.qv, layer.sk, layer.sv) if quant else (layer.k, layer.v)):
+        for t in ts:
             t[0].zero_()
-        layer.raw_k[0].zero_()
-        layer.pooled[0].zero_()
         p2 = {k2: v2 for k2, v2 in params.items() if k2 not in
               ("dev_cache", "positions", "position_ids")}
         p2["cache_seqlens"] = torch.tensor([t_syn], dtype = torch.int32)

@@ -5,6 +5,7 @@ import torch
 from .cache import CacheLayer
 from .fp16 import CacheLayer_fp16
 from .quant import CacheLayer_quant
+from .nvfp4 import CacheLayer_nvfp4
 from ..constants import PAGE_SIZE
 
 
@@ -115,5 +116,30 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+            }
+        }
+
+
+class CacheLayer_qsa_nvfp4(QSAPlanes, CacheLayer_nvfp4):
+    """NVFP4 KV cache layer (dequantized to fp16 for the dense and the sparse attention) with the fp16 QSA
+    indexer planes."""
+
+    def __init__(
+        self,
+        config,
+        attention,
+        cache_id: int,
+        max_num_tokens: int,
+    ):
+        super().__init__(config, attention, cache_id, max_num_tokens)
+        self._init_planes(attention, max_num_tokens)
+
+    @override
+    def tp_export(self, plan):
+        return {
+            "cls": CacheLayer_qsa_nvfp4,
+            "args": {
+                "cache_id": self.cache_id,
+                "max_num_tokens": self.max_num_tokens
             }
         }

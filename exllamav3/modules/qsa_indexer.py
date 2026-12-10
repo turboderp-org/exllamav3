@@ -726,16 +726,22 @@ class QSAIndexer(Module):
         from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
         from .attention_fn.smem import NoFittingConfig
         from ..cache.quant import CacheLayer_quant
+        from ..cache.nvfp4 import CacheLayer_nvfp4
         bsz, seq = q.shape[:2]
         is_quant = isinstance(layer, CacheLayer_quant)
+        if isinstance(layer, CacheLayer_nvfp4):
+            # fp16 pool through the current chunk, which update_kv_direct already wrote
+            kp, vp = layer.get_kv(cache_seqlens_cpu.to(q.device).int() + seq, block_table)
+        else:
+            kp, vp = (None, None) if is_quant else (layer.k, layer.v)
         if (not is_quant) or layer.compand_a == 0.0:
             if is_quant:
                 qk, sk, qv, sv, kb, vb = layer.get_qkv()
                 k_u, v_u, qc_u, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
             else:
-                k_u = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-                v_u = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
-                qc_u, page_size = None, layer.k.shape[1]
+                k_u = kp.view(-1, attn.num_kv_heads, attn.head_dim)
+                v_u = vp.view(-1, attn.num_kv_heads, attn.head_dim)
+                qc_u, page_size = None, kp.shape[1]
             cr = self.compress_ratio
             if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
                                       attn.num_kv_heads, attn.head_dim, cr, page_size)
@@ -771,9 +777,9 @@ class QSAIndexer(Module):
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
         else:
-            k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-            v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
-            qc, page_size = None, layer.k.shape[1]
+            k_arg = kp.view(-1, attn.num_kv_heads, attn.head_dim)
+            v_arg = vp.view(-1, attn.num_kv_heads, attn.head_dim)
+            qc, page_size = None, kp.shape[1]
         o = qsa_sparse_attend_rows(
             q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
             k_arg, v_arg, indices, attn.sm_scale,
