@@ -260,33 +260,44 @@ class DFlash2Model(Model):
             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
         if target.logit_layer_idx is None:
             raise ValueError("DFlash2 target has no compatible LM head")
-        # A looped target (Inkling2) runs some layers more than once. Its drafters count taps in layer
-        # executions, ending at the final norm's output, as its built-in head does
+        # A looped target runs some layers more than once. Targets defining loop_tap_exports
+        # (Nanbeige) map 0-based virtual layer ids directly to (layer, instance) exports;
+        # otherwise looped targets follow Inkling2's 1-based execution taps ending at final norm.
         loop_map = getattr(target.config, "loop_layer_map", None)
         visits = loop_map() if loop_map is not None else None
         verifier = {"export_state_layers": set(self.config.target_layer_ids)}
         embed_modules = 1
         if visits:
-            from .inkling2_loop_mtp import inkling2_tap_exports
-            norm = target.modules[target.logit_layer_idx - 1] if target.logit_layer_idx > 0 else None
-            if not isinstance(norm, RMSNorm):
-                raise ValueError("DFlash2: the looped target has no final norm before its head")
-            try:
-                exports = inkling2_tap_exports(visits, list(self.config.target_layer_ids))
-            except AssertionError as e:
-                raise ValueError(str(e)) from e
-            verifier = {
-                "export_state_layers": set(exports),
-                "export_state_norm_keys": {norm.key},
-            }
-            # The anchor and mask tokens enter as the target embeds them, through its embedding norm
-            # (Inkling2LoopModel: Embedding, embed_norm, then the block-state expansion)
-            embed_norm = target.modules[1] if len(target.modules) > 1 else None
-            if not (isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm")):
-                raise ValueError("DFlash2: the looped target has no embedding norm after its embedding table")
-            if getattr(target, "loaded_tp", False):
-                raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
-            embed_modules = 2
+            loop_taps = getattr(target.config, "loop_tap_exports", None)
+            if loop_taps is not None:
+                exports = loop_taps(list(self.config.target_layer_ids))
+                verifier = {"export_state_layers": set(exports)}
+                embed_norm = target.modules[1] if len(target.modules) > 1 else None
+                if isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm"):
+                    if getattr(target, "loaded_tp", False):
+                        raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
+                    embed_modules = 2
+            else:
+                from .inkling2_loop_mtp import inkling2_tap_exports
+                norm = target.modules[target.logit_layer_idx - 1] if target.logit_layer_idx > 0 else None
+                if not isinstance(norm, RMSNorm):
+                    raise ValueError("DFlash2: the looped target has no final norm before its head")
+                try:
+                    exports = inkling2_tap_exports(visits, list(self.config.target_layer_ids))
+                except AssertionError as e:
+                    raise ValueError(str(e)) from e
+                verifier = {
+                    "export_state_layers": set(exports),
+                    "export_state_norm_keys": {norm.key},
+                }
+                # The anchor and mask tokens enter as the target embeds them, through its embedding norm
+                # (Inkling2LoopModel: Embedding, embed_norm, then the block-state expansion)
+                embed_norm = target.modules[1] if len(target.modules) > 1 else None
+                if not (isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm")):
+                    raise ValueError("DFlash2: the looped target has no embedding norm after its embedding table")
+                if getattr(target, "loaded_tp", False):
+                    raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
+                embed_modules = 2
         elif any(not 0 <= layer_id < target.config.num_hidden_layers
                  for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
