@@ -143,12 +143,74 @@ class Model_LSMixin(ABC):
         attn_device: torch.device | str | int | None = None,
         export_state_norm_keys: set[str] | None = None,
     ):
+        touched_devices = []
+        params = self.default_load_params(max_chunk_size)
+        completed = False
+        try:
+            yield from self._load_autosplit_body(
+                progressbar = progressbar,
+                reserve_per_device = reserve_per_device,
+                use_per_device = use_per_device,
+                active_devices = active_devices,
+                max_chunk_size = max_chunk_size,
+                max_output_size = max_output_size,
+                max_output_factor = max_output_factor,
+                callback_sync = callback_sync,
+                generator = generator,
+                config = config,
+                modules = modules,
+                verbose = verbose,
+                max_batch_size = max_batch_size,
+                cache_weakrefs = cache_weakrefs,
+                autosplit_no_forward = autosplit_no_forward,
+                export_state_layers = export_state_layers,
+                attached_modules = attached_modules,
+                attn_device = attn_device,
+                export_state_norm_keys = export_state_norm_keys,
+                touched_devices = touched_devices,
+                params = params,
+            )
+            completed = True
+        finally:
+            if not completed:
+                config.stc.abort_deferred_load()
+            if touched_devices:
+                unset_memory_fraction(touched_devices)
+            recurrent_states = params.get("recurrent_states")
+            if recurrent_states is not None:
+                for rs in recurrent_states:
+                    rs.free()
+            config.stc.close()
+
+
+    def _load_autosplit_body(
+        self,
+        progressbar: bool,
+        reserve_per_device: list[int] | None,
+        use_per_device: list[int] | None,
+        active_devices: list[int],
+        max_chunk_size: int,
+        max_output_size: int,
+        max_output_factor: int,
+        callback_sync: Callable[[int, int], None],
+        generator: bool,
+        config: Config,
+        modules: list,
+        verbose: bool,
+        max_batch_size: int,
+        cache_weakrefs: dict,
+        autosplit_no_forward: bool,
+        export_state_layers: set[int | tuple[int, int]] | None,
+        attached_modules: dict[int, list] | None,
+        attn_device: torch.device | str | int | None,
+        export_state_norm_keys: set[str] | None,
+        touched_devices: list[int],
+        params: dict,
+    ):
         current_device_i = 0
         backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
         dummy_state = None
         prev_load_device = None
-        touched_devices = []
-        params = self.default_load_params(max_chunk_size)
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
@@ -183,8 +245,6 @@ class Model_LSMixin(ABC):
                 rl = [m for m in self if m.caps.get("recurrent_cache")]
                 if rl:
                     prepare_for_recurrence(None, params, self)
-
-        recurrent_states = params.get("recurrent_states")
 
         # Per device: the budget the memory fraction enforces, and the largest transient any
         # measuring forward has needed there. A module's forward only proves that ITS transient
@@ -486,17 +546,11 @@ class Model_LSMixin(ABC):
             if generator: yield len(modules), len(modules)
 
             dummy_state = None
-            unset_memory_fraction(touched_devices)
             if verbose:
                 for i in touched_devices:
                     print(f" -- autosplit: cuda:{i} largest measured transient {max_transient.get(i, 0) >> 20} MiB, "
                           f"{torch.cuda.mem_get_info(i)[0] >> 20} MiB free after load")
 
-        if recurrent_states is not None:
-            for rs in recurrent_states:
-                rs.free()
-
-        config.stc.close()
         self.active_devices = active_devices
 
         # Python will not run anything in an async function without at least one yield statement
