@@ -460,9 +460,10 @@ class Model_TPMixin:
                 child_dispatched.append(device)
             conn.send((mp_model_forward_lm_head_argmax, d_args))
 
-        out_pair, v_dtype = self.tp_worker_result(self.tp_output_device)
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = child_dispatched
         self.tp_pending_refs = None if gpu_bcast else (child_in,)
+        out_pair, v_dtype = self.tp_worker_result(self.tp_output_device)
 
         pairs = out_pair.view(*out_pair.shape[:-1], -1, 2)
         vals = pairs[..., 0].view(torch.float32)
@@ -797,12 +798,13 @@ class Model_TPMixin:
                 self.mp_parent_conn[device].send_bytes(msg)
         # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
         # consumed here, child acks drain at the next dispatch
-        r = self.tp_worker_result(self.tp_output_device)
-        assert r is None, "TP logic error"
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
         self.tp_pending_acks.append(-1)
         # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        r = self.tp_worker_result(self.tp_output_device)
+        assert r is None, "TP logic error"
         params.pop("_tp_rewinds", None)
         self.restore_tp_params(params, reserve)
         return None
@@ -843,14 +845,15 @@ class Model_TPMixin:
         # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
         # and drained at the next dispatch, letting the caller queue sampling work on the output
         # device while the child processes finish their module walks
-        out = self.tp_worker_result(self.tp_output_device)
-        assert out is not None, "TP logic error"
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
         if not warmup:
             self.tp_pending_acks.append(-1)
         # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
         # params dict in place, so holding args alone would not keep their shared storages alive
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        out = self.tp_worker_result(self.tp_output_device)
+        assert out is not None, "TP logic error"
         # Warmup passes can trigger cold Triton JIT and GEMM autotuning independently on each rank
         # (TPBackendNull has no collectives), so drain synchronously with a generous timeout rather
         # than letting the next family's cache op hit the short steady-state timeout
