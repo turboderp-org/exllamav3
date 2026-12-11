@@ -244,6 +244,29 @@ blocks any row of a group selected are loaded from the K/V cache once and masked
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
 in the supported range. Set to `0` to disable.
 
+### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
+
+Offload the large K/V pools of eligible sparse attention layers — QSA layers (`k`/`v` or quantized
+`qk`/`qv`/`sk`/`sv`, plus `raw_k`) and fine-grained DSA CSA layers (`compress_rate <= 16`:
+`pool_c`/`pool_q`/`pool_s` and `pool_r`) — to page-locked host RAM exposed via zero-copy device
+views (`pinned_cuda_view`), leaving only the compact indexer planes (`pooled` / `pool_idx`) and
+coarse HCA pools in VRAM. Decode kernels (including the graphed `BC_Attention` and
+`BC_DSV4Attention` paths) read the selected tokens directly over PCIe; multi-query prefill chunks
+stage only the unique referenced blocks/entries once into transient VRAM so GPU L2 bypass does not
+re-read them across query groups. Each offloaded layer is backed by a `PinnedArena` that checks
+`MemAvailable` against `EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than
+triggering an OS OOM. Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or
+`sysmem_num_layers` argument on `Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`,
+overrides this variable). Ignored on dense / non-sparse cache layers.
+
+### `EXL3_SPARSE_KV_SYSMEM_LAYERS` (default: unset)
+
+Integer cap on how many eligible sparse layers (first N, skipping dense and DSA HCA layers) to
+offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, and a positive value
+`N` enables sysmem offload for up to `N` layers without needing `EXL3_SPARSE_KV_SYSMEM=1`. When set,
+takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by `Cache(..., sysmem=False)` or an
+explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
+
 ### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
 
 Prefill chunks (more than 8 query rows, causal, no sliding window, softcap or sinks) attend over a
