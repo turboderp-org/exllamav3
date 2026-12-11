@@ -3,7 +3,7 @@ from typing_extensions import override
 import torch
 from ..constants import PAGE_SIZE
 from .cache import CacheLayer
-from .recurrent import host_copy
+from .recurrent import host_copy, new_checkpoint_handle, mp_cache_recurrent_stash, mp_cache_recurrent_unstash
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..modules import MLAttention
@@ -468,8 +468,10 @@ class MLARingLayerState:
         self.window = module.window
         self.ring_rows = ring_rows(self.window, max_history)
         self.pages_per_slot = self.ring_rows // PAGE_SIZE
-        self.layer = (layer_type or CacheLayer_MLA_fp16)(
-            None, module, cache_id, max_batch_size * self.ring_rows, **(layer_kwargs or {})
+        self._layer_type = layer_type or CacheLayer_MLA_fp16
+        self._layer_kwargs = dict(layer_kwargs or {})
+        self.layer = self._layer_type(
+            None, module, cache_id, max_batch_size * self.ring_rows, **self._layer_kwargs
         )
         self.row_bytes = int(self.layer.storage_size()) // (max_batch_size * self.ring_rows)
         self.device = None
@@ -516,6 +518,8 @@ class MLARingLayerState:
     def block_table(self, slots: tuple) -> torch.Tensor:
         bt = self._block_tables.get(slots)
         if bt is None:
+            if len(self._block_tables) > 4096:
+                self._block_tables.clear()
             pps = self.pages_per_slot
             bt = torch.tensor(
                 [[slot * pps + j for j in range(pps)] for slot in slots], dtype = torch.int32, device = self.device
@@ -547,9 +551,27 @@ class MLARingLayerState:
 
 
     def tp_export(self, plan):
-        raise NotImplementedError(
-            "Tensor-parallel loading is not supported for MLA window rings (load the model with swa_full)"
-        )
+        return {
+            "cls": MLARingLayerState,
+            "args": {
+                "max_batch_size": self.max_batch_size,
+                "max_history": self.max_history,
+                "cache_id": self.cache_id,
+                "layer_type": self._layer_type,
+                "layer_kwargs": self._layer_kwargs,
+            }
+        }
+
+
+class MLARingExportedState:
+    """Lightweight stand-in for an MLARingState in TP worker processes."""
+    exported = True
+
+    def __init__(self, cache: int, slot: int, position: int, window_beg: int):
+        self.cache = cache
+        self.slot = slot
+        self.position = position
+        self.window_beg = window_beg
 
 
 class MLARingState:
@@ -638,10 +660,15 @@ class MLARingState:
 
 
     def stash(self):
-        assert not self.cache.model.loaded_tp, "Tensor-parallel loading is not supported for MLA window rings"
         assert self.position >= self.floor(), "MLARingState: the window of the position is gone"
         stashed = self.stash_header()
-        stashed.update(self.stash_layers(self.cache.get_all_recurrent_layers()))
+        if not self.cache.model.loaded_tp:
+            stashed.update(self.stash_layers(self.cache.get_all_recurrent_layers()))
+        else:
+            fill = self.position - self.window_beg
+            cp_handle = new_checkpoint_handle()
+            self.cache.model.tp_dispatch_all(mp_cache_recurrent_stash, (id(self.cache), cp_handle, self.slot, fill))
+            stashed["tp_handle"] = cp_handle
         return stashed
 
 
@@ -651,12 +678,21 @@ class MLARingState:
         self.window_beg = max(0, self.position - (self.window - 1))
         self.settled = self.position
         fill = self.position - self.window_beg
-        for k, l in self.cache.get_all_recurrent_layers().items():
-            l.unstash(self.slot, stashed[k], fill)
+        if not self.cache.model.loaded_tp:
+            for k, l in self.cache.get_all_recurrent_layers().items():
+                l.unstash(self.slot, stashed[k], fill)
+        else:
+            cp_handle = stashed["tp_handle"]
+            self.cache.model.tp_dispatch_all(mp_cache_recurrent_unstash, (id(self.cache), cp_handle, self.slot, fill))
 
 
     def tp_export(self):
-        raise NotImplementedError("Tensor-parallel loading is not supported for MLA window rings")
+        return MLARingExportedState(
+            cache = id(self.cache),
+            slot = self.slot,
+            position = self.position,
+            window_beg = self.window_beg,
+        )
 
 
     def reset(self):

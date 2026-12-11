@@ -240,6 +240,7 @@ class MLAttention(Module):
         self.cache_layers = []
         self.recurrent_layers = []
         self.tp_cache_lookup = {}
+        self.tp_recurrent_lookup = {}
         self.has_split_cache = False
         self.tp_reduce = False
         self.dispatch_cache = {}
@@ -1351,8 +1352,6 @@ class MLAttention(Module):
         params: dict,
     ):
         cache = params.get("cache")
-        if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
         assert params.get("non_causal_spans") is None, \
@@ -1360,6 +1359,9 @@ class MLAttention(Module):
 
         if self.window_ring:
             return self.decode_ring(x, bsz, seqlen, params, cache_seqlens)
+
+        if self.has_split_cache:
+            cache = self.tp_cache_lookup[cache]
 
         layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
         layer = cache if not hasattr(cache, "layers") else \
@@ -1560,8 +1562,10 @@ class MLAttention(Module):
         rsg = params.get("recurrent_states")
         assert rsg is not None and len(rsg) == bsz, \
             "MLAttention: a window-ring layer attends over a cache through the recurrent states of its rows"
-        assert not rsg[0].exported, "Tensor-parallel loading is not supported for MLA window rings"
-        rsl = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0))
+        if rsg[0].exported:
+            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+        else:
+            rsl = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0))
         host_seqlens = _host_seqlens(params, cache_seqlens)
         plan = self._ring_plan(params, rsg, rsl, bsz, seqlen, host_seqlens, cache_seqlens)
         pieces, bt, k_len, visible = plan
@@ -1580,6 +1584,49 @@ class MLAttention(Module):
             y = self.bc_mla_step(x, params, rsl.layer, bt, ring_seqlens, selection = (sel, k_len))
             if y is not None:
                 return y
+
+        # Sub-chunk long prefills by grouping ring pieces up to _mla_sub_chunk tokens so q/q_lat/o_lat/o
+        # transients stay bounded just like the paged path, while preserving exact ring shifts
+        if _mla_sub_chunk > 0 and bsz * seqlen > _mla_sub_chunk and len(pieces) > 1:
+            sub_seq = max(1, _mla_sub_chunk // bsz)
+            position = params.get("position", 0)
+            positions = get_for_device(params, "positions", self.device, None)
+            position_ids = get_for_device(params, "position_ids", self.device, None)
+            inv_freq = get_for_device(params, "inv_freq", self.device, None)
+            out = None
+            pi = 0
+            while pi < len(pieces):
+                t0 = pieces[pi][0]
+                dt = 0
+                grp = []
+                while pi < len(pieces) and (not grp or dt + pieces[pi][1] <= sub_seq):
+                    a, m, drops, keeps, r_sl, sel = pieces[pi]
+                    grp.append((a - t0, m, drops, keeps, r_sl, sel))
+                    dt += m
+                    pi += 1
+                t1 = t0 + dt
+                x_sub = x[:, t0:t1]
+                if not x_sub.is_contiguous():
+                    x_sub = x_sub.contiguous()
+                cs_sub = cache_seqlens if t0 == 0 else (cache_seqlens + t0)
+                hs_sub = host_seqlens if t0 == 0 else [h + t0 for h in host_seqlens]
+                pos_sub = position + t0
+                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
+                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
+                sub_plan = (grp, bt, k_len, visible)
+                o_sub = self._attend(
+                    x_sub, bsz, dt, params, None, None, bt, cs_sub,
+                    append = None,
+                    host_seqlens = hs_sub,
+                    pos_override = (pos_sub, poss_sub, pids_sub, inv_freq),
+                    sub_chunked = True,
+                    ring = (rsl, rsg, sub_plan, False),
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
+                out[:, t0:t1].copy_(o_sub)
+                del o_sub
+            return out
 
         return self._attend(
             x, bsz, seqlen, params, None, None, bt, cache_seqlens,
@@ -1825,10 +1872,14 @@ class MLAttention(Module):
                 storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_indexer}.{n}"))
         for cl in self.cache_layers:
             storage += cl.storage_size()
+        for rl in self.recurrent_layers:
+            storage += rl.storage_size()
         overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
         for cl in self.cache_layers:
             overhead_s += cl.overhead_size()
+        for rl in self.recurrent_layers:
+            overhead_s += rl.layer.overhead_size()
         # Per-token transients: q (nope + pe) and its absorbed latent form, the latent attention
         # output and the unfolded o rows, plus the new latent/rope row itself
         overhead_s += self.num_q_heads * (self.qk_head_dim + self.kv_lora_rank + self.qk_rope_head_dim) \
@@ -1855,8 +1906,6 @@ class MLAttention(Module):
 
     def tp_export(self, plan, producer):
         assert self.device is not None, "Cannot export module for TP before loading."
-        assert not self.window_ring, \
-            "Tensor-parallel loading is not supported for MLA window rings (load the model with swa_full)"
 
         def _export(child):
             nonlocal producer
@@ -1895,6 +1944,7 @@ class MLAttention(Module):
                 "key_out_gate": self.key_out_gate,
                 "key_sinks": self.key_sinks,
                 "window": self.window,
+                "window_ring": self.window_ring,
                 "table_rope_settings": self.table_rope_settings,
             },
             "num_q_heads": self.num_q_heads,
@@ -1902,6 +1952,7 @@ class MLAttention(Module):
             **{name: (producer.send(t) if (t := getattr(self, name)) is not None else None)
                for name in self._tp_tensors},
             "cache_layers": [cl.tp_export(plan) for cl in self.cache_layers],
+            "recurrent_layers": [rl.tp_export(plan) for rl in self.recurrent_layers],
             "device": self.device,
         }
 
@@ -1944,6 +1995,13 @@ class MLAttention(Module):
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
                     module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+            recurrent_layers = exported.get("recurrent_layers", ())
+            if len(recurrent_layers):
+                module.has_split_cache = True
+                for rl in recurrent_layers:
+                    rli = rl["cls"](module, **rl["args"])
+                    module.recurrent_layers.append(rli)
+                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
 
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True
