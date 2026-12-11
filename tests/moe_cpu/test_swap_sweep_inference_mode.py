@@ -50,6 +50,8 @@ def test_queue_drained_hook_enters_inference_mode():
     seen = []
 
     class Stub:
+        sparse_head = None
+        pipeline = None
         recurrent_cache = None
         disk_page_cache = None
         pagetable = SimpleNamespace(defrag = lambda: seen.append(torch.is_inference_mode_enabled()))
