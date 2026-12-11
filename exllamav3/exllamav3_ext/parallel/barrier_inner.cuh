@@ -55,24 +55,31 @@ __device__ __forceinline__ void pg_barrier_inner
                 else sleep = SYNC_MIN_SLEEP;
             }
 
-            // Release every participant that arrived (all of them unless aborted)
+            // Release every participant that arrived (all of them unless aborted).
+            // System-scope fence acquires all arrivals and publishes prior writes from this device
+            // (including earlier kernels/copies on this stream) before releasing any participant.
             uint32_t arrived = device_mask & ~(1 << this_device) & ~pending;
-            #pragma unroll
-            for (int i = 0; i < MAX_DEVICES; ++i)
-                if (arrived & (1 << i)) stg_wt_u32(release + i, seq[i]);
+            if (arrived)
+            {
+                __threadfence_system();
+                #pragma unroll
+                for (int i = 0; i < MAX_DEVICES; ++i)
+                    if (arrived & (1 << i)) stg_wt_u32(release + i, seq[i]);
+            }
         }
         else
         {
             uint64_t deadline = sync_deadline();
 
             // Between barriers arrive == release for this device, and only this device writes its
-            // arrive counter
+            // arrive counter. System-scope release ensures prior device writes (including earlier
+            // kernels/copies on this stream) are visible system-wide before arrival is observed.
             const uint32_t s = ldg_cv_u32(release + this_device) + 1;
-            stg_wt_u32(arrive + this_device, s);
+            stg_release_sys_u32(arrive + this_device, s);
 
             // Wait for the coordinator to release this device
             uint64_t sleep = SYNC_MIN_SLEEP;
-            while (ldg_cv_u32(release + this_device) != s)
+            while (ldg_acquire_sys_u32(release + this_device) != s)
             {
                 __nanosleep(sleep);
                 if (sleep < SYNC_MAX_SLEEP) sleep <<= 1;
