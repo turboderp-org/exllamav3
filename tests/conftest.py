@@ -303,6 +303,18 @@ def _current_cuda_device(request):
         torch.cuda.set_device(torch.device(request.config.getoption("--device")))
 
 
+@pytest.fixture(autouse = True)
+def _restore_cpu_affinity():
+    # The native CPU expert pool pins the thread that calls it (worker 0 is the caller; in a model that is the expert
+    # worker process). A test that runs the CPU kernels in the test process leaves the main thread pinned to one core,
+    # and every CPU-bound test after it then runs on that core (tests/cache/test_mla_ring_state.py took minutes per
+    # case instead of a fraction of a second). Restore the mask the test started with
+    affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    yield
+    if affinity is not None and os.sched_getaffinity(0) != affinity:
+        os.sched_setaffinity(0, affinity)
+
+
 @pytest.fixture(scope = "module", autouse = True)
 def _release_gpu_memory_between_modules():
     # Test modules share one process (and under xdist one worker per GPU), so workspaces a module leaves in the
