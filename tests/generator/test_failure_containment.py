@@ -1,16 +1,17 @@
 """
 Regression tests for per-job failure containment in Generator.
 
-A job whose allocate_pages() or prefill() raises must not take the generator
-down with it: the failure is contained by Generator.reap_failed_job, which
-releases the job's resources, drops it from the active set and emits an error
-result carrying the standard serial/stage/eos contract. Without containment
-the exception escapes to AsyncGenerator._run_iteration, which latches
-self.error permanently and makes the generator unusable for every subsequent
-job.
+A job whose allocate_pages(), prefill() or receive_sample() raises must not take the generator
+down with it: the failure is contained by Generator.reap_failed_job, which releases the job's
+resources, drops it from the active set and emits an error result carrying the standard
+serial/stage/eos contract. Without containment the exception escapes to
+AsyncGenerator._run_iteration, which latches self.error permanently and makes the generator
+unusable for every subsequent job.
 
-No GPU or model is required: Generator is instantiated via __new__ and given
-stub jobs, so the test exercises only the scheduling/cleanup logic.
+No GPU or model is required: Generator is instantiated via __new__ and given stub jobs, so the
+test exercises only the scheduling/cleanup logic. The generation-phase test drives
+Generator.iterate_gen's single-token decode path on host tensors: the staging kernel is host-side,
+and its pinned arena/buffer are swapped for unpinned ones so nothing needs a device.
 """
 
 import logging
@@ -19,6 +20,7 @@ import pytest
 import torch
 
 from exllamav3 import ArgmaxSampler
+from exllamav3.constants import PAGE_SIZE
 from exllamav3.generator.generator import Generator
 from exllamav3.generator.async_generator import AsyncGenerator
 
@@ -229,3 +231,161 @@ def test_sync_generate_raises_on_error_result():
             sampler = ArgmaxSampler(),
         )
     assert ctx.value is error
+
+
+class StubTokenIds:
+    def __init__(self, length):
+        self.tensor = torch.arange(length, dtype = torch.long)
+
+    def __len__(self):
+        return self.tensor.shape[-1]
+
+    def torch_slice(self, a, b):
+        return self.tensor[a:b]
+
+
+class StubCachePage:
+    def __init__(self, kv_position):
+        self.ref_count = 1
+        self.kv_position = kv_position
+        self.sequence = torch.zeros(PAGE_SIZE, dtype = torch.long)
+        self.can_revert = True
+
+
+class StubDecodeSequence:
+    """A sequence mid-generation, as iterate_gen's decode-row staging expects it"""
+    def __init__(self, kv_position = 300):
+        self.kv_position = kv_position
+        self.sequence_ids = StubTokenIds(kv_position + 1)
+        self.block_index_tensor = torch.arange(16, dtype = torch.int32)
+        self.allocated_pages = [StubCachePage(p % PAGE_SIZE) for p in range(kv_position // PAGE_SIZE + 1)]
+
+
+class StubDecodeJob:
+    def __init__(self, name, fail_in = None):
+        self.name = name
+        self.fail_in = fail_in
+        self.sequences = [StubDecodeSequence()]
+        self.serial_number = 0
+        self.identifier = name
+        self.embeddings = []
+        self.filters = []
+        self.filter_futures = []
+        self.logit_masks = []
+        self.new_tokens = 1
+        self.min_new_tokens = -1
+        self.time_first_token = 0.0
+        self.recurrent_state = None
+        self.checkpoint = None
+        self.forced_ids = None
+        self.checkpoint_rewound = False
+        self.rejected_draft_tokens = 0
+        self.deallocated = False
+
+    def is_prefill_done(self):
+        return True
+
+    def get_max_seq_len(self):
+        return len(self.sequences[0].sequence_ids)
+
+    def prepare_logit_mask(self):
+        pass
+
+    def prepare_sampling_past_ids(self):
+        pass
+
+    def receive_logits(self, token_logits):
+        return (torch.zeros(1, dtype = torch.long), None, None, None)
+
+    def receive_sample(self, token_logits, next_token, next_k_tokens, next_k_probs, next_prob, results):
+        if self.fail_in == "receive_sample":
+            raise RuntimeError(f"sampling failure for {self.name}")
+        return False, next_token, None
+
+    def deallocate_pages(self):
+        self.deallocated = True
+
+
+class StubDecodeModel:
+    caps = {}
+    loaded_tp = False
+
+    def forward(self, input_ids, params):
+        return torch.zeros((input_ids.shape[0], 1, 8))
+
+    def prefetch_tokens(self, ids):
+        pass
+
+
+def _cpu_stage_arena(self, rows: int, width: int, with_positions: bool):
+    """_stage_arena without the pinned allocation"""
+    key = (rows, width, with_positions)
+    arena = self.stage_arenas.get(key)
+    if arena is None:
+        n = rows * width + rows * (2 if with_positions else 1)
+        host = torch.zeros((n,), dtype = torch.int32)
+        arena = self.stage_arenas[key] = (host, Generator._arena_views(host, rows, width, with_positions), {})
+    return arena
+
+
+def _cpu_staging(self, name, rows: int, width: int | None = None, dtype = torch.int32):
+    """_staging without the pinned allocation"""
+    key = (name, width)
+    buf = self.staging_buffers.get(key)
+    if buf is None or buf.shape[0] < rows:
+        alloc_rows = max(rows, 32)
+        shape = (alloc_rows,) if width is None else (alloc_rows, width)
+        buf = self.staging_buffers[key] = torch.zeros(shape, dtype = dtype)
+    return buf[:rows]
+
+
+def make_decode_generator(jobs):
+    """A generator with one prefill-done batch of jobs, enough for a single-token decode round"""
+    generator = Generator.__new__(Generator)
+    generator.active_jobs = list(jobs)
+    generator.pending_jobs = []
+    generator.model = StubDecodeModel()
+    generator.cache = type("C", (), {"initialized": True})()
+    generator.draft_cache = None
+    generator.draft_model = None
+    generator.mtp_draft = False
+    generator.dflash_draft = False
+    generator.draft_recurrent = False
+    generator.target_recurrent = False
+    generator.ngram_match_min = 0
+    generator.recurrent_cache = None
+    generator.sparse_head = None
+    generator.draft_calibrator = None
+    generator._draft_conf_round = None
+    generator.record_draft_stats = False
+    generator.prev_ids = None
+    generator.stage_devices = []
+    generator.stage_arenas = {}
+    generator.staging_buffers = {}
+    generator.sample_pinned = torch.zeros((8, 1), dtype = torch.long)
+    generator.num_remaining_jobs = lambda: 1
+    generator.on_queue_drained = lambda: None
+    generator._sync_verify_pass = lambda device: None
+    generator._stage_arena = _cpu_stage_arena.__get__(generator)
+    generator._staging = _cpu_staging.__get__(generator)
+    return generator
+
+
+def test_failing_receive_sample_is_contained_in_iterate_gen():
+    """The sampling phase reaps a failing job like prefill does, so the round's other jobs and every
+    later request keep their generator. Without it the exception escapes iterate_gen and latches
+    AsyncGenerator.error, which takes down every job in flight"""
+    bad = StubDecodeJob("bad", fail_in = "receive_sample")
+    good = StubDecodeJob("good")
+    for i, job in enumerate((bad, good)):
+        job.serial_number = i
+    generator = make_decode_generator([bad, good])
+    results = []
+    generator.iterate_gen(results)
+    assert bad.deallocated
+    assert bad not in generator.active_jobs
+    assert good in generator.active_jobs
+    error_results = [r for r in results if r.get("stage") == "error"]
+    assert len(error_results) == 1
+    assert error_results[0]["job"] is bad
+    assert isinstance(error_results[0]["error"], RuntimeError)
