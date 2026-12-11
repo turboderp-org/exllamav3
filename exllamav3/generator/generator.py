@@ -1786,6 +1786,23 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    def _sample_job(self, job, token_logits, sampled, results: list, failures: list):
+        """
+        One job's sampling decision for a forward pass, i.e. receive_sample with per-job failure
+        containment: a job that raises here (a filter, a recurrent rewind the state cannot satisfy)
+        is recorded in ``failures`` and returns None instead of letting the exception escape
+        iterate(), which would latch AsyncGenerator.error and end the iteration task for every job,
+        as reap_failed_job does for allocate_pages and prefill. The reaping itself is left to the
+        caller because logit_mapping, batch_states and accepted_lengths index the job positionally
+        for the rest of the round
+        """
+        try:
+            return job.receive_sample(token_logits, *sampled, results)
+        except Exception as e:
+            failures.append((job, e))
+            return None
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -1946,6 +1963,8 @@ class Generator:
         accepted_lengths = []
         rewound_jobs = set()
         j = 0
+        # Jobs whose sampling raised this round, reaped once the round's positional bookkeeping is done
+        failures = []
 
         # Reject the trailing draft positions after the last accepted token at index i: count them, roll back the
         # job's recurrent state and return cache pages to the accepted position
@@ -2001,14 +2020,15 @@ class Generator:
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
             for job, token_logits, (next_token, next_k_tokens, next_k_probs, next_prob) in launched:
-                eos, sampled_token, rq = job.receive_sample(
-                    token_logits,
-                    next_token,
-                    next_k_tokens,
-                    next_k_probs,
-                    next_prob,
-                    results,
+                sampled = self._sample_job(
+                    job, token_logits,
+                    (next_token, next_k_tokens, next_k_probs, next_prob), results, failures,
                 )
+                if sampled is None:
+                    # Reaped after the round; this job contributed no token to the round's bookkeeping
+                    accepted_lengths.append(0)
+                    continue
+                eos, sampled_token, rq = sampled
                 # Single-token rewinds need no batch cleanup, but the post-batch draft carry update must still be
                 # suppressed so it doesn't resurrect a stale MTP state
                 if job.checkpoint_rewound:
@@ -2072,6 +2092,7 @@ class Generator:
                 job_logits = batch_logits[a:b, :, :]
                 accepted_length = 1
                 rejected = 0
+                sampled_token = None
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -2095,14 +2116,17 @@ class Generator:
                         next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
                             token_logits,
                         )
-                    eos, sampled_token, rq = job.receive_sample(
-                        token_logits,
-                        next_token,
-                        next_k_tokens,
-                        next_k_probs,
-                        next_prob,
-                        results,
+                    sampled = self._sample_job(
+                        job, token_logits,
+                        (next_token, next_k_tokens, next_k_probs, next_prob), results, failures,
                     )
+                    if sampled is None:
+                        # The job is reaped after the round: the remaining logit positions extend a
+                        # sequence that is going away, and -1 keeps the settle rewind and the draft
+                        # stats below off its state
+                        rejected = -1
+                        break
+                    eos, sampled_token, rq = sampled
 
                     # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
                     # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
@@ -2196,11 +2220,16 @@ class Generator:
                             accepted_length - 1,
                         ))
 
-                # The last sampled token leads the next forward
-                self.model.prefetch_tokens([sampled_token.item()])
+                # The last sampled token leads the next forward. A job reaped for a failed sample has none
+                if sampled_token is not None:
+                    self.model.prefetch_tokens([sampled_token.item()])
 
                 accepted_lengths.append(accepted_length)
                 j += 1
+
+        # A job whose sampling failed kept its round's accepted length at 0 and its rejected count at -1: the
+        # consumers below update drafter state, so they skip the job instead of reading those sentinels
+        failed_ids = {id(job) for job, _ in failures}
 
         if self.sparse_head is not None:
             self._sparse_head_update(batch_jobs, accepted_lengths)
@@ -2218,7 +2247,7 @@ class Generator:
                 conf = st["conf"][row]
                 ids_full = st["ids"][row]
                 row += 1
-                if id(job) in rewound_jobs:
+                if id(job) in rewound_jobs or id(job) in failed_ids:
                     continue
                 a = accepted_length - 1
                 for i in range(a):
@@ -2240,8 +2269,8 @@ class Generator:
                     continue
                 accepted_drafts = accepted_lengths[accepted_idx] - 1
                 accepted_idx += 1
-                if id(job) in rewound_jobs or job.recurrent_state is None:
-                    continue   # a checkpoint rewind replaced the pair
+                if id(job) in rewound_jobs or id(job) in failed_ids or job.recurrent_state is None:
+                    continue   # a checkpoint rewind replaced the pair; a failed sample left no accepted token
                 ds = job.recurrent_state.draft
                 ds.rewind(max(0, ds.last_history - accepted_drafts))
 
@@ -2306,6 +2335,12 @@ class Generator:
                 job.mtp_last_aux = [
                     s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
                 ]
+
+        # Jobs whose sampling raised this round are reaped here: logit_mapping, batch_states and
+        # accepted_lengths above index them positionally, so their pages and recurrent state have
+        # to survive the round's bookkeeping
+        for job_, error in failures:
+            self.reap_failed_job(job_, error, results)
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
