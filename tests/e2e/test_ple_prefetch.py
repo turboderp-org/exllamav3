@@ -91,9 +91,11 @@ def test_embeddings_identical_with_and_without_prefetch(runs):
 def test_every_prefill_chunk_is_prefetched(runs):
     a, _ = runs
     assert a["large"] >= 5, a["sizes"]
-    # every prefill-sized chunk was staged ahead (job prediction or the model's own hook), nothing else was
+    # Every prefill-sized chunk was staged ahead via prefetch(); decode-sized forwards on disk-streamed
+    # tables use prefetch_decode() (not counted in prefetch_stats hit/miss) while cold, so misses cannot
+    # exceed the decode-sized forwards
     assert a["stats"]["hit"] == a["large"], a
-    assert a["stats"]["miss"] == a["small"], a
+    assert a["stats"]["miss"] <= a["small"], a
     assert a["stats"]["retired"] == 0, a
 
 
