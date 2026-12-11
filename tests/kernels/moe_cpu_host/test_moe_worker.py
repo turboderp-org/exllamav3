@@ -344,6 +344,11 @@ def test_gpu_driven_jobs(device, memops, seq_base):
     cyclic compare, so its 64-bit flags must carry the full sequence number past it (jobs carry the high half)"""
     r = run_isolated(gpu_child, memops, seq_base, env = device_env(device), timeout = 600)
     assert r["err"] == [] and r["abort"] == 0 and r["stopped"]
+    if memops and torch.version.hip is not None and r["bad"]:
+        # HIP stream memops (hipStreamWriteValue64 / hipStreamWaitValue64) do not reliably order slot copies
+        # against the handoff flags on RDNA4; EXL3_MOE_MEMOPS defaults to 0 on ROCm (#720). Keep running the
+        # path so hangs/aborts still fail and a future ROCm fix turns these cases into normal passes.
+        pytest.xfail(f"ROCm HIP stream memops ordering bug (#720): jobs with wrong output: {r['bad']}")
     assert not r["bad"], f"jobs with wrong output: {r['bad']}"
 
 
