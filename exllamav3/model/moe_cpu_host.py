@@ -471,6 +471,130 @@ def _win32_large_page_alloc(size: int, min_size: int):
     return buf
 
 
+
+
+class _Win32SharedView:
+    """Wrapper over a Windows CreateFileMappingW / OpenFileMappingW + MapViewOfFile view
+    (supports SEC_LARGE_PAGES 2 MiB shared sections). Exposes .buf, buffer protocol, len(),
+    and .close() so it drops cleanly into both _HugeArena (worker) and MoeCpuHost (parent)."""
+
+    def __init__(self, handle, addr: int, size: int):
+        import ctypes
+        self._handle = handle
+        self._addr = addr
+        self._size = size
+        self._arr = (ctypes.c_uint8 * size).from_address(addr)
+        self.buf = memoryview(self._arr)
+
+    def __len__(self):
+        return self._size
+
+    def __buffer__(self, flags):  # PEP 688 (Python 3.12+); 3.10/3.11 callers use .buf
+        return memoryview(self._arr)
+
+    def close(self):
+        import ctypes
+        if self.buf is not None:
+            try:
+                self.buf.release()
+            except Exception:
+                pass
+            self.buf = None
+        self._arr = None
+        k32 = ctypes.WinDLL("kernel32", use_last_error = True)
+        if self._addr:
+            k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+            k32.UnmapViewOfFile(ctypes.c_void_p(self._addr))
+            self._addr = 0
+        if self._handle:
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(ctypes.c_void_p(self._handle))
+            self._handle = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _win32_large_shared_alloc(size: int, min_size: int, name: str):
+    """Allocate a named Windows pagefile-backed section with SEC_LARGE_PAGES (2 MiB pages),
+    halving the request down to `min_size` on fragmentation failure. Returns _Win32SharedView
+    or None if large pages are unavailable."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    global _WIN32_LARGE_PAGE_SUPPORT
+    k32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    k32.GetLargePageMinimum.restype = ctypes.c_size_t
+
+    if _WIN32_LARGE_PAGE_SUPPORT is None:
+        lp_min = k32.GetLargePageMinimum()
+        _WIN32_LARGE_PAGE_SUPPORT = bool(lp_min) and _win32_enable_lock_memory_privilege()
+    if not _WIN32_LARGE_PAGE_SUPPORT:
+        return None
+
+    gran = k32.GetLargePageMinimum()
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    PAGE_READWRITE = 0x04
+    SEC_COMMIT = 0x08000000
+    SEC_LARGE_PAGES = 0x80000000
+    FILE_MAP_ALL_ACCESS = 0xF001F
+    FILE_MAP_LARGE_PAGES = 0x20000000
+
+    k32.CreateFileMappingW.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR]
+    k32.CreateFileMappingW.restype = wt.HANDLE
+    k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+
+    want = (size + gran - 1) // gran * gran
+    floor = (min_size + gran - 1) // gran * gran
+    while True:
+        h = k32.CreateFileMappingW(
+            INVALID_HANDLE_VALUE, None,
+            PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+            want >> 32, want & 0xFFFFFFFF, name,
+        )
+        if h:
+            addr = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS | FILE_MAP_LARGE_PAGES, 0, 0, want)
+            if not addr:
+                addr = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, want)
+            if addr:
+                return _Win32SharedView(h, addr, want)
+            k32.CloseHandle(h)
+        if want <= floor:
+            return None
+        want = max(want >> 1, floor)
+
+
+def _win32_open_shared_section(name: str, size: int):
+    """Open an existing named Windows section (regular or SEC_LARGE_PAGES) by name."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    FILE_MAP_ALL_ACCESS = 0xF001F
+    FILE_MAP_LARGE_PAGES = 0x20000000
+    k32.OpenFileMappingW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    k32.OpenFileMappingW.restype = wt.HANDLE
+    k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+
+    h = k32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, name)
+    if not h:
+        return None
+    addr = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS | FILE_MAP_LARGE_PAGES, 0, 0, size)
+    if not addr:
+        addr = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size)
+    if not addr:
+        k32.CloseHandle(h)
+        return None
+    return _Win32SharedView(h, addr, size)
+
+
 def _fractional_native_subset(native, q, p, e):
     """Native halfwords for planes[..., p::2, e::2], retaining the tile-prefix strides."""
     # q is odd: the even plane/lane steps leave xor 1 entirely in the start index.
@@ -598,14 +722,25 @@ class _HugeArena:
                     f"{avail_phys >> 20} MiB of physical RAM and {avail_commit >> 20} MiB of commit "
                     f"are available. Free RAM, offload fewer experts, or unset EXL3_MOE_PINNED_ARENA.")
             name = f"exl3_moe_arena_{os.getpid()}_{index}"
-            try:
-                m = mmap.mmap(-1, size, tagname = name)
-            except OSError as e:
-                raise RuntimeError(
-                    f"CPU MoE pinned arena: cannot create the {size >> 20} MiB section for chunk "
-                    f"{index} ({e.strerror}). Free RAM or commit, or unset EXL3_MOE_PINNED_ARENA.") from e
+            m = None
+            if TUNING.arena_hugepage:
+                floor = max(16 << 20, (min_bytes + (2 << 20) - 1) & ~((2 << 20) - 1))
+                ceiling = self.win32_large_ceiling
+                if ceiling is None or ceiling >= floor:
+                    m = _win32_large_shared_alloc(
+                        size if ceiling is None else min(size, ceiling), floor, name)
+                    self.win32_large_ceiling = len(m) if m is not None else floor // 2
+            if m is not None:
+                self.win32_large_bytes += len(m)
+            else:
+                try:
+                    m = mmap.mmap(-1, size, tagname = name)
+                except OSError as e:
+                    raise RuntimeError(
+                        f"CPU MoE pinned arena: cannot create the {size >> 20} MiB section for chunk "
+                        f"{index} ({e.strerror}). Free RAM or commit, or unset EXL3_MOE_PINNED_ARENA.") from e
             if self.conn is not None:
-                self.conn.send(("chunk", index, size, name))
+                self.conn.send(("chunk", index, len(m), name))
         elif self.shared:
             flags = 0
             if self.huge == "1g":
@@ -1321,8 +1456,11 @@ class MoeCpuHost:
         self._pin_pending_chunk()
         assert index == len(self.arena_maps), "arena chunk published out of order"
         if name is not None:
-            # Opening by name fails loudly if the worker already dropped the section
-            m = shared_memory.SharedMemory(name = name)
+            # Opening by name fails loudly if the worker already dropped the section.
+            # Prefer Win32 OpenFileMappingW + MapViewOfFile so SEC_LARGE_PAGES sections open cleanly.
+            m = _win32_open_shared_section(name, size) if os.name == "nt" else None
+            if m is None:
+                m = shared_memory.SharedMemory(name = name)
         else:
             with socket.socket(fileno = os.dup(self.conn.fileno())) as sock:
                 _, fds, _, _ = socket.recv_fds(sock, 1, 1)
