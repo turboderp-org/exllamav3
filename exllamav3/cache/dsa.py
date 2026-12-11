@@ -304,13 +304,14 @@ class DSV4State:
         self.last_history = 0
 
     def rollback_capacity(self):
+        ring_cap = self.position - self.window_beg
         if not self.inplace_rollback:
             # Only immediately after a pass that recorded history (as ShortConvState); further
             # back the rewind restores a stashed checkpoint and replays, which has no length
             # limit. The rewind that settles a speculative pass stays in range because it never
             # exceeds that pass's own history
-            return self.last_history
-        return self.position - self.window_beg
+            return min(self.last_history, ring_cap)
+        return ring_cap
 
     def post_advance(self):
         self.window_beg += self.wshift
