@@ -34,10 +34,10 @@ def inference_mode():
         yield
 
 
-def build(slots, device, root, disk_size = 1 << 30, fingerprint = "test"):
-    tensor = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = device)
+def build(slots, device, root, disk_size = 1 << 30, fingerprint = "test", width = 64):
+    tensor = torch.zeros((NUM_PAGES, width), dtype = torch.float16, device = device)
     cache_obj = SimpleNamespace(layers = {0: FakeCacheLayer([tensor, None])})
-    tier = CPUPageCache([cache_obj], slots * 4096)
+    tier = CPUPageCache([cache_obj], slots * max(4096, width * 2))
     # Checkpoint spacing off unless a test sets it: the small positions used here would otherwise be refused
     disk = DiskPageCache(str(root), [cache_obj], tier, disk_size, fingerprint = fingerprint, min_state_distance = 0)
     tier.attach_disk(disk)
@@ -681,8 +681,10 @@ def test_make_room_terminates_when_only_anchored_checkpoints_remain(device, tmp_
 def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device, tmp_path):
     # Directory A is in use (its tier is open) and holds a chain of four. B opens with a root budget that
     # leaves it no share; its writes make room by taking A's least recently used leaf pages, tail first, and
-    # A's owner finds the taken page gone on its next read
-    tier_a, disk_a, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "aaaa")
+    # A's owner finds the taken page gone on its next read. Pages are 64 KiB here so SQLite's open -shm/-wal
+    # files (~50 KiB) on B do not exceed A's remaining share when A refreshes before B closes
+    w = 32768
+    tier_a, disk_a, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "aaaa", width = w)
     prev = None
     for tag in range(1, 5):
         tier_a.store(page(tag, tag, prev), serial = tag)
@@ -696,7 +698,7 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     disk_a._retract_budget()
     disk_a.root_size = disk_a.max_size = root
     disk_a._declare_budget()
-    tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "bbbb")
+    tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "bbbb", width = w)
     assert os.path.isdir(disk_a.dir) and 0 <= disk_b.max_size < page_bytes
     # Over B's share but within the reclaim chunk: written, with the reclaim queued behind it
     tier_b.store(page(11, 11 % NUM_PAGES), serial = 11)
@@ -713,10 +715,11 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     assert disk_a.has_page(phash(4))                                # A's mirror has not noticed yet
     assert disk_a.read_page_into(phash(4), None) is None            # ... and drops it when the read misses
     assert not disk_a.has_page(phash(4))
+    disk_a.flush()                                                  # refresh while B is still open must keep A's root
     disk_b.close(); tier_b.close()
     disk_a.close(); tier_a.close()
     # Reopened, A's index agrees with its files
-    tier_a2, disk_a2, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "aaaa")
+    tier_a2, disk_a2, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "aaaa", width = w)
     assert not disk_a2.has_page(phash(4)) and disk_a2.has_page(phash(1))
     disk_a2.close(); tier_a2.close()
 
