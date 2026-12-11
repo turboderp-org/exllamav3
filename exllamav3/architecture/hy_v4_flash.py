@@ -10,6 +10,8 @@ from ..modules import (
 )
 from ..modules.hyperconnections import ExpandStreams, HyperConnection, HyperHead
 from ..modules.attn import prepare_for_attn
+from ..cache.recurrent_util import prepare_for_recurrence
+from ..cache.mla import MLARingState
 from .hy_v4_flash_dfly import HyV4FlashDFlyModel
 from .hy_v4_flash_vision import HyV4FlashVisionModel, read_hy_v4_vision_config
 
@@ -188,9 +190,15 @@ class HyV4FlashModel(Model):
         self,
         config: HyV4FlashConfig,
         key_prefix: str = "model",
+        swa_full: bool = False,
         **kwargs
     ):
         super().__init__(config, **kwargs)
+
+        # Sliding layers keep a window ring (recurrent state) instead of a full-length cache, unless swa_full
+        self.swa_full = swa_full
+        self.window_rings = not swa_full and config.sliding_window > 0 and \
+            "sliding" in config.layer_types[:config.num_hidden_layers]
 
         self.modules += [
             Embedding(
@@ -279,6 +287,13 @@ class HyV4FlashModel(Model):
         self.caps.update({"mrope": True})
         self.g_rope = RoPE("cpu", config.rope_settings_indexed)
 
+        if self.window_rings:
+            self.caps.update({
+                "recurrent_states": True,
+                "default_recurrent_checkpoint_interval": 2048,
+            })
+            self.recurrent_state_cls = MLARingState
+
     def make_attn(self, idx: int, key: str) -> MLAttention:
         config = self.config
         sliding = config.layer_types[idx] == "sliding"
@@ -302,6 +317,7 @@ class HyV4FlashModel(Model):
             key_out_gate = "linear_gate",
             key_sinks = "learnable_sink_param",
             window = config.sliding_window if sliding else 0,
+            window_ring = sliding and self.window_rings,
             indexer_mode = None if sliding else "full",
             index_n_heads = config.index_n_heads,
             index_head_dim = config.index_head_dim,
@@ -453,6 +469,8 @@ class HyV4FlashModel(Model):
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         params["input_ids"] = input_ids
+        if self.window_rings:
+            prepare_for_recurrence(input_ids, params, self)
         return prepare_for_attn(input_ids, params)
 
     @override
