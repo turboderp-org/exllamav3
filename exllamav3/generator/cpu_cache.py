@@ -376,7 +376,16 @@ class CPUPageCache:
 
         # The slot's previous tenant may still have copies in flight on the streams (a restore of it enqueued
         # by an earlier allocation, or its own store); the reader waits for them before writing the slab
-        disk.submit_promotion(phash, slot, done, self.slot_events.pop(slot, []))
+        events = self.slot_events.pop(slot, [])
+        try:
+            disk.submit_promotion(phash, slot, done, events)
+        except BaseException:
+            # The read was never queued, so nothing would ever complete the entry: mark it failed (fetch() then
+            # drops it and the page is prefilled) instead of leaving every later fetch() of it waiting forever
+            if events:
+                self.slot_events[slot] = events
+            done(None)
+            raise
         self.metrics["promotions"] += 1
         return e
 

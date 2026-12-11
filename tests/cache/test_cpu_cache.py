@@ -143,3 +143,31 @@ def test_slots_are_pinned_and_round_trip(device):
     torch.cuda.synchronize(device)
     assert torch.equal(tensor[:, 0].cpu(), torch.arange(NUM_PAGES, 0, -1, dtype = torch.float16))
     cache.close()
+
+
+class _UnsubmittableDisk:
+    """Disk tier stand-in that has every page but fails to queue the read"""
+    def has_page(self, phash):
+        return True
+
+    def page_prev_hash(self, phash):
+        return None
+
+    def submit_promotion(self, phash, slot, done, events):
+        raise RuntimeError("submit failed")
+
+
+def test_a_promotion_that_cannot_be_submitted_does_not_block_fetch(device):
+    # begin_promote() registers the entry with a pending event before it queues the disk read. When queuing
+    # raised (under TP: a dispatch error on the output rank), nothing ever set the event, and the next fetch() of
+    # the page, from a later job with the same prefix, waited on it forever with the generator stalled. The entry
+    # must end up failed instead, so fetch() drops it and the page is prefilled
+    cache = build(8, device)
+    cache.disk_tier = _UnsubmittableDisk()
+    h = phash(1)
+    with pytest.raises(RuntimeError, match = "submit failed"):
+        cache.begin_promote(h, serial = 1)
+    e = cache.entries[h]
+    assert e["pending"].is_set() and e["failed"]
+    assert cache.fetch(h, 0, serial = 2) is None
+    assert h not in cache.entries

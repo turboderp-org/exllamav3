@@ -947,7 +947,16 @@ class PseudoParentConn:
             log_tp(self.device, f"Pseudoprocess worker quit message")
         else:
             fn, args = msg
-            self.result = fn(self.local_context, *args)
+            # Behave like the child workers' dispatch loop: run in inference mode (the caller can be a thread outside
+            # it, e.g. generator.enqueue() -> disk cache prefetch -> tp_dispatch_all() flushing pending recurrent
+            # rewinds, and the cache state tensors are inference tensors), and hand an exception back as the result
+            # instead of raising it here. The caller then still collects the replies of the child workers for the same
+            # command before the error surfaces in tp_worker_result(), so the pipes stay in step
+            try:
+                with torch.inference_mode():
+                    self.result = fn(self.local_context, *args)
+            except Exception as e:
+                self.result = e
 
 
     def poll(self, timeout):
