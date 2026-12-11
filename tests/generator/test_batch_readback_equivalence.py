@@ -24,8 +24,10 @@ import torch
 import exllamav3.generator.generator as gen_mod
 from exllamav3 import Generator, Job, Filter
 from exllamav3.generator.sampler import (
+    AdaptivePSampler,
     ArgmaxSampler,
     CategoricalSampler,
+    ComboSampler,
     CustomSampler,
     SS_Argmax,
     SS_BanTokens,
@@ -98,7 +100,7 @@ def gen2(lm):
 
 
 def run_job(gen, tok, input_ids, sampler, new_tokens = NEW_TOKENS, min_new_tokens = 0,
-            filters = None, no_batch_readback = False):
+            filters = None, no_batch_readback = False, seed = None):
     """
     Run one job to completion with the given batched-readback flag; returns (sequence ids,
     draft tokens verified, draft tokens rejected).
@@ -107,7 +109,7 @@ def run_job(gen, tok, input_ids, sampler, new_tokens = NEW_TOKENS, min_new_token
     gen_mod._NO_BATCH_READBACK = no_batch_readback
     try:
         job = Job(input_ids = input_ids, max_new_tokens = new_tokens, sampler = sampler,
-                  min_new_tokens = min_new_tokens, filters = filters)
+                  min_new_tokens = min_new_tokens, filters = filters, seed = seed)
         gen.enqueue(job)
         while gen.num_remaining_jobs():
             gen.iterate()
@@ -157,6 +159,32 @@ def test_greedy_rep_penalty(gen, tok, ids):
     # kept mild: a strong one breaks the repetition the n-gram drafter needs, and no window gets verified
     equivalent(gen, tok, input_ids = ids,
                sampler = CustomSampler([SS_RepP(1.05), SS_Argmax()]))
+
+
+@pytest.mark.parametrize(
+    "make_sampler",
+    [
+        lambda: AdaptivePSampler(min_p = 0.08, target = 0.5, decay = 0.9),
+        lambda: ComboSampler(min_p = 0.08, adaptive_target = 0.5, adaptive_decay = 0.9),
+    ],
+    ids = ["adaptive_p", "combo_adaptive_p"],
+)
+def test_stateful_adaptive_p(gen, tok, ids, make_sampler):
+    # Stateful sampler: batched readback would advance SS_AdaptiveP's running state on rejected
+    # draft positions, so both paths must stay on the serial loop and produce identical outputs
+    # and final sampler state for the same seed.
+    sampler_a = make_sampler()
+    sampler_b = make_sampler()
+    seq_a, acc_a, rej_a = run_job(gen, tok, input_ids = ids, sampler = sampler_a,
+                                  no_batch_readback = False, seed = 12345)
+    seq_b, acc_b, rej_b = run_job(gen, tok, input_ids = ids, sampler = sampler_b,
+                                  no_batch_readback = True, seed = 12345)
+    assert acc_a + rej_a > 0 and acc_b + rej_b > 0, "no draft tokens were verified"
+    assert seq_a == seq_b, f"readback paths diverged: batched={seq_a} serial={seq_b}"
+    step_a = next(s for s in sampler_a.steps if s.__class__.__name__ == "SS_AdaptiveP")
+    step_b = next(s for s in sampler_b.steps if s.__class__.__name__ == "SS_AdaptiveP")
+    assert float(step_a.weighted_sum) == pytest.approx(float(step_b.weighted_sum), rel = 1e-6, abs = 1e-6)
+    assert step_a.total_weight == pytest.approx(step_b.total_weight, rel = 1e-6, abs = 1e-6)
 
 
 class TriggeredAllowSetFilter(AllowSetFilter):

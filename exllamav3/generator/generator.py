@@ -2051,6 +2051,7 @@ class Generator:
                     and job.new_tokens >= job.min_new_tokens
                     and not any(f.is_active or f.trigger_token is not None for f in job.filters)
                     and not job.sampler.reqs_past_ids
+                    and not job.sampler.is_stateful
                 )
                 if not batchable:
                     continue
@@ -2075,8 +2076,9 @@ class Generator:
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
-                # (repetition penalty), no banned-string checkpoint, and outside the min_new_tokens mask
-                # window (token healing, new_tokens < 0, is covered by the last test). Such jobs had their
+                # (repetition penalty), no stateful sampler (e.g. Adaptive-P, whose running state would be
+                # mutated by rejected positions), no banned-string checkpoint, and outside the min_new_tokens
+                # mask window (token healing, new_tokens < 0, is covered by the last test). Such jobs had their
                 # samplers launched in pass 1 above, in serial-loop order (each position's RNG draw is
                 # unchanged), and read back with the batch; the walk here is host-only. Constrained jobs
                 # take the serial loop: a dormant triggered filter can activate on a token inside the window

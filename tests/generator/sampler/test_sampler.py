@@ -19,6 +19,7 @@ import exllamav3.generator.sampler.custom as sampler_custom
 from exllamav3 import TopKSampler, TopPSampler
 from exllamav3.generator.sampler.custom import (
     CustomSampler,
+    SS_AdaptiveP,
     SS_Argmax,
     SS_BanTokens,
     SS_DRY,
@@ -36,7 +37,13 @@ from exllamav3.generator.sampler.custom import (
     SS_TopP,
     SS_XTC,
 )
-from exllamav3.generator.sampler.presets import DefaultSampler, CategoricalSampler, ComboSampler
+from exllamav3.generator.sampler.presets import (
+    AdaptivePSampler,
+    ArgmaxSampler,
+    CategoricalSampler,
+    ComboSampler,
+    DefaultSampler,
+)
 
 DIMS = [
     (1, 16),
@@ -960,3 +967,15 @@ def test_xtc_bound(dim: tuple, threshold, probability, device):
     result /= result.sum(dim = -1, keepdim = True)
 
     torch.testing.assert_close(result, reference)
+
+
+@pytest.mark.nogpu
+def test_sampler_is_stateful():
+    assert AdaptivePSampler().is_stateful is True
+    assert ComboSampler(adaptive_target = 0.5).is_stateful is True
+    assert CustomSampler([SS_AdaptiveP(target = 0.5, decay = 0.0)]).is_stateful is True
+    # Disabled Adaptive-P (target=1.0) simplifies to SS_NoOp and stays stateless
+    assert CustomSampler([SS_AdaptiveP(target = 1.0, decay = 0.9), SS_Sample()]).is_stateful is False
+    assert ComboSampler().is_stateful is False
+    assert DefaultSampler().is_stateful is False
+    assert ArgmaxSampler().is_stateful is False
