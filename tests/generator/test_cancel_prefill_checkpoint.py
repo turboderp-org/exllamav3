@@ -13,6 +13,8 @@ import torch
 from exllamav3 import model_init, Generator, Job, ArgmaxSampler
 from exllamav3.constants import PAGE_SIZE
 
+pytestmark = pytest.mark.model("recurrent")
+
 CACHE = 16384
 CHUNK = 2048
 PROMPT = 12000
