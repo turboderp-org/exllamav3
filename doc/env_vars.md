@@ -131,6 +131,15 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_TP_GR_MIX_FAST` (default: `0`)
+
+Tensor-parallel ranks take the prefill fast path of `EXL3_GR_MIX_FAST` as well: fp16 tensor-core
+Triton kernels for prefill-sized gated-residual mixes, with each site's residual update folded into
+the next site's mix. The ranks replicate the gated residual, and on identical GPUs the same kernels
+with the same inputs give the same bits on every rank, so the replicated routing stays identical
+across ranks (check with `EXL3_TP_ROUTING_CHECK=1`). Decode-sized mixes are not affected. Leave it
+off when the ranks run on different GPU models.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -784,6 +793,16 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 `ext.routing_std_logits`, outside tensor-parallel mode. Decode- and MTP-sized row counts keep the
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
+
+### `EXL3_TP_ROUTING_FAST` (default: `0`)
+
+Tensor-parallel ranks take the prefill routing path of `EXL3_ROUTING_FAST` as well: the fp16-to-fp32
+GEMM followed by `ext.routing_std_logits` for calls of more than 64 rows on fp32-logit std routers.
+Every rank routes locally from the same replicated residual through the same deterministic kernels,
+so on identical GPUs the ranks still select the same experts; `EXL3_TP_ROUTING_CHECK=1` compares
+each rank's selection against the routing rank's broadcast. Decode-sized calls keep the scalar
+kernel either way. Leave it off when the ranks run on different GPU models, where the GEMM can round
+differently per device.
 
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
