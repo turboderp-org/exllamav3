@@ -112,6 +112,7 @@ def _split_gdn() -> Any:
     module.qkvz_proj = None
     module.qkv_proj = _linear("gdn.qkv")
     module.z_proj = _linear("gdn.z")
+    module.kda_direct = False
     module.o_proj = _linear("gdn.o")
     return module
 
@@ -178,6 +179,7 @@ def test_qwen38_optimizer_topology_has_expected_unique_groups_and_linears() -> N
             attn.qkvz_proj = None
             attn.qkv_proj = linear(f"{prefix}.gdn.qkv")
             attn.z_proj = linear(f"{prefix}.gdn.z")
+            attn.kda_direct = False
             attn.o_proj = linear(f"{prefix}.gdn.o")
         else:
             assert layer_type == "full_attention"
@@ -187,6 +189,7 @@ def test_qwen38_optimizer_topology_has_expected_unique_groups_and_linears() -> N
             attn.k_proj = linear(f"{prefix}.attention.k")
             attn.v_proj = linear(f"{prefix}.attention.v")
             attn.o_proj = linear(f"{prefix}.attention.o")
+            attn.rel_bias = None
 
         mlp = mlp_class()
         mlp.gates = [linear(f"{prefix}.mlp.gate")]
