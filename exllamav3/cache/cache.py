@@ -11,21 +11,53 @@ if TYPE_CHECKING:
 import weakref
 
 
-def alloc_sysmem_view(shape, dtype: torch.dtype, device: torch.device | str | int) -> tuple[torch.Tensor, torch.Tensor]:
+def alloc_sysmem_views(
+    specs: list[tuple[tuple[int, ...], torch.dtype]],
+    device: torch.device | str | int,
+    what: str,
+):
     """
-    Allocate a zeroed pinned host tensor and return (host_backing, device_view).
-    The device_view is a non-owning CUDA tensor alias (via cudaHostGetDevicePointer) that kernels
-    can address directly over PCIe without dual block tables or coherence bookkeeping.
-    Caller must keep host_backing alive for the lifetime of device_view.
+    Allocate a single mapped PinnedArena backing all (shape, dtype) tensors in `specs`, returning
+    (arena, host_slices, device_views).
+
+    PinnedArena checks host MemAvailable (via check_host_memory / EXL3_HOST_MEM_RESERVE_MB) before
+    mapping and registers the exact byte size with PORTABLE | MAPPED (required=True), avoiding
+    PyTorch's power-of-two pinned-allocator bloat and returning the memory straight to the OS on
+    arena.close(). Caller must drop all device_views and host_slices before calling arena.close().
     """
     dev = torch.device(device)
     if dev.type != "cuda":
-        t = torch.zeros(shape, dtype = dtype, device = dev)
-        return t, t
+        ts = [torch.zeros(shape, dtype = dtype, device = dev) for shape, dtype in specs]
+        return None, ts, ts
+
+    import math
     from ..ext import exllamav3_ext as ext
-    host = torch.zeros(shape, dtype = dtype, pin_memory = True)
+    from ..util.pinned_arena import PinnedArena
+
+    align = 256
+    offsets = []
+    total = 0
+    for shape, dtype in specs:
+        nbytes = math.prod(shape) * dtype.itemsize
+        offsets.append((total, nbytes))
+        total = (total + nbytes + align - 1) // align * align
+
+    arena = PinnedArena(total, what, mapped = True, required = True)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    return host, ext.pinned_cuda_view(host, dev_idx)
+    host_slices = []
+    dev_views = []
+    try:
+        for (shape, dtype), (off, nbytes) in zip(specs, offsets):
+            h = arena.tensor[off : off + nbytes].view(dtype).view(shape)
+            v = ext.pinned_cuda_view(h, dev_idx)
+            host_slices.append(h)
+            dev_views.append(v)
+    except BaseException:
+        dev_views.clear()
+        host_slices.clear()
+        arena.close()
+        raise
+    return arena, host_slices, dev_views
 
 class CacheLayer(ABC):
     """
