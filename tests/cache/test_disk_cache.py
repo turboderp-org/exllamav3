@@ -498,7 +498,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
 
     class Table:
         metrics = {"alloc_cached_pages": 0, "alloc_kv_only_pages": 0}
-        def allocate_pages(self, page_hashes, new_unique_pages, recurrent_pages, protected, restore_limit):
+        def allocate_pages(self, page_hashes, new_unique_pages, recurrent_pages, protected, restore_limit, salt_hash = None):
             assert recurrent_pages == [1, 3]
             self.metrics["alloc_cached_pages"] += 4
             return [SimpleNamespace(page_index = i) for i in range(6)], 4 * PAGE_SIZE, 4, 0
@@ -508,6 +508,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
     seq.max_cached_pages = None
     seq.mm_first_page = None
     seq.new_unique_pages = 0
+    seq.salt_hash = None
     table = Table()
     _, cached_pages, _, stashed = seq.allocate_pages(table, Recurrent())
     assert cached_pages == 2 and seq.kv_position == 2 * PAGE_SIZE and stashed["position"] == 2 * PAGE_SIZE
