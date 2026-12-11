@@ -22,7 +22,9 @@ class QSAPlanes:
     only the compact pooled plane in VRAM.
     """
 
-    supports_sysmem = True
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        return True
 
     def _init_planes(self, attention, max_num_tokens: int, sysmem: bool = False):
         idx = attention.qsa_indexer

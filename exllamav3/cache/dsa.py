@@ -57,7 +57,9 @@ class CacheLayer_dsa(CacheLayer):
     Requires D_c to be a multiple of 32 (448 on DeepSeek-V4).
     """
 
-    supports_sysmem = True
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        return bool(attention.compress_rate and attention.compress_rate <= 16)
 
     def __init__(
         self,
