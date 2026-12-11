@@ -847,6 +847,7 @@ def qsa_sparse_attend_union(
     out: torch.Tensor | None = None,
     qc: tuple | None = None,
     n_kv_heads: int | None = None,
+    stage_unique: bool = False,
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows.
     qc: optional (k_scales, v_scales, k_bits, v_bits) for online dequantization of packed pages."""
@@ -923,6 +924,28 @@ def qsa_sparse_attend_union(
             CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
             num_warps = 4,
         )
+        if stage_unique and paged:
+            # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
+            # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
+            # union_blks keeps the original logical block ids so the tail causality check holds.
+            any_blk = (bitmap.view(torch.uint8)[:, :nb] != 0).any(dim = 0)
+            uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
+            u_cnt = int(uniq_blks.numel())
+            if u_cnt > 0:
+                bpp = ps // cr
+                phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
+                if is_quant:
+                    k = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
+                    v = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
+                    k_scales = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
+                    v_scales = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
+                else:
+                    k = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                    v = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                remap = torch.empty((nb,), dtype = torch.int32, device = dev)
+                remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
+                union_phys = remap[union_blks.clamp(0, nb - 1)]
+                kv_rows = u_cnt * cr
         pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
         block_blks, nw, ns = pick_config(
             dev, "qsa_union_attn", pick_key, cands,

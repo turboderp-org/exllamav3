@@ -1390,6 +1390,42 @@ class Attention(Module):
         if qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
+        elif (
+            qsa_layer is not None and getattr(qsa_layer, "sysmem", False) and
+            seqlen > 1 and not hasattr(qsa_layer, "qk")
+        ):
+            # Dense FP16 QSA prefill (total_len <= sparse_threshold, <= 9 pages): write to pinned
+            # cache once, then attend from VRAM so multi-block prefill doesn't re-read uncached PCIe
+            qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
+            max_past = int(qsa_seqlens_cpu.max().item())
+            if max_past == 0:
+                o = attn_dispatch(
+                    q = q, k = k, v = v, cache = None, causal = causal,
+                    sm_scale = self.sm_scale, window_size = self.sliding_window,
+                    window_right = self.window_right, softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                    dispatch_cache = self.dispatch_cache,
+                )
+            else:
+                from ..cache.fp16 import CacheLayer_fp16
+                max_pages = (max_past + seqlen + PAGE_SIZE - 1) // PAGE_SIZE
+                bt_act = block_table[:, :max_pages]
+                uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+                stage_layer = object.__new__(CacheLayer_fp16)
+                stage_layer.k = qsa_layer.k.index_select(0, uniq_p.long())
+                stage_layer.v = qsa_layer.v.index_select(0, uniq_p.long())
+                stage_layer.device = q.device
+                stage_layer.shape = tuple(stage_layer.k.shape)
+                o = attn_dispatch(
+                    q = q, k = k, v = v, cache = stage_layer,
+                    block_table = inv.to(torch.int32).view_as(bt_act),
+                    cache_seqlens = cache_seqlens, causal = causal,
+                    sm_scale = self.sm_scale, window_size = self.sliding_window,
+                    window_right = self.window_right, softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                    dispatch_cache = self.dispatch_cache,
+                    max_kv_len = max_kv_len, staging_pages = staging_pages,
+                )
         else:
             o = attn_dispatch(
                 q = q,

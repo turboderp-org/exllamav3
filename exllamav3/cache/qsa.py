@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import numpy as np
 import torch
-from .cache import CacheLayer
+from .cache import CacheLayer, alloc_sysmem_view
 from .fp16 import CacheLayer_fp16
 from .quant import CacheLayer_quant
 from ..constants import PAGE_SIZE
@@ -16,9 +16,15 @@ class QSAPlanes:
     blocks never straddle pages and page sharing / copy-on-write / defrag carry the planes along
     with the KV they describe. The planes stay fp16 whatever the K/V storage is: they are the
     input to every block score, and 128 + 32 values per token is small next to the K/V.
+
+    With sysmem=True, the large K/V tensors (and raw_k, which is only read once per 4-token block)
+    live in pinned host RAM exposed as zero-copy CUDA views (pinned_cuda_view), leaving only the
+    compact pooled plane in VRAM.
     """
 
-    def _init_planes(self, attention, max_num_tokens: int):
+    supports_sysmem = True
+
+    def _init_planes(self, attention, max_num_tokens: int, sysmem: bool = False):
         idx = attention.qsa_indexer
         assert idx is not None
         self.index_head_dim = idx.head_dim
@@ -27,20 +33,33 @@ class QSAPlanes:
         num_pages = max_num_tokens // PAGE_SIZE
         self.raw_k_shape = (num_pages, PAGE_SIZE, self.index_head_dim)
         self.pooled_shape = (num_pages, PAGE_SIZE // self.compress_ratio, self.index_head_dim)
+        self.sysmem = bool(sysmem)
+        self._host_bufs = []
         self.raw_k = None
         self.pooled = None
 
+    def _alloc_sysmem(self, shape, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        host, view = alloc_sysmem_view(shape, dtype, device)
+        self._host_bufs.append(host)
+        return view
+
     @override
     def alloc(self, device: torch.device):
-        super().alloc(device)
-        self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.half, device = device)
+        self._host_bufs = []
+        if self.sysmem:
+            self._alloc_kv_sysmem(device)
+            self.raw_k = self._alloc_sysmem(self.raw_k_shape, torch.half, device)
+        else:
+            super().alloc(device)
+            self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.half, device = device)
         self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
 
     @override
     def free(self):
-        super().free()
         self.raw_k = None
         self.pooled = None
+        super().free()
+        self._host_bufs = []
 
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
@@ -61,6 +80,8 @@ class QSAPlanes:
 
     @override
     def storage_size(self):
+        if self.sysmem:
+            return int(np.prod(self.pooled_shape) * torch.half.itemsize)
         return super().storage_size() + \
             (np.prod(self.raw_k_shape) + np.prod(self.pooled_shape)) * torch.half.itemsize
 
@@ -74,9 +95,15 @@ class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
         attention,
         cache_id: int,
         max_num_tokens: int,
+        sysmem: bool = False,
     ):
         super().__init__(config, attention, cache_id, max_num_tokens)
-        self._init_planes(attention, max_num_tokens)
+        self._init_planes(attention, max_num_tokens, sysmem = sysmem)
+
+    def _alloc_kv_sysmem(self, device: torch.device):
+        self.device = device
+        self.k = self._alloc_sysmem(self.shape, torch.half, device) if self.shape else None
+        self.v = self._alloc_sysmem(self.shape, torch.half, device) if self.shape else None
 
     @override
     def tp_export(self, plan):
@@ -84,7 +111,8 @@ class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
             "cls": CacheLayer_qsa,
             "args": {
                 "cache_id": self.cache_id,
-                "max_num_tokens": self.max_num_tokens
+                "max_num_tokens": self.max_num_tokens,
+                "sysmem": self.sysmem,
             }
         }
 
@@ -102,9 +130,17 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
         k_bits: int,
         v_bits: int,
         compand_a: float = 0.0,
+        sysmem: bool = False,
     ):
         super().__init__(config, attention, cache_id, max_num_tokens, k_bits, v_bits, compand_a)
-        self._init_planes(attention, max_num_tokens)
+        self._init_planes(attention, max_num_tokens, sysmem = sysmem)
+
+    def _alloc_kv_sysmem(self, device: torch.device):
+        self.device = device
+        self.qk = self._alloc_sysmem(self.qshape_k, torch.int, device) if self.shape else None
+        self.qv = self._alloc_sysmem(self.qshape_v, torch.int, device) if self.shape else None
+        self.sk = self._alloc_sysmem(self.qshape_s, torch.half, device) if self.shape else None
+        self.sv = self._alloc_sysmem(self.qshape_s, torch.half, device) if self.shape else None
 
     @override
     def tp_export(self, plan):
@@ -115,5 +151,6 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+                "sysmem": self.sysmem,
             }
         }

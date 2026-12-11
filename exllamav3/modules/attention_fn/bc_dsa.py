@@ -36,7 +36,7 @@ BLOCK_H = 16
 
 def _dsa_pointer_range_32(kl, ring) -> bool:
     """ROCm: True when every pool and ring allocation fits under 2 GB (enables 32-bit buffer ops)."""
-    if not ROCM:
+    if not ROCM or (kl is not None and getattr(kl, "sysmem", False)):
         return False
     tensors = [ring]
     if kl is not None:

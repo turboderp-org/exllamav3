@@ -1129,6 +1129,8 @@ def dsa_attn(
     qc = None,               # (scales, bits): pool_c is the packed quantized pool (pages,
                              # page_size, D_c // 32 * bits) int32 with fp16 group scales
                              # (pages, page_size, D_c // 32); read online in the kernels
+    stage_host = False,      # pool_c/pool_r live in pinned host RAM (pinned_cuda_view): stage
+                             # the referenced entries once into VRAM for multi-query prefills
 ):
     """Core DSA attention over [sliding ring ++ pool entries], V IS K. Gathered mode when
     `indices` is given, dense-pool mode otherwise (per-query causal entry bound). With
@@ -1173,6 +1175,57 @@ def dsa_attn(
             assert out.shape == out_shape
 
     dummy_i = block_table  # any valid int32 pointer for unused int args
+    if (stage_host and multirow is None and not nc_block and R >= 8
+            and block_table.shape[0] == 1 and pool_len > 0):
+        # Host-backed pools bypass GPU L2: stage the unique referenced entries (sparse) or active
+        # pages (dense, <= index_topk) once into contiguous VRAM, keeping page_size fixed so
+        # Triton does not recompile per chunk
+        if indices is not None:
+            valid = indices >= 0
+            uniq_e = torch.unique(indices[valid])
+            u_cnt = int(uniq_e.numel())
+            if u_cnt > 0:
+                phys_e = block_table[0, uniq_e // page_size].long() * page_size + (uniq_e % page_size).long()
+                npw = -(-u_cnt // page_size)
+                pad_rows = npw * page_size
+                if qc is not None:
+                    pool_s, qc_bits = qc
+                    pc_s = torch.empty((pad_rows, pool_c.shape[-1]), dtype = pool_c.dtype, device = q.device)
+                    ps_s = torch.empty((pad_rows, pool_s.shape[-1]), dtype = pool_s.dtype, device = q.device)
+                    pc_s[:u_cnt] = pool_c.reshape(-1, pool_c.shape[-1]).index_select(0, phys_e)
+                    ps_s[:u_cnt] = pool_s.reshape(-1, pool_s.shape[-1]).index_select(0, phys_e)
+                    if pad_rows > u_cnt:
+                        ps_s[u_cnt:].zero_()
+                    pool_c = pc_s
+                    qc = (ps_s, qc_bits)
+                else:
+                    pc_s = torch.empty((pad_rows, D_c), dtype = pool_c.dtype, device = q.device)
+                    pc_s[:u_cnt] = pool_c.reshape(-1, D_c).index_select(0, phys_e)
+                    pool_c = pc_s
+                if D_r > 0:
+                    pr_s = torch.empty((pad_rows, D_r), dtype = pool_r.dtype, device = q.device)
+                    pr_s[:u_cnt] = pool_r.reshape(-1, D_r).index_select(0, phys_e)
+                    pool_r = pr_s
+                remap = torch.empty((pool_len,), dtype = torch.int32, device = q.device)
+                remap[uniq_e] = torch.arange(u_cnt, dtype = torch.int32, device = q.device)
+                indices = torch.where(valid, remap[indices.clamp(0, pool_len - 1)], indices)
+                block_table = _get_identity_bt(q.device, npw).unsqueeze(0)
+                pool_len = u_cnt
+                dummy_i = block_table
+        elif qc is None or not (_dsa_qc_stage and R >= _dsa_qc_stage_min_r and pool_len <= _dsa_qc_stage_max_entries):
+            npw = -(-pool_len // page_size)
+            phys_p = block_table[0, :npw].long()
+            if qc is not None:
+                pool_s, qc_bits = qc
+                pool_c = pool_c.reshape(-1, page_size, pool_c.shape[-1]).index_select(0, phys_p).reshape(npw * page_size, -1)
+                pool_s = pool_s.reshape(-1, page_size, pool_s.shape[-1]).index_select(0, phys_p).reshape(npw * page_size, -1)
+                qc = (pool_s, qc_bits)
+            else:
+                pool_c = pool_c.reshape(-1, page_size, D_c).index_select(0, phys_p)
+            if D_r > 0:
+                pool_r = pool_r.reshape(-1, page_size, D_r).index_select(0, phys_p)
+            block_table = _get_identity_bt(q.device, npw).unsqueeze(0)
+            dummy_i = block_table
     if (qc is not None and _dsa_qc_stage and multirow is None and not nc_block
             and R >= _dsa_qc_stage_min_r and block_table.shape[0] == 1
             and 0 < pool_len <= _dsa_qc_stage_max_entries):

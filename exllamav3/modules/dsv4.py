@@ -2083,10 +2083,12 @@ class DSV4Attention(Module):
             indices, k_len = sh["topk"]
 
         qc = None
+        stage_host = False
         if self.kv_source is not None:
             pool_c, pool_r = kl.pool_c_view(), kl.pool_r
             qc = kl.qc()
             bt = bt_row
+            stage_host = bool(getattr(kl, "sysmem", False))
         else:
             pool_c = x.new_empty((1, self.head_dim - self.rope_head_dim), dtype = torch.half)
             pool_r = x.new_empty((1, self.rope_head_dim), dtype = torch.half)
@@ -2102,7 +2104,7 @@ class DSV4Attention(Module):
             indices = indices, k_len = k_len, pool_len = pool_len, q_pos0 = pos0,
             compress_rate = dense_m, scale = self.sm_scale,
             derot_inv_freq = self._rope_type_neg(), groups = self.o_groups, group_major = True,
-            page_size = epp, qc = qc,
+            page_size = epp, qc = qc, stage_host = stage_host,
             out = torch.empty((self.o_groups, seq, hpg * self.head_dim), dtype = torch.half, device = device),
             # Image chunk (vision): bidirectional over the chunk, own window into history
             nc_chunk = bool(params.get("nc_chunk", False)),

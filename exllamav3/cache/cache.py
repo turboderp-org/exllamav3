@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+import os
 from typing import Type
 import torch
 from typing import TYPE_CHECKING
@@ -8,6 +9,23 @@ if TYPE_CHECKING:
     from ..model import Model, Config
     from ..modules import Attention
 import weakref
+
+
+def alloc_sysmem_view(shape, dtype: torch.dtype, device: torch.device | str | int) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Allocate a zeroed pinned host tensor and return (host_backing, device_view).
+    The device_view is a non-owning CUDA tensor alias (via cudaHostGetDevicePointer) that kernels
+    can address directly over PCIe without dual block tables or coherence bookkeeping.
+    Caller must keep host_backing alive for the lifetime of device_view.
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        t = torch.zeros(shape, dtype = dtype, device = dev)
+        return t, t
+    from ..ext import exllamav3_ext as ext
+    host = torch.zeros(shape, dtype = dtype, pin_memory = True)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return host, ext.pinned_cuda_view(host, dev_idx)
 
 class CacheLayer(ABC):
     """
@@ -104,6 +122,7 @@ class Cache:
         max_batch_size: int = 16,
         max_history: int = 0,
         recurrent_dtype: torch.dtype = torch.half,
+        sysmem: bool | None = None,
         **kwargs
     ):
         """
@@ -143,6 +162,11 @@ class Cache:
 
         :param v_bits:
             If layer_type == CacheLayer_quant, bits per element of the quantized values tensor
+
+        :param sysmem:
+            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools) to pinned host RAM
+            accessed via zero-copy device views (pinned_cuda_view), keeping only the compact indexer
+            planes in VRAM. Defaults to the EXL3_SPARSE_KV_SYSMEM=1 environment variable (False if unset)
         """
         self.model = model
         # Set by Model.load() / cleared by Model.unload(): cache tensors are allocated by the
@@ -151,6 +175,7 @@ class Cache:
         self.initialized = False
         self.config = model.config
         self.max_num_tokens = max_num_tokens
+        self.sysmem = (os.environ.get("EXL3_SPARSE_KV_SYSMEM", "0") == "1") if sysmem is None else bool(sysmem)
 
         from .fp16 import CacheLayer_fp16
         self.layer_type = layer_type or CacheLayer_fp16
@@ -167,6 +192,8 @@ class Cache:
                 attn.cache_layer_type(self.layer_type, kwargs)
                 if hasattr(attn, "cache_layer_type") else (self.layer_type, kwargs)
             )
+            if self.sysmem and getattr(layer_type, "supports_sysmem", False):
+                layer_kwargs = {**layer_kwargs, "sysmem": True}
             for instance in self.model.get_layer_instances(attn.layer_idx):
                 self.layers[instance] = \
                     layer_type(self.config, attn, id(self), self.max_num_tokens, **layer_kwargs)

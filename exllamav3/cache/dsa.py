@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import torch
 from ..constants import PAGE_SIZE
-from .cache import Cache, CacheLayer
+from .cache import Cache, CacheLayer, alloc_sysmem_view
 from .recurrent import new_checkpoint_handle, mp_cache_recurrent_stash, mp_cache_recurrent_unstash, host_copy
 if TYPE_CHECKING:
     from ..model import Config
@@ -57,6 +57,8 @@ class CacheLayer_dsa(CacheLayer):
     Requires D_c to be a multiple of 32 (448 on DeepSeek-V4).
     """
 
+    supports_sysmem = True
+
     def __init__(
         self,
         config: Config | None,
@@ -66,6 +68,7 @@ class CacheLayer_dsa(CacheLayer):
         k_bits: int = 0,
         v_bits: int | None = None,
         compand_a: float = 0.0,
+        sysmem: bool = False,
         **kwargs
     ):
         super().__init__(config, attention, cache_id, max_num_tokens)
@@ -89,6 +92,10 @@ class CacheLayer_dsa(CacheLayer):
             assert 2 <= k_bits <= 8, "quantized DSA pool must be from 2 to 8 bits"
             assert self.D_c % 32 == 0, "quantized DSA pool requires head_dim - rope_dim to be a multiple of 32"
         self.G = self.D_c // 32
+        # Only offload fine-grained CSA pools (compress_rate <= 16): coarse HCA pools (e.g. m=128)
+        # are tiny and read densely without top-k selection
+        self.sysmem = bool(sysmem) and self.compress_rate <= 16
+        self._host_bufs = []
         self.pool_c = None
         self.pool_q = None
         self.pool_s = None
@@ -101,14 +108,28 @@ class CacheLayer_dsa(CacheLayer):
     def quant(self) -> bool:
         return self.k_bits > 0
 
+    def _alloc_sysmem(self, shape, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        host, view = alloc_sysmem_view(shape, dtype, device)
+        self._host_bufs.append(host)
+        return view
+
     def alloc(self, device: torch.device):
         self.device = device
-        if self.k_bits:
-            self.pool_q = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
-            self.pool_s = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
+        self._host_bufs = []
+        if self.sysmem:
+            if self.k_bits:
+                self.pool_q = self._alloc_sysmem((self.num_pages, self.epp, self.G * self.k_bits), torch.int32, device)
+                self.pool_s = self._alloc_sysmem((self.num_pages, self.epp, self.G), torch.half, device)
+            else:
+                self.pool_c = self._alloc_sysmem((self.num_pages, self.epp, self.D_c), torch.half, device)
+            self.pool_r = self._alloc_sysmem((self.num_pages, self.epp, self.D_r), torch.half, device)
         else:
-            self.pool_c = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
-        self.pool_r = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
+            if self.k_bits:
+                self.pool_q = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
+                self.pool_s = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
+            else:
+                self.pool_c = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
+            self.pool_r = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
         if self.D_i:
             self.pool_idx = torch.zeros((self.num_pages, self.epp, self.D_i), dtype = torch.half, device = device)
 
@@ -116,6 +137,7 @@ class CacheLayer_dsa(CacheLayer):
         self.device = None
         self.pool_c = self.pool_q = self.pool_s = self.pool_r = self.pool_idx = None
         self._slot_bt = None
+        self._host_bufs = []
 
     def pool_c_view(self) -> torch.Tensor:
         """Flat nope pool for the attention kernels: (rows, D_c) fp16, or the packed
@@ -157,6 +179,8 @@ class CacheLayer_dsa(CacheLayer):
 
     def storage_size(self):
         rows = self.num_pages * self.epp
+        if self.sysmem:
+            return rows * self.D_i * torch.half.itemsize
         if self.k_bits:
             return rows * (self.G * self.k_bits * torch.int32.itemsize +
                            (self.G + self.D_r + self.D_i) * torch.half.itemsize)
@@ -188,6 +212,7 @@ class CacheLayer_dsa(CacheLayer):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+                "sysmem": self.sysmem,
             }
         }
 

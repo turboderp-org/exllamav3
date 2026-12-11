@@ -759,6 +759,7 @@ class QSAIndexer(Module):
                             self.block_topk, cr, attn.sm_scale,
                             block_table = bt_b, page_size = page_size, out = o[b],
                             qc = qc_u, n_kv_heads = attn.num_kv_heads,
+                            stage_unique = bool(getattr(layer, "sysmem", False)),
                         )
                     return o
                 except NoFittingConfig:

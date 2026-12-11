@@ -360,7 +360,7 @@ class BCAttn:
         """Whether the split kernels may assume 32-bit buffer offsets (AMD buffer loads): every
         allocation they address is under 2 GB. The caches (and QSA planes) are the only ones that
         can be larger; the rest are graph statics, partials and the block table"""
-        if not ROCM:
+        if not ROCM or (self.qsa and getattr(self.qsa_layer, "sysmem", False)):
             return False
         caches = [self.cache_k, self.cache_v, self.k_scales, self.v_scales]
         if self.qsa:
