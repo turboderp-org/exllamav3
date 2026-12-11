@@ -129,7 +129,7 @@ def _make_setup(modules):
     return model, config, cache, cache_weakrefs, stc
 
 
-def _run_autosplit(model, config, cache_weakrefs, generator = False):
+def _run_autosplit(model, config, cache_weakrefs, generator = False, attached_modules = None):
     return model._load_autosplit(
         progressbar = False,
         reserve_per_device = None,
@@ -146,6 +146,7 @@ def _run_autosplit(model, config, cache_weakrefs, generator = False):
         max_batch_size = 1,
         cache_weakrefs = cache_weakrefs,
         autosplit_no_forward = True,
+        attached_modules = attached_modules,
     )
 
 
@@ -227,3 +228,53 @@ def test_autosplit_early_generator_close_cleans_up(monkeypatch):
     assert stc.aborted == 1
     assert stc.closed == 1
     assert model.active_devices == []
+
+
+def test_autosplit_attached_non_oom_error_aborts_and_closes_attached_stc(monkeypatch):
+    unset_calls = _patch_memory_hooks(monkeypatch)
+    real_zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda shape, dtype = None, device = None: real_zeros(shape, dtype = dtype))
+
+    m0 = FakeModule("layer.0")
+    model, config, cache, cache_weakrefs, stc = _make_setup([m0])
+
+    draft_stc = FakeStc()
+    draft_mod = FakeModule("draft.0", fail_exc = ValueError("corrupt draft weight"))
+    draft_mod.config = SimpleNamespace(stc = draft_stc)
+    draft_mod.can_defer_load = lambda: True
+
+    with pytest.raises(ValueError, match = "corrupt draft weight"):
+        for _ in _run_autosplit(model, config, cache_weakrefs, attached_modules = {0: [draft_mod]}):
+            pass
+
+    assert unset_calls == [[0]]
+    assert cache.free_list == [0]
+    assert stc.aborted >= 1
+    assert stc.closed == 1
+    assert draft_stc.aborted == 1
+    assert draft_stc.closed == 1
+    assert model.active_devices == []
+
+
+def test_autosplit_attached_success_closes_attached_stc_without_aborting(monkeypatch):
+    unset_calls = _patch_memory_hooks(monkeypatch)
+    real_zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda shape, dtype = None, device = None: real_zeros(shape, dtype = dtype))
+
+    m0 = FakeModule("layer.0")
+    model, config, cache, cache_weakrefs, stc = _make_setup([m0])
+
+    draft_stc = FakeStc()
+    draft_mod = FakeModule("draft.0")
+    draft_mod.config = SimpleNamespace(stc = draft_stc)
+    draft_mod.can_defer_load = lambda: True
+
+    list(_run_autosplit(model, config, cache_weakrefs, attached_modules = {0: [draft_mod]}))
+
+    assert unset_calls == [[0]]
+    assert cache.free_list == [0]
+    assert stc.aborted == 0
+    assert stc.closed == 1
+    assert draft_stc.aborted == 0
+    assert draft_stc.closed == 1
+    assert model.active_devices == [0]

@@ -73,12 +73,17 @@ class Model_LSMixin(ABC):
             with gc_paused():
                 if defer:
                     module.config.stc.begin_deferred_load(arena = True)
-                if max_chunk_size is not None:
-                    module.load(device, max_chunk_size = max_chunk_size)
-                else:
-                    module.load(device)
-                if defer:
-                    module.config.stc.end_deferred_load()
+                try:
+                    if max_chunk_size is not None:
+                        module.load(device, max_chunk_size = max_chunk_size)
+                    else:
+                        module.load(device)
+                    if defer:
+                        module.config.stc.end_deferred_load()
+                except BaseException:
+                    if defer:
+                        module.config.stc.abort_deferred_load()
+                    raise
 
 
     def _load_single(
@@ -180,7 +185,13 @@ class Model_LSMixin(ABC):
             if recurrent_states is not None:
                 for rs in recurrent_states:
                     rs.free()
-            config.stc.close()
+            stcs = {id(config.stc): config.stc}
+            if attached_modules:
+                for am_list in attached_modules.values():
+                    for am in am_list:
+                        stcs[id(am.config.stc)] = am.config.stc
+            for stc in stcs.values():
+                stc.close()
 
 
     def _load_autosplit_body(
