@@ -52,6 +52,11 @@ class PLELayerState:
     the n-gram hashing (eos-filled at sequence start).
     """
 
+    # The window shifts in place, so only the tokens a pass parked in its trailing history columns
+    # can be undone. A job-level state sharing this cache with position-derived layer states (V4.1
+    # on the DSA cache) must not offer in-place rollback beyond them -- see DSV4State
+    rollback_needs_history = True
+
     def __init__(
         self,
         module: PLELayer,
