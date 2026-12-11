@@ -47,6 +47,9 @@ def make_generator(jobs, shared_chunk_size = 2048, prefill_cooldown = 0):
     g.hybrid_draft_tokens = 0
     g.visualizer = None
     g.disk_page_cache = None
+    g.model = SimpleNamespace(config = SimpleNamespace())
+    g.sparse_head = None
+    g._decode_hot = False
     g.max_chunk_size = 2048
     g.shared_chunk_size = shared_chunk_size
     g.prefill_cooldown = prefill_cooldown

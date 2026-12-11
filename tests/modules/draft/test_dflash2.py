@@ -38,6 +38,7 @@ def test_architecture_is_registered():
 def test_prepare_inputs_sets_anchor_and_uses_dflash_attention_setup():
     import exllamav3.architecture.dflash2 as arch
     model = object.__new__(DFlash2Model)
+    model.recurrent_state_cls = None
     input_ids = torch.tensor([[42]])
     prepared = object()
 
@@ -74,16 +75,48 @@ def test_input_embedding_scale_is_applied():
 
 
 @pytest.mark.nogpu
-def test_tp_target_is_rejected_during_attach():
-    model = object.__new__(DFlash2Model)
-    target = SimpleNamespace(loaded_tp = True)
+def test_tp_target_attach_and_looped_embed_norm_rejection():
+    from exllamav3.modules import RMSNorm
 
-    try:
-        model.attach_to(target)
-    except NotImplementedError as exc:
-        assert "tensor-parallel targets" in str(exc)
-    else:
-        raise AssertionError("DFlash2 attached to a tensor-parallel target")
+    class Target:
+        def __init__(self, loaded_tp, looped = False):
+            self.loaded_tp = loaded_tp
+            self.logit_layer_idx = 1
+            self.config = SimpleNamespace(
+                vocab_size = 16,
+                hidden_size = 32,
+                num_hidden_layers = 4,
+            )
+            self.modules = [object()]
+            if looped:
+                self.config.loop_layer_map = lambda: [0, 1, 0, 1]
+                self.config.loop_tap_exports = lambda ids: [(i, 0) for i in ids]
+                norm = object.__new__(RMSNorm)
+                norm.key = "model.embed_norm"
+                self.modules.append(norm)
+
+    def make_drafter():
+        m = object.__new__(DFlash2Model)
+        m.config = SimpleNamespace(
+            vocab_size = 16,
+            hidden_size = 32,
+            mask_token_id = 0,
+            target_layer_ids = [0, 1],
+        )
+        m.draft_verifier_params = {}
+        m.input_layer = SimpleNamespace(embed_modules = 1, attached_model = None)
+        return m
+
+    # Plain tensor-parallel targets attach normally
+    model = make_drafter()
+    target = Target(loaded_tp = True)
+    model.attach_to(target)
+    assert model.attached_model() is target and model.input_layer.embed_modules == 1
+
+    # Looped tensor-parallel targets with an embedding norm are rejected
+    looped = Target(loaded_tp = True, looped = True)
+    with pytest.raises(NotImplementedError, match = "not supported in TP mode"):
+        make_drafter().attach_to(looped)
 
 
 @pytest.mark.nogpu
