@@ -50,6 +50,7 @@
 #include "generator/cache.cuh"
 
 #include "cache/q_cache.cuh"
+#include "cache/nvfp4_cache.cuh"
 
 #include "histogram.cuh"
 
@@ -385,6 +386,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");
     m.def("dequant_cache_paged", &dequant_cache_paged, "dequant_cache_paged");
     m.def("dequant_cache_paged_window", &dequant_cache_paged_window, "dequant_cache_paged_window");
+    m.def("nvfp4_quant_cache_paged", &nvfp4_quant_cache_paged, "nvfp4_quant_cache_paged");
+    m.def("nvfp4_dequant_cache_paged", &nvfp4_dequant_cache_paged, "nvfp4_dequant_cache_paged");
 
     m.def("count_inf_nan", &count_inf_nan, "count_inf_nan");
     m.def("histogram", &histogram, "histogram");

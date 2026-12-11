@@ -6,6 +6,7 @@
 #include "util.h"
 #include "util.cuh"
 #include "dequant_blocks.cuh"
+#include "fp_formats.cuh"
 
 // A block covers a 32 (out) x 64 (in) tile and transposes it through shared memory, so the bytes are
 // read along the checkpoint's contiguous dimension and written along the output's
@@ -16,24 +17,6 @@
 #define FMT_E4M3 0
 #define FMT_E2M1 1
 #define FMT_E5M2 2
-
-__device__ __forceinline__ float e2m1_to_float(uint32_t nib)
-{
-    const float lut[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
-    float v = lut[nib & 7];
-    return (nib & 8) ? -v : v;
-}
-
-__device__ __forceinline__ float e4m3_to_float(uint32_t b)
-{
-    // e4m3fn: bias 7, no infinities, 0x7f / 0xff are NaN
-    uint32_t sign = b >> 7, exp = (b >> 3) & 0xf, man = b & 7;
-    float v;
-    if (exp == 0) v = ldexpf((float) man, -9);
-    else if (exp == 15 && man == 7) v = __int_as_float(0x7fc00000);
-    else v = ldexpf(1.0f + (float) man / 8.0f, (int) exp - 7);
-    return sign ? -v : v;
-}
 
 __device__ __forceinline__ float e5m2_to_float(uint32_t b)
 {
