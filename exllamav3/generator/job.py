@@ -1909,11 +1909,20 @@ class Job:
         if spans is None:
             ids = seq.sequence_ids.torch()[0]
             spans = []
+            seen = set()
             for e in self.embeddings:
                 lo, hi = e.first_index + getattr(e, "align_lead", 0), e.last_index
+                if (lo, hi) in seen:
+                    continue
+                seen.add((lo, hi))
                 pos = torch.nonzero((ids >= lo) & (ids < hi)).flatten()
-                if pos.numel():
-                    spans.append((int(pos[0]), int(pos[-1]) + 1))
+                if not pos.numel():
+                    continue
+                brk = (pos[1:] != pos[:-1] + 1) | (ids[pos[1:]] != ids[pos[:-1]] + 1)
+                starts = [0] + (torch.nonzero(brk).flatten() + 1).tolist()
+                ends = starts[1:] + [pos.numel()]
+                for a, b in zip(starts, ends):
+                    spans.append((int(pos[a]), int(pos[b - 1]) + 1))
             spans.sort()
             self._mm_exact_spans = spans
         return spans
