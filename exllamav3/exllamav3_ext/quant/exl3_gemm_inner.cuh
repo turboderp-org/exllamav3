@@ -381,14 +381,14 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    float4* sh_red = reinterpret_cast<float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) *sh_red++ = frag_c[m][n][j];
+                            *sh_red = make_float4(frag_c[m][n][0], frag_c[m][n][1], frag_c[m][n][2], frag_c[m][n][3]);
+                            sh_red += 32;
                         }
                 }
             }
@@ -411,14 +411,18 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    const float4* sh_red = reinterpret_cast<const float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) frag_c[m][n][j] += *sh_red++;
+                            float4 v = *sh_red;
+                            sh_red += 32;
+                            frag_c[m][n][0] += v.x;
+                            frag_c[m][n][1] += v.y;
+                            frag_c[m][n][2] += v.z;
+                            frag_c[m][n][3] += v.w;
                         }
                 }
             }
