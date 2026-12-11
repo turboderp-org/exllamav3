@@ -239,6 +239,12 @@ class DSV4State:
         self.checkpoint_size = sum(
             l.get_checkpoint_size() for l in cache.get_all_recurrent_layers().values()
         )
+        # A layer state that keeps its history in a window which shifts in place (V4.1's Engram id
+        # context, sharing this cache with the position-derived DSA layers) can only undo the
+        # tokens the last pass recorded, so the state as a whole cannot roll back in place the
+        # way the DSA rings can. Same shape as SWATailState over the conv tails it composes
+        self.inplace_rollback = not any(getattr(l, "rollback_needs_history", False)
+                                        for l in cache.get_all_recurrent_layers().values())
         if clear and stashed is None:
             for l in cache.get_all_recurrent_layers().values():
                 l.clear(slot)
@@ -257,6 +263,12 @@ class DSV4State:
         self.last_history = 0
 
     def rollback_capacity(self):
+        if not self.inplace_rollback:
+            # Only immediately after a pass that recorded history (as ShortConvState); further
+            # back the rewind restores a stashed checkpoint and replays, which has no length
+            # limit. The rewind that settles a speculative pass stays in range because it never
+            # exceeds that pass's own history
+            return self.last_history
         return self.position - self.window_beg
 
     def post_advance(self):
