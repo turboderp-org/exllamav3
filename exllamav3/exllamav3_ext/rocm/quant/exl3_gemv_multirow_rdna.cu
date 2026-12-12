@@ -799,7 +799,9 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
     int* seg_counter,
     int* red_counter,
     const int red_target,
-    const int num_tokens
+    const int num_tokens,
+    float* out_dst = nullptr,
+    const int out_ld = 0
 )
 {
     if (lane < 16)
@@ -837,9 +839,22 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
                 for (int c = 0; c < 4; ++c) sum[c] += C_[c * 32];
                 C_ += size_n;
             }
-            #pragma unroll
-            for (int c = 0; c < 4; ++c)
-                ((float*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
+            if (out_dst)
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                {
+                    const int col = col0 + c * 32;
+                    if (col < out_ld)
+                        out_dst[(int64_t) t * out_ld + col] = sum[c];
+                }
+            }
+            else
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    ((float*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
+            }
         }
         else
         {
@@ -2792,4 +2807,377 @@ void exl3_rocm_moe_decode
             S, top_k, (int) K_d, (int) cb_d, true, device, stream);
     }
     cuda_check(cudaPeekAtLastError());
+}
+
+
+// =============================================================================
+// Two-launch routed-MoE decode with expert-range masking: exl3_rocm_moe_decode_fx
+// =============================================================================
+//
+// The routed decode route this branch ran before the upstream rewrite of exl3_rocm_moe_decode (token grouping,
+// all activations and biases), kept in its own namespace next to it: gated SiLU experts without biases, an
+// optional expert range (TP/EP ranks), and with EXL3_MOE_DEC_FUSE_IN the input rotations fused into the two dot
+// kernels. The kernels share the multi-row GEMV body and epilogues above; their names only resolve inside the
+// namespace, so they do not collide with the upstream route's.
+
+namespace exl3_moe_fx {
+
+
+// =============================================================================
+// Routed-MoE decode in two launches (EXL3_MOE_DEC_FUSE_IN): exl3_rocm_moe_decode_fx
+// =============================================================================
+//
+// Two-launch fused-rotation route for gated SiLU experts without biases, kept in its own namespace
+// next to upstream exl3_rocm_moe_decode:
+//
+//   1. exl3_moe_dec_dot (FUSE=1): gate|up as one 2S-slot split-K GEMV rotating y into LDS
+//   2. exl3_moe_dec_dot (FUSE=2): down as an S-slot weighted split-K GEMV rotating silu(gate)*up
+//      into LDS and reducing each token's active slots directly into out_dst row t (trimmed to H <= Ho)
+//
+// Picks outside [min_e, max_e) are skipped in place for expert-parallel TP ranks. Slot count is
+// bounded only by the arrival counters and 64 KB LDS fit rather than a fixed S <= 64 cap.
+
+// Expert-parallel slot mapping: a global pick -> local table index, or -1 for a pick on another rank
+// (min_e < 0: no range, the pick is already local)
+__device__ __forceinline__ int exl3_moe_local(int64_t e, int min_e, int max_e)
+{
+    if (min_e < 0) return (int) e;
+    return (e >= min_e && e < max_e) ? (int) (e - min_e) : -1;
+}
+
+// silu(gate) * up for this lane's 4 halves of a 128-segment: act_mul_kernel_h<ACT_SILU>'s half2
+// arithmetic and act_limit clamp, verbatim. gu + off is the gate segment, gu + up_off + off the up one.
+__device__ __forceinline__ half4 exl3_moe_act_128
+(
+    const half* __restrict__ gu,
+    const int64_t off,
+    const int64_t up_off,
+    const float act_limit,
+    const int lane
+)
+{
+    half4 g = ((const half4*) (gu + off))[lane];
+    half4 u = ((const half4*) (gu + up_off + off))[lane];
+
+    // act_mul_kernel_h<ACT_SILU>, per half2
+    half2 xg[2] = { g.x, g.y };
+    half2 yu[2] = { u.x, u.y };
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+        half2 x2 = exl3_moe_silu_h2(xg[i]);
+        half2 y2 = yu[i];
+        if (act_limit != 0.0f)
+        {
+            y2 = __hmax2(y2, __float2half2_rn(-act_limit));
+            y2 = __hmin2(y2, __float2half2_rn(act_limit));
+            x2 = __hmin2(x2, __float2half2_rn(act_limit));
+        }
+        xg[i] = __hmul2(x2, y2);
+    }
+    half4 a;
+    a.x = xg[0];
+    a.y = xg[1];
+    return a;
+}
+
+// Gate|up (FUSE = 1, c_fp32 = false: 2S slots, table split at S) or down (FUSE = 2, c_fp32 = true:
+// S slots, weighted). Each warp rotates only the 128-segments its split-K chunk touches into LDS
+// and reads only those, so no block barrier is needed.
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int FUSE>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_moe_dec_dot
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ svh_list,
+    const int64_t* __restrict__ sel,
+    const half* __restrict__ weights,      // (S) for FUSE 2, else nullptr
+    const half* __restrict__ A_src,        // FUSE 1: y (bsz, Hi); FUSE 2: gu (2S, I)
+    void* __restrict__ C,                  // (slots, size_n)
+    float* __restrict__ out_dst,           // FUSE 2: trimmed fp32 destination (bsz, out_ld), else nullptr
+    const int out_ld,
+    const int size_k,
+    const int size_n,
+    const int S,
+    const int E,
+    const int num_tokens,
+    const int core,
+    const int tpb,
+    const int min_e,
+    const int max_e,
+    const uintptr_t* __restrict__ suh_list,             // input rotation scales
+    const int top_k,                                    // FUSE 1: slot -> token
+    const float act_limit                               // FUSE 2
+)
+{
+    static_assert(FUSE == 1 || FUSE == 2, "exl3_moe_fx: fused-rotation forms only");
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int j = blockIdx.y;
+    const int tile_n = blockIdx.x * tpb;
+    const int n_tiles = size_n / 16;
+    const int n_segs = size_n / 128;
+    const int js = j < S ? j : j - S;
+    const int e_loc = exl3_moe_local(sel[js], min_e, max_e);
+    const int64_t row_off = (int64_t) j * size_n;
+    if (e_loc < 0)   // block-uniform: a pick on another rank
+    {
+        // Weighted (down): the slot still arrives at the grouped reduce as an all-zero row,
+        // exl3_gemv_mr_dot_multi's rule for skipped slots. Unweighted (gate|up): nothing to do
+        if constexpr (FUSE == 2)
+            if (warp_id == 0)
+                for (int t = 0; t < tpb; ++t)
+                    exl3_gemv_mr_zero_epilogue<c_fp32>
+                    (
+                        C, row_off, size_n, tile_n + t, lane,
+                        pb->seg_counters + j * n_segs + (tile_n + t) / 8,
+                        pb->red_counters + (tile_n + t) / 8, S, num_tokens,
+                        out_dst, out_ld
+                    );
+        return;
+    }
+    const int mat = e_loc + (j < S ? 0 : E);
+
+    extern __shared__ char shared_mem[];
+    half* sh_a = (half*) (shared_mem + WARPS_PER_BLOCK * EXL3_GEMV_TILES_TMAX * 16 * sizeof(float));
+    const int num_k_tiles = size_k / 16;
+    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const int kb0 = exl3_uni(warp_id) * chunk;
+    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+    const half* suh = (const half*) suh_list[mat];
+    if (kb0 < kb1)
+    {
+        for (int seg = kb0 / 8; seg < (kb1 + 7) / 8; ++seg)
+        {
+            if constexpr (FUSE == 1)
+                exl3_gemv_had_in_128(A_src + (int64_t) (js / top_k) * size_k + seg * 128,
+                                     sh_a + seg * 128, suh + seg * 128, lane);
+            else
+            {
+                half4 a = exl3_moe_act_128(A_src, (int64_t) j * size_k + seg * 128,
+                                           (int64_t) S * size_k, act_limit, lane);
+                exl3_moe_had_in_128_v(a, sh_a + seg * 128, suh + seg * 128, lane);
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+    if constexpr (FUSE == 2)
+    {
+        const float w_scale = 0.088388347648f * __half2float(weights[j]);
+        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, true>
+        (
+            sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+            C, row_off, size_n, 1, (const half*) svh_list[mat],
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+            w_scale, pb->red_counters, S, size_n, num_tokens, out_dst, out_ld
+        );
+    }
+    else
+    {
+        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, true>
+        (
+            sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+            C, row_off, size_n, 1, (const half*) svh_list[mat],
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+        );
+    }
+}
+
+static void exl3_moe_dec_launch_dot
+(
+    Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
+    const half* weights, const half* A_src, void* C, float* out_dst, int out_ld, int size_k, int size_n, int S, int E,
+    int num_tokens, int slots, int top_k, int K, int cb, int device, cudaStream_t stream,
+    int min_e, int max_e,
+    int fuse, const uintptr_t* suh_list, float act_limit
+)
+{
+    const int n_tiles = size_n / 16;
+    // One token's slots per matrix: the rule the separate per-matrix calls apply
+    const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
+    const int core = exl3_gemv_core_mode();
+    const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, slots, warps);
+    dim3 grid(n_tiles / tpb, slots);
+    dim3 block(warps * 32);
+    size_t smem = exl3_gemv_mr_smem_bytes(warps, 1) + (size_t) size_k * sizeof(half);
+
+    #define MOE_DEC_L3(bits_val, codebook, warps_val) \
+        if (fuse == 1) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, false, codebook, warps_val, 1>), grid, block, smem, stream, \
+            pb, B_list, svh_list, sel, weights, A_src, C, nullptr, 0, size_k, size_n, S, E, num_tokens, core, tpb, min_e, max_e, \
+            suh_list, top_k, act_limit); \
+        else hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val, 2>), grid, block, smem, stream, \
+            pb, B_list, svh_list, sel, weights, A_src, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb, min_e, max_e, \
+            suh_list, top_k, act_limit);
+    #define MOE_DEC_L2(bits_val, codebook) \
+        switch (warps) { \
+            case 4:  MOE_DEC_L3(bits_val, codebook, 4)  break; \
+            case 8:  MOE_DEC_L3(bits_val, codebook, 8)  break; \
+            case 16: MOE_DEC_L3(bits_val, codebook, 16) break; \
+        }
+    #define MOE_DEC_L1(bits_val) \
+        switch (cb) { \
+            case 0: MOE_DEC_L2(bits_val, 0) break; \
+            case 1: MOE_DEC_L2(bits_val, 1) break; \
+            case 2: MOE_DEC_L2(bits_val, 2) break; \
+        }
+    switch (K)
+    {
+        case 1: MOE_DEC_L1(1) break;
+        case 2: MOE_DEC_L1(2) break;
+        case 3: MOE_DEC_L1(3) break;
+        case 4: MOE_DEC_L1(4) break;
+        case 5: MOE_DEC_L1(5) break;
+        case 6: MOE_DEC_L1(6) break;
+        case 7: MOE_DEC_L1(7) break;
+        case 8: MOE_DEC_L1(8) break;
+        case EXL3_HALF_BITS(1): MOE_DEC_L2(EXL3_HALF_BITS(1), 2) break;
+        case EXL3_HALF_BITS(2): MOE_DEC_L2(EXL3_HALF_BITS(2), 2) break;
+        case EXL3_HALF_BITS(3): MOE_DEC_L2(EXL3_HALF_BITS(3), 2) break;
+    }
+    #undef MOE_DEC_L1
+    #undef MOE_DEC_L2
+    #undef MOE_DEC_L3
+}
+
+// Whether exl3_rocm_moe_decode_fx takes a call of S slots (bsz * top_k) at these widths: the same bounds the
+// op checks (including 64 KB LDS fit for the fused input rotation), for callers that fall back instead of raising.
+// The slot count is bounded only by the arrival counters (one per slot and 128-wide output segment) and the callers'
+// scratch, not by a fixed slot limit, so an MTP verify pass of 7-8 rows at top_k 10 stays on this op
+bool exl3_rocm_moe_decode_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d)
+{
+    return Hi % 128 == 0 && I % 128 == 0 && Ho % 128 == 0
+        && exl3_gemv_mr_smem_bytes(16, 1) + (size_t) MAX(Hi, I) * sizeof(half) <= 65536
+        && S >= 1 && 2 * S * (I / 128) <= EXL3_MGEMV_SEG_COUNTERS && Ho / 128 <= EXL3_MGEMV_RED_COUNTERS
+        && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS
+        && I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES
+        && cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
+        && exl3_gemv_mr_k_ok(K_gu, cb_gu) && exl3_gemv_mr_k_ok(K_d, cb_d);
+}
+
+// cb: 0 = 3inst, 1 = mcg, 2 = mul1 (exl3_mgemm_gr's encoding). K: integer 1..8, or
+// EXL3_HALF_BITS(k) = 16 + k for a k + 0.5 bpw mul1 matrix (the caller passes it only for
+// half-rate layers, and only while EXL3_ROCM_HALF_GEMV is on)
+void exl3_rocm_moe_decode_ep
+(
+    const at::Tensor& y,            // (bsz, Hi) half
+    const at::Tensor& sel,          // (bsz, top_k) int64
+    const at::Tensor& weights,      // (bsz, top_k) half
+    const at::Tensor& gu_trellis,   // (2E) int64 pointer tables, gate then up
+    const at::Tensor& gu_suh,
+    const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis,    // (E)
+    const at::Tensor& d_suh,
+    const at::Tensor& d_svh,
+    at::Tensor& yh,                 // (>= 2S, Hi) half scratch
+    at::Tensor& gu,                 // (>= 2S, I) half scratch
+    at::Tensor& a_had,              // (>= S, I) half scratch
+    at::Tensor& out,                // (>= S, Ho) float scratch
+    at::Tensor& out_dst,            // (bsz, H) float output (H <= Ho)
+    int64_t K_gu,
+    int64_t cb_gu,
+    int64_t K_d,
+    int64_t cb_d,
+    double act_limit,
+    int64_t min_expert,
+    int64_t max_expert
+)
+{
+    const int min_e = (int) min_expert;
+    const int max_e = (int) max_expert;
+    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK_DTYPE(y, kHalf);
+    TORCH_CHECK_DTYPE(sel, kLong);
+    TORCH_CHECK_DTYPE(weights, kHalf);
+    TORCH_CHECK_DTYPE(yh, kHalf);
+    TORCH_CHECK_DTYPE(gu, kHalf);
+    TORCH_CHECK_DTYPE(a_had, kHalf);
+    TORCH_CHECK_DTYPE(out, kFloat);
+    TORCH_CHECK_DTYPE(out_dst, kFloat);
+    TORCH_CHECK(y.is_contiguous() && sel.is_contiguous() && weights.is_contiguous(), "moe_decode: inputs must be contiguous");
+    TORCH_CHECK(yh.is_contiguous() && gu.is_contiguous() && a_had.is_contiguous() && out.is_contiguous() && out_dst.is_contiguous(), "moe_decode: buffers must be contiguous");
+
+    const int bsz = (int) y.size(0);
+    const int Hi = (int) y.size(-1);
+    const int top_k = (int) sel.size(-1);
+    const int S = bsz * top_k;
+    const int E = (int) d_trellis.size(0);
+    const int I = (int) gu.size(-1);
+    const int Ho = (int) out.size(-1);
+    const int H = (int) out_dst.size(-1);
+    TORCH_CHECK(out_dst.size(0) == bsz && H <= Ho, "moe_decode: out_dst shape");
+    TORCH_CHECK(sel.numel() == S && weights.numel() == S, "moe_decode: sel/weights shape");
+    TORCH_CHECK(gu_trellis.size(0) == 2 * E && gu_suh.size(0) == 2 * E && gu_svh.size(0) == 2 * E, "moe_decode: gate|up tables must hold 2E entries");
+    TORCH_CHECK(Hi % 128 == 0 && I % 128 == 0 && Ho % 128 == 0, "moe_decode: dims must be multiples of 128");
+    TORCH_CHECK(yh.numel() >= (int64_t) 2 * S * Hi && gu.numel() >= (int64_t) 2 * S * I
+                && a_had.numel() >= (int64_t) S * I && out.numel() >= (int64_t) S * Ho, "moe_decode: scratch too small");
+    TORCH_CHECK(S >= 1 && 2 * S * (I / 128) <= EXL3_MGEMV_SEG_COUNTERS && Ho / 128 <= EXL3_MGEMV_RED_COUNTERS
+                && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS, "moe_decode: shape exceeds the arrival counters");
+    TORCH_CHECK(I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES, "moe_decode: output too wide");
+    TORCH_CHECK(cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
+                && exl3_gemv_mr_k_ok((int) K_gu, (int) cb_gu) && exl3_gemv_mr_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
+
+    int device = y.get_device();
+    Exl3GemvMrParams* pb = exl3_moe_dec_param_block(device, true);
+    TORCH_CHECK(pb, "moe_decode: parameter block allocation failed");
+
+    const int64_t* sel_p = (const int64_t*) sel.data_ptr();
+
+    TORCH_CHECK(exl3_gemv_mr_smem_bytes(16, 1) + (size_t) MAX(Hi, I) * sizeof(half) <= 65536,
+                "moe_decode_fx: input exceeds 64 KB LDS");
+
+    // Two-launch fused-rotation form (gate|up FUSE=1, down FUSE=2 -> trimmed out_dst)
+    exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+        sel_p, nullptr, (const half*) y.data_ptr(), gu.data_ptr(), nullptr, 0, Hi, I, S, E, 1, 2 * S, top_k,
+        (int) K_gu, (int) cb_gu, device, stream, min_e, max_e,
+        1, (const uintptr_t*) gu_suh.data_ptr(), 0.0f);
+    exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
+        sel_p, (const half*) weights.data_ptr(), (const half*) gu.data_ptr(), out.data_ptr(),
+        (float*) out_dst.data_ptr(), H, I, Ho, S, 0, bsz,
+        S, top_k, (int) K_d, (int) cb_d, device, stream, min_e, max_e,
+        2, (const uintptr_t*) d_suh.data_ptr(), (float) act_limit);
+    cuda_check(cudaPeekAtLastError());
+}
+
+
+}  // namespace exl3_moe_fx
+
+bool exl3_rocm_moe_decode_fx_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d)
+{
+    return exl3_moe_fx::exl3_rocm_moe_decode_fits(S, Hi, I, Ho, K_gu, cb_gu, K_d, cb_d);
+}
+
+void exl3_rocm_moe_decode_fx
+(
+    const at::Tensor& y,
+    const at::Tensor& sel,
+    const at::Tensor& weights,
+    const at::Tensor& gu_trellis,
+    const at::Tensor& gu_suh,
+    const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis,
+    const at::Tensor& d_suh,
+    const at::Tensor& d_svh,
+    at::Tensor& yh,
+    at::Tensor& gu,
+    at::Tensor& a_had,
+    at::Tensor& out,
+    at::Tensor& out_dst,
+    int64_t K_gu,
+    int64_t cb_gu,
+    int64_t K_d,
+    int64_t cb_d,
+    double act_limit,
+    int64_t min_expert,
+    int64_t max_expert
+)
+{
+    exl3_moe_fx::exl3_rocm_moe_decode_ep(y, sel, weights, gu_trellis, gu_suh, gu_svh, d_trellis, d_suh, d_svh,
+                                         yh, gu, a_had, out, out_dst, K_gu, cb_gu, K_d, cb_d, act_limit, min_expert, max_expert);
 }
