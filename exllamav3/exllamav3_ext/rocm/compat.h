@@ -24,7 +24,11 @@
 // otherwise rewrite HIP's own declarations of them in a header included later
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-#include <hip/hip_bf16.h>
+// Host .cpp units do not use __hip_bfloat16, and older ROCm headers (e.g. 7.2) use clang-only
+// builtins and union extensions in amd_hip_bf16.h that fail to parse under g++
+#if defined(__HIPCC__)
+    #include <hip/hip_bf16.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
@@ -40,10 +44,9 @@
     #if !defined(__forceinline__)
         #define __forceinline__ inline
     #endif
-    // Device-only intrinsics referenced from inline __device__ bodies in shared headers (util.cuh). The host
+    // Device-only intrinsic referenced from inline __device__ bodies in shared headers (util.cuh). The host
     // compiler parses those bodies but never emits them, so a declaration is all it needs
     __half2 __halves2half2(__half, __half);
-    __hip_bfloat162 __halves2bfloat162(__hip_bfloat16, __hip_bfloat16);
 #endif
 
 // hipify rewrites std::min to ::min for the device's sake, and HIP's global min only takes two arguments; host
