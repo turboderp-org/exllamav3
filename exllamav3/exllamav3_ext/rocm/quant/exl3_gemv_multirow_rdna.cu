@@ -863,10 +863,10 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
 // =============================================================================
 // Grid (n_tiles, bszm); one block per (slot, N-tile). Both forms share the body.
 
-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M, bool A_LDS = false>
 __device__ __forceinline__ void exl3_gemv_mr_body
 (
-    const half* __restrict__ A,     // this slab's rotated rows
+    const half* __restrict__ A,     // this slab's rotated rows (LDS when A_LDS)
     const int lda,
     const uint16_t* __restrict__ B,
     const int size_k,
@@ -898,7 +898,7 @@ __device__ __forceinline__ void exl3_gemv_mr_body
     // tile's rows keep the one-tile chain and reduction order
     constexpr int T = EXL3_GEMV_TILES_TMAX;
     float acc[T * M];
-    exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>
+    exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, A_LDS, T>
     (
         core, tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, sh_red, acc,
         [&](int tn, int k0, int k1, float* o)
@@ -953,6 +953,77 @@ void exl3_gemv_mr_dot_single
     (
         pb->A_had, size_k, pb->B, size_k, n_tiles, tile_n,
         pb->C, 0, size_n, size_m, pb->svh,
+        pb->seg_counters, warp_id, lane, core, tpb
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Single-matrix form with the input rotation fused in (EXL3_GEMV_MR_FUSE_IN)
+// -----------------------------------------------------------------------------
+// One launch instead of exl3_gemv_mr_had_in_single + exl3_gemv_mr_dot_single.
+// The rotated rows live in LDS (size_m * size_k halves, row stride size_k --
+// the A_had layout), after the split-K reduction slots. There is no block
+// barrier: each warp rotates only the 128-segments its own split-K chunk
+// touches (the chunk rule of exl3_gemv_dot_tile_splitk_t, restated here) and
+// then reads only that chunk, so it consumes nothing but its own LDS writes.
+// A segment straddling two chunks is rotated by both warps into the same
+// location with the same bits. The rotation is exl3_gemv_had_in_128 and the
+// dot core is the same template reading LDS instead of global memory, so the
+// output is bit-identical to the two-kernel form. Hosts the six GP_gemm_*
+// sites itself (argument order 0-5; A_had is a patch host only).
+
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_gemv_mr_fused_single
+(
+    const half* __restrict__ A,        // 0: GP_gemm_A
+    const uint16_t* __restrict__ B,    // 1: GP_gemm_B_trellis
+    void* __restrict__ C,              // 2: GP_gemm_C
+    const half* __restrict__ suh,      // 3: GP_gemm_B_suh
+    half* __restrict__ A_had,          // 4: GP_gemm_A_had (patch host only)
+    const half* __restrict__ svh,      // 5: GP_gemm_B_svh
+    Exl3GemvMrParams* __restrict__ pb,
+    const int size_k,
+    const int size_n,
+    const int size_m,
+    const int core,
+    const int tpb
+)
+{
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int tile_n = blockIdx.x * tpb;
+    const int n_tiles = size_n / 16;
+
+    extern __shared__ char shared_mem[];
+    half* sh_a = (half*) (shared_mem + WARPS_PER_BLOCK * M * EXL3_GEMV_TILES_TMAX * 16 * sizeof(float));
+
+    const int num_k_tiles = size_k / 16;
+    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const int kb0 = exl3_uni(warp_id) * chunk;
+    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+    if (kb0 < kb1)
+    {
+        const int s0 = kb0 / 8;
+        const int s1 = (kb1 + 7) / 8;
+        for (int row = 0; row < size_m; ++row)
+            for (int seg = s0; seg < s1; ++seg)
+            {
+                const int64_t off = (int64_t) row * size_k + seg * 128;
+                exl3_gemv_had_in_128(A + off, sh_a + off, suh + seg * 128, lane);
+            }
+    }
+    // The wave's LDS writes before its reads (cross-lane, same wave)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+    exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M, true>
+    (
+        sh_a, size_k, B, size_k, n_tiles, tile_n,
+        C, 0, size_n, size_m, svh,
         pb->seg_counters, warp_id, lane, core, tpb
     );
 }
@@ -1128,6 +1199,34 @@ void exl3_gemv_mr_dot_conv1d
 // Host dispatch
 // =============================================================================
 
+// EXL3_GEMV_MR_FUSE_IN=1: the single-matrix form rotates its input inside the
+// dot kernel (exl3_gemv_mr_fused_single), one launch per call instead of two,
+// whenever the rotated rows plus reduction slots fit within 8 KiB of LDS per
+// block (single-row decode; larger calls keep the two-kernel form). Read once.
+static constexpr size_t EXL3_GEMV_MR_FUSE_IN_MAX_BYTES = 8 * 1024;
+
+static bool exl3_gemv_mr_fuse_in_enabled()
+{
+    static const bool on = []
+    {
+        const char* env = std::getenv("EXL3_GEMV_MR_FUSE_IN");
+        return env && atoi(env) != 0;
+    }();
+    return on;
+}
+
+// Graph patch sites of the single-matrix form, against the launched instance
+static void exl3_gemv_mr_record_single(Graph* graph, void* k)
+{
+    graph->record_param(k, GP_gemm_A, 0);
+    graph->record_param(k, GP_gemm_B_trellis, 1);
+    graph->record_param(k, GP_gemm_C, 2);
+    graph->record_param(k, GP_gemm_B_suh, 3);
+    graph->record_param(k, GP_gemm_A_had, 4);
+    graph->record_param(k, GP_gemm_B_svh, 5);
+    graph->record_param(k, GP_end, 0);
+}
+
 static inline int exl3_gemv_mr_row_tile(int size_m)
 {
     return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
@@ -1148,9 +1247,13 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
     if (c_fp32) { \
         hipLaunchKernelGGL((kernel_name<bits_val, true, codebook, warps_val, m_tile>), \
             grid, block, smem, stream, __VA_ARGS__); \
+        if (mr_rec) exl3_gemv_mr_record_single(mr_rec, \
+            (void*) &kernel_name<bits_val, true, codebook, warps_val, m_tile>); \
     } else { \
         hipLaunchKernelGGL((kernel_name<bits_val, false, codebook, warps_val, m_tile>), \
             grid, block, smem, stream, __VA_ARGS__); \
+        if (mr_rec) exl3_gemv_mr_record_single(mr_rec, \
+            (void*) &kernel_name<bits_val, false, codebook, warps_val, m_tile>); \
     }
 #define LAUNCH_MR_W(bits_val, codebook, warps_val, kernel_name, ...) \
     switch (m_tile) { \
@@ -1213,6 +1316,33 @@ bool exl3_gemv_multirow_try_launch
     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
     if (!pb) return false;
 
+    // Fused form: one launch, rotation into LDS (see exl3_gemv_mr_fused_single). Not when the output
+    // overlaps the input: other blocks may still be reading A while the first ones store C
+    const char* a_lo = (const char*) A_ptr;
+    const char* a_hi = a_lo + (size_t) size_m * size_k * sizeof(half);
+    const char* c_lo = (const char*) C_ptr;
+    const char* c_hi = c_lo + (size_t) size_m * size_n * (c_fp32 ? sizeof(float) : sizeof(half));
+    const bool c_over_a = c_lo < a_hi && a_lo < c_hi;
+    if (exl3_gemv_mr_fuse_in_enabled() && !c_over_a)
+    {
+        const int n_tiles = size_n / 16;
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
+        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile)
+                          + (size_t) size_m * size_k * sizeof(half);
+        if (smem <= EXL3_GEMV_MR_FUSE_IN_MAX_BYTES)
+        {
+            const int core = exl3_gemv_core_mode();
+            const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
+            dim3 grid(n_tiles / tpb, 1);
+            dim3 block(warps * 32);
+            Graph* mr_rec = graph;
+            LAUNCH_MR(exl3_gemv_mr_fused_single, A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                      pb, size_k, size_n, size_m, core, tpb)
+            return true;
+        }
+    }
+
     // 1. Rotation + patch sites
     {
         int blocks = CEIL_DIVIDE(size_m * (size_k / 128) * 32, 256);
@@ -1245,6 +1375,7 @@ bool exl3_gemv_multirow_try_launch
         dim3 grid(n_tiles / tpb, 1);
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+        Graph* mr_rec = nullptr;
         LAUNCH_MR(exl3_gemv_mr_dot_single, pb, size_k, size_n, size_m, core, tpb)
     }
     return true;
@@ -1344,6 +1475,7 @@ bool exl3_mgemv_multirow_try_launch
         dim3 grid(n_tiles / tpb, bszm);
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+        Graph* mr_rec = nullptr;
         LAUNCH_MR(exl3_gemv_mr_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
                   size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list,
                   n_stride_list, had_src_list, core, tpb,
@@ -1531,8 +1663,8 @@ __device__ __forceinline__ void exl3_moe_had_in_128_v
 )
 {
     half4 scales = ((const half4*) scale)[lane];
-    v.x = __hmul2(v.x, scales.x);
-    v.y = __hmul2(v.y, scales.y);
+    v.x = exl3_pin_h2(__hmul2(v.x, scales.x));
+    v.y = exl3_pin_h2(__hmul2(v.y, scales.y));
 
     float v0 = __half2float(__low2half(v.x));
     float v1 = __half2float(__high2half(v.x));
