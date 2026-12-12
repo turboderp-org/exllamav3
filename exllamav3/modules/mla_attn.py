@@ -6,6 +6,7 @@ from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
+from .linear import has_runtime_lora, lora_epoch
 from .layernorm import LayerNorm
 from ..model.model_tp_alloc import TPAllocation
 from .attention_fn.mla_triton import (
@@ -232,6 +233,9 @@ class MLAttention(Module):
         self.idx_wk = None
         self.idx_k_norm = None
         self.idx_weights = None
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         # A layer of a drafter that shares its target's K/V reads and writes the target's cache layer at
         # this index (through the target's Cache, which the caller passes) and owns none
@@ -542,6 +546,15 @@ class MLAttention(Module):
         self.dispatch_cache = {}
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA on any projection the decode graph binds, recomputed on lora_epoch
+        self._lora_epoch = lora_epoch.value
+        self._lora_any = has_runtime_lora(
+            self.q_proj, self.q_a_proj, self.kv_a_proj_with_mqa, self.o_proj,
+            self.idx_wq_b, self.idx_wk, self.idx_weights,
+            self.head_gate, self.out_gate,
+        )
+
     @override
     def forward(
         self,
@@ -555,6 +568,9 @@ class MLAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
             return to2(x, out_dtype, self.out_dtype)
+
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
         # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
@@ -1372,7 +1388,8 @@ class MLAttention(Module):
         # including per-step declines (missing shared selection)
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None
+            params.get("causal", True) and params.get("inv_freq") is None and
+            not self._lora_any
         ):
             y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
             if y is not None:
@@ -1517,6 +1534,8 @@ class MLAttention(Module):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path). `selection` overrides the module's
         own (window rings)."""
+        if self._lora_any:
+            return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
         if bcm is None:
@@ -1574,7 +1593,8 @@ class MLAttention(Module):
         moved = False
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None
+            params.get("causal", True) and params.get("inv_freq") is None and
+            not self._lora_any
         ):
             # A decode step always fits the ring in one piece
             _, _, drops, keeps, ring_seqlens, sel = pieces[0]

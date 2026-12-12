@@ -1,5 +1,6 @@
 from __future__ import annotations
 from functools import cached_property
+import weakref
 from typing_extensions import override
 import torch
 import numpy as np
@@ -30,6 +31,59 @@ def _mxfp4_dequant(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     # (silent on a warm allocator, illegal-memory-access on a freshly initialized device)
     w = w * torch.exp2(scales.float() - 127.0).unsqueeze(-1)
     return w.view(blocks.shape[0], -1).half()
+
+
+class _RuntimeLoRAEpoch:
+    """
+    Counter bumped on every runtime LoRA attach or detach (``model.lora.LoRA``, ``Linear.unload``).
+    Decode modules keep their adapter routing decisions (which fused path may run, which projections
+    carry a delta, see ``has_runtime_lora``) and recompute them only when ``value`` moved, so
+    supporting runtime adapters costs one integer compare per block per token rather than a walk
+    over every projection.
+    """
+    __slots__ = ("value", "_hooks")
+
+    def __init__(self):
+        self.value = 0
+        self._hooks: list[weakref.ref] = []
+
+    def add_hook(self, fn):
+        """Register a weak callback invoked whenever ``bump_runtime_lora_epoch`` runs
+        so modules holding derived adapter caches can release VRAM immediately on unload."""
+        ref = weakref.WeakMethod(fn) if hasattr(fn, "__self__") else weakref.ref(fn)
+        self._hooks.append(ref)
+
+
+lora_epoch = _RuntimeLoRAEpoch()
+
+
+def runtime_lora_epoch() -> int:
+    return lora_epoch.value
+
+
+def bump_runtime_lora_epoch():
+    lora_epoch.value += 1
+    if lora_epoch._hooks:
+        alive = []
+        for ref in lora_epoch._hooks:
+            fn = ref()
+            if fn is not None:
+                alive.append(ref)
+                fn()
+        lora_epoch._hooks = alive
+
+
+def has_runtime_lora(*linears) -> bool:
+    """
+    True when any of the given Linear modules currently carries a runtime LoRA
+    (tensors registered by ``model.lora.LoRA``). The fused multi-linear decode
+    kernels (``exl3_mgemm``) and C++ decode graphs read weights directly and
+    bypass ``Linear.forward``, so a fused branch over modules for which this
+    returns True must add the low-rank delta itself or fall back to the
+    per-linear path, or the adapter is silently dropped. ``None`` entries are
+    allowed (optional projections like g_proj).
+    """
+    return any(l is not None and l.lora_a_tensors for l in linears)
 
 
 class Linear(Module):
@@ -642,6 +696,7 @@ class Linear(Module):
         self.sparse_head = None
         self.lora_a_tensors.clear()
         self.lora_b_tensors.clear()
+        bump_runtime_lora_epoch()
 
 
     @override
@@ -839,14 +894,28 @@ class Linear(Module):
 
 
     def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor):
-        orig_shape = lora_input.shape
-        flat = lora_input.view(-1, orig_shape[-1])
+        flat = lora_input.view(-1, lora_input.shape[-1])
+        xf = x.view(-1, x.shape[-1])
+        k_in = flat.shape[1]
+        n_out = xf.shape[1]
         for lora, a in self.lora_a_tensors.items():
             b = self.lora_b_tensors.get(lora)
             if b is not None:
-                lora_in = flat if flat.dtype == a.dtype else flat.to(a.dtype)
-                delta = lora_in @ a @ b
-                x += delta.view(*orig_shape[:-1], -1).to(x.dtype)
+                # Handle padded adapter weights over trimmed outputs (trim_padded_out) or
+                # unpadded inputs cleanly without copying in the aligned common case
+                a_ = a if a.shape[1] == k_in else a[:, :k_in]
+                f_ = flat if a.shape[1] >= k_in else flat[:, :a.shape[1]]
+                b_ = b if b.shape[1] == n_out else b[:, :n_out]
+                x_ = xf if b.shape[1] >= n_out else xf[:, :b.shape[1]]
+                if f_.dtype == a_.dtype and x_.dtype == b_.dtype:
+                    # Fused in-place accumulate: x += (x @ a.T) @ b, no
+                    # materialized delta or dtype-cast kernels (a is stored
+                    # [r, in]; the transposed view is free).
+                    x_.addmm_(f_ @ a_.T, b_)
+                else:
+                    lora_in = f_.to(a_.dtype)
+                    delta = lora_in @ a_.T @ b_
+                    x_ += delta.to(x_.dtype)
 
 
     def quant_format_id(self):
