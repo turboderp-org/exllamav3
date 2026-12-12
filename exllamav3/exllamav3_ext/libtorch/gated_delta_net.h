@@ -116,6 +116,11 @@ struct BC_GatedDeltaNetSplit
     std::shared_ptr<BC_LinearEXL3> o_proj;
     at::Tensor ba_weight_t;       // (2*Nv, hidden) half
     c10::optional<at::Tensor> ba_bias;
+    // The unquantized b/a projections behind ba_weight_t, for their runtime LoRA only: the merged
+    // GEMV reads the buffer, the deltas land on the b / a halves of the ba static. Not in KDA mode
+    // (that graph takes no adapter)
+    std::shared_ptr<BC_LinearFP16> b_proj;
+    std::shared_ptr<BC_LinearFP16> a_proj;
     at::Tensor dt_bias;
     at::Tensor a_log;
     int num_k_heads;
@@ -208,6 +213,8 @@ struct BC_GatedDeltaNetSplit
         std::shared_ptr<BC_LinearEXL3> _o_proj,
         at::Tensor _ba_weight_t,
         c10::optional<at::Tensor> _ba_bias,
+        std::shared_ptr<BC_LinearFP16> _b_proj,
+        std::shared_ptr<BC_LinearFP16> _a_proj,
         at::Tensor _dt_bias,
         at::Tensor _a_log,
         int _num_k_heads,
@@ -224,6 +231,8 @@ struct BC_GatedDeltaNetSplit
         o_proj          (_o_proj),
         ba_weight_t     (std::move(_ba_weight_t)),
         ba_bias         (std::move(_ba_bias)),
+        b_proj          (std::move(_b_proj)),
+        a_proj          (std::move(_a_proj)),
         dt_bias         (std::move(_dt_bias)),
         a_log           (std::move(_a_log)),
         num_k_heads     (_num_k_heads),

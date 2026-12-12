@@ -1,6 +1,8 @@
 from __future__ import annotations
 from functools import cached_property
+import weakref
 from typing_extensions import override
+import os
 import torch
 import numpy as np
 from ..model.config import Config
@@ -30,6 +32,81 @@ def _mxfp4_dequant(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     # (silent on a warm allocator, illegal-memory-access on a freshly initialized device)
     w = w * torch.exp2(scales.float() - 127.0).unsqueeze(-1)
     return w.view(blocks.shape[0], -1).half()
+
+
+# EXL3_LORA_GRAPH=0 keeps runtime LoRA adapters out of the captured decode graphs: the BC paths then
+# decline while an adapter is attached and the modules take the unfused per-linear path (the
+# reference for the in-graph application, and the A/B for its benchmarks)
+_lora_graph_enable = os.environ.get("EXL3_LORA_GRAPH", "1") != "0"
+
+
+class _RuntimeLoRAEpoch:
+    """
+    Counter bumped on every runtime LoRA attach or detach (``model.lora.LoRA``, ``Linear.unload``).
+    Decode modules keep their adapter routing decisions (which fused path may run, which projections
+    carry a delta, see ``has_runtime_lora``) and recompute them only when ``value`` moved, so
+    supporting runtime adapters costs one integer compare per block per token rather than a walk
+    over every projection.
+    """
+    __slots__ = ("value", "_hooks")
+
+    def __init__(self):
+        self.value = 0
+        self._hooks: list[weakref.ref] = []
+
+    def add_hook(self, fn):
+        """Register a weak callback invoked whenever ``bump_runtime_lora_epoch`` runs
+        so modules holding derived adapter caches can release VRAM immediately on unload."""
+        ref = weakref.WeakMethod(fn) if hasattr(fn, "__self__") else weakref.ref(fn)
+        self._hooks.append(ref)
+
+
+lora_epoch = _RuntimeLoRAEpoch()
+
+
+def runtime_lora_epoch() -> int:
+    return lora_epoch.value
+
+
+def bump_runtime_lora_epoch():
+    lora_epoch.value += 1
+    if lora_epoch._hooks:
+        alive = []
+        for ref in lora_epoch._hooks:
+            fn = ref()
+            if fn is not None:
+                alive.append(ref)
+                fn()
+        lora_epoch._hooks = alive
+
+
+def has_runtime_lora(*linears) -> bool:
+    """
+    True when any of the given Linear modules currently carries a runtime LoRA
+    (tensors registered by ``model.lora.LoRA``). The fused multi-linear decode
+    kernels (``exl3_mgemm``) and C++ decode graphs read weights directly and
+    bypass ``Linear.forward``, so a fused branch over modules for which this
+    returns True must add the low-rank delta itself or fall back to the
+    per-linear path, or the adapter is silently dropped. ``None`` entries are
+    allowed (optional projections like g_proj).
+    """
+    return any(l is not None and l.lora_a_tensors for l in linears)
+
+
+def lora_graphed(*linears) -> bool:
+    """
+    True when every given Linear (``None`` allowed) either carries no runtime LoRA
+    or has handed it to its ``BC_LinearEXL3`` / ``BC_LinearFP16`` (:meth:`Linear.lora_sync`),
+    so a graph-captured decode block that runs ``lora_gr`` after each of these
+    projections applies the adapters itself. False sends the caller to the unfused
+    path. The hand-off is lazy: the adapter dicts are written directly by ``LoRA``,
+    so the first call after a change does the sync (and the captured graphs re-record
+    through the graph structure epoch).
+    """
+    for l in linears:
+        if l is not None and not l.lora_sync():
+            return False
+    return True
 
 
 class Linear(Module):
@@ -104,6 +181,10 @@ class Linear(Module):
         self.qgroup = qgroup or key
         self.lora_a_tensors = {}
         self.lora_b_tensors = {}
+        # The adapter tensors last handed to the C++ BC_LinearEXL3 / BC_LinearFP16 (lora_sync),
+        # and whether that hand-off covers everything attached (so graphed decode paths may run)
+        self._lora_graph_src = ()
+        self._lora_graphed = True
         # Optional frequency-selected column subset for drafting (see modules/sparse_head.py); the
         # regular forward never consults it
         self.sparse_head = None
@@ -626,12 +707,17 @@ class Linear(Module):
         if isinstance(inner, LinearFP16) and inner.swap_device is None and not isinstance(inner, LinearFP16Packed):
             inner._pinned_store, inner.weight = pin_alias(inner.weight)
             inner.bc = ext.BC_LinearFP16(inner.weight, inner.bias)
+            # A fresh C++ handle carries no runtime LoRA; let lora_sync hand it over again
+            self._lora_graph_src = ()
+            bump_runtime_lora_epoch()
         elif isinstance(inner, LinearEXL3):
             from ..util.tensor import g_tensor_cache
             inner._pinned_store, inner.trellis = pin_alias(inner.trellis)
             inner.bc = ext.BC_LinearEXL3(
                 inner.trellis, inner.suh, inner.svh, inner.K, inner.bias,
                 inner.mcg, inner.mul1, g_tensor_cache.get(*inner.bsz1_xh_args))
+            self._lora_graph_src = ()
+            bump_runtime_lora_epoch()
 
     @override
     def unload(self):
@@ -642,6 +728,9 @@ class Linear(Module):
         self.sparse_head = None
         self.lora_a_tensors.clear()
         self.lora_b_tensors.clear()
+        self._lora_graph_src = ()
+        self._lora_graphed = True
+        bump_runtime_lora_epoch()
 
 
     @override
@@ -838,15 +927,85 @@ class Linear(Module):
         return x
 
 
+    def lora_sync(self) -> bool:
+        """
+        Hand the currently attached runtime LoRA(s) to the C++ ``BC_LinearEXL3`` / ``BC_LinearFP16``
+        so graph-captured decode paths add the low-rank deltas inside their graphs, or clear them
+        when the dicts were emptied. A is stored ``[r, in]`` (PEFT's orientation, what the kernels
+        read) and B ``[r, out]``, so a single adapter is handed over as is and several are stacked
+        along the rank dim (B carries the scale, so ``x @ [A1; A2].T @ [B1; B2]`` is their sum).
+        Only does work when the attached tensors changed; a change also drops every captured graph
+        (graph structure epoch) so they re-record with or without the LoRA nodes.
+
+        Returns True when the graphed paths may run: nothing attached, or everything attached is in
+        the C++ object (``BC_LinearEXL3`` or, for unquantized layers such as the GDN b/a and
+        headwise-gate projections, ``BC_LinearFP16``). False (a shape or dtype the kernels don't
+        take, ``EXL3_LORA_GRAPH=0``) means the module must take the unfused path, where
+        ``Linear.forward`` applies the adapter.
+        """
+        if not self.lora_a_tensors and not self._lora_graph_src:
+            return True   # nothing attached, nothing handed off (the common case)
+        pairs = [(a, self.lora_b_tensors[k]) for k, a in self.lora_a_tensors.items() if k in self.lora_b_tensors]
+        src = tuple(t for ab in pairs for t in ab)
+        if len(src) == len(self._lora_graph_src) and all(p is q for p, q in zip(src, self._lora_graph_src)):
+            return self._lora_graphed
+
+        bc = getattr(self.inner, "bc", None) if self.quant_type in ("exl3", "fp16") else None
+        # The C++ object checks the adapter against the stored weight's own geometry; decline
+        # here (unfused path) rather than fail there if the two ever differ
+        if self.quant_type == "fp16" and bc is not None:
+            k_w, n_w = self.inner.weight.shape
+        else:
+            k_w, n_w = self.in_features, self.out_features
+        dev = torch.device(self.device) if self.device is not None else None
+        ok = (
+            bool(pairs) and bc is not None and _lora_graph_enable and
+            all(
+                a.dtype == torch.half and b.dtype == torch.half and
+                a.dim() == 2 and b.dim() == 2 and
+                (dev is None or (a.device == dev and b.device == dev)) and
+                a.shape[1] == k_w and a.shape[0] == b.shape[0] and b.shape[1] == n_w
+                for a, b in pairs
+            )
+        )
+        if ok:
+            if len(pairs) == 1:
+                a, b = pairs[0][0].contiguous(), pairs[0][1].contiguous()
+            else:
+                a = torch.cat([a for a, _ in pairs], dim = 0)
+                b = torch.cat([b for _, b in pairs], dim = 0)
+            bc.set_lora(a, b)
+        elif bc is not None and bc.has_lora():
+            bc.set_lora(None, None)
+
+        self._lora_graph_src = src
+        self._lora_graphed = ok or not pairs
+        return self._lora_graphed
+
+
     def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor):
-        orig_shape = lora_input.shape
-        flat = lora_input.view(-1, orig_shape[-1])
+        flat = lora_input.view(-1, lora_input.shape[-1])
+        xf = x.view(-1, x.shape[-1])
+        k_in = flat.shape[1]
+        n_out = xf.shape[1]
         for lora, a in self.lora_a_tensors.items():
             b = self.lora_b_tensors.get(lora)
             if b is not None:
-                lora_in = flat if flat.dtype == a.dtype else flat.to(a.dtype)
-                delta = lora_in @ a @ b
-                x += delta.view(*orig_shape[:-1], -1).to(x.dtype)
+                # Handle padded adapter weights over trimmed outputs (trim_padded_out) or
+                # unpadded inputs cleanly without copying in the aligned common case
+                a_ = a if a.shape[1] == k_in else a[:, :k_in]
+                f_ = flat if a.shape[1] >= k_in else flat[:, :a.shape[1]]
+                b_ = b if b.shape[1] == n_out else b[:, :n_out]
+                x_ = xf if b.shape[1] >= n_out else xf[:, :b.shape[1]]
+                if f_.dtype == a_.dtype and x_.dtype == b_.dtype:
+                    # Fused in-place accumulate: x += (x @ a.T) @ b, no
+                    # materialized delta or dtype-cast kernels (a is stored
+                    # [r, in]; the transposed view is free).
+                    x_.addmm_(f_ @ a_.T, b_)
+                else:
+                    lora_in = f_.to(a_.dtype)
+                    delta = lora_in @ a_.T @ b_
+                    x_ += delta.to(x_.dtype)
 
 
     def quant_format_id(self):

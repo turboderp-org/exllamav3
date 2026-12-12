@@ -10,8 +10,9 @@ from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -458,6 +459,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.multi_down = None
 
         self.routing_cfg = None
+        self._router_lora_cfg = None
         self.experts_cfg = None
 
         # Persistent broadcast targets for TP ranks without the router (see forward)
@@ -499,6 +501,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         self.bc = None
         self.bc_sh_exp = False
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._experts_lora = self._sh_fused_lora = self._shared_gate_lora = False
+        self._router_lora_cfg = None
+        self._lora_hook_registered = False
         self.bc_routable = None     # see _bc_route_arm
         self.fused_mode_buffers = None
         self.mtile_ok = False
@@ -1091,6 +1098,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.multi_down.unload()
             self.multi_down = None
         self.routing_cfg = None
+        self._router_lora_cfg = None
         self.experts_cfg = None
         self.e_score_correction_bias = None
         self.e_score_bias_vl = None
@@ -1100,6 +1108,54 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bcast_weights_bsz1 = None
         super().unload()
 
+
+    def _lora_clear_cache(self):
+        self._router_lora_cfg = None
+
+    def _build_router_lora_cfg(self):
+        rg = self.routing_gate
+        if rg is None or self.routing_cfg is None or not has_runtime_lora(rg):
+            return None
+        base = self.routing_cfg.gate_tensor
+        h, e = base.shape
+        eff = base.float().clone()
+        perm = getattr(self, "_split_perm", None)
+        perm_t = torch.tensor(perm, device = eff.device) if perm is not None else None
+        for lora, a in rg.lora_a_tensors.items():
+            b = rg.lora_b_tensors.get(lora)
+            if b is None:
+                continue
+            # A is [r, in], B is [r, out]; delta [h, e] matches gate_tensor [hidden, num_experts]
+            a_ = a[:, :h] if a.shape[1] >= h else F.pad(a, (0, h - a.shape[1]))
+            b_ = b[:, :e] if b.shape[1] >= e else F.pad(b, (0, e - b.shape[1]))
+            delta = a_.to(eff.device, torch.float32).T @ b_.to(eff.device, torch.float32)
+            if perm_t is not None:
+                delta = delta[:, perm_t]
+            eff += delta
+        return replace(
+            self.routing_cfg,
+            gate_tensor = eff.to(base.dtype).contiguous(),
+            gate_tensor_t = None,
+            gate_i8 = None,
+            gate_sb = None,
+            gate_tensor_f32 = None,
+        )
+
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
+        # detached (lora_epoch)
+        self._lora_epoch = lora_epoch.value
+        self._experts_lora = has_runtime_lora(*self.gates, *self.ups, *self.downs)
+        self._shared_gate_lora = has_runtime_lora(self.shared_gate)
+        self._sh_fused_lora = bool(self.bc_sh_exp) and (
+            not lora_graphed(*self.shared_experts.gates, *self.shared_experts.ups,
+                             *self.shared_experts.downs) or
+            self._shared_gate_lora
+        )
+        self._router_lora_cfg = self._build_router_lora_cfg()
+        if self._router_lora_cfg is not None and not self._lora_hook_registered:
+            lora_epoch.add_hook(self._lora_clear_cache)
+            self._lora_hook_registered = True
 
     def _bszn_cap(self) -> int:
         # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
@@ -1159,12 +1215,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
 
+        # Refresh runtime-LoRA routing state once per epoch change
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
+
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
         if bsz <= self._bszn_max() and self.bc_routable is not False:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
             if (
                 self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
+                not self._experts_lora and not self._sh_fused_lora and self._router_lora_cfg is None and
                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                      params.get("tp_warmup") or "capture_sens" in params)
             ):
@@ -1191,8 +1252,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         else:
             z = y
 
+        routing_cfg = self._router_lora_cfg or self.routing_cfg
         if self.routing_gate is not None:
-            selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
                 selected_experts, routing_weights = \
                     self.capture_pass_experts(selected_experts, routing_weights, params["capture_qmaps"])
@@ -1225,7 +1287,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             need_sens = "capture_sens" in params and self.gated
             if need_sens or aff is not None:
                 sel, w = self.routing_fn(
-                    bsz, self.routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
+                    bsz, routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
                 routed_w = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
                 routed_w.scatter_(1, sel, w.float())
                 if need_sens:
@@ -1267,16 +1329,34 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
 
+        # Runtime-LoRA guards: fused expert paths read trellis weights directly and never see
+        # a runtime LoRA; force the per-expert torch path while an expert carries an adapter.
+        experts_lora = self._experts_lora
+        sh_fused_lora = self._sh_fused_lora
+
         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
         # share to the worker now so it computes concurrently with the GPU expert paths below
-        # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
+        # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum.
+        # Offloaded GPU expert modules are never resident on GPU, so reject routed-expert LoRA
+        # loudly rather than silently bypassing it.
         cpu_partial = None
         cpu_pending = None
-        if self.cpu_split_first is not None and not params.get("autosplit_measure"):
-            cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+        if self.cpu_split_first is not None:
+            if experts_lora:
+                raise RuntimeError(
+                    f"{self.key}: runtime LoRA on routed expert projections is not supported "
+                    f"with CPU expert split (tail expert weights are not resident on GPU)"
+                )
+            if not params.get("autosplit_measure"):
+                cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
 
         fhs_ext = None
         if self.cpu_offload:
+            if experts_lora:
+                raise RuntimeError(
+                    f"{self.key}: runtime LoRA on routed expert projections is not supported "
+                    f"with CPU expert offload (expert weights are not resident on GPU)"
+                )
             final_hidden_states, cpu_pending = self.cpu_offload_issue(
                 eshape, y, selected_experts, routing_weights, params)
 
@@ -1287,7 +1367,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Torch/C++/fused path
         elif (
             (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
-            self.config.infer_params.no_reconstruct or
+            self.config.infer_params.no_reconstruct or experts_lora or sh_fused_lora or
             not (self.support_quant_paths or bszn_eligible)
         ):
             # One spare row: the batched reconstruct tier's padding sink (never read back)
@@ -1353,7 +1433,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 A = flat_expert_local.shape[0]
                 pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
                 self._split_prefill_gpu_counts = None
-                fused_ok = self.fused_mode_buffers is not None
+                fused_ok = self.fused_mode_buffers is not None and not experts_lora
                 if pre_gpu_cnt is not None and len(pre_gpu_cnt) == E + 1:
                     import numpy as np
                     expert_count_list = pre_gpu_cnt
@@ -1384,7 +1464,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         min_rows = self.fused_rows
                         fmask = (cf > 0) & (cf <= self.fused_rows)
                         fused_total = int(cf[fmask].sum())
-                    recon = self._batch_recon_layer(y)
+                    if not experts_lora:
+                        recon = self._batch_recon_layer(y)
                     if recon is not None:
                         lim = max(min_rows, TEMP_ROWS_GRAPH)
                         heavy = np.nonzero((cf > lim) & (cf <= recon.max_rows))[0].tolist()
@@ -1597,7 +1678,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     top_x = token_sorted[start:end]
                     w = weight_sorted[start:end].unsqueeze(1)
 
-                    if self.bc is not None and self.support_quant_paths:
+                    if self.bc is not None and self.support_quant_paths and not experts_lora:
                         # Graph path
                         if count <= TEMP_ROWS_GRAPH:
                             current_state = y.index_select(0, top_x)
@@ -1699,7 +1780,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # quantized configuration that reaches this point has self.bc (it is built whenever the
         # quantized paths apply), so this is the last tier
         else:
-            assert bszn_eligible
+            assert bszn_eligible and not experts_lora and not sh_fused_lora
             # On ROCm with a pending CPU-split handoff, keep the shared expert on main_stream
             # (unless EXL3_MOE_SHARED_STREAM=1 forces aux stream): cross-stream hipEvent syncs
             # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
@@ -1774,7 +1855,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     xs = x2[:, r0:r1]
                     ys = self.shared_experts.forward(xs, params)
                     if self.shared_gate:
-                        if r1 - r0 > 32:
+                        if r1 - r0 > 32 or self._shared_gate_lora:
                             zs = self.shared_gate.forward(xs, params)
                             ext.add_sigmoid_gate(ys, zs, fhs2[:, r0:r1])
                         else:
@@ -1791,7 +1872,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if self.shared_experts_post_norm:
                     y = self.shared_experts_post_norm.forward(y, params)
                 if self.shared_gate:
-                    if bsz > 32:
+                    if bsz > 32 or self._shared_gate_lora:
                         z = self.shared_gate.forward(x, params)
                         ext.add_sigmoid_gate(y, z, final_hidden_states)
                     else:
