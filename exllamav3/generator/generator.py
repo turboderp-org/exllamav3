@@ -2611,10 +2611,12 @@ class Generator:
             for r in results:
                 idx = order[r["serial"]]
                 if r["stage"] == "error":
-                    # A per-job failure was contained by reap_failed_job; surface the
-                    # original exception to this caller rather than returning a silently
-                    # truncated completion. Jobs from the same batch that are still in
-                    # flight are left to the generator's normal queue handling.
+                    # A per-job failure was contained by reap_failed_job; cancel any
+                    # remaining jobs from this batch before surfacing the original
+                    # exception so they do not leak into subsequent generate() calls.
+                    for job in self.active_jobs + self.pending_jobs:
+                        if job.serial_number in order:
+                            self.cancel(job)
                     raise r["error"]
                 if r["stage"] == "streaming":
                     text = r.get("text", "")
