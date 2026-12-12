@@ -1342,6 +1342,15 @@ calls and calls whose output overlaps the input keep the two-kernel form). Each 
 128-column segments its own split-K range covers into LDS, so no block barrier is needed. Rotation and
 dot product execute the same arithmetic on the same values, so the output is bit-identical.
 
+### `EXL3_MOE_DEC_FUSE_IN` (default: `0`)
+
+ROCm: routed-MoE decode of gated SiLU experts without biases through a two-launch route
+(`exl3_rocm_moe_decode_fx`) instead of `exl3_rocm_moe_decode`. The gate|up and down dot kernels rotate
+their own input into LDS (gate|up from the token's row, down from `silu(gate) * up`), picks outside a
+tensor-parallel rank's expert range are skipped in place, and the slot count is bounded only by the
+arrival counters rather than a fixed `S <= 64` cap. Output is bit-identical to the unfused two-launch
+arithmetic.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

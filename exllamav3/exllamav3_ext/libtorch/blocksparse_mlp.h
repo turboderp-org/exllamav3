@@ -114,6 +114,7 @@ struct BC_BlockSparseMLP
     bool rdna_moe = false;
     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
+    bool rdna_fx = false;                                    // EXL3_MOE_DEC_FUSE_IN route (exl3_rocm_moe_decode_fx)
     bool run_bszN_rdna(
         const at::Tensor& y,
         const at::Tensor& selected_experts,

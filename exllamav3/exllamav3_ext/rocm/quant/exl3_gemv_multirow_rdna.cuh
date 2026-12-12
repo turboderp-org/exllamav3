@@ -160,3 +160,32 @@ void exl3_rocm_moe_decode
     int64_t min_expert,
     int64_t max_expert
 );
+
+// EXL3_MOE_DEC_FUSE_IN: routed decode for gated SiLU experts without biases in two launches (input rotations fused
+// into the dot kernels), sel holding global ids; picks outside [min_expert, max_expert) are skipped (min_expert < 0:
+// no range). Routed sum of token t -> out_dst row t (H <= Ho)
+bool exl3_rocm_moe_decode_fx_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d);
+void exl3_rocm_moe_decode_fx
+(
+    const at::Tensor& y,
+    const at::Tensor& sel,
+    const at::Tensor& weights,
+    const at::Tensor& gu_trellis,
+    const at::Tensor& gu_suh,
+    const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis,
+    const at::Tensor& d_suh,
+    const at::Tensor& d_svh,
+    at::Tensor& yh,
+    at::Tensor& gu,
+    at::Tensor& a_had,
+    at::Tensor& out,
+    at::Tensor& out_dst,
+    int64_t K_gu,
+    int64_t cb_gu,
+    int64_t K_d,
+    int64_t cb_d,
+    double act_limit,
+    int64_t min_expert,
+    int64_t max_expert
+);
