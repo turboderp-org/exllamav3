@@ -1331,6 +1331,17 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+## ROCm decode
+
+### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)
+
+ROCm: the single-matrix RDNA multi-row GEMV (`exl3_gemv_mr_*`) rotates its input inside the dot kernel
+instead of in a separate `exl3_gemv_mr_had_in_single` launch, saving one launch per dense linear when
+the rotated rows plus reduction slots fit within 8 KiB of LDS per block (single-row decode; larger
+calls and calls whose output overlaps the input keep the two-kernel form). Each wave rotates only the
+128-column segments its own split-K range covers into LDS, so no block barrier is needed. Rotation and
+dot product execute the same arithmetic on the same values, so the output is bit-identical.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)
