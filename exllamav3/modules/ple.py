@@ -5,7 +5,7 @@ import os
 import torch
 import torch.nn.functional as F
 from .module import Module
-from .linear import Linear
+from .linear import Linear, has_runtime_lora, lora_epoch
 from .rmsnorm import RMSNorm
 from .ngram_embedding import NGramEmbedding
 from .row_table import PREFETCH_MIN_TOKENS
@@ -334,6 +334,8 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._lora_epoch = -1
+        self._lora_any = False
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -362,6 +364,8 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._lora_epoch = -1
+        self._lora_any = False
         self.branch_scales = None
 
     @override
@@ -541,7 +545,14 @@ class PLELayer(Module):
         if self.head_norm is not None:
             heads = self.ple_embedding.num_heads
             emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
-        if self.key_proj is not None and self.conv_kernel_size \
+        # The fused ext paths read the projection weights directly, so while a runtime LoRA is
+        # attached to key_proj / value_proj / kv_proj, take the op-by-op reference whose
+        # Linear.forward applies it (epoch-cached)
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_epoch = lora_epoch.value
+            self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
+        adapted = self._lora_any
+        if self.key_proj is not None and self.conv_kernel_size and not adapted \
                 and self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16" \
                 and streams.dtype == torch.float and streams.is_contiguous() \
                 and self.key_proj.inner.bias is None and self.value_proj.inner.bias is None:
@@ -579,7 +590,7 @@ class PLELayer(Module):
                 if len(slabs) > 1:
                     cs = conv_stream[:, :, -self.conv_state_len:].contiguous()
             return None, conv_stream
-        if self.kv_proj is not None and not self.conv_kernel_size \
+        if self.kv_proj is not None and not self.conv_kernel_size and not adapted \
                 and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \
                 and streams.dtype == torch.float and streams.is_contiguous():
             # Conv-less, one fused projection (DeepSeek-V4.1 Engram): the ext call runs the whole gate and

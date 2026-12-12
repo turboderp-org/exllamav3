@@ -7,6 +7,7 @@ from ..util.device_copy import host_to_device
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
+from .linear import has_runtime_lora, lora_epoch
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
@@ -436,6 +437,10 @@ class SlidingAttention(Module):
         self.tp_reduce = False
         self.bc_attn = {}
         self.headwise_gate = False
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_qkvg = self._lora_qg = self._lora_kv = False
+        self._lora_bc = True
         self.g_proj = None
         self.key_sinks = key_sinks
         self.sinks = None
@@ -803,6 +808,8 @@ class SlidingAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
         else:
+            if self._lora_epoch != lora_epoch.value:
+                self._lora_refresh()
             if not isinstance(x, tuple) and x.dim() == 4:
                 # Separate query, key and value inputs, (bsz, seq, 3, hidden): one contiguous tensor each
                 x = tuple(t.contiguous() for t in x.unbind(2))
@@ -821,6 +828,21 @@ class SlidingAttention(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this block, recomputed only when an adapter was attached or
+        # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
+        # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
+        # declines while any involved projection carries an adapter
+        self._lora_epoch = lora_epoch.value
+        self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
+        self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
+        self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
+        self._lora_bc = not has_runtime_lora(
+            self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+            getattr(self.rel_bias, "proj", None),
+            self.sink_proj,
+        )
+
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):
             # Separate query, key and value inputs: plain projections, the bundles share one input
@@ -835,7 +857,9 @@ class SlidingAttention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        if self.multi_qkv is not None and bsz * q_len <= 32:
+        if (
+            self.multi_qkv is not None and bsz * q_len <= 32 and not self._lora_qkvg
+        ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -876,6 +900,12 @@ class SlidingAttention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
+            if self._lora_qg:
+                xf = x.view(bsz * q_len, -1)
+                if xf.shape[-1] != dim:
+                    xf = xf[:, :dim].contiguous()
+                self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
+                self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
         if self.multi_kv is None or bsz * q_len > 32:
             k = self.k_proj.forward(x, params)
@@ -910,6 +940,12 @@ class SlidingAttention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
+            if self._lora_kv:
+                xf = x.view(bsz * q_len, -1)
+                if xf.shape[-1] != dim:
+                    xf = xf[:, :dim].contiguous()
+                self.k_proj.apply_lora(xf, k.view(bsz * q_len, -1))
+                self.v_proj.apply_lora(xf, v.view(bsz * q_len, -1))
 
         return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -1217,7 +1253,7 @@ class SlidingAttention(Module):
         # its right window covers the whole block (the only keys past a row are the block's own)
         if (
             _bc_attn_enable and non_causal_spans is None and (causal or self.window_right >= seqlen - 1) and
-            _bc_slot_ok(bsz, seqlen)
+            _bc_slot_ok(bsz, seqlen) and self._lora_bc
         ):
             rsg = params.get("recurrent_states")
             if rsg is not None:

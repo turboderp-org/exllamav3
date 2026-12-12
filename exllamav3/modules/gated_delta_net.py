@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear
+from .linear import has_runtime_lora, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
@@ -783,6 +784,10 @@ class GatedDeltaNet(Module):
 
         self.bc = None
         self.bc_split = False
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_bc = True
+        self._lora_qkvz = False
         self.bsz1_pa_args = []
         self.ba_weight_t = None
         self.ba_bias = None
@@ -1193,6 +1198,18 @@ class GatedDeltaNet(Module):
             self.bc.set_stage_key(bsz, seqlen, True, id(rsl))
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
+        # detached (lora_epoch): the graphed decode path and sliced qkv/z bundle read base weights
+        # directly and decline while an adapter is attached
+        self._lora_epoch = lora_epoch.value
+        self._lora_qkvz = has_runtime_lora(self.qkv_proj, self.z_proj)
+        self._lora_bc = not has_runtime_lora(
+            self.qkv_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj,
+            self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj,
+            self.f_proj, self.g_proj,
+        )
+
     @override
     def forward(
         self,
@@ -1206,6 +1223,9 @@ class GatedDeltaNet(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
             return to2(x, out_dtype, self.out_dtype)
+
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
         save_history = params.get("recurrent_history", False)
@@ -1288,7 +1308,7 @@ class GatedDeltaNet(Module):
             self.bc_split and save_state and
             recurrent_slots is not None and
             bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
-            not spec_step
+            not spec_step and self._lora_bc
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):
@@ -1459,7 +1479,10 @@ class GatedDeltaNet(Module):
             beta = beta.copy_(beta_k) if save_history else beta_k
             del beta_k
         else:
-            if getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32:
+            if (
+                getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32 and
+                not self._lora_qkvz
+            ):
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
             else:
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
