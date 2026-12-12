@@ -2,7 +2,9 @@
 
 #include <cstdio>
 #include <cuda_fp16.h>
+#if !defined(USE_ROCM) || defined(__HIPCC__)
 #include <cuda_bf16.h>
+#endif
 #include <cublas_v2.h>
 #include <c10/util/Exception.h>
 
@@ -18,6 +20,7 @@ typedef struct __align__(8) half4
 }
 half4;
 
+#if !defined(USE_ROCM) || defined(__HIPCC__)
 typedef struct __align__(8) bfloat164
 {
     __nv_bfloat162 x;
@@ -29,6 +32,7 @@ typedef struct __align__(8) bfloat164
         y(__halves2bfloat162(b2, b3)) {}
 }
 bfloat164;
+#endif
 
 typedef struct __align__(16) half8
 {
