@@ -22,9 +22,10 @@ from __future__ import annotations
 import os
 import json
 import math
+import re
 import torch
 from safetensors.torch import load_file as safe_load_file
-from ..modules.linear import Linear
+from ..modules.linear import Linear, bump_runtime_lora_epoch
 
 from typing import TYPE_CHECKING
 
@@ -36,9 +37,10 @@ class LoRA:
     """
     LoRA adapter loaded from PEFT format.
 
-    Stores pre-transposed and pre-scaled A/B weight matrices on target
-    Linear modules. During forward pass, Linear.forward() computes:
-    ``output += input @ A @ B`` for each loaded adapter.
+    Stores A in PEFT's native ``[r, in]`` orientation and B pre-transposed
+    and pre-scaled to ``[r, out]`` on target Linear modules. During forward
+    pass, Linear.forward() computes: ``output += input @ A.T @ B`` for each
+    loaded adapter.
     """
 
     @staticmethod
@@ -87,11 +89,22 @@ class LoRA:
 
         self.lora_r = config["r"]
         self.lora_alpha = float(config["lora_alpha"])
+        self.use_rslora = bool(config.get("use_rslora", False))
+        # Per-module alpha overrides (PEFT alpha_pattern: regex -> alpha).
+        # Per-module ranks need no config: each module's rank is read off its
+        # own lora_A/lora_B tensor shape below, so rank_pattern adapters
+        # (e.g. a smaller rank on MoE routed experts) scale correctly.
+        self.alpha_pattern = {k: float(v)
+                              for k, v in config.get("alpha_pattern", {}).items()}
+        self.user_scaling = lora_scaling
 
         effective_alpha = self.lora_alpha
-        if config.get("use_rslora", False):
+        if self.use_rslora:
             effective_alpha *= math.sqrt(self.lora_r)
 
+        # Global scaling (config-level r/alpha) -- reported in the load line and
+        # correct for uniform-rank adapters; mixed-rank/alpha modules get their
+        # own value from _module_scaling.
         self.lora_scaling = lora_scaling * effective_alpha / self.lora_r
 
         if config.get("fan_in_fan_out", False):
@@ -100,6 +113,29 @@ class LoRA:
         # Build modules dict if needed
         if model.modules_dict is None:
             model.modules_dict = {m.key: m for m in model}
+
+        # Fallback suffix map keyed by "layers.<rest>" -> unique Linear, restricted to text-backbone
+        # prefixes so text-only PEFT adapters (model.layers.*) match VL checkpoints
+        # (model.language_model.layers.*) and vice versa without ever cross-matching vision, audio,
+        # or MTP towers that also contain ".layers.".
+        _text_layer_prefixes = frozenset({"", "model", "language_model", "model.language_model"})
+
+        def _text_layers_suffix(path: str) -> str | None:
+            p = path[len("base_model.model."):] if path.startswith("base_model.model.") else path
+            if p.startswith("layers."):
+                return p
+            idx = p.find(".layers.")
+            if idx >= 0 and p[:idx] in _text_layer_prefixes:
+                return p[idx + 1:]
+            return None
+
+        layers_suffix_map: dict[str, tuple[str, Linear] | None] = {}
+        for mkey, mod in model.modules_dict.items():
+            if not isinstance(mod, Linear):
+                continue
+            suf = _text_layers_suffix(mkey)
+            if suf is not None:
+                layers_suffix_map[suf] = None if suf in layers_suffix_map else (mkey, mod)
 
         # Load weights
         if weights_path.endswith(".safetensors"):
@@ -136,6 +172,13 @@ class LoRA:
                     break
 
             if target is None:
+                suf = _text_layers_suffix(full_path)
+                if suf is not None:
+                    match = layers_suffix_map.get(suf)
+                    if match is not None:
+                        module_key, target = match
+
+            if target is None:
                 skipped_keys.append(key)
                 continue
 
@@ -144,23 +187,30 @@ class LoRA:
                 tp_skipped.append(key)
                 continue
 
-            if tensor.dtype in (torch.bfloat16, torch.float32):
-                tensor = tensor.to(torch.float16)
-
-            # Transpose for efficient matmul: x @ A @ B
             # PEFT stores lora_A as [rank, in_features] and
             # lora_B as [out_features, rank].
-            # We want A as [in_features, rank] and B as [rank, out_features].
-            tensor = tensor.T.contiguous()
-
-            # Pre-scale B matrix
-            if lora_half == "lora_B" and self.lora_scaling != 1.0:
-                tensor.mul_(self.lora_scaling)
+            # A is kept as is: Linear.apply_lora computes x @ A.T @ B (a free
+            # transposed view). B is transposed to [rank, out_features] and
+            # pre-scaled in fp32 before casting to fp16 so small/large scales
+            # don't underflow or overflow. The module's rank is read from the
+            # tensor itself (not config r) so rank_pattern adapters scale
+            # per-module.
+            if lora_half == "lora_B":
+                scaling = self._module_scaling(full_path, tensor.shape[1])
+                if scaling != 1.0:
+                    tensor = tensor.float().mul_(scaling)
+                if tensor.dtype in (torch.bfloat16, torch.float32):
+                    tensor = tensor.to(torch.float16)
+                tensor = tensor.T.contiguous()
+            else:
+                if tensor.dtype in (torch.bfloat16, torch.float32):
+                    tensor = tensor.to(torch.float16)
+                tensor = tensor.contiguous()
 
             # Pad to match target dimensions (quantized layers may pad features to multiples of block size)
-            if lora_half == "lora_A" and tensor.shape[0] < target.in_features:
-                padded = torch.zeros(target.in_features, tensor.shape[1], dtype=tensor.dtype)
-                padded[:tensor.shape[0]] = tensor
+            if lora_half == "lora_A" and tensor.shape[1] < target.in_features:
+                padded = torch.zeros(tensor.shape[0], target.in_features, dtype=tensor.dtype)
+                padded[:, :tensor.shape[1]] = tensor
                 tensor = padded
             elif lora_half == "lora_B" and tensor.shape[1] < target.out_features:
                 padded = torch.zeros(tensor.shape[0], target.out_features, dtype=tensor.dtype)
@@ -178,6 +228,9 @@ class LoRA:
             self.target_modules[module_key] = target
             loaded += 1
 
+        if loaded:
+            bump_runtime_lora_epoch()
+
         print(
             f" -- LoRA '{self.name}': loaded {loaded} tensors "
             f"(r={self.lora_r}, alpha={self.lora_alpha:.0f}, "
@@ -193,6 +246,36 @@ class LoRA:
                 f" -- LoRA '{self.name}': skipped {len(tp_skipped)} tensors "
                 f"on tensor-parallel sliced modules"
             )
+
+        expert_pat = re.compile(r"\.experts\.\d+\.")
+        n_expert = sum(1 for k in self.target_modules if expert_pat.search(k))
+        if n_expert:
+            print(
+                f" -- LoRA '{self.name}': {n_expert} target modules are routed-"
+                f"expert projections; MoE layers will use the unfused per-expert "
+                f"path while this adapter is loaded (slower decode -- merge the "
+                f"adapter for deployment)"
+            )
+
+        # Hand the adapter to the graph-captured decode paths now (one graph re-record for the
+        # whole model) rather than module by module on the first decode step
+        self._sync_graphs()
+
+    def _module_scaling(self, full_path: str, module_r: int) -> float:
+        """
+        Effective B pre-scale for one module: ``user_scaling * alpha / r`` with
+        the module's own rank (taken from its tensor shape by the caller) and
+        any ``alpha_pattern`` override (PEFT matching rule: ``(^|.*\\.)pattern$``).
+        Equals the global ``lora_scaling`` for a uniform-rank adapter.
+        """
+        alpha = self.lora_alpha
+        for pat, a in self.alpha_pattern.items():
+            if re.match(rf"(^|.*\.){pat}$", full_path):
+                alpha = a
+                break
+        if self.use_rslora:
+            alpha *= math.sqrt(module_r)
+        return self.user_scaling * alpha / module_r
 
     @staticmethod
     def _parse_key(key: str) -> tuple[str | None, str | None]:
@@ -212,10 +295,20 @@ class LoRA:
                 return ".".join(parts[:j]), p
         return None, None
 
+    def _sync_graphs(self):
+        """Mirror the attached state of every target Linear into its C++ linear (Linear.lora_sync), so the
+        captured decode graphs pick the adapter up, or drop it, on their next run."""
+        for target in self.target_modules.values():
+            sync = getattr(target, "lora_sync", None)
+            if sync is not None:
+                sync()
+
     def unload(self):
         """Remove this adapter's tensors from all target modules."""
         for target in self.target_modules.values():
             target.lora_a_tensors.pop(self, None)
             target.lora_b_tensors.pop(self, None)
-
+        if self.target_modules:
+            bump_runtime_lora_epoch()
+            self._sync_graphs()
         self.target_modules = {}
