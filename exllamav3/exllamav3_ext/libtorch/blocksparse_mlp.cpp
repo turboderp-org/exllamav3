@@ -228,7 +228,12 @@ void BC_BlockSparseMLP::run_bszN
     c10::cuda::CUDAGuard device_guard(y.device());
 
     // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
-    // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
+    // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any).
+    // ROCm, EXL3_ROCM_MOE_SH_FOLD: the shared expert is folded into the routed launches instead
+#if defined(USE_ROCM)
+    if (rdna_sh_owned(num_tokens, (int) selected_experts.size(-1))
+        && run_bszN_rdna(y, selected_experts, routing_weights, c10::nullopt, nullptr)) return;
+#endif
     c10::optional<at::Tensor> sh_o;
     cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, allow_aux_stream, use_lora);
 #if defined(USE_ROCM)
@@ -272,7 +277,12 @@ void BC_BlockSparseMLP::run_bszN_routed
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
-    if (moe_shared_stream_use(true) && (sh_coop || shared_experts) && out_d_sh)
+#if defined(USE_ROCM)
+    const bool sh_aux = !rdna_sh_owned((int) y.size(0), (int) selected_experts.size(-1));
+#else
+    const bool sh_aux = true;
+#endif
+    if (sh_aux && moe_shared_stream_use(true) && (sh_coop || shared_experts) && out_d_sh)
     {
         int num_tokens = (int) y.size(0);
         TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
@@ -312,6 +322,21 @@ void BC_BlockSparseMLP::run_bszN_routed
 }
 
 #if defined(USE_ROCM)
+// True when the RDNA route will fold the shared expert into the routed launches for bsz rows of top_k picks
+// (EXL3_ROCM_MOE_SH_FOLD): the callers then neither launch it on the aux stream nor merge it. Anything else
+// keeps the shared expert on the caller's path (launch_shared_expert, merged in run_bszN_rdna or run_bszN_impl)
+bool BC_BlockSparseMLP::rdna_sh_owned(int bsz, int top_k) const
+{
+    if (!sh_fold || bsz < 1 || bsz > MAX_BSZN) return false;
+    const int S = bsz * top_k;
+    const int Hi = (int) yh2.size(-1);
+    const int I = (int) interm_a2.size(-1);
+    const int Ho = (int) out_d2.size(-1);
+    if (interm_gu.numel() < (int64_t) 2 * S * I || out_d2.numel() < (int64_t) (S + bsz) * Ho) return false;
+    return exl3_rocm_moe_decode_fold_fits(S, bsz, Hi, I, Ho, rdna_K_gu, rdna_K_d, rdna_cb,
+                                          sh_fold_I, sh_rdna_K_gu, sh_rdna_K_d, sh_rdna_cb);
+}
+
 // RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then merge the
 // shared expert (which may already be running on the aux stream, joining on sh_ready_ev right
 // before the merge) into out_bszn. Returns false, having launched nothing, when outside bounds.
@@ -336,6 +361,25 @@ bool BC_BlockSparseMLP::run_bszN_rdna
 
     const int H = (int) out_bszn.size(-1);
     at::Tensor dst = out_bszn.slice(0, 0, bsz);
+
+    // Shared-expert slice folded into the two routed launches (EXL3_ROCM_MOE_SH_FOLD): out_dst holds
+    // the whole sum
+    if (!sh_o && y.size(-1) == Hi && rdna_sh_owned(bsz, top_k))
+    {
+        c10::optional<at::Tensor> gw;
+        if (shared_gate) gw = shared_gate->weight;
+        exl3_rocm_moe_decode_fold
+        (
+            y, selected_experts, routing_weights,
+            rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+            down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+            interm_gu, out_d2, dst,
+            rdna_K_gu, rdna_cb, rdna_K_d, act_limit, min_expert, max_expert,
+            sh_rdna_gu_t, sh_rdna_gu_s, sh_rdna_gu_v, sh_rdna_d_t, sh_rdna_d_s, sh_rdna_d_v,
+            sh_fold_gu, sh_rdna_K_gu, sh_rdna_K_d, sh_rdna_act_limit, gw
+        );
+        return true;
+    }
 
     // EXL3_MOE_DEC_FUSE_IN: the two-launch route (exl3_rocm_moe_decode_fx) for the layers it covers
     if (rdna_fx && y.size(-1) == Hi
@@ -587,11 +631,11 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             && rdna_K_gu && rdna_K_d
             && interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf
             && out_d2.scalar_type() == at::kFloat;
-        // EXL3_MOE_DEC_FUSE_IN=1: gated SiLU experts without biases take the two-launch route instead
-        const char* env_fi = std::getenv("EXL3_MOE_DEC_FUSE_IN");
-        rdna_fx = rdna_moe && env_fi && atoi(env_fi) != 0
-            && gated && rdna_act == MOE_COOP_ACT_SILU && act_limit2 == 0.0f
+        // Two-launch fused-rotation routes require gated SiLU experts without biases
+        const bool rdna_fx_ok = rdna_moe && gated && rdna_act == MOE_COOP_ACT_SILU && act_limit2 == 0.0f
             && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs;
+        const char* env_fi = std::getenv("EXL3_MOE_DEC_FUSE_IN");
+        rdna_fx = rdna_fx_ok && env_fi && atoi(env_fi) != 0;
         if (rdna_moe)
         {
             if (gated)
@@ -674,6 +718,36 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             sh_sel = at::zeros({MAX_BSZN, 1}, lopt.device(dev));
             sh_rw = at::ones({MAX_BSZN, 1}, hopt);
             sh_coop = true;
+#if defined(USE_ROCM)
+            const char* env_sf = std::getenv("EXL3_ROCM_MOE_SH_FOLD");
+            const bool want_fold = env_sf && atoi(env_sf) != 0;
+            const bool rdna_fold_ok = rdna_moe && gated && rdna_act == MOE_COOP_ACT_SILU && act_limit2 == 0.0f
+                && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs;
+            if (rdna_fold_ok && want_fold)
+            {
+                // Integer shared widths 2..8 (exl3_rocm_moe_decode_fold_fits); others keep the unfolded shared expert
+                auto kc = [&] (float K) -> int { const int k = (int) K; return ((float) k == K && k >= 2 && k <= 8) ? k : 0; };
+                const int kgu = kc(Kgu), kd = kc(d->K);
+                const int cb_sh = mul1_gu ? 2 : mcg_gu ? 1 : 0;
+                const bool silu = !se->act_gelu && !se->act_relu2;
+                const bool gate_ok = !shared_gate || (shared_gate->weight.scalar_type() == at::kHalf
+                    && shared_gate->weight.is_contiguous() && shared_gate->weight.numel() == Hi_sh);
+                if (kgu && kd && silu && gate_ok && !gb && !ub && !db && cb_sh == rdna_cb
+                    && Hi_sh == (int) yh2.size(-1) && I_sh <= (int) interm_a2.size(-1)
+                    && Ho_sh == (int) out_d2.size(-1))
+                {
+                    sh_rdna_gu_t = at::cat({gt, ut}).contiguous();
+                    sh_rdna_gu_s = at::cat({gs, us}).contiguous();
+                    sh_rdna_gu_v = at::cat({gv, uv}).contiguous();
+                    sh_rdna_d_t = dt; sh_rdna_d_s = ds; sh_rdna_d_v = dv;
+                    sh_rdna_K_gu = kgu; sh_rdna_K_d = kd; sh_rdna_cb = cb_sh;
+                    sh_rdna_act_limit = se->act_limit;
+                    sh_fold_I = I_sh;
+                    sh_fold_gu = at::empty({2 * MAX_BSZN, I_sh}, hopt);
+                    sh_fold = true;
+                }
+            }
+#endif
         }
     }
     for (int i = 0; i < max_tokens_per_expert; ++i)

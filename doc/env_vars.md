@@ -1351,6 +1351,19 @@ tensor-parallel rank's expert range are skipped in place, and the slot count is 
 arrival counters rather than a fixed `S <= 64` cap. Output is bit-identical to the unfused two-launch
 arithmetic.
 
+### `EXL3_ROCM_MOE_SH_FOLD` (default: `0`)
+
+ROCm: fold the shared expert into the two launches of the RDNA routed-MoE decode op
+(`exl3_rocm_moe_decode_fold`) as extra slots at its own bit width (integer 2 to 8 bits), gated by
+`sigmoid(y . gate_w)` inside the down launch's grouped reduce, removing the separate shared-expert
+launches and merge kernel. Colliding routed slots are paired (`MR = 2`) for `bsz > 1`, and up to 4
+adjacent N-tiles per block are selected automatically using the device's `multiProcessorCount` wave
+floor (`EXL3_GEMV_TILES_T` overrides when set). Under tensor parallelism the shared expert splits across
+ranks in 128-channel units (instead of sitting whole on one rank, `EXL3_MOE_SHARED_COOP`), each rank
+folds its slice, and the all-reduce completes the sum. Calls outside its bounds keep the shared expert
+on its usual path (`EXL3_MOE_SHARED_STREAM`). Different summation order from the unfolded path, so
+output is deterministic and matches reference PPL/KLD rather than being bit-identical.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

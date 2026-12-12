@@ -115,6 +115,16 @@ struct BC_BlockSparseMLP
     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
     bool rdna_fx = false;                                    // EXL3_MOE_DEC_FUSE_IN route (exl3_rocm_moe_decode_fx)
+    // EXL3_ROCM_MOE_SH_FOLD: this rank's shared-expert slice folded into the routed decode launches
+    // (exl3_rocm_moe_decode_fold): its pointer tables, bit widths and gate|up scratch
+    at::Tensor sh_rdna_gu_t, sh_rdna_gu_s, sh_rdna_gu_v;    // (2): gate, up
+    at::Tensor sh_rdna_d_t, sh_rdna_d_s, sh_rdna_d_v;       // (1)
+    int sh_rdna_K_gu = 0, sh_rdna_K_d = 0, sh_rdna_cb = 0;
+    float sh_rdna_act_limit = 0.0f;
+    bool sh_fold = false;
+    int sh_fold_I = 0;
+    at::Tensor sh_fold_gu;                 // (2 * MAX_BSZN, I_sh) half
+    bool rdna_sh_owned(int bsz, int top_k) const;
     bool run_bszN_rdna(
         const at::Tensor& y,
         const at::Tensor& selected_experts,
