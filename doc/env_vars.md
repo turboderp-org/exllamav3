@@ -904,6 +904,17 @@ pages (`MFD_HUGETLB`) of that size instead of shmem. Requires reserved huge page
 (`vm.nr_hugepages`, or `hugepages-1048576kB` for `1g`) covering the whole arena; allocation
 fails with a clear error otherwise. Rejected on Windows.
 
+### `EXL3_MOE_ARENA_SHARED_LARGE` (default: `0`)
+
+Windows only, experimental. With `EXL3_MOE_PINNED_ARENA=1` and `EXL3_MOE_ARENA_HUGEPAGE` left at
+`1`, the arena's named sections are created with `SEC_LARGE_PAGES`, so the worker's CPU kernels
+read the pinned arena on 2 MiB pages as they do the private arena. Needs the same "Lock pages in
+memory" right as `EXL3_MOE_ARENA_HUGEPAGE` and follows the same size negotiation (halving down to
+64 MiB, later chunks starting at the last size served). Any chunk that cannot get large pages is a
+regular section as without the flag. If the parent cannot map or page-lock a large-page chunk, that
+chunk and the ones after it use the staged path, as when page-locked memory runs out, and the
+load continues. Large pages are locked in RAM for as long as the model is loaded.
+
 ### `EXL3_MOE_MTILE` (default: `1`)
 
 Row tiles for the fused MoE prefill kernel. The kernel dequantizes each expert's weights once
