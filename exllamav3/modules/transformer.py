@@ -5,7 +5,7 @@ from ..util.tensor import to2
 from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
-from .hyperconnections import HyperConnection, hc_flush
+from .hyperconnections import HyperConnection, GatedResidual, hc_flush
 from ..util import profile_opt
 
 class TransformerBlock(Module):
@@ -157,16 +157,31 @@ class TransformerBlock(Module):
         )
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
+        y_resid_ar = None  # pending attn all_reduce contribution when fused with mlp_norm
+        backend = params.get("backend")
 
-        # Previous block's MLP output whose residual add is folded into this block's input norm (forward_ls sets
-        # resid_defer when the next module is a TransformerBlock on the same device)
+        # Previous block's MLP output whose residual add (and optionally TP all_reduce) is folded into
+        # this block's input norm (forward_ls / mp_model_forward sets resid_defer when the next module
+        # is a TransformerBlock on the same device)
         pending = params.pop("resid_pending", None)
+        pending_ar = params.pop("resid_pending_ar", None)
         fuse_in = (
             pending is not None and self.attn is not None and not self.attn_hc and
             isinstance(self.attn_norm, RMSNorm) and self.attn_norm.can_fuse_residual(x, pending)
         )
+        fuse_in_ar = (
+            fuse_in and pending_ar is not None and
+            getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
+            not self.attn_norm.skip_mm_embeddings and
+            self.attn_norm.key not in params.get("export_state_norm_keys", ()) and
+            pending.shape == x.shape and backend.can_direct_all_reduce(pending)
+        )
         if pending is not None and not fuse_in:
+            if pending_ar is not None:
+                backend.all_reduce(pending, pending_ar)
             x += pending
+        elif fuse_in and pending_ar is not None and not fuse_in_ar:
+            backend.all_reduce(pending, pending_ar)
 
         if self.attn:
             if self.attn_hc:
@@ -178,34 +193,62 @@ class TransformerBlock(Module):
                 elif not isinstance(y, tuple):
                     # (a tuple: one normed input per role, see AttnResidual.mix_norm)
                     y = y.half()
+            elif fuse_in_ar:
+                y = backend.all_reduce_resid_rmsnorm(pending, x, self.attn_norm, pending_ar, out_dtype = torch.half)
             elif fuse_in:
                 y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
             elif self.attn_norm:
                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
             else:
                 y = x.half()
+            can_defer_attn_ar = (
+                getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
+                self.attn.tp_reduce and self.attn.tp_owner is None and
+                self.attn.device == self.device and
+                not self.attn_hc and self.attn_resid_scalar is None and self.attn_post_norm is None and
+                not params.get("prefill") and
+                self.mlp is not None and not self.mlp_hc and isinstance(self.mlp_norm, RMSNorm) and
+                not self.mlp_norm.span_heads and self.mlp_norm.groups == 1 and
+                not self.mlp_norm.skip_mm_embeddings and
+                self.mlp_norm.key not in params.get("export_state_norm_keys", ())
+            )
             if self.attn.device != self.device:
                 # Attention pinned to the split's attention device (Model.load attn_device): its fp16
                 # input and output are what crosses, the residual streams stay here
                 y = self.attn.forward(self.attn.prepare_for_device(y, params), params)
                 y = to_device(y, self.device)
+            elif can_defer_attn_ar:
+                backend.arm_defer_all_reduce(True)
+                try:
+                    y = self.attn.forward(y, params)
+                finally:
+                    backend.arm_defer_all_reduce(False)
+                deferred_attn = backend.take_deferred_all_reduce()
+                if deferred_attn is not None:
+                    ar_t, ar_c = deferred_attn
+                    if ar_t is y and y.shape == x.shape and self.mlp_norm.can_fuse_residual(x, y) and backend.can_direct_all_reduce(y):
+                        y_resid = y
+                        y_resid_ar = ar_c
+                    else:
+                        backend.all_reduce(ar_t, ar_c)
             else:
                 y = self.attn.forward(y, params)
             if params.get("prefill") and not export_state:
                 return x
-            if self.attn_resid_scalar is not None:
-                y *= self.attn_resid_scalar
-            if self.attn_hc:
-                if self.attn_post_norm:
-                    # Sandwich norm: the sublayer output is normalized before it joins the streams
-                    y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
-                x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
-            elif self.attn_post_norm:
-                self.attn_post_norm.forward(y, params, residual = x)
-            elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
-                y_resid = y
-            else:
-                x += y
+            if y_resid_ar is None:
+                if self.attn_resid_scalar is not None:
+                    y *= self.attn_resid_scalar
+                if self.attn_hc:
+                    if self.attn_post_norm:
+                        # Sandwich norm: the sublayer output is normalized before it joins the streams
+                        y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
+                    x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+                elif self.attn_post_norm:
+                    self.attn_post_norm.forward(y, params, residual = x)
+                elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
+                    y_resid = y
+                else:
+                    x += y
 
         if self.mlp:
             if self.mlp_hc:
@@ -218,13 +261,40 @@ class TransformerBlock(Module):
                     y = y.half()
             else:
                 params["residual"] = x
-                if y_resid is not None:
+                if y_resid_ar is not None:
+                    y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
+                elif y_resid is not None:
                     y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
                 elif self.mlp_norm:
                     y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
                 else:
                     y = x.half()
-            y = self.mlp.forward(y, params)
+            can_defer_mlp_ar = (
+                getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
+                self.mlp.tp_reduce and self.mlp.tp_owner is None and
+                not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
+                getattr(self.mlp, "routed_post_norm", None) is None and
+                getattr(self.mlp, "shared_experts_post_norm", None) is None and
+                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                (out_dtype or self.out_dtype) in (None, x.dtype)
+            )
+            deferred_mlp = None
+            if can_defer_mlp_ar:
+                backend.arm_defer_all_reduce(True)
+                try:
+                    y = self.mlp.forward(y, params)
+                finally:
+                    backend.arm_defer_all_reduce(False)
+                deferred_mlp = backend.take_deferred_all_reduce()
+            else:
+                y = self.mlp.forward(y, params)
+            if deferred_mlp is not None:
+                ar_t, ar_c = deferred_mlp
+                if ar_t is y and y.shape == x.shape and backend.can_direct_all_reduce(y):
+                    params["resid_pending"] = y
+                    params["resid_pending_ar"] = ar_c
+                    return x
+                backend.all_reduce(ar_t, ar_c)
             if self.mlp_resid_scalar is not None:
                 y *= self.mlp_resid_scalar
             if self.mlp_hc:
@@ -242,10 +312,23 @@ class TransformerBlock(Module):
             else:
                 x += y
 
+        tail_hc = self.mlp_hc or self.attn_hc
+        if (
+            export_state
+            and isinstance(tail_hc, GatedResidual)
+            and tail_hc.next_site is not None
+            and not params.get("prefill")
+        ):
+            # GatedResidual models (Qwen4) carry a multi-stream residual stack and collapse it
+            # into a single hidden state at the next site's mix; defer capture to that successor
+            # so drafters (DFlash2) receive the collapsed 1-stream state rather than stream mean
+            params["_gr_export_next"] = tail_hc.next_site
+            export_state = False
+
         if export_state:
             hc_flush(params)
             s = params.get("export_states")
-            if not s:
+            if s is None:
                 s = params["export_states"] = []
             # With hyperconnections the residual is a stream stack; export the stream mean as
             # the collapsed hidden state (streams start as broadcast copies of the embedding),

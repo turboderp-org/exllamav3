@@ -793,7 +793,9 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
     int* seg_counter,            // this (slot, segment)'s arrival counter
     int* red_counter,            // this segment's rotated-slot counter, or nullptr
     const int red_target,        // packed slot count (read only with red_counter)
-    const int num_tokens
+    const int num_tokens,
+    float* out_dst = nullptr,    // optional trimmed fp32 destination (num_tokens, out_ld)
+    const int out_ld = 0
 )
 {
     // 1. Store this tile, exactly as the unfused form does
@@ -852,9 +854,22 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
                 for (int c = 0; c < 4; ++c) sum[c] += C_[c * 32];
                 C_ += size_n;
             }
-            #pragma unroll
-            for (int c = 0; c < 4; ++c)
-                ((float*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
+            if (out_dst)
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                {
+                    const int col = col0 + c * 32;
+                    if (col < out_ld)
+                        out_dst[(int64_t) t * out_ld + col] = sum[c];
+                }
+            }
+            else
+            {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    ((float*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
+            }
         }
         else
         {

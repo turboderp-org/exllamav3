@@ -311,14 +311,16 @@ template <typename weight_t, bool HAS_CONV>
 __global__ __launch_bounds__(PLE_DEC_THREADS)
 void ple_decode_fused_kernel
 (
-    float* __restrict__ streams,              // (H, D) fp32, updated in place
-    const half* __restrict__ key,             // (H, D) fp16
-    const half* __restrict__ value,           // (D) fp16
+    float* __restrict__ streams,              // (S, H, D) fp32, updated in place
+    const half* __restrict__ key,             // (S, H, D) fp16
+    const half* __restrict__ value,           // (S, D) fp16
     const weight_t* __restrict__ norm_key_w,  // (H, D)
     const weight_t* __restrict__ norm_query_w,// (H, D)
     const weight_t* __restrict__ norm_conv_w, // (H, D) or null
     const half* __restrict__ conv_w,          // (H * D, conv_k) fp16 or null
     half* __restrict__ conv_state,            // (H * D, state_stride) fp16 or null, updated in place
+    const int S,
+    const int H,
     const int D,
     const int conv_k,
     const int conv_dil,
@@ -336,51 +338,10 @@ void ple_decode_fused_kernel
     const int num_warps = PLE_DEC_THREADS / warpSize;
     const int columns = D >> 2;
     const size_t h_off = (size_t) h * (size_t) D;
+    const size_t hc = (size_t) H * (size_t) D;
 
-    const half4* key_h4 = (const half4*) (key + h_off);
-    const float4* q_f4 = (const float4*) (streams + h_off);
-    const half4* val_h4 = (const half4*) value;
     const weight_t* wk_ptr = norm_key_w + h_off;
     const weight_t* wq_ptr = norm_query_w + h_off;
-
-    float sum_k2 = 0.0f;
-    float sum_q2 = 0.0f;
-    float sum_dot = 0.0f;
-    float sum_v2 = 0.0f;
-
-    for (int col = tid; col < columns; col += PLE_DEC_THREADS)
-    {
-        float4 k4, q4, wk4, wq4;
-        ple_read_half4<true>(k4, key_h4 + col);
-        READ128(q4, q_f4 + col);
-        ple_read_weight4(wk4, wk_ptr, col);
-        ple_read_weight4(wq4, wq_ptr, col);
-
-        sum_k2 = fmaf(k4.x, k4.x, sum_k2);
-        sum_k2 = fmaf(k4.y, k4.y, sum_k2);
-        sum_k2 = fmaf(k4.z, k4.z, sum_k2);
-        sum_k2 = fmaf(k4.w, k4.w, sum_k2);
-
-        sum_q2 = fmaf(q4.x, q4.x, sum_q2);
-        sum_q2 = fmaf(q4.y, q4.y, sum_q2);
-        sum_q2 = fmaf(q4.z, q4.z, sum_q2);
-        sum_q2 = fmaf(q4.w, q4.w, sum_q2);
-
-        sum_dot = fmaf(k4.x * (wk4.x + norm_bias), q4.x * (wq4.x + norm_bias), sum_dot);
-        sum_dot = fmaf(k4.y * (wk4.y + norm_bias), q4.y * (wq4.y + norm_bias), sum_dot);
-        sum_dot = fmaf(k4.z * (wk4.z + norm_bias), q4.z * (wq4.z + norm_bias), sum_dot);
-        sum_dot = fmaf(k4.w * (wk4.w + norm_bias), q4.w * (wq4.w + norm_bias), sum_dot);
-
-        if constexpr (HAS_CONV)
-        {
-            float4 v4;
-            ple_read_half4<false>(v4, val_h4 + col);
-            sum_v2 = fmaf(v4.x, v4.x, sum_v2);
-            sum_v2 = fmaf(v4.y, v4.y, sum_v2);
-            sum_v2 = fmaf(v4.z, v4.z, sum_v2);
-            sum_v2 = fmaf(v4.w, v4.w, sum_v2);
-        }
-    }
 
     __shared__ float s_k2[32];
     __shared__ float s_q2[32];
@@ -388,30 +349,53 @@ void ple_decode_fused_kernel
     __shared__ float s_v2[32];
     __shared__ float s_params[2];
 
-    for (int off = warpSize / 2; off > 0; off >>= 1)
+    for (int t = 0; t < S; ++t)
     {
-        sum_k2  += __shfl_xor_sync(0xffffffff, sum_k2, off);
-        sum_q2  += __shfl_xor_sync(0xffffffff, sum_q2, off);
-        sum_dot += __shfl_xor_sync(0xffffffff, sum_dot, off);
-        if constexpr (HAS_CONV)
-            sum_v2 += __shfl_xor_sync(0xffffffff, sum_v2, off);
-    }
-    if (lane_id == 0)
-    {
-        s_k2[warp_id] = sum_k2;
-        s_q2[warp_id] = sum_q2;
-        s_dot[warp_id] = sum_dot;
-        if constexpr (HAS_CONV) s_v2[warp_id] = sum_v2;
-    }
-    __syncthreads();
+        const size_t s_off = (size_t) t * hc + h_off;
+        const size_t v_off = (size_t) t * (size_t) D;
+        const half4* key_h4 = (const half4*) (key + s_off);
+        const float4* q_f4 = (const float4*) (streams + s_off);
+        const half4* val_h4 = (const half4*) (value + v_off);
 
-    if (warp_id == 0)
-    {
-        sum_k2  = lane_id < num_warps ? s_k2[lane_id]  : 0.0f;
-        sum_q2  = lane_id < num_warps ? s_q2[lane_id]  : 0.0f;
-        sum_dot = lane_id < num_warps ? s_dot[lane_id] : 0.0f;
-        if constexpr (HAS_CONV)
-            sum_v2 = lane_id < num_warps ? s_v2[lane_id] : 0.0f;
+        float sum_k2 = 0.0f;
+        float sum_q2 = 0.0f;
+        float sum_dot = 0.0f;
+        float sum_v2 = 0.0f;
+
+        for (int col = tid; col < columns; col += PLE_DEC_THREADS)
+        {
+            float4 k4, q4, wk4, wq4;
+            ple_read_half4<true>(k4, key_h4 + col);
+            READ128(q4, q_f4 + col);
+            ple_read_weight4(wk4, wk_ptr, col);
+            ple_read_weight4(wq4, wq_ptr, col);
+
+            sum_k2 = fmaf(k4.x, k4.x, sum_k2);
+            sum_k2 = fmaf(k4.y, k4.y, sum_k2);
+            sum_k2 = fmaf(k4.z, k4.z, sum_k2);
+            sum_k2 = fmaf(k4.w, k4.w, sum_k2);
+
+            sum_q2 = fmaf(q4.x, q4.x, sum_q2);
+            sum_q2 = fmaf(q4.y, q4.y, sum_q2);
+            sum_q2 = fmaf(q4.z, q4.z, sum_q2);
+            sum_q2 = fmaf(q4.w, q4.w, sum_q2);
+
+            sum_dot = fmaf(k4.x * (wk4.x + norm_bias), q4.x * (wq4.x + norm_bias), sum_dot);
+            sum_dot = fmaf(k4.y * (wk4.y + norm_bias), q4.y * (wq4.y + norm_bias), sum_dot);
+            sum_dot = fmaf(k4.z * (wk4.z + norm_bias), q4.z * (wq4.z + norm_bias), sum_dot);
+            sum_dot = fmaf(k4.w * (wk4.w + norm_bias), q4.w * (wq4.w + norm_bias), sum_dot);
+
+            if constexpr (HAS_CONV)
+            {
+                float4 v4;
+                ple_read_half4<false>(v4, val_h4 + col);
+                sum_v2 = fmaf(v4.x, v4.x, sum_v2);
+                sum_v2 = fmaf(v4.y, v4.y, sum_v2);
+                sum_v2 = fmaf(v4.z, v4.z, sum_v2);
+                sum_v2 = fmaf(v4.w, v4.w, sum_v2);
+            }
+        }
+
         for (int off = warpSize / 2; off > 0; off >>= 1)
         {
             sum_k2  += __shfl_xor_sync(0xffffffff, sum_k2, off);
@@ -422,72 +406,100 @@ void ple_decode_fused_kernel
         }
         if (lane_id == 0)
         {
-            float rmf_k = rsqrtf(sum_k2 / (float) D + rms_eps);
-            float rmf_q = rsqrtf(sum_q2 / (float) D + rms_eps);
-            float gate = sum_dot * (rmf_k * rmf_q);
-            float g = gate * gate_scale;
-            float a = sqrtf(fmaxf(fabsf(g), 1e-6f));
-            float ss = g > 0.0f ? a : (g < 0.0f ? -a : 0.0f);
-            float s = __fdividef(1.0f, 1.0f + __expf(-ss));
-            s_params[0] = s;
+            s_k2[warp_id] = sum_k2;
+            s_q2[warp_id] = sum_q2;
+            s_dot[warp_id] = sum_dot;
+            if constexpr (HAS_CONV) s_v2[warp_id] = sum_v2;
+        }
+        __syncthreads();
+
+        if (warp_id == 0)
+        {
+            sum_k2  = lane_id < num_warps ? s_k2[lane_id]  : 0.0f;
+            sum_q2  = lane_id < num_warps ? s_q2[lane_id]  : 0.0f;
+            sum_dot = lane_id < num_warps ? s_dot[lane_id] : 0.0f;
             if constexpr (HAS_CONV)
-                s_params[1] = rsqrtf((s * s * sum_v2) / (float) D + rms_eps);
-        }
-    }
-    __syncthreads();
-
-    const float s = s_params[0];
-
-    if constexpr (HAS_CONV)
-    {
-        const float rmf_g = s_params[1];
-        const int win = (conv_k - 1) * conv_dil;
-        for (int d = tid; d < D; d += PLE_DEC_THREADS)
-        {
-            const size_t c = h_off + (size_t) d;
-            float v_f = __half2float(value[d]);
-            float g_f = s * v_f;
-            float wc = ple_read_weight_scalar(norm_conv_w + c) + norm_bias;
-            half normed_h = __float2half_rn((g_f * wc) * rmf_g);
-
-            const half* cw = conv_w + c * (size_t) conv_k;
-            float acc = 0.0f;
-            if (conv_state && win > 0)
+                sum_v2 = lane_id < num_warps ? s_v2[lane_id] : 0.0f;
+            for (int off = warpSize / 2; off > 0; off >>= 1)
             {
-                half* row = conv_state + c * (size_t) state_stride;
-                for (int k = 0; k < conv_k - 1; ++k)
-                    acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
-                for (int j = 0; j < win - 1; ++j)
-                    row[j] = row[j + 1];
-                row[win - 1] = normed_h;
+                sum_k2  += __shfl_xor_sync(0xffffffff, sum_k2, off);
+                sum_q2  += __shfl_xor_sync(0xffffffff, sum_q2, off);
+                sum_dot += __shfl_xor_sync(0xffffffff, sum_dot, off);
+                if constexpr (HAS_CONV)
+                    sum_v2 += __shfl_xor_sync(0xffffffff, sum_v2, off);
             }
-            acc = fmaf(__half2float(normed_h), __half2float(cw[conv_k - 1]), acc);
-            float conv_out = acc * __fdividef(1.0f, 1.0f + __expf(-acc));
-            streams[c] += (g_f + conv_out) * keep_scale;
+            if (lane_id == 0)
+            {
+                float rmf_k = rsqrtf(sum_k2 / (float) D + rms_eps);
+                float rmf_q = rsqrtf(sum_q2 / (float) D + rms_eps);
+                float gate = sum_dot * (rmf_k * rmf_q);
+                float g = gate * gate_scale;
+                float a = sqrtf(fmaxf(fabsf(g), 1e-6f));
+                float ss = g > 0.0f ? a : (g < 0.0f ? -a : 0.0f);
+                float s = __fdividef(1.0f, 1.0f + __expf(-ss));
+                s_params[0] = s;
+                if constexpr (HAS_CONV)
+                    s_params[1] = rsqrtf((s * s * sum_v2) / (float) D + rms_eps);
+            }
         }
-    }
-    else
-    {
-        const float sk = s * keep_scale;
-        float4* s_f4 = (float4*) (streams + h_off);
-        for (int col = tid; col < columns; col += PLE_DEC_THREADS)
+        __syncthreads();
+
+        const float s = s_params[0];
+
+        if constexpr (HAS_CONV)
         {
-            float4 v4, q4;
-            ple_read_half4<false>(v4, val_h4 + col);
-            READ128(q4, s_f4 + col);
-            q4.x = fmaf(sk, v4.x, q4.x);
-            q4.y = fmaf(sk, v4.y, q4.y);
-            q4.z = fmaf(sk, v4.z, q4.z);
-            q4.w = fmaf(sk, v4.w, q4.w);
-            WRITE128(s_f4 + col, q4);
+            const float rmf_g = s_params[1];
+            const int win = (conv_k - 1) * conv_dil;
+            const half* val_t = value + v_off;
+            float* streams_t = streams + (size_t) t * hc;
+            for (int d = tid; d < D; d += PLE_DEC_THREADS)
+            {
+                const size_t c = h_off + (size_t) d;
+                float v_f = __half2float(val_t[d]);
+                float g_f = s * v_f;
+                float wc = ple_read_weight_scalar(norm_conv_w + c) + norm_bias;
+                half normed_h = __float2half_rn((g_f * wc) * rmf_g);
+
+                const half* cw = conv_w + c * (size_t) conv_k;
+                float acc = 0.0f;
+                if (conv_state && win > 0)
+                {
+                    half* row = conv_state + c * (size_t) state_stride;
+                    for (int k = 0; k < conv_k - 1; ++k)
+                        acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
+                    for (int j = 0; j < win - 1; ++j)
+                        row[j] = row[j + 1];
+                    row[win - 1] = normed_h;
+                }
+                acc = fmaf(__half2float(normed_h), __half2float(cw[conv_k - 1]), acc);
+                float conv_out = acc * __fdividef(1.0f, 1.0f + __expf(-acc));
+                streams_t[c] += (g_f + conv_out) * keep_scale;
+            }
         }
+        else
+        {
+            const float sk = s * keep_scale;
+            float4* s_f4 = (float4*) (streams + s_off);
+            for (int col = tid; col < columns; col += PLE_DEC_THREADS)
+            {
+                float4 v4, q4;
+                ple_read_half4<false>(v4, val_h4 + col);
+                READ128(q4, s_f4 + col);
+                q4.x = fmaf(sk, v4.x, q4.x);
+                q4.y = fmaf(sk, v4.y, q4.y);
+                q4.z = fmaf(sk, v4.z, q4.z);
+                q4.w = fmaf(sk, v4.w, q4.w);
+                WRITE128(s_f4 + col, q4);
+            }
+        }
+        if (t + 1 < S) __syncthreads();
     }
 }
 
 void ple_forward_streams_decode
 (
-    at::Tensor streams,                          // (1, 1, H, D) fp32 contiguous, updated in place
-    const at::Tensor& emb,                       // (1, 1, ple_dim) half contiguous
+    at::Tensor streams,                          // (1, S, H, D) fp32 contiguous, updated in place
+    const at::Tensor& emb,                       // (1, S, ple_dim) half contiguous
     const at::Tensor& key_w,                     // (ple_dim, H * D) half
     const at::Tensor& value_w,                   // (ple_dim, D) half
     const at::Tensor& norm_key_w,                // (H * D) half/bf16 contiguous
@@ -495,8 +507,8 @@ void ple_forward_streams_decode
     const c10::optional<at::Tensor>& norm_conv_w,// (H * D) half/bf16 contiguous, or none
     const c10::optional<at::Tensor>& conv_w,     // (H * D, 1, ksize) half contiguous, or none
     c10::optional<at::Tensor> conv_state,        // (H * D, state_stride) half, stride(1)==1, updated in place, or none
-    at::Tensor key_buf,                          // (1, H * D) half contiguous scratch
-    at::Tensor val_buf,                          // (1, D) half contiguous scratch
+    at::Tensor key_buf,                          // (S, H * D) half contiguous scratch
+    at::Tensor val_buf,                          // (S, D) half contiguous scratch
     double rms_eps,
     double norm_bias,
     double gate_scale,
@@ -508,12 +520,13 @@ void ple_forward_streams_decode
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    TORCH_CHECK(streams.dim() == 4 && streams.size(0) == 1 && streams.size(1) == 1 &&
+    TORCH_CHECK(streams.dim() == 4 && streams.size(0) == 1 && streams.size(1) >= 1 &&
                 streams.is_contiguous() && streams.dtype() == at::kFloat,
-                "ple_forward_streams_decode: streams must be contiguous (1, 1, H, D) float32");
-    TORCH_CHECK(emb.dim() == 3 && emb.size(0) == 1 && emb.size(1) == 1 &&
+                "ple_forward_streams_decode: streams must be contiguous (1, S, H, D) float32");
+    const int64_t S = streams.size(1);
+    TORCH_CHECK(emb.dim() == 3 && emb.size(0) == 1 && emb.size(1) == S &&
                 emb.is_contiguous() && emb.dtype() == at::kHalf,
-                "ple_forward_streams_decode: emb must be contiguous (1, 1, ple_dim) half");
+                "ple_forward_streams_decode: emb must be contiguous (1, S, ple_dim) half");
 
     const int64_t H = streams.size(2);
     const int64_t D = streams.size(3);
@@ -522,11 +535,11 @@ void ple_forward_streams_decode
     if (!H) return;
 
     TORCH_CHECK(key_buf.is_contiguous() && key_buf.dtype() == at::kHalf &&
-                key_buf.dim() == 2 && key_buf.size(0) == 1 && key_buf.size(1) == hc,
-                "ple_forward_streams_decode: key_buf must be contiguous (1, H * D) half");
+                key_buf.dim() == 2 && key_buf.size(0) == S && key_buf.size(1) == hc,
+                "ple_forward_streams_decode: key_buf must be contiguous (S, H * D) half");
     TORCH_CHECK(val_buf.is_contiguous() && val_buf.dtype() == at::kHalf &&
-                val_buf.dim() == 2 && val_buf.size(0) == 1 && val_buf.size(1) == D,
-                "ple_forward_streams_decode: val_buf must be contiguous (1, D) half");
+                val_buf.dim() == 2 && val_buf.size(0) == S && val_buf.size(1) == D,
+                "ple_forward_streams_decode: val_buf must be contiguous (S, D) half");
     TORCH_CHECK(norm_key_w.is_contiguous() && norm_key_w.numel() == hc &&
                 norm_query_w.is_contiguous() && norm_query_w.numel() == hc &&
                 norm_key_w.dtype() == norm_query_w.dtype(),
@@ -552,6 +565,8 @@ void ple_forward_streams_decode
                     "ple_forward_streams_decode: conv_w must be contiguous (H * D, 1, ksize) half");
         conv_k = (int) conv_w->size(2);
         const int64_t win = (conv_k - 1) * conv_dilation;
+        TORCH_CHECK(S == 1 || win == 0 || conv_state.has_value(),
+                    "ple_forward_streams_decode: multi-step conv decode requires conv_state");
         if (conv_state.has_value())
         {
             TORCH_CHECK(conv_state->dim() == 2 && conv_state->size(0) == hc &&
@@ -565,7 +580,7 @@ void ple_forward_streams_decode
         norm_conv_ptr = norm_conv_w->data_ptr();
     }
 
-    at::Tensor emb2 = emb.view({1, emb.size(2)});
+    at::Tensor emb2 = emb.view({S, emb.size(2)});
     at::mm_out(key_buf, emb2, key_w);
     at::mm_out(val_buf, emb2, value_w);
 
@@ -583,6 +598,8 @@ void ple_forward_streams_decode
             (const wt*) norm_conv_ptr,
             conv_w_ptr,
             conv_state_ptr,
+            (int) S,
+            (int) H,
             (int) D,
             conv_k,
             (int) conv_dilation,

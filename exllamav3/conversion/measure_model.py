@@ -383,7 +383,6 @@ def main(args, job_state):
         f"                      | {col_green}{base_kld:10.5f}{col_default}"
     )
     for i, g in enumerate(cand_groups):
-        sg = []
         gstr = compact_alt([sg[len(prefix):].replace("_proj", "") for sg in g])
         if len(gstr) > 68: gstr = gstr[:65] + "..."
         for j in range(num_cand):

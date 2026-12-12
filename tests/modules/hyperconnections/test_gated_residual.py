@@ -191,12 +191,12 @@ def test_tiled_tables_match_stored(device):
 
 @pytest.mark.parametrize("D, rank", [(1024, 320), (2560, 320)])     # generic and decode-fast shapes
 def test_weighted_copy_handoff(device, D, rank):
-    # apply_ of one site emits the next site's weighted stream copy when not folding (R = 3..8, or TP);
+    # apply_ of one site emits the next site's weighted stream copy when not folding (TP, or ROCm);
     # the next mix must use it and agree with the in-kernel weighting to fp32 rounding, and both with the reference
     a, b = make_site(device, D, rank, True, seed = 1), make_site(device, D, rank, True, seed = 2)
     GatedResidual.link_sites([a, b])
     assert a.next_site is b and b.next_site is None
-    for R, base_params in ((1, {"backend": True}), (3, {}), (8, {})):
+    for R, base_params in ((1, {"backend": True}), (3, {"backend": True}), (8, {"backend": True})):
         torch.manual_seed(R)
         x = torch.randn(1, R, 4, D, device = device) * 3.0
         y = torch.randn(1, R, D, device = device, dtype = torch.half)
@@ -230,11 +230,10 @@ def test_weighted_copy_handoff(device, D, rank):
     assert "gr_weighted" not in params
 
 
-@pytest.mark.cuda_only
 @pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
-@pytest.mark.parametrize("R", [1, 2])
+@pytest.mark.parametrize("R", [1, 2, 3, 4, 5, 8])
 def test_decode_folded_apply_and_flush(device, y_dtype, R):
-    # Decode rows (R <= 2, non-TP CUDA): apply_ defers into the next linked GatedResidual's gr_mix,
+    # Decode rows (R <= DECODE_FOLD_MAX_R, non-TP): apply_ defers into the next linked GatedResidual's gr_mix,
     # ping-ponging the static post buffers across chained sites without aliasing, and flushing cleanly
     # before export_state_norm_keys or explicit hc_flush.
     D, rank = 2560, 320
@@ -310,7 +309,7 @@ def test_weighted_copy_rejected_when_stale(device):
     R = 4
     x = torch.randn(1, R, 4, D, device = device) * 3.0
     y = torch.randn(1, R, D, device = device, dtype = torch.half)
-    params = {}
+    params = {"backend": True}
     a.apply_(x, y, torch.rand(1, R, 4, device = device), None, params)
     ref_post, ref_mixed = b._mix_ref(x)
     # same site, different stream tensor (a moved copy): must not use the entry
@@ -419,7 +418,7 @@ def test_prefill_folded_apply_and_flush(device, y_dtype):
         assert rel(params["export_states"][0], x_ref2.flatten(-2).half()) < 2e-3
         assert rel(m3.view(R, D), m3_ref.view(R, D)) < 3e-3
 
-        # Explicit hc_flush works with comb=None, and TP ("backend" in params) never defers
+        # Explicit hc_flush works with comb=None
         x_fl = x0.clone()
         p_fl = {}
         a.apply_(x_fl, y1, p1, None, p_fl)
@@ -428,8 +427,91 @@ def test_prefill_folded_apply_and_flush(device, y_dtype):
         assert "hc_pending" not in p_fl
         assert rel(x_fl, x_ref) < 1e-6
 
+        # TP ("backend" in params) defers into deterministic gr_mix_tiled for prefill (R > FUSED_MAX_R)
         x_tp = x0.clone()
         p_tp = {"backend": True}
         a.apply_(x_tp, y1, p1, None, p_tp)
-        assert "hc_pending" not in p_tp
-        assert rel(x_tp, x_ref) < 1e-6
+        if b.tiled:
+            assert "hc_pending" in p_tp
+            p2_tp, _, m2_tp = b.mix(x_tp, p_tp)
+            assert "hc_pending" not in p_tp
+            assert rel(x_tp, x_ref) < 1e-6
+            assert rel(m2_tp.view(R, D), m2_ref.view(R, D)) < 3e-3
+            assert rel(p2_tp.view(R, 4), p2_ref.view(R, 4)) < 1e-3
+        else:
+            assert "hc_pending" not in p_tp
+            assert rel(x_tp, x_ref) < 1e-6
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_load_exl3_projections(device, tmp_path, deferred):
+    from testlib.checkpoint import module_config
+    from testlib import exl3 as exl3_lib
+
+    H, D, rank = 4, 256, 128
+    key = "site"
+    gen = exl3_lib.generator(42)
+
+    down_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_down", H * D, rank, 4, gen, codebook = "mcg")
+    up_t = exl3_lib.checkpoint_tensors(f"{key}.input_mix_weight_up", rank, H * D, 4, gen, codebook = "mcg")
+    down_t[f"{key}.input_mix_weight_down.suh"] = (down_t[f"{key}.input_mix_weight_down.suh"].float() / (H * D) ** 0.5).half()
+    up_t[f"{key}.input_mix_weight_up.suh"] = (up_t[f"{key}.input_mix_weight_up.suh"].float() / rank ** 0.5).half()
+    tensors = {
+        f"{key}.hc_norm.weight": (torch.randn(H * D, generator = gen) * 0.1).half(),
+        f"{key}.block_inject_weight.weight": (torch.randn(H, H * D, generator = gen) * 0.05).half(),
+        **down_t,
+        **up_t,
+    }
+
+    config = module_config(tensors, tmp_path)
+    try:
+        m = GatedResidual(
+            config = config, key = key, hc_mult = H, hidden_size = D,
+            rms_norm_eps = 1e-6, use_combine = True,
+        )
+        if deferred:
+            config.stc.begin_deferred_load()
+            try:
+                m.load(device, keep_source_weights = True)
+            finally:
+                config.stc.end_deferred_load()
+        else:
+            m.load(device, keep_source_weights = True)
+
+        ref_down = exl3_lib.dequant(
+            down_t[f"{key}.input_mix_weight_down.trellis"].to(device),
+            down_t[f"{key}.input_mix_weight_down.suh"],
+            down_t[f"{key}.input_mix_weight_down.svh"],
+            4, codebook = "mcg",
+        ).T
+        ref_up = exl3_lib.dequant(
+            up_t[f"{key}.input_mix_weight_up.trellis"].to(device),
+            up_t[f"{key}.input_mix_weight_up.suh"],
+            up_t[f"{key}.input_mix_weight_up.svh"],
+            4, codebook = "mcg",
+        ).T
+
+        assert m.rank == rank
+        assert rel(m.down_h, ref_down) < 3e-3
+        assert rel(m.up_h, ref_up) < 3e-3
+
+        torch.manual_seed(0)
+        x = torch.randn(1, 16, H, D, device = device)
+        ref_post, ref_mixed = m._mix_ref(x)
+        post, mixed = m._mix(x)
+        assert rel(mixed, ref_mixed.view(16, D)) < 3e-3
+        assert rel(post, ref_post.view(16, H)) < 1e-3
+
+        # String device specs (e.g. model.load("cuda:0") or TP CPU staging load("cpu"))
+        if not deferred:
+            m_cpu = GatedResidual(
+                config = config, key = key, hc_mult = H, hidden_size = D,
+                rms_norm_eps = 1e-6, use_combine = True,
+            )
+            m_cpu.load("cpu", keep_source_weights = True)
+            assert m_cpu.down_h.device.type == "cpu"
+            assert rel(m_cpu.down_h.to(device), ref_down) < 3e-3
+            assert rel(m_cpu.up_h.to(device), ref_up) < 3e-3
+            m_cpu.unload()
+    finally:
+        config.stc.close()

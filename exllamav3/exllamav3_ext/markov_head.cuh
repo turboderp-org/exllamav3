@@ -49,5 +49,6 @@ void markov_head_walk
     at::Tensor& sh_scratch,
     float pre_scale,
     float softcap,
-    float post_scale
+    float post_scale,
+    const c10::optional<at::Tensor>& sh_w_scale = c10::nullopt
 );

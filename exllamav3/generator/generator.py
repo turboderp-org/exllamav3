@@ -36,12 +36,16 @@ from ..util import profile_opt
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
+_DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
     _sparse_flag = False
+    _decode_hot = False
 
     def __init__(
         self,
@@ -332,6 +336,7 @@ class Generator:
         self.job_serial = 0
         self.pending_jobs = []
         self.active_jobs = []
+        self._decode_hot = False
 
         # Filter threads
         self.filter_pool = ThreadPoolExecutor(max_workers = 16)
@@ -483,10 +488,11 @@ class Generator:
             # target's head and the subset mirrors it
             own = getattr(self.draft_model, "sparse_head_linear", None)
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
+            vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
-                model.config.vocab_size,
-                profile_path = token_stats_path(model.config.directory, model.config.vocab_size),
+                vocab_size,
+                profile_path = token_stats_path(model.config.directory, vocab_size),
                 embedding = model.modules[0] if self.mtp_draft else None,
             )
             self.sparse_head.benchmark()
@@ -864,6 +870,12 @@ class Generator:
         # Regular generation
         else:
             draft_tokens = None
+            if _DECODE_HOT and not self._decode_hot:
+                # Keep the CPU MoE workers polling between plain decode steps: the gap between steps
+                # (sampling, host bookkeeping) outlasts their spin budget, and a napping worker wakes
+                # late for the first CPU layer of every step. Cleared below once no job is active
+                set_moe_cpu_hot(self.model.config, text = True, draft = False)
+                self._decode_hot = True
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
         if self.hybrid_draft_tokens:
@@ -875,6 +887,9 @@ class Generator:
         if not self.active_jobs and self.draft_model and self.mtp_draft:
             # No draft follows the last verify: let the workers nap
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
+        if self._decode_hot and not self.active_jobs:
+            set_moe_cpu_hot(self.model.config, text = False, draft = False)
+            self._decode_hot = False
         if round_start is not None and draft_tokens is not None:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
@@ -1758,11 +1773,16 @@ class Generator:
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
         transfers queue on the promotion stream, so only the compute stream is waited on)"""
         config = self.model.config
-        if self.mtp_draft:
+        # Only move hot polling away from the main text worker when a non-"text" CPU worker exists
+        # (covers both whole-layer and split-expert MTP offload; when moe_cpu_hosts is absent on
+        # stand-in configs, fall through to set_moe_cpu_hot which no-ops if no hosts exist)
+        hosts = getattr(config, "moe_cpu_hosts", None)
+        handoff_hot = self.mtp_draft and (hosts is None or any(c != "text" for c in hosts))
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
         torch.cuda.current_stream(device).synchronize()
-        if self.mtp_draft:
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
@@ -2524,6 +2544,7 @@ class Generator:
 
         prompts = prompt if isinstance(prompt, list) else [prompt]
         batch_size = len(prompts)
+        jobs = []
         for idx, p in enumerate(prompts):
             if isinstance(p, str):
                 input_ids = self.tokenizer.encode(
@@ -2567,8 +2588,18 @@ class Generator:
 
             if seed is not None: seed += 1
 
-            serial = self.enqueue(job)
-            order[serial] = idx
+            jobs.append(job)
+
+        try:
+            for idx, job in enumerate(jobs):
+                serial = self.enqueue(job)
+                order[serial] = idx
+        except Exception:
+            for job in reversed(jobs):
+                if job in self.pending_jobs:
+                    self.cancel(job)
+            raise
+        del jobs
 
         # Collect outputs until all jobs finish
         completions = [""] * batch_size

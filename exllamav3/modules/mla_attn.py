@@ -37,6 +37,10 @@ MAX_DECODE_QLEN = 16
 _score_tile = int(os.environ.get("EXL3_DSA_SCORE_TILE", 32768))
 assert _score_tile % 256 == 0 and _score_tile > 0
 
+# Prefill internal sub-chunk size (tokens across batch) for cached causal MLA / MLA-DSA,
+# bounding q / q_lat / o_lat / o scratch on large chunks with identical causal FLOPs; 0 disables
+_mla_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+
 
 
 def _host_seqlens(params: dict, cache_seqlens: torch.Tensor) -> list:
@@ -205,6 +209,8 @@ class MLAttention(Module):
         # sliding window: a query attends to the last `window` positions, its own included. Either one
         # sends attention through the gathered kernel (dsa_attn), which carries both
         self.key_sinks = key_sinks
+        self.key_head_gate = key_head_gate
+        self.key_out_gate = key_out_gate
         self.sinks = None
         self.window = window
         self.out_gate = None
@@ -530,11 +536,14 @@ class MLAttention(Module):
             return to2(x, out_dtype, self.out_dtype)
 
         bsz, seqlen, _ = x.shape
+        # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
+        # (allocation max_devices = 1) and the result is broadcast from it (tp_owner)
         if self.head_gate is not None:
-            assert not self.tp_reduce, "Tensor parallelism does not split the MLA head gate yet"
-            params["mla_head_gate"] = torch.sigmoid(self.head_gate.forward(x, params).float())
+            assert not self.tp_reduce or self.tp_owner is not None, \
+                "Tensor parallelism does not split the MLA head gate yet"
         if self.out_gate is not None:
-            assert not self.tp_reduce, "Tensor parallelism does not split the MLA output gate yet"
+            assert not self.tp_reduce or self.tp_owner is not None, \
+                "Tensor parallelism does not split the MLA output gate yet"
         attn_mode = params.get("attn_mode", "flash_attn_nc")
         match attn_mode:
             case "flash_attn":
@@ -838,7 +847,6 @@ class MLAttention(Module):
             slab = 256
             t_tile = max(epp, _score_tile // epp * epp)
             for b in range(bsz):
-                pools_b = (host_seqlens[b] + seqlen) // P
                 base_cols = 0
                 for r0 in range(0, seqlen, slab):
                     r1 = min(r0 + slab, seqlen)
@@ -962,15 +970,20 @@ class MLAttention(Module):
 
 
     def _attend(self, x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
-                append, qc = None, host_seqlens = None, idx_layer = None):
+                append, qc = None, host_seqlens = None, idx_layer = None,
+                pos_override = None, pre_dsa_indices = None, sub_chunked = False,
+                out_sel_sink = None):
         """Projections, absorption, attention and o_proj, shared by the cached and cache-less
         paths. `append` writes the new latent/rope rows into the supplied page tensors.
         `idx_layer` is the cache layer holding the paged indexer-key plane (full-indexer layers
         on the cached path only)."""
-        position = params.get("position", 0)
-        positions = get_for_device(params, "positions", self.device, None)
-        position_ids = get_for_device(params, "position_ids", self.device, None)
-        inv_freq = get_for_device(params, "inv_freq", self.device, None)
+        if pos_override is not None:
+            position, positions, position_ids, inv_freq = pos_override
+        else:
+            position = params.get("position", 0)
+            positions = get_for_device(params, "positions", self.device, None)
+            position_ids = get_for_device(params, "position_ids", self.device, None)
+            inv_freq = get_for_device(params, "inv_freq", self.device, None)
         if inv_freq is not None and self.table_scale is not None:
             # One rescaled table per forward for the layers of this base on this device
             key = ("inv_freq_scaled", self.device, self.rope_settings.rope_theta)
@@ -1004,7 +1017,9 @@ class MLAttention(Module):
             if host_seqlens is None:
                 host_seqlens = _host_seqlens(params, cache_seqlens)
 
-        # Output gate logits, from the block input (the graph path runs its own)
+        # Head and output gate logits, from the block input (the graph path runs its own)
+        if self.head_gate is not None:
+            params["mla_head_gate"] = torch.sigmoid(self.head_gate.forward(x, params).float())
         if self.out_gate is not None:
             params["mla_out_gate"] = self.out_gate.forward(x, params)
 
@@ -1063,6 +1078,9 @@ class MLAttention(Module):
                 indices, k_len = self._selection(
                     x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
                     position, positions, position_ids, inv_freq, cache_seqlens,
+                    pre_dsa_indices = pre_dsa_indices,
+                    sub_chunked = sub_chunked,
+                    out_sel_sink = out_sel_sink,
                 )
         if sparse or gathered:
             # NoPE's zero-width slice is still a view of the entire projected query.
@@ -1148,36 +1166,49 @@ class MLAttention(Module):
 
 
     def _selection(self, x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
-                   position, positions, position_ids, inv_freq, cache_seqlens = None) -> tuple:
+                   position, positions, position_ids, inv_freq, cache_seqlens = None,
+                   pre_dsa_indices = None, sub_chunked = False, out_sel_sink = None) -> tuple:
         """The positions each query row attends over, for the gathered kernels: the indexer's picks in
         the sparse regime, otherwise the window or visible prefix of a layer that always gathers
         (_visible_indices). Returns ((bsz * seqlen, K_pad) int32, -1 for unused entries, columns in use
         or 0 for all). q_resid may be a callable, evaluated only when the indexer scores.
 
         A drafter that reuses this layer's selections (params["export_mla_selection"], layer indices)
-        gets them with the exported states, as (bsz, rows, K_pad): every row of a decode step, the last
-        row of a longer chunk. Only selections made here are exported, which covers every forward of a
-        layer with sinks or a window; other layers attend without one below the selection budget, and
-        select inside the graph path above it"""
+        gets them with the exported states, as (bsz, rows, K_pad): every row of a decode or verification
+        step, the last rows of a prefill chunk (a forward with params["last_tokens_only"]). Only
+        selections made here are exported, which covers every forward of a layer with sinks or a
+        window; other layers attend without one below the selection budget, and select inside the
+        graph path above it"""
         sel = self._select(
             x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
             position, positions, position_ids, inv_freq, cache_seqlens,
+            pre_dsa_indices = pre_dsa_indices,
+            sub_chunked = sub_chunked,
         )
-        if self.layer_idx in params.get("export_mla_selection", ()):
+        if out_sel_sink is not None:
+            out_sel_sink.append(sel[0])
+        elif self.layer_idx in params.get("export_mla_selection", ()):
             states = params.get("export_states")
             if states is None:
                 states = params["export_states"] = []
             rows = sel[0].view(bsz, seqlen, -1)
-            states.append(rows if seqlen <= MAX_DECODE_QLEN else rows[:, -1:].clone())
+            # A verification pass can be wider than MAX_DECODE_QLEN (a hybrid draft), and the generator
+            # takes the selection of the last accepted row from it, so only a prefill chunk is cut short
+            last = params.get("last_tokens_only")
+            states.append(rows[:, -last:].clone() if last and last < seqlen else rows)
         return sel
 
 
     def _select(self, x, params, q_resid, bsz, seqlen, host_seqlens, sparse, k_idx, idx_layer, block_table,
-                position, positions, position_ids, inv_freq, cache_seqlens = None) -> tuple:
+                position, positions, position_ids, inv_freq, cache_seqlens = None,
+                pre_dsa_indices = None, sub_chunked = False) -> tuple:
         if not sparse:
-            return self._visible_indices(bsz, seqlen, host_seqlens, x.device, params, cache_seqlens)
+            return self._visible_indices(
+                bsz, seqlen, host_seqlens, x.device,
+                None if sub_chunked else params, cache_seqlens,
+            )
         if self.indexer_mode != "full":
-            indices = params.get("dsa_topk_indices")
+            indices = pre_dsa_indices if pre_dsa_indices is not None else params.get("dsa_topk_indices")
             assert indices is not None, \
                 "shared-indexer DSA layer found no top-k selection in params"
             return to_device(indices, x.device), 0
@@ -1200,7 +1231,8 @@ class MLAttention(Module):
                 idx_pool = idx_layer.get_idx() if idx_layer is not None else None,
                 block_table = block_table,
             )
-        params["dsa_topk_indices"] = indices
+        if not sub_chunked:
+            params["dsa_topk_indices"] = indices
         return indices, 0
 
 
@@ -1320,6 +1352,114 @@ class MLAttention(Module):
             host_seqlens = _host_seqlens(params, cache_seqlens)
         else:
             host_seqlens = None
+
+        # Subdivide long cached causal prefill chunks into bounded row blocks, advancing
+        # cache_seqlens / host_seqlens / positions across blocks so q / q_lat / o_lat / o scratch
+        # stays flat above the sub-chunk size with identical causal attention FLOPs and KV traffic.
+        sub = _mla_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            params.get("causal", True) and
+            self.indexer_mode != "external" and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            position = params.get("position", 0)
+            positions = get_for_device(params, "positions", self.device, None)
+            position_ids = get_for_device(params, "position_ids", self.device, None)
+            inv_freq = get_for_device(params, "inv_freq", self.device, None)
+            idx_layer = layer if self.idx_plane_dim else None
+            sub_seq = max(1, sub // bsz)
+
+            full_sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_topk
+            full_gathered = (self.sinks is not None or self.window > 0) and not full_sparse
+            # Full-indexer DSA layers publish dsa_topk_indices for any subsequent shared-indexer layer
+            collect_dsa = self.indexer_mode == "full" and full_sparse
+            full_dsa_idx = None
+            shared_dsa_src = None
+            if self.indexer_mode == "shared" and full_sparse:
+                raw_shared = params.get("dsa_topk_indices")
+                assert raw_shared is not None, \
+                    "shared-indexer DSA layer found no top-k selection in params"
+                shared_dsa_src = raw_shared.view(bsz, seqlen, -1)
+
+            want_export = self.layer_idx in params.get("export_mla_selection", ()) and (full_sparse or full_gathered)
+            export_last = params.get("last_tokens_only") if want_export else None
+            export_keep0 = (seqlen - export_last) if (export_last and export_last < seqlen) else 0
+            export_buf = None
+
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                dt = t1 - t0
+                x_sub = x[:, t0:t1]
+                if not x_sub.is_contiguous():
+                    x_sub = x_sub.contiguous()
+                cs_sub = cache_seqlens if t0 == 0 else (cache_seqlens + t0)
+                hs_sub = None if host_seqlens is None else (host_seqlens if t0 == 0 else [h + t0 for h in host_seqlens])
+                pos_sub = position + t0
+                poss_sub = None if positions is None else (positions if t0 == 0 else positions + t0)
+                pids_sub = None if position_ids is None else position_ids[:, t0:t1].contiguous()
+                pre_dsa_sub = None
+                if shared_dsa_src is not None:
+                    pre_dsa_sub = shared_dsa_src[:, t0:t1].reshape(bsz * dt, -1).contiguous()
+                need_sink = collect_dsa or (want_export and t1 > export_keep0)
+                sel_sink = [] if need_sink else None
+
+                o_sub = self._attend(
+                    x_sub, bsz, dt, params, ckv_cache, kpe_cache, block_table, cs_sub,
+                    append = lambda ckv, k_pe, _cs=cs_sub, _dt=dt:
+                        layer.update_kv_direct(_cs, block_table, ckv, k_pe, _dt),
+                    qc = qc,
+                    host_seqlens = hs_sub,
+                    idx_layer = idx_layer,
+                    pos_override = (pos_sub, poss_sub, pids_sub, inv_freq),
+                    pre_dsa_indices = pre_dsa_sub,
+                    sub_chunked = True,
+                    out_sel_sink = sel_sink,
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
+                out[:, t0:t1].copy_(o_sub)
+                del o_sub
+
+                if need_sink:
+                    if sel_sink:
+                        sel_t = sel_sink[0].view(bsz, dt, -1)
+                    else:
+                        # Sub-chunk ran dense while full chunk is sparse; synthesize exact visible prefix
+                        sel_t = self._visible_indices(bsz, dt, hs_sub, x.device, None, cs_sub)[0].view(bsz, dt, -1)
+                    if collect_dsa:
+                        if full_dsa_idx is None:
+                            k_pad = -(-self.index_topk // 32) * 32
+                            full_dsa_idx = torch.full((bsz, seqlen, k_pad), -1, dtype = torch.int32, device = x.device)
+                        w_copy = min(sel_t.shape[-1], full_dsa_idx.shape[-1])
+                        full_dsa_idx[:, t0:t1, :w_copy].copy_(sel_t[:, :, :w_copy])
+                    if want_export and t1 > export_keep0:
+                        k_col = sel_t.shape[-1]
+                        if export_buf is None:
+                            export_buf = torch.full(
+                                (bsz, seqlen - export_keep0, k_col), -1, dtype = torch.int32, device = sel_t.device
+                            )
+                        elif k_col > export_buf.shape[-1]:
+                            grown = torch.full(
+                                (bsz, seqlen - export_keep0, k_col), -1, dtype = torch.int32, device = sel_t.device
+                            )
+                            grown[:, :, :export_buf.shape[-1]].copy_(export_buf)
+                            export_buf = grown
+                        s0 = max(export_keep0 - t0, 0)
+                        d0 = max(t0 - export_keep0, 0)
+                        n_cp = dt - s0
+                        export_buf[:, d0 : d0 + n_cp, :k_col].copy_(sel_t[:, s0 : s0 + n_cp, :k_col])
+                    del sel_t
+
+            if full_dsa_idx is not None:
+                params["dsa_topk_indices"] = full_dsa_idx.view(bsz * seqlen, -1)
+            if export_buf is not None:
+                states = params.get("export_states")
+                if states is None:
+                    states = params["export_states"] = []
+                states.append(export_buf)
+            return out
 
         return self._attend(
             x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
@@ -1502,9 +1642,10 @@ class MLAttention(Module):
     # no contribution, so the residual stream stays in step on every rank
     _tp_submodules = (
         "q_proj", "q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
-        "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights",
+        "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights", "head_gate", "out_gate",
     )
-    _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate")
+    _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate", "idx_kpool_value", "idx_kpool_norm",
+                   "sinks")
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         stc = self.config.stc
@@ -1580,7 +1721,14 @@ class MLAttention(Module):
                 "index_norm_eps": self.index_norm_eps,
                 "index_kpool": self.index_kpool,
                 "index_kpool_tail": self.index_kpool_tail,
+                "index_kpool_mode": self.index_kpool_mode,
+                "index_keys": self.index_keys,
                 "key_indexer": self.key_indexer,
+                "key_head_gate": self.key_head_gate,
+                "key_out_gate": self.key_out_gate,
+                "key_sinks": self.key_sinks,
+                "window": self.window,
+                "table_rope_settings": self.table_rope_settings,
             },
             "num_q_heads": self.num_q_heads,
             **{name: _export(getattr(self, name)) for name in names},

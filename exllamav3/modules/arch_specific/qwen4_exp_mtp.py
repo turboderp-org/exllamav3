@@ -11,9 +11,10 @@ from ...model.model_tp_fn import mp_model_forward_embedding
 MTP input layer for Qwen3.8-Flash-Next.
 
 The trunk tap is the PRE-collapse hyper-connection stream stack (pre_fc_norm_hidden is
-hc_mult * hidden wide), exported by the trunk's final mixer. Combine, per draft token:
+hc_mult * hidden wide, normalized across the full flattened width), exported by the trunk's
+final mixer. Combine, per draft token:
 
-    streams_i = fc_hidden(grouped_norm(stack)_i) + fc_embedding(norm(embed(token)))
+    streams_i = fc_hidden(norm(flat_stack)_i) + fc_embedding(norm(embed(token)))
 
 i.e. the shared fc_hidden applies per stream and the embedding branch broadcasts into every
 stream, so the MTP block's own hyper connections start from the trunk's stream identities
@@ -147,16 +148,18 @@ class Qwen4ExpMTPInputLayer(Module):
         bsz, seq = x.shape
         y = get_for_device(params, "target_hidden", self.device)
         stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
-        normed = stack * torch.rsqrt(stack.pow(2).mean(-1, keepdim = True) + self.rms_eps) \
+        # Match Qwen4 MTP reference (GemmaRMSNorm over the full flattened hc_mult * hidden_size width)
+        normed = stack * torch.rsqrt(stack.pow(2).mean(dim = (-2, -1), keepdim = True) + self.rms_eps) \
             * self.norm_hidden_w
         h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
 
-        # Token embedding via the attached model (in the TP output worker when the target is TP)
-        if not self.attached_model().loaded_tp:
-            emb = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
+        # Token embedding via the attached model (output rank's embedding module runs in this process)
+        attached = self.attached_model()
+        if not attached.loaded_tp:
+            emb = attached.modules[0].forward(x, params, out_dtype = torch.half)
         else:
-            emb = self.attached_model().tp_producer.send(x)
-            emb = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (emb, params)).half()
+            emb_mod = attached.tp_output_rank_modules()[0]
+            emb = emb_mod.forward(emb_mod.prepare_for_device(x, params), params, out_dtype = torch.half)
         emb = self.pre_fc_norm_embedding.forward(to_device(emb, self.device), params)
         emb = self.fc_embedding.forward(emb, params)                           # (b, s, D)
 

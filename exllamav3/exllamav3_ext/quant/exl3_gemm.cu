@@ -54,6 +54,32 @@ uint64_t roundup_pow2(uint64_t x)
     return x + 1;
 }
 
+static uint64_t device_autotune_id(int device)
+{
+    static uint64_t cached[MAX_DEVICES] = {};
+    static bool per_device = std::getenv("EXL3_AUTOTUNE_PER_DEVICE") != nullptr;
+    if (device >= 0 && device < MAX_DEVICES && cached[device] != 0)
+        return cached[device];
+
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&] (uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    cudaDeviceProp prop {};
+    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
+    {
+        for (const char* p = prop.name; *p; ++p) mix((unsigned char) *p);
+        mix((uint64_t) prop.major);
+        mix((uint64_t) prop.minor);
+        mix((uint64_t) prop.multiProcessorCount);
+        mix((uint64_t) prop.l2CacheSize);
+    }
+    else
+        mix((uint64_t) device);
+    if (per_device) mix((uint64_t) device);
+    if (h == 0) h = 1;
+    if (device >= 0 && device < MAX_DEVICES) cached[device] = h;
+    return h;
+}
+
 uint64_t gemm_autotune_hash
 (
     int size_m,
@@ -81,7 +107,7 @@ uint64_t gemm_autotune_hash
     mix((uint64_t) size_n);
     mix((uint64_t) K);
     mix(c_fp32 ? 1ull : 0ull);
-    mix((uint64_t) device);
+    mix(device_autotune_id(device));
     mix((uint64_t) cc);
     mix((uint64_t) max_num_sms);
     mix((uint64_t) cb);
@@ -162,6 +188,11 @@ int exl3_gemm_gr
     int device;
     cudaGetDevice(&device);
     int num_sms = force_num_sms ? force_num_sms : DevCtx::instance().get_num_sms(device);
+#if defined(USE_ROCM)
+    // ROCm launches the grid-synchronizing kernels as plain kernels (coop_autotune.cuh), so a forced grid larger
+    // than one block per multiprocessor would wait at the device barrier for blocks that never become resident
+    if (force_num_sms) num_sms = MIN(num_sms, DevCtx::instance().get_num_sms(device));
+#endif
     int cc = DevCtx::instance().get_cc(device);
     int* locks = DevCtx::instance().get_locks(device);
     // Turing allows only 64 KB of dynamic shared memory per block, so the fixed SMEM_MAX
@@ -218,8 +249,9 @@ int exl3_gemm_gr
 #endif
 
 #if !defined(USE_ROCM)
-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
-        exl3_gemv_fp32_first(device, K, size_k, size_n) &&
+    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+        ((size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n)) ||
+         (size_m >= 2 && size_m <= 4 && K >= 5 && K <= 8)) &&
         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
                                   size_m, size_k, size_n, K, half_k, cb, c_fp32,
                                   device, stream, graph))
@@ -387,7 +419,8 @@ int exl3_gemm_gr
                 max_candidate_sms,
                 1,
                 max_candidate_sms,
-                candidate_shape_idx
+                candidate_shape_idx,
+                size_n / tilesize_n
             });
         }
         TORCH_CHECK(!candidates.empty(), "exl3_gemm autotune: no compatible kernel shapes");
@@ -549,7 +582,6 @@ int exl3_mgemm_gr
     if (!had_src_list) TORCH_CHECK_SHAPES(B, 0, suh, 0, 1);   // sliced mode: suh is per source
     TORCH_CHECK_SHAPES(B, 0, svh, 0, 1);
 
-    int bsz = A.size(1);
     int bszm_in = A.size(0);
     int bszm_out = C.size(0);
 
@@ -658,6 +690,10 @@ int exl3_mgemm_gr
     int total_sms = DevCtx::instance().get_num_sms(device);
     int smem_max = DevCtx::instance().get_smem_request(device);
     int num_sms = force_num_sms ? force_num_sms : total_sms;
+#if defined(USE_ROCM)
+    // Plain launch with a device barrier on ROCm (see exl3_gemm_gr): never more blocks than can be resident
+    num_sms = MIN(num_sms, total_sms);
+#endif
     int cc = DevCtx::instance().get_cc(device);
     int* locks = DevCtx::instance().get_locks(device);
 
@@ -698,10 +734,9 @@ int exl3_mgemm_gr
     }
 
 #if defined(USE_ROCM)
-    // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_mgemv_rdna.cu, exl3_gemv_multirow_rdna.cu)
-    // take m = 1..8 ahead of the cooperative kernel. Sliced mode is per-source strided, which they do not
-    // handle, so it stays on the cooperative kernel
-    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0 && !had_src_list
+    // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
+    // take m = 1..8 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
+    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
         if (exl3_mgemv_multirow_try_launch
@@ -710,7 +745,7 @@ int exl3_mgemm_gr
             indices_ptr, weights_ptr,
             size_m, size_k, size_n, half_k ? EXL3_HALF_BITS(K) : K, cb, c_fp32,
             bszm_in, bszm_out, min_index, max_index, num_tokens,
-            size_n_list_ptr, c_list_ptr,
+            size_n_list_ptr, c_list_ptr, n_stride_list_ptr, had_src_list_ptr, num_had_src,
             device, stream, graph
         ))
         {
@@ -832,7 +867,8 @@ int exl3_mgemm_gr
                     max_candidate_sms,
                     bszm,
                     total_sms,
-                    candidate_shape_idx
+                    candidate_shape_idx,
+                    size_n / tilesize_n
                 });
             }
             TORCH_CHECK(!candidates.empty(), "exl3_mgemm autotune: no compatible kernel shapes");

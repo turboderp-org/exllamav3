@@ -15,7 +15,7 @@ from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
-from .moe_batch_recon import PAD_MAX, worst_case_bytes
+from .moe_batch_recon import PAD_MAX, RECON_ROWS, worst_case_bytes
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
@@ -45,6 +45,8 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+# Prefill internal sub-chunk size (shared experts accumulation + FUSED_DET scratch wave cap); 0 disables
+_moe_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 @dataclass
 class FusedBuffers:
@@ -953,15 +955,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         recon_dims = (recon.dims_g, recon.dims_u, recon.dims_d, recon.interm_fp32) if recon is not None else None
         return self._prefill_bound(rows, assignments, self.intermediate_size_padded, recon_dims)
 
-    def _prefill_bound(self, rows: int, assignments: int, interm: int, recon_dims: tuple | None) -> tuple[int, int]:
+    def _prefill_bound(self, rows: int, assignments: int, interm: int, recon_dims: tuple | None,
+                       fused_rows: int | None = None) -> tuple[int, int]:
         """Shape-only core of prefill_worst_case_parts: `interm` is the (padded) intermediate width
         of the local experts and recon_dims the batched tier's (dims_g, dims_u, dims_d, interm_fp32),
         or None if the layer has no batched tier"""
         h = self.expert_size
         fixed = (rows + 1) * h * 4 + rows * h * 2
         if FUSED_DET:
-            fixed += (int(assignments * PAD_MAX) + 1) * h * 4
+            slot_cap = int(assignments * PAD_MAX) + 1
+            if _moe_sub_chunk > 0:
+                f_rows = self.fused_rows if fused_rows is None else fused_rows
+                fused_cap = min(assignments, (self.num_local_experts or self.num_experts) * f_rows)
+                slot_cap = min(slot_cap, max(RECON_ROWS, fused_cap) + 1)
+            fixed += slot_cap * h * 4
         r = min(rows, assignments)
+        if _moe_sub_chunk > 0:
+            r = min(r, _moe_sub_chunk)
         isz = (self.interm_dtype or torch.float).itemsize
         per_expert = r * (2 * interm * isz + 2 * h * 2 + h * 4)
         if self.interm_dtype != torch.half:
@@ -1034,7 +1044,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             tok_ext = token_sorted
             w_ext = weight_sorted
         else:
-            y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
+            # exl3_moe_rows only reads valid [0, rows) indices (zeros padded rows itself)
+            y_ext = y if y.is_contiguous() else y.contiguous()
             tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
             w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
         starts = [0]
@@ -1264,6 +1275,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if self.cpu_split_first is not None and not params.get("autosplit_measure"):
             cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
 
+        fhs_ext = None
         if self.cpu_offload:
             final_hidden_states, cpu_pending = self.cpu_offload_issue(
                 eshape, y, selected_experts, routing_weights, params)
@@ -1339,15 +1351,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
                 # between the readback and the launches stays short
                 A = flat_expert_local.shape[0]
-                expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
-                expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
+                self._split_prefill_gpu_counts = None
                 fused_ok = self.fused_mode_buffers is not None
-                if fused_ok and num_tokens <= self.fused_rows:
-                    expert_count_list = None
-                    cnt = None
+                if pre_gpu_cnt is not None and len(pre_gpu_cnt) == E + 1:
+                    import numpy as np
+                    expert_count_list = pre_gpu_cnt
+                    cnt = np.asarray(pre_gpu_cnt, dtype = np.int64)
+                    expert_count = host_to_device(torch.from_numpy(cnt), y.device)
                 else:
-                    cnt = expert_count.cpu().numpy()
-                    expert_count_list = cnt.tolist()
+                    expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
+                    expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                    if fused_ok and num_tokens <= self.fused_rows:
+                        expert_count_list = None
+                        cnt = None
+                    else:
+                        cnt = expert_count.cpu().numpy()
+                        expert_count_list = cnt.tolist()
                 # Tier plan: fused kernel for experts up to self.fused_rows rows, batched reconstruct groups
                 # above that up to the tile cap, per-expert reconstruct beyond
                 recon = None
@@ -1373,13 +1393,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # Deterministic accumulation (FUSED_DET): every assignment of the fused and
                 # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
                 # weighted by the kernel; batched experts: their group's padded row count each,
-                # unweighted) and one exl3_moe_gather per layer sums each token's slots in k
-                # order, so identical inputs give identical outputs. The atomic alternative adds
-                # contributions in arrival order. Slot tables come from the host-side counts, the
-                # all-fused fast path builds them on the device. Scratch is prefill-shaped and per
-                # call. Its traffic (written once by the GEMMs, read once by the gather) matches
-                # what the atomic index_add_ path moved
+                # unweighted) and exl3_moe_gather sums each token's slots in k order, so identical
+                # inputs give identical outputs. On large prefill chunks where total slots exceed
+                # RECON_ROWS, groups run in waves reusing one bounded scratch buffer and gathering
+                # per wave (zero extra expert dequantizations, deterministic wave order).
                 scratch = tables = inv_order = None
+                wave_mode = False
+                group_waves = None
+                wave_tbls = None
+                fused_tbl = None
+                starts_d = None
                 if FUSED_DET and (fused_total or groups):
                     inv_order = torch.empty_like(order).scatter_(
                         0, order, torch.arange(A, device = order.device))
@@ -1390,25 +1413,72 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         expert_start = torch.cumsum(expert_count, 0) - expert_count
                         tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
                         n_slots = fused_total
+                        scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
                     else:
                         E1 = len(expert_count_list)
-                        base = np.zeros(E1, dtype = np.int64)
-                        kind = np.zeros(E1, dtype = np.int64)
                         starts_np = np.concatenate(([0], np.cumsum(cnt[:-1]))).astype(np.int64)
-                        n_slots = 0
-                        if fused_ok:
-                            # Fused experts take count rows each, in expert order
-                            fc = np.where(fmask, cf, 0)
-                            base[:num_ex] = np.cumsum(fc) - fc
-                            kind[:num_ex] = fmask.astype(np.int64)
-                            n_slots = fused_total
-                        for grp in groups:
-                            offs, rows_g = recon.layout([expert_count_list[e] for e in grp])
-                            for b, e in enumerate(grp):
-                                base[e] = n_slots + offs[b]; kind[e] = 2
-                            n_slots += rows_g
-                        tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
-                    scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                        grp_layouts = [recon.layout([expert_count_list[e] for e in grp]) for grp in groups]
+                        total_slots = fused_total + sum(rg for _, rg in grp_layouts)
+                        if _moe_sub_chunk > 0 and groups and total_slots > RECON_ROWS:
+                            wave_mode = True
+                            # Pack groups into waves capped at RECON_ROWS (at least 1 group per wave)
+                            group_waves = []
+                            cur_g = []
+                            cur_s = 0
+                            for grp, (offs, rows_g) in zip(groups, grp_layouts):
+                                if cur_g and cur_s + rows_g > RECON_ROWS:
+                                    group_waves.append((cur_g, cur_s))
+                                    cur_g = []
+                                    cur_s = 0
+                                cur_g.append((grp, offs, rows_g))
+                                cur_s += rows_g
+                            if cur_g:
+                                group_waves.append((cur_g, cur_s))
+                            max_wave_slots = max([fused_total] + [ws for _, ws in group_waves])
+                            # Pack starts + optional fused (base, kind) + all wave (base, kind) in one H2D
+                            n_rows_tbl = 1 + (2 if fused_total else 0) + 2 * len(group_waves)
+                            tbl_np = np.zeros((n_rows_tbl, E1), dtype = np.int64)
+                            tbl_np[0] = starts_np
+                            row_i = 1
+                            if fused_total:
+                                fc = np.where(fmask, cf, 0)
+                                tbl_np[row_i, :num_ex] = np.cumsum(fc) - fc
+                                tbl_np[row_i + 1, :num_ex] = fmask.astype(np.int64)
+                                row_i += 2
+                            wave_row0 = row_i
+                            for w_groups, _ in group_waves:
+                                slot_w = 0
+                                for grp, offs, rows_g in w_groups:
+                                    for b, e in enumerate(grp):
+                                        tbl_np[row_i, e] = slot_w + offs[b]
+                                        tbl_np[row_i + 1, e] = 2
+                                    slot_w += rows_g
+                                row_i += 2
+                            all_tbls = host_to_device(torch.from_numpy(tbl_np), y.device)
+                            starts_d = all_tbls[0]
+                            if fused_total:
+                                fused_tbl = all_tbls[1:3]
+                            wave_tbls = all_tbls[wave_row0:]
+                            scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                        else:
+                            base = np.zeros(E1, dtype = np.int64)
+                            kind = np.zeros(E1, dtype = np.int64)
+                            n_slots = 0
+                            if fused_ok:
+                                # Fused experts take count rows each, in expert order
+                                fc = np.where(fmask, cf, 0)
+                                base[:num_ex] = np.cumsum(fc) - fc
+                                kind[:num_ex] = fmask.astype(np.int64)
+                                n_slots = fused_total
+                            for grp, (offs, rows_g) in zip(groups, grp_layouts):
+                                for b, e in enumerate(grp):
+                                    base[e] = n_slots + offs[b]; kind[e] = 2
+                                n_slots += rows_g
+                            tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
+                            scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+
+                fused_scratch = (scratch[:fused_total] if wave_mode else scratch) if scratch is not None else None
+                fused_base = fused_tbl[0] if wave_mode and fused_tbl is not None else (tables[0] if tables is not None else None)
                 def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16, order = None):
                     # Gateless: the up module stands in for the gate pointer tables (the kernel
                     # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
@@ -1445,11 +1515,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.act_limit,
                         self.act_limit2,
                         num_active,
-                        scratch, tables[0] if tables is not None else None,
+                        fused_scratch, fused_base,
                         count_lo, count_hi, m_tile, order
                     )
                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
-                if fused_ok:
+                if fused_ok and (expert_count_list is None or fused_total > 0):
                     if expert_count_list is None:
                         run_fused(-1)
                     else:
@@ -1468,151 +1538,46 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 run_fused(t0, 1, MTILE_T1, 16)
                         else:
                             run_fused(int(cfm.shape[0]))
+                    if wave_mode and fused_total:
+                        ext.exl3_moe_gather(final_hidden_states, scratch[:fused_total], flat_expert_local, inv_order,
+                                            starts_d[:num_ex], fused_tbl[0, :num_ex], fused_tbl[1, :num_ex], weight_sorted)
                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
                 batched = ()
-                if groups:
-                    batched = self._run_batch_recon(
-                        recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
-                        scratch, tables)
-                # One fixed-order gather over every slot
-                if scratch is not None:
-                    ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
-                                        tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+                if wave_mode:
+                    y_c = y if y.is_contiguous() else y.contiguous()
+                    starts_list = [0]
+                    for c in expert_count_list:
+                        starts_list.append(starts_list[-1] + c)
+                    layer_meta = recon.pack_groups_meta(groups, starts_list, expert_count_list)
+                    batched = set()
+                    off = 0
+                    for wi, (w_groups, w_slots) in enumerate(group_waves):
+                        slot = 0
+                        for grp, _, rows_g in w_groups:
+                            B = len(grp)
+                            recon.run_group(
+                                y_c, fhs_ext, token_sorted, weight_sorted,
+                                grp, [starts_list[e] for e in grp], [expert_count_list[e] for e in grp],
+                                out_slab = scratch[slot : slot + rows_g],
+                                meta_d = layer_meta[:, off : off + B])
+                            slot += rows_g
+                            off += B
+                            batched.update(grp)
+                        ext.exl3_moe_gather(
+                            final_hidden_states, scratch[:w_slots], flat_expert_local, inv_order,
+                            starts_d[:num_ex], wave_tbls[2 * wi, :num_ex], wave_tbls[2 * wi + 1, :num_ex],
+                            weight_sorted)
+                    del scratch, inv_order, starts_d, fused_tbl, wave_tbls, all_tbls, layer_meta
                 else:
-                    expert_count_list = expert_count.tolist()
-                    # Tier plan: fused kernel for experts up to self.fused_rows rows, batched
-                    # reconstruct groups above that up to the tile cap, per-expert reconstruct beyond
-                    recon = None
-                    groups = []
-                    min_rows = 0
-                    if expert_count_list is None:
-                        fused_total = num_tokens * top_k
-                    else:
-                        fused_total = 0
-                        if self.fused_mode_buffers is not None:
-                            min_rows = self.fused_rows
-                            fused_total = sum(c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows)
-                        recon = self._batch_recon_layer(y)
-                        if recon is not None:
-                            lim = max(min_rows, TEMP_ROWS_GRAPH)
-                            heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
-                            if heavy:
-                                groups = recon.plan(heavy, lambda e: expert_count_list[e])
-
-                    # Deterministic accumulation (FUSED_DET): every assignment of the fused and
-                    # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
-                    # weighted by the kernel; batched experts: their group's padded row count each,
-                    # unweighted) and one exl3_moe_gather per layer sums each token's slots in k
-                    # order, so identical inputs give identical outputs. The atomic alternative adds
-                    # contributions in arrival order. Slot tables come from the host-side counts, the
-                    # all-fused fast path builds them on the device. Scratch is prefill-shaped and per
-                    # call. Its traffic (written once by the GEMMs, read once by the gather) matches
-                    # what the atomic index_add_ path moved
-                    scratch = tables = inv_order = None
-                    if FUSED_DET and (fused_total or groups):
-                        A = flat_expert_local.shape[0]
-                        inv_order = torch.empty_like(order).scatter_(
-                            0, order, torch.arange(A, device = order.device))
-                        if expert_count_list is None:
-                            # Row num_ex of expert_count is the sentinel bucket for picks outside this
-                            # module's expert slice (TP shard, CPU split). Its slots are never written,
-                            # so the gather below is restricted to the first num_ex table rows
-                            expert_start = torch.cumsum(expert_count, 0) - expert_count
-                            tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
-                            n_slots = fused_total
-                        else:
-                            import numpy as np
-                            E1 = len(expert_count_list)
-                            base = np.zeros(E1, dtype = np.int64)
-                            kind = np.zeros(E1, dtype = np.int64)
-                            starts_np = np.cumsum([0] + expert_count_list[:-1]).astype(np.int64)
-                            n_slots = 0
-                            if self.fused_mode_buffers is not None:
-                                for e in range(num_ex):
-                                    c = expert_count_list[e]
-                                    if 0 < c <= self.fused_rows:
-                                        base[e] = n_slots; kind[e] = 1; n_slots += c
-                            for grp in groups:
-                                offs, rows_g = recon.layout([expert_count_list[e] for e in grp])
-                                for b, e in enumerate(grp):
-                                    base[e] = n_slots + offs[b]; kind[e] = 2
-                                n_slots += rows_g
-                            tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
-                        scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
-
-                    def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16, order = None):
-                        # Gateless: the up module stands in for the gate pointer tables (the kernel
-                        # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
-                        multi_gate = self.multi_gate if self.gated else self.multi_up
-                        ext.exl3_moe(
-                            y,
-                            final_hidden_states,
-                            expert_count,
-                            token_sorted,
-                            weight_sorted,
-                            self.fused_mode_buffers.temp_state_g,
-                            self.fused_mode_buffers.temp_state_u,
-                            self.fused_mode_buffers.temp_intermediate_g,
-                            self.fused_mode_buffers.temp_intermediate_u,
-                            self.activation_fn_idx,
-                            multi_gate.K,
-                            self.multi_up.K,
-                            self.multi_down.K,
-                            multi_gate.ptrs_trellis,
-                            multi_gate.ptrs_suh,
-                            multi_gate.ptrs_svh,
-                            self.multi_up.ptrs_trellis,
-                            self.multi_up.ptrs_suh,
-                            self.multi_up.ptrs_svh,
-                            self.multi_down.ptrs_trellis,
-                            self.multi_down.ptrs_suh,
-                            self.multi_down.ptrs_svh,
-                            multi_gate.mcg,
-                            multi_gate.mul1,
-                            self.multi_up.mcg,
-                            self.multi_up.mul1,
-                            self.multi_down.mcg,
-                            self.multi_down.mul1,
-                            self.act_limit,
-                            self.act_limit2,
-                            num_active,
-                            scratch, tables[0] if tables is not None else None,
-                            count_lo, count_hi, m_tile, order
-                        )
-
-                    # num_active -1 = unknown (all fused), kernel launches at max concurrency
-                    if self.fused_mode_buffers is not None:
-                        if expert_count_list is None:
-                            run_fused(-1)
-                        else:
-                            counts = [c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows]
-                            t1 = sum(1 for c in counts if MTILE_T1 < c <= MTILE_T2)
-                            t2 = sum(1 for c in counts if c > MTILE_T2)
-                            if self.mtile_ok and (t1 or t2):
-                                # One launch per row tile over its expert range, largest first
-                                t0 = len(counts) - t1 - t2
-                                if t2:
-                                    run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64,
-                                              self._fused_order(expert_count_list[:num_ex], MTILE_T2 + 1,
-                                                                self.fused_rows, y.device))
-                                if t1:
-                                    run_fused(t1, MTILE_T1 + 1, MTILE_T2, 32)
-                                if t0:
-                                    run_fused(t0, 1, MTILE_T1, 16)
-                            else:
-                                run_fused(len(counts))
-
-                    # Batched reconstruct tier (into slots when deterministic, else accumulating)
-                    batched = ()
                     if groups:
                         batched = self._run_batch_recon(
                             recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
                             scratch, tables)
-
                     # One fixed-order gather over every slot
                     if scratch is not None:
                         ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
                                             tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+                        del scratch, tables, inv_order
 
                 out_state = None
                 interm = None
@@ -1621,6 +1586,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 start = 0
 
                 # expert_count_list None: everything already handled by the fused kernel above
+                dq_sub = _moe_sub_chunk if (_moe_sub_chunk > 0 and "capture" not in params and "capture_sens" not in params) else 0
                 for expert_idx in range(num_ex if expert_count_list is not None else 0):
                     count = expert_count_list[expert_idx]
                     end = start + count
@@ -1631,48 +1597,58 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     top_x = token_sorted[start:end]
                     w = weight_sorted[start:end].unsqueeze(1)
 
-                    current_state = y.index_select(0, top_x)
-
                     if self.bc is not None and self.support_quant_paths:
                         # Graph path
                         if count <= TEMP_ROWS_GRAPH:
+                            current_state = y.index_select(0, top_x)
                             self.bc.run_single_expert(current_state, expert_idx)
                             current_state = self.experts_cfg.out_d2[:count]
+                            current_state.mul_(w)
+                            final_hidden_states.index_add_(0, top_x, current_state)
 
-                        # DQ path
+                        # DQ path: slab very heavy experts (> dq_sub rows) so single-expert
+                        # workspaces stay bounded instead of scaling to full chunk size
                         else:
-                            if count > max_count:
-                                out_state = torch.empty((count, self.expert_size), dtype = torch.float, device = self.device)
-                                interm = torch.empty((count * 2, self.intermediate_size_padded), dtype = self.interm_dtype, device = self.device)
-                                interm_a = interm[:count] if self.interm_dtype == torch.half else \
-                                    torch.empty_like(interm[:count], dtype = torch.half)
-                                out_state_ = out_state
-                                interm_ = interm
-                                interm_a_ = interm_a
-                                max_count = count
-                            elif count == max_count:
-                                out_state_ = out_state
-                                interm_ = interm
-                                interm_a_ = interm_a
-                            else:
-                                out_state_ = out_state[:count]
-                                interm_ = interm[:count * 2]
-                                interm_a_ = interm_a[:count]
+                            step = dq_sub if (dq_sub > 0 and count > dq_sub) else count
+                            for r0 in range(0, count, step):
+                                r1 = min(r0 + step, count)
+                                rc = r1 - r0
+                                tx_s = top_x[r0:r1]
+                                w_s = w[r0:r1]
+                                current_state = y.index_select(0, tx_s)
+                                if rc > max_count:
+                                    out_state = torch.empty((rc, self.expert_size), dtype = torch.float, device = self.device)
+                                    interm = torch.empty((rc * 2, self.intermediate_size_padded), dtype = self.interm_dtype, device = self.device)
+                                    interm_a = interm[:rc] if self.interm_dtype == torch.half else \
+                                        torch.empty_like(interm[:rc], dtype = torch.half)
+                                    out_state_ = out_state
+                                    interm_ = interm
+                                    interm_a_ = interm_a
+                                    max_count = rc
+                                elif rc == max_count:
+                                    out_state_ = out_state
+                                    interm_ = interm
+                                    interm_a_ = interm_a
+                                else:
+                                    out_state_ = out_state[:rc]
+                                    interm_ = interm[:rc * 2]
+                                    interm_a_ = interm_a[:rc]
 
-                            yh = torch.empty((count * 2, self.expert_size), dtype = torch.half, device = self.device)
-                            self.bc.run_single_expert_dq(current_state, expert_idx, yh, interm_, interm_a_, out_state_)
-                            current_state = out_state_
+                                yh = torch.empty((rc * 2, self.expert_size), dtype = torch.half, device = self.device)
+                                self.bc.run_single_expert_dq(current_state, expert_idx, yh, interm_, interm_a_, out_state_)
+                                del yh, current_state
+                                out_state_.mul_(w_s)
+                                final_hidden_states.index_add_(0, tx_s, out_state_)
                     else:
-
-                        # Torch path
-                        def mlp(exp_i, xc):
+                        # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
+                        def mlp(exp_i, xc, tx_cur):
                             u = self.ups[exp_i].forward(xc, params)
                             if self.gated:
                                 g = self.gates[exp_i].forward(xc, params)
                                 if sens_weights is not None:
                                     exp_g = exp_i if self.num_local_experts == self.num_experts \
                                         else exp_i + self.routing_first
-                                    sw = sens_weights[top_x, exp_g]
+                                    sw = sens_weights[tx_cur, exp_g]
                                     routed = sw.nonzero().flatten()
                                     if routed.numel():
                                         capture_out_sensitivity(
@@ -1690,18 +1666,27 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 # Down Hessian also accumulated weighted by this expert's routing weight per row
                                 exp_g = exp_i if self.num_local_experts == self.num_experts \
                                     else exp_i + self.routing_first
-                                params["capture_row_w"] = aff_w[top_x, exp_g]
+                                params["capture_row_w"] = aff_w[tx_cur, exp_g]
                                 try:
                                     return self.downs[exp_i].forward(a, params)
                                 finally:
                                     params.pop("capture_row_w", None)
                             return self.downs[exp_i].forward(a, params)
 
-                        current_state = mlp(expert_idx, current_state)
-
-                    current_state.mul_(w)
-                    final_hidden_states.index_add_(0, top_x, current_state)
+                        step = dq_sub if (dq_sub > 0 and count > dq_sub) else count
+                        for r0 in range(0, count, step):
+                            r1 = min(r0 + step, count)
+                            tx_s = top_x[r0:r1]
+                            w_s = w[r0:r1]
+                            current_state = y.index_select(0, tx_s)
+                            current_state = mlp(expert_idx, current_state, tx_s)
+                            current_state.mul_(w_s)
+                            final_hidden_states.index_add_(0, tx_s, current_state)
+                            del current_state
                     start = end
+
+                # Release GPU-expert temporaries before cpu_split_combine / shared_experts run
+                del out_state, interm, interm_a, token_sorted, weight_sorted, flat_expert_local, order
 
             final_hidden_states = final_hidden_states.reshape(eshape)
 
@@ -1715,7 +1700,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # quantized paths apply), so this is the last tier
         else:
             assert bszn_eligible
-            self.bc.run_bszN(y, selected_experts, routing_weights)
+            # On ROCm with a pending CPU-split handoff, keep the shared expert on main_stream
+            # (unless EXL3_MOE_SHARED_STREAM=1 forces aux stream): cross-stream hipEvent syncs
+            # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
+            # pure-GPU decode keeps the aux-stream overlap.
+            if torch.version.hip and cpu_pending is not None:
+                self.bc.run_bszN(y, selected_experts, routing_weights, False)
+            else:
+                self.bc.run_bszN(y, selected_experts, routing_weights)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
 
@@ -1728,8 +1720,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             shared_hidden_states = self.shared_experts.forward(x, params)
 
         # CPU tail partial folds in before the post norms (nonlinear: they must see the
-        # complete routed sum)
-        final_hidden_states = self.cpu_split_combine(final_hidden_states, cpu_partial, cpu_pending, eshape)
+        # complete routed sum). Only pass fhs_ext when present so 4-arg stubs keep working.
+        if fhs_ext is not None:
+            final_hidden_states = self.cpu_split_combine(
+                final_hidden_states, cpu_partial, cpu_pending, eshape, fhs_ext = fhs_ext
+            )
+        else:
+            final_hidden_states = self.cpu_split_combine(
+                final_hidden_states, cpu_partial, cpu_pending, eshape
+            )
 
         # Latent MoE: project the routed sum back to the residual width (linear, so under TP
         # each rank's partial sum projects on its own ahead of the reduction)
@@ -1757,21 +1756,48 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Shared experts
         if self.shared_experts and not bc_sh_exp:
-            y = shared_hidden_states
-            if y is None:
-                y = self.shared_experts.forward(x, params)
-            if pre_norm_reduce:
-                self.tp_collect(params["backend"], y, True)
-            if self.shared_experts_post_norm:
-                y = self.shared_experts_post_norm.forward(y, params)
-            if self.shared_gate:
-                if bsz > 32:
-                    z = self.shared_gate.forward(x, params)
-                    ext.add_sigmoid_gate(y, z, final_hidden_states)
-                else:
-                    ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
+            if (
+                shared_hidden_states is None and
+                _moe_sub_chunk > 0 and bsz > _moe_sub_chunk and
+                not pre_norm_reduce and self.shared_experts_post_norm is None and
+                final_hidden_states.is_contiguous() and
+                "capture" not in params and "capture_sens" not in params
+            ):
+                # Accumulate shared expert directly into final_hidden_states per sub-chunk to avoid
+                # materializing a full-chunk fp32 shared output tensor alongside final_hidden_states
+                x2 = x.reshape(1, bsz, self.hidden_size)
+                if not x2.is_contiguous():
+                    x2 = x2.contiguous()
+                fhs2 = final_hidden_states.view(1, bsz, self.hidden_size)
+                for r0 in range(0, bsz, _moe_sub_chunk):
+                    r1 = min(r0 + _moe_sub_chunk, bsz)
+                    xs = x2[:, r0:r1]
+                    ys = self.shared_experts.forward(xs, params)
+                    if self.shared_gate:
+                        if r1 - r0 > 32:
+                            zs = self.shared_gate.forward(xs, params)
+                            ext.add_sigmoid_gate(ys, zs, fhs2[:, r0:r1])
+                        else:
+                            ext.add_sigmoid_gate_proj(ys, xs, fhs2[:, r0:r1], self.shared_gate.inner.weight)
+                    else:
+                        fhs2[:, r0:r1] += ys
+                    del ys
             else:
-                final_hidden_states += y
+                y = shared_hidden_states
+                if y is None:
+                    y = self.shared_experts.forward(x, params)
+                if pre_norm_reduce:
+                    self.tp_collect(params["backend"], y, True)
+                if self.shared_experts_post_norm:
+                    y = self.shared_experts_post_norm.forward(y, params)
+                if self.shared_gate:
+                    if bsz > 32:
+                        z = self.shared_gate.forward(x, params)
+                        ext.add_sigmoid_gate(y, z, final_hidden_states)
+                    else:
+                        ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
+                else:
+                    final_hidden_states += y
 
         # Output reduction
         if self.tp_reduce and not pre_norm_reduce:
@@ -1882,7 +1908,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             (h, interm) if self.gated else None, (h, interm), (interm, h),
             self.interm_dtype == torch.float
         ) if batched else None
-        return sum(self._prefill_bound(tokens, a, interm, recon_dims))
+        f_rows = max(TEMP_ROWS_FUSED, FUSED_ROWS_WIDE) if MOE_MTILE else TEMP_ROWS_FUSED
+        return sum(self._prefill_bound(tokens, a, interm, recon_dims, fused_rows = f_rows))
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         storage = 0

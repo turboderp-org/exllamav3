@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import torch.nn.functional as F
 
@@ -15,6 +16,9 @@ from ..cache.recurrent import (
     new_checkpoint_handle,
     host_copy,
 )
+
+# Prefill internal sub-chunk size (tokens across batch) for bounding ShortConv scratch; 0 disables
+_short_conv_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 
@@ -310,6 +314,7 @@ class ShortConv(Module):
         recurrent_slots: torch.Tensor | None,
         history: bool,
         params: dict,
+        slots_cpu: list[int] | None = None,
     ) -> torch.Tensor:
         bsz, dim, seqlen = x.shape
         weight = self.conv1d_weight.squeeze(1).contiguous()
@@ -319,6 +324,8 @@ class ShortConv(Module):
             assert not history
             conv_state = torch.zeros((bsz, dim, self.conv_kernel_size), dtype = x.dtype, device = x.device)
             recurrent_slots_cpu = list(range(bsz))
+        elif slots_cpu is not None:
+            recurrent_slots_cpu = slots_cpu
         else:
             recurrent_slots_cpu = get_for_device(params, "recurrent_slots", "cpu").tolist()
 
@@ -356,18 +363,51 @@ class ShortConv(Module):
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             (conv_state,) = rsl.get_state_tensors()
-            save_history = save_history
         else:
             recurrent_slots = None
             conv_state = None
             save_history = False
 
-        bc_x = self.in_proj.forward(x, params)
-        b, c, x = bc_x.chunk(3, dim = -1)
-        conv_input = (b * x).transpose(1, 2).contiguous()
-        conv_out = self._causal_conv1d(conv_input, conv_state, recurrent_slots, save_history, params)
-        y = c * conv_out
-        y = self.out_proj.forward(y.view(bsz, seqlen, self.hidden_size), params)
+        sub = _short_conv_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            not save_history and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            sub_seq = max(1, sub // bsz)
+            slots_cpu = None
+            if conv_state is None:
+                conv_state = torch.zeros(
+                    (bsz, self.hidden_size, self.conv_kernel_size),
+                    dtype = x.dtype, device = x.device,
+                )
+                slots_cpu = list(range(bsz))
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                dt = t1 - t0
+                xs = x[:, t0:t1]
+                if not xs.is_contiguous():
+                    xs = xs.contiguous()
+                bc_x = self.in_proj.forward(xs, params)
+                b, c, xv = bc_x.chunk(3, dim = -1)
+                conv_input = (b * xv).transpose(1, 2).contiguous()
+                conv_out = self._causal_conv1d(
+                    conv_input, conv_state, recurrent_slots, False, params, slots_cpu = slots_cpu,
+                )
+                ys = self.out_proj.forward((c * conv_out).view(bsz, dt, self.hidden_size), params)
+                if out is None:
+                    out = torch.empty((bsz, seqlen, ys.shape[-1]), dtype = ys.dtype, device = ys.device)
+                out[:, t0:t1].copy_(ys)
+                del bc_x, b, c, xv, conv_input, conv_out, ys
+            y = out
+        else:
+            bc_x = self.in_proj.forward(x, params)
+            b, c, x = bc_x.chunk(3, dim = -1)
+            conv_input = (b * x).transpose(1, 2).contiguous()
+            conv_out = self._causal_conv1d(conv_input, conv_state, recurrent_slots, save_history, params)
+            y = c * conv_out
+            y = self.out_proj.forward(y.view(bsz, seqlen, self.hidden_size), params)
 
         if self.tp_reduce:
             params["backend"].all_reduce(y)

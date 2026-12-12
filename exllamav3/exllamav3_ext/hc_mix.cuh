@@ -120,7 +120,7 @@ int gr_mix_tiled_slices(int R, int D, int Mpad);
 
 void gr_mix_tiled
 (
-    const at::Tensor& streams,
+    at::Tensor streams,
     const at::Tensor& w,
     const at::Tensor& proj_i8,
     const at::Tensor& proj_sb,
@@ -134,5 +134,7 @@ void gr_mix_tiled
     at::Tensor t_i8,
     at::Tensor t_s,
     c10::optional<at::Tensor> post,
-    at::Tensor mixed
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );

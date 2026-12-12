@@ -30,9 +30,11 @@ else:
 })
 @autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps)
-        for BK in [32, 64]
+        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
+        for BK in [32, 64, 128]
         for num_warps in [1, 2, 4]
+        for num_stages in [2, 3]
+        if not (BK == 128 and num_stages == 3)
     ],
     key=['H', 'HV', 'K', 'BC'],
     **autotune_cache_kwargs,

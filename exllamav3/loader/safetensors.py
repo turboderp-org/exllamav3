@@ -368,7 +368,6 @@ class DiskTensorHandle:
         sidx = idx[order].tolist()
         out_flat = out.view(n, -1)
         rb = self.row_bytes
-        run_start = 0
         j = 0
         try:
             while j < n:

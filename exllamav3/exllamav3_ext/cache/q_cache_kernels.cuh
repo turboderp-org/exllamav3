@@ -169,7 +169,6 @@ __device__ __forceinline__ void dequant_block_x4
 {
     constexpr int m = 1 << (num_bits - 1);
     constexpr float inv_mf = 1.0f / (float) (1 << (num_bits - 1));
-    constexpr uint32_t qmask = (1u << num_bits) - 1;
 
     const int lane = threadIdx.x & 31;
     const int sg = lane >> 3;

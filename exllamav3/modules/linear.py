@@ -830,7 +830,8 @@ class Linear(Module):
 
         if self.pre_scale != 1.0:
             x *= self.pre_scale
-        if self.softcap != 0.0:
+        # head_raw_logits: a drafter that applies its own softcap rule to the head's output (DFlash2)
+        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
             ext.softcap(x, x, self.softcap)
         if self.post_scale != 1.0:
             x *= self.post_scale

@@ -471,7 +471,6 @@ void reconstruct_had_slice
     if (unpacked.numel() == 0)
         return;
 
-    dim3 blockDim(256);
     dim3 gridDim(unpacked.size(1) / 128, unpacked.size(0) / 128);
 
     int cbi = K - 1;
@@ -632,8 +631,6 @@ void reconstruct_batch
     cuda_check(cudaPeekAtLastError());
 }
 
-#if !defined(USE_ROCM)
-
 // Global weight scale for mul1 reconstruct_int8_slice:
 // exact codebook is (byte_sum - 510.2683) * K_INV with K_INV = 1774 / 262144.
 // q = (byte_sum - 509) >> 2 maps [0, 1020] -> [-128, 127] with bin center 4*q + 510.5, zero clipping.
@@ -641,10 +638,26 @@ static constexpr float RECON_INT8_SCALE_MUL1 = 4.0f * (1774.0f / 262144.0f);
 
 __device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
 {
+#if defined(USE_ROCM)
+    uint32_t prod;
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+    // Full-rate 16x32 multiply on RDNA (replaces quarter-rate v_mul_lo_u32)
+    constexpr uint32_t k_hi = 0x83DC0000u;
+    constexpr uint32_t c_lo = 0xD12Du;
+    uint32_t r;
+    asm ("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(w), "s"(k_hi));
+    asm ("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(prod) : "v"(w), "s"(c_lo), "v"(r));
+#else
+    prod = w * 0x83DCD12Du;
+#endif
+    int s = (int) __builtin_amdgcn_sad_u8(prod, 0u, 0u) - 509;
+    return (uint32_t) (s >> 2);
+#else
     uint32_t prod = w * 0x83DCD12Du;
     int s;
     asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(s) : "r"(prod), "r"(0x01010101u), "r"(-509));
     return (uint32_t) (s >> 2);
+#endif
 }
 
 // Reconstruct a 128 (K) x 32 (N) mul1 block directly into transposed [N_slice, K] int8 (row-major).
@@ -782,5 +795,3 @@ float reconstruct_int8_slice
     cuda_check(cudaPeekAtLastError());
     return RECON_INT8_SCALE_MUL1;
 }
-
-#endif

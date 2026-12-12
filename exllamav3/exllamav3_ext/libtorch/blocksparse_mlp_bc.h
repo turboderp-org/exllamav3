@@ -112,7 +112,12 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("act_limit2") = 0.0f
 )
 .def_readonly("sh_coop", &BC_BlockSparseMLP::sh_coop)
-.def("run_bszN", &BC_BlockSparseMLP::run_bszN)
+.def("run_bszN", &BC_BlockSparseMLP::run_bszN,
+    py::arg("y"),
+    py::arg("selected_experts"),
+    py::arg("routing_weights"),
+    py::arg("allow_aux_stream") = true
+)
 .def("set_router", &BC_BlockSparseMLP::set_router,
     py::arg("gate"),
     py::arg("bias"),

@@ -8,6 +8,7 @@ bool routing_gemm_det_fits(const at::Tensor& hidden, const at::Tensor& gate_i8, 
 void routing_gemm_det_(const at::Tensor& hidden, const at::Tensor& gate_i8, const at::Tensor& gate_sb, at::Tensor& scores, cudaStream_t stream);
 void routing_gemm_det(const at::Tensor& hidden, const at::Tensor& gate_i8, const at::Tensor& gate_sb, at::Tensor scores);
 void det_quant_weight(const at::Tensor& w, at::Tensor w_i8, at::Tensor w_s);
+void det_quant_upx(const at::Tensor& upx, at::Tensor w_i8, at::Tensor w_s);
 void det_math_test(const at::Tensor& x, at::Tensor y);
 
 void routing_ds3_group

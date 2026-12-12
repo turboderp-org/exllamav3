@@ -4,7 +4,7 @@ from ...model.config import Config
 from .exl3_lib.quantize import frac_k, preapply_had_l_, preapply_had_r_, had_k, had_n
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
-from ...util.backend import INT8_PREFILL_MODE, compute_capability
+from ...util.backend import INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
 import os
 from ...util import profile_opt
 
@@ -178,8 +178,13 @@ class LinearEXL3:
             return False
         if self.in_features % 128 != 0 or self.out_features % 128 != 0:
             return False
-        if int8_prefill_mode == 1 and compute_capability(self.trellis.device) < (8, 0):
-            return False
+        if int8_prefill_mode == 1:
+            if ROCM:
+                arch = gfx_arch(self.trellis.device)
+                if not arch.startswith(("gfx11", "gfx12")):
+                    return False
+            elif compute_capability(self.trellis.device) < (8, 0):
+                return False
         return True
 
 
@@ -411,7 +416,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split(local_context, exported, plan, split):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]
@@ -465,7 +469,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]

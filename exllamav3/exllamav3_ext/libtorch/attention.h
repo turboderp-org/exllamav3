@@ -110,6 +110,7 @@ struct BC_Attention
     int qkv_num_src = 0;
     int qkv_n_div = 0;           // slices of unequal width: a width dividing all of them
     bool qkv_has_rel = false;    // the relative-state projection rides in the bundle (target 4)
+    bool qkv_has_qsa = false;    // the QSA indexer qk projection rides in the bundle (target 5)
 
     // Head norms, fused into the RoPE kernel
     c10::optional<at::Tensor> q_norm;
@@ -226,8 +227,11 @@ struct BC_Attention
         at::Tensor qsa_scores;   // (R, S_max) fp32 (fp16 accepted), -inf filled once
         at::Tensor qsa_pool_idx; // (R, KP_pool) i32 selected block ids
         at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices
+        at::Tensor qsa_arr;      // batched (bsz > 1): (2, MAX_BSZ) i32 per-job [q_pos0, T_pool]
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
             k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
+        bool qsa_fused_prep = false;
+        int qsa_prep_gy = 0;
         int qsa_fewq_gy = 0;
         int qsa_splits = 0;
         int qsa_split_len = 0;
@@ -404,7 +408,8 @@ struct BC_Attention
         int fewq_gy,
         int qsa_splits,
         int qsa_split_len,
-        int qsa_programs
+        int qsa_programs,
+        c10::optional<at::Tensor> dsa_arr = c10::nullopt
     );
 
     // Attaches the Inkling2-family statics to an already-configured slot, each for its armed stage group

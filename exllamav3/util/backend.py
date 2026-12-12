@@ -36,15 +36,15 @@ def _env(name: str, cuda, rocm):
 
 # --- Tuning defaults --------------------------------------------------------------------------------------
 
-# Q/K/V projections as one sliced GEMM bundle (mgemm): the RDNA mgemv has no sliced form
-QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 0) != "0"
+# Q/K/V(/G/index) and GDN QKV+Z projections as one sliced GEMM bundle (mgemm)
+QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 1) != "0"
 
 # int8-activation GEMV for mul1 tensors at small m (exl3_gemv_int8.cu, which holds the same default): off on
 # ROCm, where the RDNA fdot2 GEMVs are faster at these shapes
 INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 
-# INT8 tensor-core prefill for mul1 tensors (igemm_had.cu, CUDA sm_80+ only): off on ROCm
-INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))
+# INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
+INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
@@ -52,6 +52,12 @@ INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))
 MOE_FUSED_ROWS = int(_env("EXL3_MOE_FUSED_ROWS", 128, 512))
 MOE_BATCH_RECON = _env("EXL3_MOE_BATCH_RECON", 1, 0) != "0"
 MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
+
+# CPU MoE handoff (model/moe_cpu_host.py, cpu/moe_handoff.cu): stream memory operations for the flag waits and
+# writes on CUDA. On ROCm, hipStreamWriteValue64 / hipStreamWaitValue64 do not reliably order the slot copies
+# against the flags (the worker or the GPU can read data from before the handoff), so ROCm uses the flag
+# kernels (system-scope release / acquire), which are exact there and no slower
+MOE_MEMOPS = _env("EXL3_MOE_MEMOPS", 1, 0) != "0"
 
 # mHC launch-count folds at decode row counts (hc_mix_fused, hc_fuse.cuh): apply_ deferred into the next
 # site's mix, the following RMSNorm run inside its finalize. Bit-identical to the unfused launches; wins on

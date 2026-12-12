@@ -135,7 +135,7 @@ struct BC_GatedDeltaNetSplit
     float qkvz_K = 0;
     bool qkvz_mcg = false;
     bool qkvz_mul1 = false;
-    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_carrier;
+    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_conv_off, qkvz_carrier;
     void set_qkvz_bundle
     (
         at::Tensor ptrs_trellis,
@@ -189,6 +189,7 @@ struct BC_GatedDeltaNetSplit
         int graph_state_size = -1;
         int graph_hist_stride = -1;
         bool graph_state_half = false;
+        bool graph_conv_fused = false;
         // Speculative-pass slots: the conv_out/beta/g statics view one cache's staged scan-input
         // buffers (the rewind replays from them), so the slot is bound to that cache; a pass for
         // another cache reconfigures (and recaptures)
@@ -422,6 +423,7 @@ struct BC_Mamba2
         int graph_state_size = -1;
         int graph_hist_stride = -1;
         bool graph_state_half = false;
+        bool graph_conv_fused = false;
         // Speculative-pass slots: the conv_out/beta/g statics view one cache's staged scan-input
         // buffers (the rewind replays from them), so the slot is bound to that cache; a pass for
         // another cache reconfigures (and recaptures)

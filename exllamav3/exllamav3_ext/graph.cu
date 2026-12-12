@@ -261,7 +261,7 @@ void Graph::inspect_graph()
     // Get the nodes in the graph
     std::vector<cudaGraphNode_t> nodes(numNodes);
     cudaGraphGetNodes(graph, nodes.data(), &numNodes);
-    DBGI(nodes.size());
+    DBGI((int) nodes.size());
 
     // Inspect each node
     for (size_t i = 0; i < numNodes; ++i)

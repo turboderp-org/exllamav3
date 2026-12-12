@@ -1,4 +1,6 @@
 #include <cuda_fp16.h>
+#include <cstdlib>
+#include <mutex>
 #include "hc_mix.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -114,6 +116,137 @@ void hc_mix_partials_kernel
             for (int w = 0; w < NUM_THREADS_A / 32; ++w)
                 v += red[w][k];
             out[k] = v;
+        }
+    }
+}
+
+// Row-tiled partials kernel for prefill row counts (R > 32): each block processes HC_TILED_BM rows
+// across all M fn rows, staging a 32-float4 slice of streams in shared memory so streams is read
+// once from HBM and fn is reused HC_TILED_BM times across rows. Each warp owns M / NW fn rows
+// exclusively (no cross-warp epilogue reduction); fixed lane order + explicit __fmaf_rn / __fadd_rn
+// keeps partials bit-identical across CUDA and ROCm architectures.
+#define HC_TILED_BM 8
+
+template <int H, int M_, typename FN_T>
+__global__ __launch_bounds__(M_ == 4 ? 128 : 256)
+void hc_mix_partials_tiled_kernel
+(
+    const float* __restrict__ streams,   // (R, H * D)
+    const FN_T* __restrict__ fn,         // (M, H * D) float or half
+    float* __restrict__ partials,        // (R, chunksA, M + 1)
+    const int R,
+    const int row_len,
+    const int chunk_cols
+)
+{
+    constexpr int M = M_;
+    constexpr int NW = (M == 4) ? 4 : 8;
+    constexpr int JW = M / NW;
+    constexpr int NT = NW * 32;
+    constexpr int BM = HC_TILED_BM;
+
+    __shared__ float4 sm_s[BM][32];
+
+    const int r0 = blockIdx.y * BM;
+    const int c0 = blockIdx.x * chunk_cols;
+    const int c1 = min(c0 + chunk_cols, row_len);
+    const int c0_4 = c0 / 4, c1_4 = c1 / 4;
+    const int row_len4 = row_len / 4;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int j0 = warp * JW;
+
+    float acc[BM][JW];
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb)
+        #pragma unroll
+        for (int jj = 0; jj < JW; ++jj)
+            acc[rb][jj] = 0.0f;
+    float ss[BM];
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb) ss[rb] = 0.0f;
+
+    for (int base = c0_4; base < c1_4; base += 32)
+    {
+        #pragma unroll
+        for (int u = 0; u < (BM * 32) / NT; ++u)
+        {
+            const int idx = tid + u * NT;
+            const int rb = idx >> 5;
+            const int cl = idx & 31;
+            const int gr = r0 + rb;
+            const int c = base + cl;
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (gr < R && c < c1_4)
+                sv = ((const float4*) (streams + (size_t) gr * row_len))[c];
+            sm_s[rb][cl] = sv;
+        }
+        __syncthreads();
+
+        const int c = base + lane;
+        if (c < c1_4)
+        {
+            float4 wv[JW];
+            #pragma unroll
+            for (int jj = 0; jj < JW; ++jj)
+            {
+                const int j = j0 + jj;
+                if constexpr (std::is_same_v<FN_T, half>)
+                {
+                    int2 pk = ((const int2*) fn)[(size_t) j * row_len4 + c];
+                    float2 lo = __half22float2(*(const half2*) &pk.x);
+                    float2 hi = __half22float2(*(const half2*) &pk.y);
+                    wv[jj] = make_float4(lo.x, lo.y, hi.x, hi.y);
+                }
+                else
+                    wv[jj] = ((const float4*) fn)[(size_t) j * row_len4 + c];
+            }
+            #pragma unroll
+            for (int rb = 0; rb < BM; ++rb)
+            {
+                const float4 s = sm_s[rb][lane];
+                if (warp == 0)
+                {
+                    ss[rb] = __fmaf_rn(s.x, s.x, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.y, s.y, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.z, s.z, ss[rb]);
+                    ss[rb] = __fmaf_rn(s.w, s.w, ss[rb]);
+                }
+                #pragma unroll
+                for (int jj = 0; jj < JW; ++jj)
+                {
+                    float d = __fmaf_rn(s.x, wv[jj].x, __fmaf_rn(s.y, wv[jj].y, __fmaf_rn(s.z, wv[jj].z, __fmul_rn(s.w, wv[jj].w))));
+                    acc[rb][jj] = __fadd_rn(acc[rb][jj], d);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rb = 0; rb < BM; ++rb)
+    {
+        const int gr = r0 + rb;
+        if (gr >= R) break;
+        float* out = partials + ((size_t) gr * gridDim.x + blockIdx.x) * (M + 1);
+        #pragma unroll
+        for (int jj = 0; jj < JW; ++jj)
+        {
+            float v = acc[rb][jj];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
+            if (lane == 0) out[j0 + jj] = v;
+        }
+        if (warp == 0)
+        {
+            float v = ss[rb];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
+            if (lane == 0) out[M] = v;
         }
     }
 }
@@ -512,11 +645,15 @@ void gr_finalize_kernel
 //     (1 warp per stream h -> ~36 regs vs 144+ before), issuing its first 5 x 16-byte cs loads
 //     of upt BEFORE computing rmr_s / t_s in shared memory to hide the head latency behind HBM,
 //     with float4 dots loads and float2 t_s loads (no bank conflicts).
-//   - Optional folded hc_apply (FOLD_APPLY, R <= 2): gr_dots reads pre-update streams + (y_prev,
-//     post_prev) read-only in registers (zero race), and gr_finalize's unique quad owner (lane 0
-//     of warp h) writes the updated stream back in place, eliminating the separate hc_apply launch
-//     and the weighted-copy xw buffer.
-#define GR_DECODE_THREADS_A 64      // 2 warps per (j, h) dot
+//   - Optional folded hc_apply (FOLD_APPLY, R <= GR_DECODE_MAX_R): gr_dots reads pre-update
+//     streams + (y_prev, post_prev) read-only in registers (zero race), and gr_finalize's unique
+//     quad owner (lane 0 of warp h) writes the updated stream back in place, eliminating the
+//     separate hc_apply launch and the weighted-copy xw buffer. For R >= 2, gr_dots_decode_tiled_kernel
+//     tiles JB = 4 fn rows per block so streams, y_prev, wn and the folded apply/weight math are
+//     amortized 4x across fn rows.
+#define GR_DECODE_THREADS_A 64      // 2 warps per (j, h) dot (R == 1)
+#define GR_DECODE_TILED_THREADS_A 128 // 4 warps per (j0..j0+JB-1, h) tile (R >= 2)
+#define GR_DECODE_TILED_JB 4        // fn rows per block for R >= 2 (4x less stream/y_prev L2 traffic)
 #define GR_DECODE_UNROLL 5          // 5 x int4 loads in flight per thread (covers D=2560 & LR=320 in 1 pass)
 #define GR_DECODE_MAX_R 8
 
@@ -685,6 +822,207 @@ void gr_dots_decode_kernel
     else
     {
         const int h = bid - M * H;
+        for (int r = 0; r < R; ++r)
+        {
+            const float4* s4 = (const float4*) (streams + ((size_t) r * H + h) * D);
+            const float ph = FOLD_APPLY ? __ldg(post_prev + (size_t) r * H + h) : 0.0f;
+            float a = 0.0f;
+            for (int c = tid; c < D / 4; c += BLOCK_T)
+            {
+                float4 s = s4[c];
+                if constexpr (FOLD_APPLY)
+                {
+                    float4 yv;
+                    if constexpr (std::is_same_v<Y_T, half>)
+                    {
+                        const half2* y2 = (const half2*) (y_prev + (size_t) r * D + c * 4);
+                        float2 ya = __half22float2(y2[0]), yb = __half22float2(y2[1]);
+                        yv = make_float4(ya.x, ya.y, yb.x, yb.y);
+                    }
+                    else
+                        yv = ((const float4*) (y_prev + (size_t) r * D))[c];
+                    s.x = fmaf(ph, yv.x, s.x); s.y = fmaf(ph, yv.y, s.y);
+                    s.z = fmaf(ph, yv.z, s.z); s.w = fmaf(ph, yv.w, s.w);
+                }
+                a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                a += __shfl_down_sync(0xffffffffu, a, off);
+            if (lane == 0) red[warp][0] = a;
+            __syncthreads();
+            if (tid == 0)
+            {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NWARPS; ++w) sum += red[w][0];
+                dots[((size_t) r * (M + 1) + M) * H + h] = sum;
+            }
+            if (r + 1 < R) __syncthreads();
+        }
+    }
+}
+
+// Multi-row fn tile (JB rows per block) for R >= 2: issues JB streaming int4 loads of fn per
+// column step, then loads each row's stream (+ optional y_prev/wn) once and dots it against all
+// JB rows of fn. Cuts L2 traffic for streams/y_prev and folded hc_apply ALU by JB-fold.
+template <int H, int BLOCK_T, int JB, int RB, bool WEIGHTED, bool FOLD_APPLY, typename Y_T>
+__global__ __launch_bounds__(BLOCK_T)
+void gr_dots_decode_tiled_kernel
+(
+    const float* __restrict__ streams,   // (R, H, D)
+    const float* __restrict__ wstreams,  // (R, H, D) or null
+    const half* __restrict__ fn,         // (M, H, D)
+    const half* __restrict__ wn,         // (H, D)
+    const Y_T* __restrict__ y_prev,      // (R, D) or null (FOLD_APPLY)
+    const float* __restrict__ post_prev, // (R, H) or null (FOLD_APPLY)
+    float* __restrict__ dots,            // (R, M + 1, H)
+    const int M,
+    const int D,
+    const int R_arg
+)
+{
+    static_assert(JB * RB <= BLOCK_T, "JB * RB must fit in BLOCK_T for final reduction");
+    const int R = (RB == 1) ? 1 : R_arg;
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int D8 = D / 8;
+    const int n_jb = (M + JB - 1) / JB;
+    constexpr int NWARPS = BLOCK_T / 32;
+    __shared__ float red[NWARPS][JB * RB];
+
+    if (bid < n_jb * H)
+    {
+        const int jb_idx = bid / H;
+        const int h = bid - jb_idx * H;
+        const int j0 = jb_idx * JB;
+        const int4* f8_0 = (const int4*) (fn + ((size_t) j0 * H + h) * D);
+        const int f8_stride = H * D8;
+        const int4* w8 = (const int4*) (wn + (size_t) h * D);
+        const float4* s4_0 = (const float4*) ((WEIGHTED ? wstreams : streams) + (size_t) h * D);
+        const int s4_stride = H * (D / 4);
+        const int y_stride = std::is_same_v<Y_T, half> ? D8 : (D / 4);
+
+        float acc[JB][RB];
+        #pragma unroll
+        for (int jb = 0; jb < JB; ++jb)
+            #pragma unroll
+            for (int q = 0; q < RB; ++q)
+                acc[jb][q] = 0.0f;
+
+        for (int c = tid; c < D8; c += BLOCK_T)
+        {
+            int4 pk[JB];
+            #pragma unroll
+            for (int jb = 0; jb < JB; ++jb)
+            {
+                pk[jb] = (j0 + jb < M) ? gr_ld_cs_i4(f8_0 + (size_t) jb * f8_stride + c)
+                                       : make_int4(0, 0, 0, 0);
+            }
+            float2 v0, v1, v2, v3;
+            if constexpr (!WEIGHTED)
+            {
+                int4 wk = w8[c];
+                const half2* nw = (const half2*) &wk;
+                v0 = __half22float2(nw[0]); v1 = __half22float2(nw[1]);
+                v2 = __half22float2(nw[2]); v3 = __half22float2(nw[3]);
+            }
+
+            #pragma unroll
+            for (int q = 0; q < RB; ++q)
+            {
+                if constexpr (RB > 1)
+                {
+                    if (q >= R) break;
+                }
+                const int r = (RB == 1) ? 0 : q;
+                const float4* s4 = s4_0 + (size_t) r * s4_stride;
+                float4 s0 = s4[2 * c];
+                float4 s1 = s4[2 * c + 1];
+                if constexpr (FOLD_APPLY)
+                {
+                    const float ph = __ldg(post_prev + (size_t) r * H + h);
+                    float4 y0, y1;
+                    if constexpr (std::is_same_v<Y_T, half>)
+                    {
+                        int4 yk = ((const int4*) y_prev)[(size_t) r * y_stride + c];
+                        const half2* y2 = (const half2*) &yk;
+                        float2 ya = __half22float2(y2[0]), yb = __half22float2(y2[1]);
+                        float2 yc = __half22float2(y2[2]), yd = __half22float2(y2[3]);
+                        y0 = make_float4(ya.x, ya.y, yb.x, yb.y);
+                        y1 = make_float4(yc.x, yc.y, yd.x, yd.y);
+                    }
+                    else
+                    {
+                        const float4* y4 = (const float4*) y_prev + (size_t) r * y_stride;
+                        y0 = y4[2 * c];
+                        y1 = y4[2 * c + 1];
+                    }
+                    s0.x = fmaf(ph, y0.x, s0.x); s0.y = fmaf(ph, y0.y, s0.y);
+                    s0.z = fmaf(ph, y0.z, s0.z); s0.w = fmaf(ph, y0.w, s0.w);
+                    s1.x = fmaf(ph, y1.x, s1.x); s1.y = fmaf(ph, y1.y, s1.y);
+                    s1.z = fmaf(ph, y1.z, s1.z); s1.w = fmaf(ph, y1.w, s1.w);
+                }
+                if constexpr (!WEIGHTED)
+                {
+                    s0.x = __fmul_rn(s0.x, v0.x); s0.y = __fmul_rn(s0.y, v0.y);
+                    s0.z = __fmul_rn(s0.z, v1.x); s0.w = __fmul_rn(s0.w, v1.y);
+                    s1.x = __fmul_rn(s1.x, v2.x); s1.y = __fmul_rn(s1.y, v2.y);
+                    s1.z = __fmul_rn(s1.z, v3.x); s1.w = __fmul_rn(s1.w, v3.y);
+                }
+                #pragma unroll
+                for (int jb = 0; jb < JB; ++jb)
+                {
+                    const half2* fw = (const half2*) &pk[jb];
+                    float2 w0 = __half22float2(fw[0]), w1 = __half22float2(fw[1]);
+                    float2 w2 = __half22float2(fw[2]), w3 = __half22float2(fw[3]);
+                    float a = acc[jb][q];
+                    a = fmaf(s0.x, w0.x, a); a = fmaf(s0.y, w0.y, a);
+                    a = fmaf(s0.z, w1.x, a); a = fmaf(s0.w, w1.y, a);
+                    a = fmaf(s1.x, w2.x, a); a = fmaf(s1.y, w2.y, a);
+                    a = fmaf(s1.z, w3.x, a); a = fmaf(s1.w, w3.y, a);
+                    acc[jb][q] = a;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int jb = 0; jb < JB; ++jb)
+        {
+            #pragma unroll
+            for (int q = 0; q < RB; ++q)
+            {
+                if constexpr (RB > 1)
+                {
+                    if (q >= R) break;
+                }
+                float a = acc[jb][q];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    a += __shfl_down_sync(0xffffffffu, a, off);
+                if (lane == 0) red[warp][jb * RB + q] = a;
+            }
+        }
+        __syncthreads();
+        if (tid < JB * RB)
+        {
+            const int jb = tid / RB;
+            const int q = tid - jb * RB;
+            const int j = j0 + jb;
+            if (j < M && q < R)
+            {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NWARPS; ++w) sum += red[w][tid];
+                dots[((size_t) q * (M + 1) + j) * H + h] = sum;
+            }
+        }
+    }
+    else
+    {
+        const int h = bid - n_jb * H;
         for (int r = 0; r < R; ++r)
         {
             const float4* s4 = (const float4*) (streams + ((size_t) r * H + h) * D);
@@ -909,6 +1247,407 @@ void gr_finalize_decode_kernel
     }
 }
 
+#if !defined(USE_ROCM)
+
+// Tensor-Core decode path for R in [2, GR_DECODE_MAX_R] on sm_80+ (Ampere+):
+//   1. gr_norm_decode_kernel: optional in-place folded hc_apply, exact fp32 per-stream RMS norm,
+//      and fp16 normed_h = streams * rmr * w (fits in L2: 128 KB at R=8, D=2048).
+//   2. gr_dots_decode_mma_kernel: fp16 mma.sync.m16n8k16 over fn (100% coalesced 128B cs loads)
+//      with deterministic fixed-order warp reduction into dots (R, M + 1, H).
+//   3. gr_finalize_decode_mma_kernel: fp16 mma.sync.m16n8k16 over upt (100% coalesced 256B cs
+//      loads, byte_perm transpose into bank-free smem), sigmoid(g) * normed_h, mean across H.
+
+constexpr int GR_MAX_DEVICES = 32;
+
+static inline int gr_decode_mma_min_r(int device)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char* e = std::getenv("EXL3_GR_DECODE_MMA");
+        mode = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!mode) return GR_DECODE_MAX_R + 1;
+    static int min_r[GR_MAX_DEVICES];
+    static bool cc_known[GR_MAX_DEVICES];
+    if (device < 0 || device >= GR_MAX_DEVICES) return GR_DECODE_MAX_R + 1;
+    if (!cc_known[device])
+    {
+        int major = at::cuda::getDeviceProperties(device)->major;
+        min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : (GR_DECODE_MAX_R + 1));
+        cc_known[device] = true;
+    }
+    return min_r[device];
+}
+
+static half* gr_get_norm_buf(int device, size_t need_elems)
+{
+    static std::mutex mu;
+    static half* ptrs[GR_MAX_DEVICES] = {};
+    static size_t caps[GR_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (caps[device] < need_elems)
+    {
+        if (ptrs[device]) cudaFree(ptrs[device]);
+        size_t alloc_elems = std::max(need_elems, (size_t) (8 * 4 * 4096));
+        cuda_check(cudaMalloc(&ptrs[device], alloc_elems * sizeof(half)));
+        caps[device] = alloc_elems;
+    }
+    return ptrs[device];
+}
+
+template <int H, bool WEIGHTED, bool FOLD_APPLY, typename Y_T>
+__global__ __launch_bounds__(256)
+void gr_norm_decode_kernel
+(
+    float* __restrict__ streams,         // (R, H, D), updated in place when FOLD_APPLY
+    const float* __restrict__ wstreams,  // (R, H, D) or null (WEIGHTED)
+    const half* __restrict__ w,          // (H, D)
+    const Y_T* __restrict__ y_prev,      // (R, D) or null (FOLD_APPLY)
+    const float* __restrict__ post_prev, // (R, H) or null (FOLD_APPLY)
+    half* __restrict__ normed_h,         // (R, H, D)
+    const int D,
+    const float rms_eps
+)
+{
+    const int h = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int D4 = D >> 2;
+
+    float4* s4 = (float4*) (streams + ((size_t) r * H + h) * D);
+    const float ph = FOLD_APPLY ? __ldg(post_prev + (size_t) r * H + h) : 0.0f;
+
+    float4 reg_s[4];
+    float sq = 0.0f;
+    int idx = 0;
+    for (int c = tid; c < D4; c += 256, ++idx)
+    {
+        float4 sv = s4[c];
+        if constexpr (FOLD_APPLY)
+        {
+            float4 yv;
+            if constexpr (std::is_same_v<Y_T, half>)
+            {
+                const half2* y2 = (const half2*) (y_prev + (size_t) r * D + c * 4);
+                float2 ya = __half22float2(y2[0]), yb = __half22float2(y2[1]);
+                yv = make_float4(ya.x, ya.y, yb.x, yb.y);
+            }
+            else
+                yv = ((const float4*) (y_prev + (size_t) r * D))[c];
+            sv.x = fmaf(ph, yv.x, sv.x);
+            sv.y = fmaf(ph, yv.y, sv.y);
+            sv.z = fmaf(ph, yv.z, sv.z);
+            sv.w = fmaf(ph, yv.w, sv.w);
+            s4[c] = sv;
+        }
+        sq = fmaf(sv.x, sv.x, fmaf(sv.y, sv.y, fmaf(sv.z, sv.z, fmaf(sv.w, sv.w, sq))));
+        if (idx < 4) reg_s[idx] = sv;
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sq += __shfl_down_sync(0xffffffffu, sq, off);
+    __shared__ float sh_sq[8];
+    if (lane == 0) sh_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0)
+    {
+        float sum = sh_sq[0] + sh_sq[1] + sh_sq[2] + sh_sq[3]
+                  + sh_sq[4] + sh_sq[5] + sh_sq[6] + sh_sq[7];
+        sh_sq[0] = rsqrtf(sum / (float) D + rms_eps);
+    }
+    __syncthreads();
+    const float rmr = sh_sq[0];
+
+    const uint2* w4 = (const uint2*) (w + (size_t) h * D);
+    const float4* ws4 = WEIGHTED ? (const float4*) (wstreams + ((size_t) r * H + h) * D) : nullptr;
+    uint2* out4 = (uint2*) (normed_h + ((size_t) r * H + h) * D);
+
+    idx = 0;
+    for (int c = tid; c < D4; c += 256, ++idx)
+    {
+        float4 v;
+        if constexpr (WEIGHTED)
+        {
+            float4 ws = ws4[c];
+            v = make_float4(ws.x * rmr, ws.y * rmr, ws.z * rmr, ws.w * rmr);
+        }
+        else
+        {
+            float4 sv = (idx < 4) ? reg_s[idx] : s4[c];
+            uint2 wk = w4[c];
+            const half2* w2 = (const half2*) &wk;
+            float2 wa = __half22float2(w2[0]), wb = __half22float2(w2[1]);
+            v = make_float4(
+                __fmul_rn(sv.x, wa.x) * rmr,
+                __fmul_rn(sv.y, wa.y) * rmr,
+                __fmul_rn(sv.z, wb.x) * rmr,
+                __fmul_rn(sv.w, wb.y) * rmr
+            );
+        }
+        half2 h0 = __floats2half2_rn(v.x, v.y);
+        half2 h1 = __floats2half2_rn(v.z, v.w);
+        uint2 pk;
+        pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+        pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+        out4[c] = pk;
+    }
+}
+
+template <int H, int NWARPS>
+__global__ __launch_bounds__(NWARPS * 32)
+void gr_dots_decode_mma_kernel
+(
+    const half* __restrict__ normed_h,   // (R, H, D)
+    const half* __restrict__ fn,         // (M, H, D)
+    float* __restrict__ dots,            // (R, M + 1, H)
+    const int M,
+    const int D,
+    const int R
+)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int bid = blockIdx.x;
+    const int jb_idx = bid / H;
+    const int h = bid - jb_idx * H;
+    const int j0 = jb_idx * 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;             // 0..7
+    const int t = lane & 3;              // 0..3
+    const int grp = lane >> 3;           // 0..3
+    const int l8 = lane & 7;             // 0..7
+
+    const int D8 = D >> 3;
+    const size_t fn_row_stride8 = (size_t) H * D8;
+    const int4* fn_base8 = (const int4*) (fn + ((size_t) j0 * H + h) * D);
+    const half* nh_base = normed_h + (size_t) h * D;
+    const size_t nh_row_stride = (size_t) H * D;
+
+    // 72 halves = 144 bytes per row (16B aligned for int4 stores, +4-bank stride avoids conflicts)
+    __shared__ __align__(16) half sh_b[NWARPS][8][72];
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+
+    const int k_stride = NWARPS * 64;
+    const int r0 = grp;
+    const int r1 = grp + 4;
+    const bool valid0 = (j0 + r0) < M;
+    const bool valid1 = (j0 + r1) < M;
+    const int4* f0_ptr = fn_base8 + (size_t) r0 * fn_row_stride8;
+    const int4* f1_ptr = fn_base8 + (size_t) r1 * fn_row_stride8;
+
+    int d0 = warp * 64;
+    int4 v0, v1;
+    if (d0 < D)
+    {
+        const int col8 = (d0 >> 3) + l8;
+        v0 = valid0 ? gr_ld_cs_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
+        v1 = valid1 ? gr_ld_cs_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+    }
+
+    for (; d0 < D; d0 += k_stride)
+    {
+        ((int4*) sh_b[warp][r0])[l8] = v0;
+        ((int4*) sh_b[warp][r1])[l8] = v1;
+        __syncwarp();
+
+        const int d_next = d0 + k_stride;
+        if (d_next < D)
+        {
+            const int col8 = (d_next >> 3) + l8;
+            v0 = valid0 ? gr_ld_cs_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
+            v1 = valid1 ? gr_ld_cs_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+        }
+
+        const half* nh_row = (g < R) ? (nh_base + (size_t) g * nh_row_stride + d0) : nullptr;
+        const half* sb_row = sh_b[warp][g];
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+        {
+            const uint32_t a0 = nh_row ? ((const uint32_t*) (nh_row + ks * 16))[t] : 0u;
+            const uint32_t a2 = nh_row ? ((const uint32_t*) (nh_row + ks * 16 + 8))[t] : 0u;
+            const uint32_t b0 = ((const uint32_t*) (sb_row + ks * 16))[t];
+            const uint32_t b1 = ((const uint32_t*) (sb_row + ks * 16 + 8))[t];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+            );
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    // Reuse sh_b as reduction buffer: [NWARPS][8 rows][8 cols] floats = 2048B for NWARPS=8
+    float (*sh_red)[8][8] = reinterpret_cast<float (*)[8][8]>(sh_b);
+    sh_red[warp][g][2 * t]     = c0;
+    sh_red[warp][g][2 * t + 1] = c1;
+    __syncthreads();
+
+    if (tid < 64)
+    {
+        const int r = tid >> 3;
+        const int jo = tid & 7;
+        const int j = j0 + jo;
+        if (r < R && j < M)
+        {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NWARPS; ++w) sum += sh_red[w][r][jo];
+            dots[((size_t) r * (M + 1) + j) * H + h] = sum;
+        }
+    }
+#endif
+}
+
+template <int H, bool HALF_OUT>
+__global__ __launch_bounds__(H * 64)
+void gr_finalize_decode_mma_kernel
+(
+    const half* __restrict__ normed_h,   // (R, H, D)
+    const float* __restrict__ dots,      // (R, M + 1, H)
+    const half* __restrict__ upt,        // (H, D / 4, LR, 4)
+    float* __restrict__ post,            // (R, H) or null
+    void* __restrict__ mixed,            // (R, D) half or float
+    const int D,
+    const int LR,
+    const int R
+)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // 2 warps per stream h (8 warps = 256 threads): each block processes 16 columns (4 quads),
+    // halving redundant dots/SiLU work and doubling warps/block to hide DRAM latency.
+    const int block_c0 = blockIdx.x * 4; // four adjacent quads = 16 output columns
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;           // 0..2*H-1
+    const int h = warp >> 1;             // 0..H-1
+    const int tile = warp & 1;           // 0 or 1 (8 cols each)
+    const int c0 = block_c0 + tile * 2;  // first quad of this warp's 8 cols
+    const int lane = tid & 31;
+    const int g = lane >> 2;             // 0..7
+    const int t = lane & 3;              // 0..3
+    const int q_sel = lane >> 4;         // 0 or 1 (quad c0 vs c0+1)
+    const int kp = lane & 15;            // 0..15 (k pair within 32-step)
+    const int D4 = D >> 2;
+    const int M = LR + (post ? H : 0);
+
+    // Issue first two 256B cs loads of upt (k0 = 0, 32) before building t_sh so DRAM latency
+    // overlaps with dots reduction + SiLU.
+    const int4* u_quad = (const int4*) (upt + (((size_t) h * D4 + c0 + q_sel) * LR) * 4);
+    const int lr2 = LR >> 1;
+    int4 u_pk0 = (kp < lr2) ? gr_ld_cs_i4(u_quad + kp) : make_int4(0, 0, 0, 0);
+    int4 u_pk1 = (16 + kp < lr2) ? gr_ld_cs_i4(u_quad + 16 + kp) : make_int4(0, 0, 0, 0);
+
+    // Pad t_sh row stride by +8 halves (+4 uint32 banks) so g = 0..7 reads hit 32 distinct banks.
+    const int lr_stride = LR + 8;
+    extern __shared__ half t_sh[];       // (R, lr_stride) half
+    const float inv_h = 1.0f / (float) H;
+    const float4* dots4 = (const float4*) dots;
+    for (int idx = tid; idx < R * LR; idx += H * 64)
+    {
+        const int r = idx / LR, i = idx - r * LR;
+        float4 d4 = dots4[(size_t) r * (M + 1) + i];
+        float v = (d4.x + d4.y + d4.z + d4.w) * inv_h;
+        t_sh[(size_t) r * lr_stride + i] = __float2half_rn(v * sigmoidf_(v));
+    }
+    if (post && block_c0 == 0 && tid < R * H)
+    {
+        const int r = tid / H, hh = tid - r * H;
+        float4 d4 = dots4[(size_t) r * (M + 1) + LR + hh];
+        float v = (d4.x + d4.y + d4.z + d4.w) * inv_h;
+        post[tid] = 2.0f * sigmoidf_(v);
+    }
+    __syncthreads();
+
+    // Double-buffered per-warp transposed B staging: 8 cols x 20 uint32_t.
+    // Stride 20 gives 4*20 = 80 == 16 (mod 32) -> zero bank conflicts on BOTH 16-lane half-warp
+    // writes (q_sel 0 vs 1 hit banks 0..15 vs 16..31) AND 8-col MMA reads (g=0..7 hit all 32 banks).
+    __shared__ uint32_t sh_u[2][H * 2][8][20];
+    float c_0 = 0.0f, c_1 = 0.0f, c_2 = 0.0f, c_3 = 0.0f;
+
+    int buf = 0;
+    for (int k0 = 0; k0 < LR; k0 += 32, buf ^= 1)
+    {
+        const uint32_t p0 = __byte_perm(u_pk0.x, u_pk0.z, 0x5410u);
+        const uint32_t p1 = __byte_perm(u_pk0.x, u_pk0.z, 0x7632u);
+        const uint32_t p2 = __byte_perm(u_pk0.y, u_pk0.w, 0x5410u);
+        const uint32_t p3 = __byte_perm(u_pk0.y, u_pk0.w, 0x7632u);
+        const int col_base = q_sel * 4;
+        sh_u[buf][warp][col_base + 0][kp] = p0;
+        sh_u[buf][warp][col_base + 1][kp] = p1;
+        sh_u[buf][warp][col_base + 2][kp] = p2;
+        sh_u[buf][warp][col_base + 3][kp] = p3;
+        __syncwarp();
+
+        int4 u_pk2 = make_int4(0, 0, 0, 0);
+        const int k_pf = k0 + 64;
+        if (k_pf < LR)
+        {
+            const int kp_g = (k_pf >> 1) + kp;
+            if (kp_g < lr2) u_pk2 = gr_ld_cs_i4(u_quad + kp_g);
+        }
+
+        const half* ts_row = (g < R) ? (t_sh + (size_t) g * lr_stride + k0) : nullptr;
+        {
+            const uint32_t a0 = ts_row ? ((const uint32_t*) ts_row)[t] : 0u;
+            const uint32_t a2 = ts_row ? ((const uint32_t*) (ts_row + 8))[t] : 0u;
+            const uint32_t b0 = sh_u[buf][warp][g][t];
+            const uint32_t b1 = sh_u[buf][warp][g][4 + t];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+            );
+        }
+        if (k0 + 16 < LR)
+        {
+            const uint32_t a0 = ts_row ? ((const uint32_t*) (ts_row + 16))[t] : 0u;
+            const uint32_t a2 = ts_row ? ((const uint32_t*) (ts_row + 24))[t] : 0u;
+            const uint32_t b0 = sh_u[buf][warp][g][8 + t];
+            const uint32_t b1 = sh_u[buf][warp][g][12 + t];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+            );
+        }
+        u_pk0 = u_pk1;
+        u_pk1 = u_pk2;
+    }
+
+    __shared__ float sh_o[H][8][16];
+    if (g < R)
+    {
+        const half2 nh2 = ((const half2*) (normed_h + ((size_t) g * H + h) * D + c0 * 4))[t];
+        const float2 nh = __half22float2(nh2);
+        sh_o[h][g][tile * 8 + 2 * t]     = sigmoidf_(c_0) * nh.x;
+        sh_o[h][g][tile * 8 + 2 * t + 1] = sigmoidf_(c_1) * nh.y;
+    }
+    __syncthreads();
+
+    if (tid < R * 16)
+    {
+        const int r = tid >> 4;
+        const int col = tid & 15;
+        const float out_v = (sh_o[0][r][col] + sh_o[1][r][col] + sh_o[2][r][col] + sh_o[3][r][col]) * inv_h;
+        if constexpr (HALF_OUT)
+            ((half*) mixed)[(size_t) r * D + block_c0 * 4 + col] = __float2half_rn(out_v);
+        else
+            ((float*) mixed)[(size_t) r * D + block_c0 * 4 + col] = out_v;
+    }
+#endif
+}
+
+#endif // !defined(USE_ROCM)
+
 // Residual update for one sublayer site: x[h, d] <- post[h] * y[d] + sum_h' comb[h', h] *
 // x[h', d]. Without comb (GatedResidual): x[h, d] <- post[h] * y[d] + x[h, d]. Pure per-column
 // mix of the H stream rows, so it runs in place: each thread loads all H values of its columns
@@ -1079,6 +1818,24 @@ static void hc_mix_launch
         (const float*) base.data_ptr(), (const float*) scale.data_ptr(), \
         POST, COMB, collapsed.data_ptr(), \
         D, n_chunks_a, chunk_cols_c, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps
+    auto launch_partials = [&](auto m_tag)
+    {
+        constexpr int M_ = decltype(m_tag)::value;
+        if (R > 32)
+        {
+            dim3 grid_at(n_chunks_a, (R + HC_TILED_BM - 1) / HC_TILED_BM);
+            constexpr int nt = (M_ == 4) ? 128 : 256;
+            if (fn_half) hc_mix_partials_tiled_kernel<4, M_, half><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const half*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+            else         hc_mix_partials_tiled_kernel<4, M_, float><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const float*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+        }
+        else
+        {
+            if (fn_half) hc_mix_partials_kernel<4, M_, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
+            else         hc_mix_partials_kernel<4, M_, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        }
+    };
     if (pend || nrm)
     {
         // The pending apply runs inside the partials kernel when each stream is a whole number of
@@ -1111,8 +1868,7 @@ static void hc_mix_launch
         }
         else
         {
-            if (fn_half) hc_mix_partials_kernel<4, 24, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-            else         hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+            launch_partials(std::integral_constant<int, 24>{});
         }
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
@@ -1136,10 +1892,7 @@ static void hc_mix_launch
     }
     if (nocomb)
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 8, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 8, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 8>{});
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
         if (half_out)
@@ -1149,10 +1902,7 @@ static void hc_mix_launch
     }
     else if (!head)
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 24, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 24>{});
         cuda_check(cudaPeekAtLastError());
         float* post_p = (float*) post->data_ptr();
         float* comb_p = (float*) comb->data_ptr();
@@ -1163,10 +1913,7 @@ static void hc_mix_launch
     }
     else
     {
-        if (fn_half)
-            hc_mix_partials_kernel<4, 4, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-        else
-            hc_mix_partials_kernel<4, 4, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        launch_partials(std::integral_constant<int, 4>{});
         cuda_check(cudaPeekAtLastError());
         if (half_out)
             hc_mix_finalize_kernel<4, 4, true, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));
@@ -1543,17 +2290,11 @@ void gr_mix
     const half* w_p = (const half*) w.data_ptr();
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
-#if defined(USE_ROCM)
-    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below
-    const bool fast = false;
-    (void) smem_dec;
-#else
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
-#endif
-    const bool fold_fast = fast && yp_p != nullptr && R <= 2;
+    const bool fold_fast = fast && yp_p != nullptr;
     if (yp_p != nullptr && !fold_fast)
     {
-        // Flush deferred apply on paths that don't fuse it (ROCm, R > 2, LR == 0, odd LR, >48 KB smem)
+        // Flush deferred apply on paths that don't fuse it (ROCm, R > GR_DECODE_MAX_R, LR == 0, odd LR, >48 KB smem)
         hc_apply(streams, y_prev.value(), post_prev.value(), c10::nullopt, c10::nullopt, c10::nullopt);
         yp_p = nullptr;
         pp_p = nullptr;
@@ -1568,13 +2309,68 @@ void gr_mix
         float* post_p = post ? (float*) post.value().data_ptr() : nullptr;
         void* mix_p = mixed.data_ptr();
         const bool hout = mixed.dtype() == at::kHalf;
+
+#if !defined(USE_ROCM)
+        const size_t smem_mma = (size_t) R * (LR + 8) * sizeof(half);
+        if (R >= gr_decode_mma_min_r(streams.device().index()) && (D % 64 == 0) && (LR % 16 == 0) && smem_mma <= 32 * 1024)
+        {
+            half* norm_p = gr_get_norm_buf(streams.device().index(), (size_t) R * 4 * D);
+            dim3 grid_n(4, R);
+            if (fold_fast)
+            {
+                if (yp_half)
+                    gr_norm_decode_kernel<4, false, true, half><<<grid_n, 256, 0, stream>>>
+                        (s_p, nullptr, w_p, (const half*) yp_p, pp_p, norm_p, D, (float) rms_eps);
+                else
+                    gr_norm_decode_kernel<4, false, true, float><<<grid_n, 256, 0, stream>>>
+                        (s_p, nullptr, w_p, (const float*) yp_p, pp_p, norm_p, D, (float) rms_eps);
+            }
+            else if (ws_p)
+            {
+                gr_norm_decode_kernel<4, true, false, float><<<grid_n, 256, 0, stream>>>
+                    (s_p, ws_p, w_p, nullptr, nullptr, norm_p, D, (float) rms_eps);
+            }
+            else
+            {
+                gr_norm_decode_kernel<4, false, false, float><<<grid_n, 256, 0, stream>>>
+                    (s_p, nullptr, w_p, nullptr, nullptr, norm_p, D, (float) rms_eps);
+            }
+            cuda_check(cudaPeekAtLastError());
+
+            const int grid_dm = ((M + 7) / 8) * 4;
+            gr_dots_decode_mma_kernel<4, 8><<<grid_dm, 256, 0, stream>>>
+                (norm_p, fn_p, dots_p, M, D, R);
+            cuda_check(cudaPeekAtLastError());
+
+            const int grid_fm = D / 16;
+            if (hout)
+                gr_finalize_decode_mma_kernel<4, true><<<grid_fm, 256, smem_mma, stream>>>
+                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
+            else
+                gr_finalize_decode_mma_kernel<4, false><<<grid_fm, 256, smem_mma, stream>>>
+                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
+#endif
+
         const int grid_a = M * 4 + 4;
+        const int grid_a_tiled = ((M + GR_DECODE_TILED_JB - 1) / GR_DECODE_TILED_JB) * 4 + 4;
         const int grid_c = D / 4;
 
         if (fold_fast)
         {
-            #define LAUNCH_FOLD(RB_, Y_T) \
-                gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
+            #define LAUNCH_FOLD_1(Y_T) \
+                gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
+                    (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
+                cuda_check(cudaPeekAtLastError()); \
+                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
+                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
+                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
+                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+
+            #define LAUNCH_FOLD_TILED(RB_, Y_T) \
+                gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, false, true, Y_T><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
                 if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
@@ -1582,16 +2378,30 @@ void gr_mix
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
                     (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
 
-            if (R == 1) { if (yp_half) { LAUNCH_FOLD(1, half) } else { LAUNCH_FOLD(1, float) } }
-            else        { if (yp_half) { LAUNCH_FOLD(2, half) } else { LAUNCH_FOLD(2, float) } }
-            #undef LAUNCH_FOLD
+            if (R == 1)      { if (yp_half) { LAUNCH_FOLD_1(half) }          else { LAUNCH_FOLD_1(float) } }
+            else if (R == 2) { if (yp_half) { LAUNCH_FOLD_TILED(2, half) }   else { LAUNCH_FOLD_TILED(2, float) } }
+            else if (R <= 4) { if (yp_half) { LAUNCH_FOLD_TILED(4, half) }   else { LAUNCH_FOLD_TILED(4, float) } }
+            else             { if (yp_half) { LAUNCH_FOLD_TILED(8, half) }   else { LAUNCH_FOLD_TILED(8, float) } }
+            #undef LAUNCH_FOLD_1
+            #undef LAUNCH_FOLD_TILED
         }
         else
         {
-            #define LAUNCH_DEC(RB_) \
-                if (ws_p) gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, RB_, true, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
+            #define LAUNCH_DEC_1() \
+                if (ws_p) gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, true, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
                     (s_p, ws_p, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
-                else      gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, RB_, false, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
+                else      gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
+                    (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
+                cuda_check(cudaPeekAtLastError()); \
+                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
+                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
+                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
+                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+
+            #define LAUNCH_DEC_TILED(RB_) \
+                if (ws_p) gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, true, false, float><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
+                    (s_p, ws_p, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
+                else      gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, false, false, float><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
                 if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
@@ -1599,11 +2409,12 @@ void gr_mix
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
                     (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
 
-            if (R == 1)      { LAUNCH_DEC(1) }
-            else if (R == 2) { LAUNCH_DEC(2) }
-            else if (R <= 4) { LAUNCH_DEC(4) }
-            else             { LAUNCH_DEC(8) }
-            #undef LAUNCH_DEC
+            if (R == 1)      { LAUNCH_DEC_1() }
+            else if (R == 2) { LAUNCH_DEC_TILED(2) }
+            else if (R <= 4) { LAUNCH_DEC_TILED(4) }
+            else             { LAUNCH_DEC_TILED(8) }
+            #undef LAUNCH_DEC_1
+            #undef LAUNCH_DEC_TILED
         }
         cuda_check(cudaPeekAtLastError());
         return;

@@ -96,6 +96,8 @@ class Module(ABC):
     def tp_collect(self, backend, x: torch.Tensor, contribution: bool = True):
         if self.tp_owner is not None:
             backend.broadcast(x, self.tp_owner)
+        elif getattr(backend, "_defer_collect", False) and backend.try_defer_all_reduce(x, contribution):
+            return
         else:
             backend.all_reduce(x, contribution)
 

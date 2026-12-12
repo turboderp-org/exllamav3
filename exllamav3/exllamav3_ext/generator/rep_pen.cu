@@ -8,7 +8,7 @@
 
 #define BLOCK_VOCAB_SPAN 4096
 #define NUM_THREADS 1024
-#define CLAMP(x, min, max) ((x) < (min) ? (min) : ((x) > (max) ? (max) : (x)))
+#define CLAMP2(x, min, max) ((x) < (min) ? (min) : ((x) > (max) ? (max) : (x)))
 
 __device__ __forceinline__
 float shmemAtomicMaxF(float* addr, float val)
@@ -64,7 +64,7 @@ void apply_rep_pens_kernel
             float sustain_rangef = (float)sustain_range;
             float decay_rangef = (float)decay_range;
             float factor = decay_range > 0 ? 1.0f - (distf - sustain_rangef) / decay_rangef : 1.0f;
-            factor = CLAMP(factor, 0.0f, 1.0f);
+            factor = CLAMP2(factor, 0.0f, 1.0f);
             shmemAtomicMaxF(factors + tid - range_min, factor);
         }
     }
@@ -177,7 +177,7 @@ void apply_pres_freq_pens_kernel
         float sustain_rangef = (float)sustain_range;
         float decay_rangef = (float)decay_range;
         float factor = decay_range > 0 ? 1.0f - (distf - sustain_rangef) / decay_rangef : 1.0f;
-        factor = CLAMP(factor, 0.0f, 1.0f);
+        factor = CLAMP2(factor, 0.0f, 1.0f);
         atomicAdd(frequency + tid - range_min, factor * freq_p);
         shmemAtomicMaxF(presence + tid - range_min, factor);
     }

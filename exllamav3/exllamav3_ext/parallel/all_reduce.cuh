@@ -35,6 +35,40 @@ void pg_all_reduce_cpu
     at::Tensor& abort_flag
 );
 
+void pg_all_reduce_direct
+(
+    uintptr_t ctx,
+    uintptr_t ctx_dev,
+    int world_size,
+    int rank,
+    int this_device,
+    at::Tensor& tensor,
+    bool contributor,
+    uintptr_t shbuf_dev,
+    uint32_t stage,
+    at::Tensor& abort_flag
+);
+
+void pg_all_reduce_direct_resid_rmsnorm
+(
+    uintptr_t ctx,
+    uintptr_t ctx_dev,
+    int world_size,
+    int rank,
+    int this_device,
+    const at::Tensor& partial_y,
+    at::Tensor& residual_x,
+    const c10::optional<at::Tensor>& norm_w,
+    at::Tensor& y_norm,
+    float eps,
+    float constant_bias,
+    float constant_scale,
+    bool contributor,
+    uintptr_t shbuf_dev,
+    uint32_t stage,
+    at::Tensor& abort_flag
+);
+
 void run_cpu_reduce_jobs
 (
     uintptr_t ctx_ptr,

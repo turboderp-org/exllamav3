@@ -22,6 +22,7 @@ struct CoopAutotuneCandidate
     int max_concurrency;
     int total_sms;
     int tag;
+    int tiles_n = 0;
 };
 
 struct CoopAutotuneLaunch

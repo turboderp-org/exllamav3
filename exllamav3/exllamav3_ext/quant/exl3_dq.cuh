@@ -605,9 +605,8 @@ __device__ __forceinline__ void dq_dispatch_pre
     frag1[1] = decode_3inst_2<cb>(w6, w7);
 }
 
-#if !defined(USE_ROCM)
 // Extract the 8 raw 16-bit trellis windows (w0..w7) for lane m, matching dq_dispatch_pre order.
-// Used by reconstruct_int8_kernel to decode mul1 directly into signed int8 via dp4a without fp16.
+// Used by reconstruct_int8_kernel to decode mul1 directly into signed int8 without fp16.
 template <int bits, bool half_k = false>
 __device__ __forceinline__ void dq_extract_w8_pre
 (
@@ -753,4 +752,3 @@ __device__ __forceinline__ void dq_extract_w8_pre
         FSHF_IMM(w0, u1, u0, 24); w0 &= 0xffffu;
     }
 }
-#endif

@@ -28,7 +28,6 @@ def torch_recurrent_gated_delta_rule(
 
     v_head_dim = value.shape[-1]
     scale = 1 / (query.shape[-1] ** 0.5)
-    query = query
 
     core_attn_out = torch.zeros(batch_size, sequence_length, num_heads, v_head_dim).to(value)
 
@@ -102,19 +101,32 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
     concatenated output (1, T, HV, V) in fn's output dtype and the final state (None unless
     save_state)
     """
+    from ...util.backend import gfx_arch
+    orig_dtype = q.dtype
+    cast_fp16 = (orig_dtype == torch.bfloat16 and gfx_arch(q.device).startswith("gfx10"))
+    if cast_fp16:
+        q = q.half()
+        k = k.half()
+        v = v.half()
+        if g is not None and g.dtype == torch.bfloat16:
+            g = g.half()
+        if beta is not None and beta.dtype == torch.bfloat16:
+            beta = beta.half()
+
     T = q.shape[1]
     sub = _scan_sub_range if _scan_sub_range > 0 else T
     if T <= sub:
-        return fn(q, k, v, g = g, beta = beta, initial_state = state, output_final_state = save_state,
-                  use_qk_l2norm_in_kernel = True)
+        out, final_state = fn(q, k, v, g = g, beta = beta, initial_state = state, output_final_state = save_state,
+                              use_qk_l2norm_in_kernel = True)
+        return (out.to(orig_dtype) if cast_fp16 else out), final_state
     out = None
     for t0 in range(0, T, sub):
         t1 = min(t0 + sub, T)
         o, state = fn(q[:, t0:t1], k[:, t0:t1], v[:, t0:t1], g = g[:, t0:t1], beta = beta[:, t0:t1],
                       initial_state = state, output_final_state = True, use_qk_l2norm_in_kernel = True)
         if out is None:
-            out = torch.empty((1, T) + o.shape[2:], dtype = o.dtype, device = o.device)
-        out[:, t0:t1] = o
+            out = torch.empty((1, T) + o.shape[2:], dtype = orig_dtype if cast_fp16 else o.dtype, device = o.device)
+        out[:, t0:t1] = o.to(orig_dtype) if cast_fp16 else o
     return out, state if save_state else None
 
 
@@ -177,7 +189,8 @@ def gated_delta_rule_fn(
                 if save_state and state is not None:
                     recurrent_state[so, 0].copy_(new_state.squeeze(0))
                 core_attn_out.append(core_attn)
-            return torch.cat(core_attn_out, dim = 0).to(torch.bfloat16)
+            out_cat = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+            return out_cat if out_cat.dtype == torch.bfloat16 else out_cat.to(torch.bfloat16)
 
         core_attn_out = torch.empty(
             (bsz, seqlen, num_v_heads, v_head_dim),
@@ -228,7 +241,7 @@ def gated_delta_rule_fn(
                 recurrent_state[so, 0].copy_(new_state.squeeze(0))
             core_attn_out.append(core_attn)
 
-        core_attn_out = torch.cat(core_attn_out, dim = 0)
+        core_attn_out = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
 
     # Fused recurrent rule
     else:

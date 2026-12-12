@@ -11,6 +11,8 @@ MAX_CUDA_K = 16
 
 import triton
 import triton.language as tl
+from ...util.backend import ROCM
+from ..attention_fn.smem import device_capability
 
 
 @triton.jit(do_not_specialize = ["seq_len"])
@@ -398,6 +400,9 @@ def causal_conv1d_update_slotted_triton(
             # Streaming register-shift fast path: reads x once with coalesced BLOCK_D loads/stores
             block_d = 256 if dim >= 256 else max(32, triton.next_power_of_2(dim))
             block_s = 64
+            if not ROCM and device_capability(x.device) == (12, 1):
+                # GB10 (few SMs): more, shorter blocks keep enough loads in flight to near its DRAM bandwidth
+                block_d, block_s = min(block_d, 128), 16
             n_s = triton.cdiv(seq_len, block_s)
             _causal_conv1d_tm_stream_k4_kernel[(bsz, triton.cdiv(dim, block_d), n_s)](
                 x,

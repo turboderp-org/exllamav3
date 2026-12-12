@@ -639,6 +639,7 @@ class BlockSparseMLP_CPU:
              self.num_local_experts, self.routing_first, self.routing_last) = self._split_saved
             self._split_saved = None
             self.cpu_split_first = None
+            self._split_prefill_gpu_counts = None
             if self._split_map is not None:
                 reg = getattr(self.config.infer_params, "moe_cpu_swap_modules", None)
                 if reg is not None and self in reg:
@@ -671,6 +672,7 @@ class BlockSparseMLP_CPU:
         big prefill batches take the single-phase streamed path, which overlaps internally.
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks."""
+        self._split_prefill_gpu_counts = None
         if self._split_map is not None:
             self._split_submit_rows = bsz
             self._split_swap_tick()
@@ -697,8 +699,39 @@ class BlockSparseMLP_CPU:
             return None, self.cpu_host.submit_issue(
                 self.cpu_layer_idx, y, sel_cpu, routing_weights)
         sel_cpu = self._split_translate(selected_experts)
-        return self.cpu_host.submit_prefill(
-            self.cpu_layer_idx, y, sel_cpu, routing_weights), None
+        # Single unified histogram over all physical slots [0..first+E_cpu) so both the GPU-resident
+        # path and the streamed CPU path share one host sync instead of two. Under dynamic placement,
+        # _split_translate has already rewritten selected_experts to physical slot ids in place
+        # (including any spare promote-on-miss slots: total_bins == num_experts + _split_spares).
+        overlap_opt = os.environ.get("EXL3_MOE_PREFILL_OVERLAP", "1") != "0"
+        pre_cpu_counts = None
+        self._split_prefill_gpu_counts = None
+        spec = self.cpu_host.specs[self.cpu_layer_idx]
+        stream_eligible = (
+            spec.get("expert_bytes") is not None
+            and spec["expert_bytes"] <= self.cpu_host.wslot_size
+            and self.cpu_layer_idx in self.cpu_host.aux
+        )
+        if overlap_opt and stream_eligible and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
+            E_cpu = spec["num_experts"]
+            total_bins = self.cpu_split_first + E_cpu
+            if total_bins == self.num_experts + self._split_spares:
+                all_flat = selected_experts.reshape(-1)
+                all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
+                all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
+                all_h = all_counts1.tolist()
+                gpu_list = all_h[1 : 1 + self.cpu_split_first]
+                cpu_list = all_h[1 + self.cpu_split_first : 1 + total_bins]
+                gpu_sent = all_h[0] + sum(cpu_list)
+                cpu_neg = all_h[0] + sum(gpu_list)
+                self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
+                pre_cpu_counts = (cpu_neg, cpu_list)
+        partial, pending = self.cpu_host.begin_prefill(
+            self.cpu_layer_idx, y, sel_cpu, routing_weights,
+            precomputed_counts = pre_cpu_counts, defer_compute = overlap_opt)
+        if pending is not None:
+            return None, ("streamed_prefill", pending)
+        return partial, None
 
     def _split_translate(self, selected_experts):
         """Copy-path selection translate: dynamic placement runs the map kernel (hit counts,
@@ -708,14 +741,19 @@ class BlockSparseMLP_CPU:
         if self._split_map is None:
             return (selected_experts - self.cpu_split_first).clamp_min(-1)
         n = selected_experts.numel()
-        buf = self._split_selcpu_t
-        if buf is None or buf.numel() < n:
-            buf = self._split_selcpu_t = torch.empty(
-                max(n, 64), dtype = torch.long, device = selected_experts.device)
-        sel_cpu = buf[:n].view(selected_experts.shape)
+        if n <= 2048:
+            buf = self._split_selcpu_t
+            if buf is None or buf.numel() < n:
+                buf = self._split_selcpu_t = torch.empty(
+                    max(n, 64), dtype = torch.long, device = selected_experts.device)
+            buf = buf[:n]
+        else:
+            # Prefill-sized selections stay transient so 40+ layers don't pin multi-MB buffers
+            buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
+        sel_cpu = buf.view(selected_experts.shape)
         ext.moe_split_map(
             selected_experts.view(-1), self._split_map, self._split_hist,
-            buf[:n], self.cpu_split_first)
+            buf, self.cpu_split_first)
         return sel_cpu
 
     def cpu_offload_issue(self, shape, y, selected_experts, routing_weights, params):
@@ -741,13 +779,18 @@ class BlockSparseMLP_CPU:
         final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
         return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
 
-    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape):
+    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
         """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
         enqueues a flag wait ahead of the readback, so the add consumes the worker's output
         exactly when it is ready). Fused handles add in place straight from the pinned slot
         (or skip the readback entirely for a job with no CPU-resident picks)."""
         if cpu_pending is not None:
-            if isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
+            if isinstance(cpu_pending, tuple) and cpu_pending[0] == "streamed_prefill":
+                if fhs_ext is not None and final_hidden_states is not None:
+                    self.cpu_host.finish_prefill(cpu_pending[1], out_ext = fhs_ext)
+                    return final_hidden_states
+                cpu_partial = self.cpu_host.finish_prefill(cpu_pending[1])
+            elif isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
                 f2 = final_hidden_states.view(-1, final_hidden_states.shape[-1])
                 if _split_prof:
                     _sprof_wrap("wait", self.cpu_layer_idx,
@@ -755,11 +798,16 @@ class BlockSparseMLP_CPU:
                 else:
                     self.cpu_host.submit_collect_fused(cpu_pending[1], f2)
                 return final_hidden_states
-            cpu_partial = self.cpu_host.submit_collect(cpu_pending)
+            else:
+                cpu_partial = self.cpu_host.submit_collect(cpu_pending)
         if cpu_partial is not None:
             # Whole-layer offload: the worker's output is the routed sum
-            final_hidden_states = cpu_partial.view(shape) if final_hidden_states is None \
-                else final_hidden_states + cpu_partial.view(shape)
+            if final_hidden_states is None:
+                final_hidden_states = cpu_partial.view(shape)
+            elif fhs_ext is not None:
+                final_hidden_states += cpu_partial.view(shape)
+            else:
+                final_hidden_states = final_hidden_states + cpu_partial.view(shape)
         return final_hidden_states
 
     def cpu_split_permuted(self) -> bool:

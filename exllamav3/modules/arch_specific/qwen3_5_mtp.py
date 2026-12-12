@@ -100,12 +100,12 @@ class Qwen3_5MTPInputLayer(Module):
         y = self.pre_fc_norm_hidden.forward(y, params)
 
         # Token embedding
-        if not self.attached_model().loaded_tp:
-            x = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
+        attached = self.attached_model()
+        if not attached.loaded_tp:
+            x = attached.modules[0].forward(x, params, out_dtype = torch.half)
         else:
-            x = self.attached_model().tp_producer.send(x)
-            x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
-            x = x.half()
+            emb_mod = attached.tp_output_rank_modules()[0]
+            x = emb_mod.forward(emb_mod.prepare_for_device(x, params), params, out_dtype = torch.half)
         x = self.pre_fc_norm_embedding.forward(to_device(x, self.device), params)
 
         # Project

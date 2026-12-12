@@ -22,16 +22,30 @@ def default_worker_threads(n_physical: int, host_cores: int) -> int:
     return max(1, n_physical - max(0, host_cores))
 
 
+def parse_host_lps(spec: str) -> list[int] | None:
+    """Parse a comma-separated logical-processor list (e.g. '1, 3, 5'). Returns None if empty;
+    raises ValueError on non-integer or negative entries."""
+    parts = [x.strip() for x in spec.split(",") if x.strip()]
+    if not parts:
+        return None
+    lps = [int(x) for x in parts]
+    if any(lp < 0 for lp in lps):
+        raise ValueError(f"negative LP in {spec!r}")
+    return lps
+
+
 def plan_host_cpus(order: list[int], n_physical: int, threads: int, host_cores: int) -> list[int] | None:
     """
     LPs (encoded as the pool encodes them) the host process should be confined to, or None
     when no placement is possible or wanted.
 
     Workers take order[:threads]. Reserved cores are the last `host_cores` physical cores no
-    worker occupies; the host gets those cores' LPs and their SMT siblings. When the workers
-    cover every core the host gets the sibling LPs no worker took instead (it shares cores but
-    never an LP with a worker). Multi-group Windows encodings are refused: the process-wide
-    affinity API addresses one processor group.
+    worker occupies; the host gets those cores' LPs and their SMT siblings. On hybrid CPUs
+    where non-SMT E-cores are enumerated last (0 < len(siblings) < n_physical), free P-cores
+    are preferred over E-cores, falling back to P-core SMT siblings when workers cover every
+    P-core. When the workers cover every core the host gets the sibling LPs no worker took
+    instead (it shares cores but never an LP with a worker). Multi-group Windows encodings are
+    refused: the process-wide affinity API addresses one processor group.
     """
     if host_cores <= 0 or n_physical <= 0 or not order:
         return None
@@ -40,9 +54,16 @@ def plan_host_cpus(order: list[int], n_physical: int, threads: int, host_cores: 
     primaries = order[:n_physical]
     siblings = order[n_physical:]
     if threads < n_physical:
-        chosen = range(threads, n_physical)[-host_cores:]
         # x86 SMT is 2-way and the pool appends siblings in core order: core k's sibling is
-        # siblings[k] (absent for cores without SMT, e.g. hybrid E-cores enumerated last)
+        # siblings[k] (absent for cores without SMT, e.g. hybrid E-cores enumerated last).
+        # On hybrid CPUs (e.g. Intel P+E), trailing physical cores are slow E-cores; prefer
+        # free P-cores first, or P-core SMT siblings when workers occupy every P-core.
+        if siblings and len(siblings) < n_physical:
+            if threads < len(siblings):
+                chosen = range(threads, len(siblings))[-host_cores:]
+                return [primaries[k] for k in chosen] + [siblings[k] for k in chosen]
+            return list(siblings)
+        chosen = range(threads, n_physical)[-host_cores:]
         return [primaries[k] for k in chosen] + [siblings[k] for k in chosen if k < len(siblings)]
     return order[threads:] or None
 
@@ -74,7 +95,10 @@ def apply_process_affinity(cpus: list[int]) -> str | None:
             kernel32.SetProcessAffinityMask.restype = ctypes.c_int
             mask = 0
             for enc in cpus:
-                mask |= 1 << _lp(enc)
+                lp = _lp(enc)
+                if lp >= 64:
+                    return f"LP {lp} is outside a single 64-LP Windows processor group"
+                mask |= 1 << lp
             if not kernel32.SetProcessAffinityMask(kernel32.GetCurrentProcess(), mask):
                 return f"SetProcessAffinityMask failed (error {ctypes.get_last_error()})"
             return None

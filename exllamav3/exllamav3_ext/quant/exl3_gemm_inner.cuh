@@ -12,10 +12,12 @@
 // faster at bsz 1 on RTX 3090 together with the codebook.cuh IMUL change (see benchmarks/exl3_m1_bench).
 // Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
 // Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
+#ifndef EXL3_GEMM_H_ACC
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
+#endif
 #endif
 
 // TILESIZE_M == 16 is the dense / decode shape: one m16 row fragment, A fragments double-buffered

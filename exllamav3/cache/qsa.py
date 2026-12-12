@@ -54,6 +54,12 @@ class QSAPlanes:
         return super().get_tensors() + [self.raw_k, self.pooled]
 
     @override
+    def get_archive_tensors(self):
+        # Archived prefix pages are always full (PAGE_SIZE tokens, divisible by compress_ratio),
+        # so every pooled block key on the page is already complete and raw_k is never read again.
+        return super().get_tensors() + [self.pooled]
+
+    @override
     def storage_size(self):
         return super().storage_size() + \
             (np.prod(self.raw_k_shape) + np.prod(self.pooled_shape)) * torch.half.itemsize

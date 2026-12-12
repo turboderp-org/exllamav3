@@ -8,6 +8,7 @@ methods over simulated allocations and streams; the restore kernel itself and th
 covered by the kernel tests.
 """
 from contextlib import contextmanager, nullcontext
+import ctypes
 from types import SimpleNamespace
 
 import pytest
@@ -84,7 +85,9 @@ def harness(monkeypatch):
     monkeypatch.setattr(mch, "TUNING", tuning)
     monkeypatch.setattr(mch, "ext", SimpleNamespace(
         exl3_moe_cpu_swizzle_group = lambda K: layouts[K][0],
-        exl3_moe_cpu_planar_layout = lambda K: layouts[K][1], moe_unswizzle_trellis = inverse))
+        exl3_moe_cpu_planar_layout = lambda K: layouts[K][1],
+        moe_unswizzle_trellis = inverse,
+        cuda_memcpy_async = lambda dst, src, nbytes, kind: ctypes.memmove(dst, src, nbytes)))
     monkeypatch.setattr(mch, "host_to_device", lambda tensor, device: tensor)
     monkeypatch.setattr(mch, "probe_bandwidth", lambda copy: (copy(), 50.0)[1])
 
@@ -122,8 +125,9 @@ def harness(monkeypatch):
         sel, weights = torch.zeros((2, 1), dtype = torch.int64), torch.ones((2, 1))
         st = h._ensure_stream_state("cpu")
         ws = h.next_wslot
-        h._submit_prefill_streamed(index, y, sel, weights, h.specs[index], [0], st,
-                                  [2], sel.flatten(), sel.flatten() + 1, 0)
+        state = h._prepare_prefill_streamed(index, y, sel, weights, h.specs[index], [0], st,
+                                            [2], sel.flatten(), sel.flatten() + 1, 0, 0)
+        h.finish_prefill(state)
         return st, ws
 
     return SimpleNamespace(torch = proxy, tuning = tuning, spec = spec, host = host, run = run,

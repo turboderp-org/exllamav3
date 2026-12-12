@@ -179,8 +179,7 @@ void moe_gemm_pipe
     const int warp_id = t / 32;
     const int lane_id = t % 32;
     const int gw      = threadIdx.x / 32;                        // block-wide warp
-    const int c_row      = lane_id % 16;
-    const int c_col_base = (lane_id >= 16) ? 1 : 0;
+    const int c_row   = lane_id & 15;
 
     const int tiles_k  = size_k / TILESIZE_K;
     const int tiles_n  = size_n / TILESIZE_N;
@@ -201,7 +200,9 @@ void moe_gemm_pipe
     // block that its own 8 weights decode from (exl3_lane_plan, the GEMV tiles core's
     // plan), so the decode reads registers: no LDS staging of the raw words.
     constexpr int R = Exl3LanePlan<bits>::R;
-    const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>(lane_id);
+    uint32_t lp_lane = (uint32_t) lane_id;
+    exl3_opaque(lp_lane);
+    const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>((int) lp_lane);
     uint32_t b_off[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) b_off[r] = lp.off[r];
@@ -299,6 +300,9 @@ void moe_gemm_pipe
     const int st_88 = (bt_col + 8) * BT_STRIDE + ((bt_row + 8) ^ bt_swz(bt_col + 8));
     const int ld_lo = c_row * BT_STRIDE + (0 ^ bt_swz(c_row));
     const int ld_hi = c_row * BT_STRIDE + (8 ^ bt_swz(c_row));
+#if RDNA_WMMA_GFX12
+    const int ld_b_off = (lane_id >= 16) ? ld_hi : ld_lo;
+#endif
 
     // Decode one k-tile's B into staging set par
     auto decode_b = [&] (const uint32_t (&qb)[FN][R], int par)
@@ -324,10 +328,15 @@ void moe_gemm_pipe
         for (int n = 0; n < FN; ++n)
         {
             const half* bt = my_bt + par * BT_SET + n * 16 * BT_STRIDE;
+#if RDNA_WMMA_GFX12
+            u32x4_t v = *(const u32x4_t*) (bt + ld_b_off);
+            frag_b[n].data = __builtin_bit_cast(half8_t, v);
+#else
             u32x4_t lo = *(const u32x4_t*) (bt + ld_lo);
             u32x4_t hi = *(const u32x4_t*) (bt + ld_hi);
             u32x8_t v = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7);
             frag_b[n].data = __builtin_bit_cast(half16_t, v);
+#endif
         }
     };
 
@@ -337,14 +346,19 @@ void moe_gemm_pipe
         #pragma unroll
         for (int m = 0; m < TILEBLOCKS_M; ++m)
         {
-            // rdna_wmma::load_matrix_a's fragment (lane L: row L % 16, this sub_k's 16
-            // consecutive k), read as its two 16-byte halves through the swizzle
+            // rdna_wmma::load_matrix_a's fragment (lane L: row L % 16, this sub_k's
+            // consecutive k: 16 halves on gfx11/emu, 8 halves at K=8*(L>>4)..+7 on gfx12)
             WmmaFragA frag_a;
             const half* a_row_p = a_tile + (m * 16 + c_row) * SH_A_STRIDE;
+#if RDNA_WMMA_GFX12
+            u32x4_t v = *(const u32x4_t*) (a_row_p + (((2 * sub_k + (lane_id >> 4)) ^ a_swz(m * 16 + c_row)) * 8));
+            frag_a.data = __builtin_bit_cast(half8_t, v);
+#else
             u32x4_t lo = *(const u32x4_t*) (a_row_p + (((2 * sub_k    ) ^ a_swz(m * 16 + c_row)) * 8));
             u32x4_t hi = *(const u32x4_t*) (a_row_p + (((2 * sub_k + 1) ^ a_swz(m * 16 + c_row)) * 8));
             u32x8_t v = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7);
             frag_a.data = __builtin_bit_cast(half16_t, v);
+#endif
             #pragma unroll
             for (int n = 0; n < FN; ++n)
                 rdna_wmma::mma_sync(frag_c[m][n], frag_a, frag_b[n]);
@@ -353,7 +367,7 @@ void moe_gemm_pipe
 
     auto out_col = [&] (int n, int j)
     {
-        return (warp_id * FN + n) * 16 + j * 2 + c_col_base;
+        return (warp_id * FN + n) * 16 + rdna_wmma::frag_c_col(lane_id, j);
     };
 
     // par: parity of the tile that closed the column. Its B staging set is free once
@@ -414,15 +428,41 @@ void moe_gemm_pipe
                 {
                     #pragma unroll
                     for (int n = 0; n < FN; ++n)
+                    {
+#if RDNA_WMMA_GFX12
+                        // Unpack as one half8_t: __builtin_bit_cast(half2, v[i]) on the u32x4_t elements is
+                        // miscompiled by AMD clang (23 and 24 at least): only v[0] is loaded and its two halves
+                        // are used for all eight values.
+                        const half8_t prev = __builtin_bit_cast(half8_t, *(const u32x4_t*) (rp + out_col(n, 0)));
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            frag_c[m][n][j] += (float) prev[j];
+#else
                         #pragma unroll
                         for (int j = 0; j < 8; ++j)
                             frag_c[m][n][j] += __half2float(rp[out_col(n, j)]);
+#endif
+                    }
                 }
                 #pragma unroll
                 for (int n = 0; n < FN; ++n)
+                {
+#if RDNA_WMMA_GFX12
+                    half2 h0 = __floats2half2_rn(frag_c[m][n][0], frag_c[m][n][1]);
+                    half2 h1 = __floats2half2_rn(frag_c[m][n][2], frag_c[m][n][3]);
+                    half2 h2 = __floats2half2_rn(frag_c[m][n][4], frag_c[m][n][5]);
+                    half2 h3 = __floats2half2_rn(frag_c[m][n][6], frag_c[m][n][7]);
+                    u32x4_t v = {
+                        __builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
+                        __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3)
+                    };
+                    *(u32x4_t*) (rp + out_col(n, 0)) = v;
+#else
                     #pragma unroll
                     for (int j = 0; j < 8; ++j)
                         rp[out_col(n, j)] = __float2half(frag_c[m][n][j]);
+#endif
+                }
             }
         }
 

@@ -16,6 +16,7 @@ class AsyncGenerator:
         self.generator = Generator(*args, **kwargs)
         self.jobs = {}
         self.error = None
+        self._closed = False
         self.condition = asyncio.Condition()
         self.iteration_task = asyncio.create_task(self._run_iteration())
 
@@ -93,6 +94,9 @@ class AsyncGenerator:
                 del self.jobs[job]
 
     def enqueue(self, job: AsyncJob):
+        if self._closed:
+            raise RuntimeError("AsyncGenerator is closed")
+
         # The iteration task died on a generator exception; surface it to the new job's consumer immediately
         if self.error is not None:
             job.put_result(self.error)
@@ -119,6 +123,7 @@ class AsyncGenerator:
             self.condition.notify_all()
 
     async def close(self):
+        self._closed = True
         self.iteration_task.cancel()
 
         # Force a re-check of the condition to unlock the loop

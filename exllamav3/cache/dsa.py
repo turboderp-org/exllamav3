@@ -1,9 +1,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import torch
 from ..constants import PAGE_SIZE
 from .cache import Cache, CacheLayer
 from .recurrent import new_checkpoint_handle, mp_cache_recurrent_stash, mp_cache_recurrent_unstash, host_copy
+if TYPE_CHECKING:
+    from ..model import Config
 
 """
 Cache state for DSA (DeepSeek-V4-style hybrid sparse attention) layers, split along the

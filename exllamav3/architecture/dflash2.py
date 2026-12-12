@@ -68,6 +68,13 @@ class DFlash2Config(DFlashConfig):
             [float, int], ["dflash_config->output_multiplier", "output_multiplier"], 1.0))
         self.final_logit_softcapping = float(self.read_cfg(
             [float, int], ["dflash_config->final_logit_softcapping", "final_logit_softcapping"], 0.0))
+        # Where the selector softcaps: on the unary logits before the pairwise correction is added (the
+        # original DFlash2 release), or on the corrected score (Inkling-2-Mini-DFlash2). The walk is an argmax
+        # and the softcap is monotonic, so "after_correction" walks the uncapped logits and caps confidence
+        self.selector_softcap_mode = self.read_cfg(
+            str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
+        assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
+            "DFlash2 selector_softcap_mode must be before_correction or after_correction"
         assert 0 < self.conv_kernel_size <= self.block_size, \
             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
@@ -238,7 +245,7 @@ class DFlash2Model(Model):
         })
 
 
-    def attach_to(self, target):
+    def _resolve_target(self, target) -> tuple[dict, int]:
         if target.config.vocab_size != self.config.vocab_size:
             raise ValueError(
                 f"DFlash2 vocabulary size {self.config.vocab_size} does not match "
@@ -253,9 +260,52 @@ class DFlash2Model(Model):
             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
         if target.logit_layer_idx is None:
             raise ValueError("DFlash2 target has no compatible LM head")
-        if any(not 0 <= layer_id < target.config.num_hidden_layers
-               for layer_id in self.config.target_layer_ids):
+        # A looped target (Inkling2) runs some layers more than once. Its drafters count taps in layer
+        # executions, ending at the final norm's output, as its built-in head does
+        loop_map = getattr(target.config, "loop_layer_map", None)
+        visits = loop_map() if loop_map is not None else None
+        verifier = {"export_state_layers": set(self.config.target_layer_ids)}
+        embed_modules = 1
+        if visits:
+            from .inkling2_loop_mtp import inkling2_tap_exports
+            norm = target.modules[target.logit_layer_idx - 1] if target.logit_layer_idx > 0 else None
+            if not isinstance(norm, RMSNorm):
+                raise ValueError("DFlash2: the looped target has no final norm before its head")
+            try:
+                exports = inkling2_tap_exports(visits, list(self.config.target_layer_ids))
+            except AssertionError as e:
+                raise ValueError(str(e)) from e
+            verifier = {
+                "export_state_layers": set(exports),
+                "export_state_norm_keys": {norm.key},
+            }
+            # The anchor and mask tokens enter as the target embeds them, through its embedding norm
+            # (Inkling2LoopModel: Embedding, embed_norm, then the block-state expansion)
+            embed_norm = target.modules[1] if len(target.modules) > 1 else None
+            if not (isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm")):
+                raise ValueError("DFlash2: the looped target has no embedding norm after its embedding table")
+            if getattr(target, "loaded_tp", False):
+                raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
+            embed_modules = 2
+        elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                 for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
+        return verifier, embed_modules
+
+
+    def verifier_params_for(self, target) -> dict:
+        """Resolved draft_verifier_params for target (used by autosplit before attach_to runs)"""
+        verifier, _ = self._resolve_target(target)
+        return verifier
+
+
+    def attach_to(self, target):
+        # Built from defaults on every attach and installed only once validated, so attaching to another
+        # target never keeps the previous one's taps or embedding modules
+        verifier, embed_modules = self._resolve_target(target)
+        self.draft_verifier_params.pop("export_state_norm_keys", None)
+        self.draft_verifier_params.update(verifier)
+        self.input_layer.embed_modules = embed_modules
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
 
@@ -285,43 +335,61 @@ class DFlash2Model(Model):
         # The generator stages the block ids in pinned memory: upload without a host sync
         anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
         export_conf = params.get("export_draft_conf", False)
+        cap = self.config.final_logit_softcapping or 0.0
+        after = getattr(self.config, "selector_softcap_mode", "before_correction") == "after_correction"
+        # One rule on every head path (dense, sparse, tensor-parallel): the drafter's softcap goes on the unary
+        # logits before the selector's correction, or on the corrected score after it. The walk is an argmax and the
+        # softcap monotonic, so "after_correction" walks uncapped logits and caps only the exported confidence (if
+        # cap > 0). In "after_correction" or when cap > 0, a self-capping head (Inkling2) hands over raw logits so
+        # they are capped at most once by the drafter's rule; in "before_correction" with cap == 0, the head's own
+        # output is used as is
+        raw = after or cap > 0.0
+        topk_cap = 0.0 if after else cap
+        head_params = {"head_raw_logits": True} if raw else {}
+        # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
+        vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         if target.loaded_tp:
             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
             # the head and the candidates are merged on the output device, so only k ids and scores per
             # row cross the ranks, never the logits. The drafter stays on one device
             staged = target.tp_producer.send(state[:, 1:].half())
             unary, cands = target.tp_dispatch_lm_head_topk(
-                (staged, {}), self.selector.top_k,
-                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
+                (staged, head_params), self.selector.top_k,
+                scale = self.config.output_multiplier, softcap = topk_cap,
+                vocab_size = vocab_size,
             )
             out, confidence = self.selector.walk_candidates(
                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
                 return_confidence = export_conf,
             )
             if export_conf:
-                params["draft_conf"] = confidence
+                params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
             return out
 
         lm = target.modules[target.logit_layer_idx]
-        sh = lm.sparse_head
+        sh = getattr(lm, "sparse_head", None)
         flag = params.get("sparse_head") if sh is not None else None
-        if flag is True and sh.ready:
+        # A subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows
+        if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
             # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
             unary, cands = sh.topk(
                 lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
-                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
+                scale = self.config.output_multiplier, softcap = topk_cap,
+                head_softcap = not raw, vocab_size = vocab_size,
             )
-            out, confidence = self.selector.walk_candidates(
-                to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
-                return_confidence = export_conf,
-            )
-            if export_conf:
-                params["draft_conf"] = confidence
-            return out
-        logits = lm.prepare_for_device(state.half(), params)
-        logits = lm.forward(logits, params)
+            if cands.shape[-1] == self.selector.top_k:
+                out, confidence = self.selector.walk_candidates(
+                    to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                    return_confidence = export_conf,
+                )
+                if export_conf:
+                    params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
+                return out
+        lm_params = dict(params, **head_params) if raw else params
+        logits = lm.prepare_for_device(state.half(), lm_params)
+        logits = lm.forward(logits, lm_params)
         if flag == "probe":
-            full_ids = torch.argmax(logits[:, 1:, :target.config.vocab_size], dim = -1)
+            full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
             sh.record_probe(full_ids, sparse_ids)
         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
@@ -332,13 +400,21 @@ class DFlash2Model(Model):
         out, confidence = self.selector.walk_block(
             to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
             return_confidence = export_conf,
-            vocab_size = target.config.vocab_size,
+            vocab_size = vocab_size,
             scale = self.config.output_multiplier,
-            softcap = self.config.final_logit_softcapping,
+            softcap = topk_cap,
         )
         if export_conf:
-            params["draft_conf"] = confidence
+            params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
         return out
+
+
+    @staticmethod
+    def _cap_conf(confidence: torch.Tensor | None, cap: float) -> torch.Tensor | None:
+        # The winning scores in the trained (softcapped) scale when the walk ran on uncapped logits
+        if confidence is None or cap <= 0.0:
+            return confidence
+        return torch.tanh(confidence / cap) * cap
 
 
     def default_load_shape_dtype(self, chunk_size):

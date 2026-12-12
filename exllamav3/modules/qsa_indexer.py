@@ -524,6 +524,7 @@ class QSAIndexer(Module):
         block_table: torch.Tensor,
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
+        seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
@@ -541,7 +542,8 @@ class QSAIndexer(Module):
         dev = x.device
         cr, H, dk = self.compress_ratio, self.n_heads, self.head_dim
         R = bsz * seqlen
-        seqlens = get_for_device(params, "cache_seqlens", dev, None)
+        if seqlens is None:
+            seqlens = get_for_device(params, "cache_seqlens", dev, None)
         if seqlens is None or seqlens.dtype != torch.int32:
             seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
@@ -726,8 +728,14 @@ class QSAIndexer(Module):
         from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
         is_quant = isinstance(layer, CacheLayer_quant)
-        if not is_quant:
-            page_size = layer.k.shape[1]
+        if (not is_quant) or layer.compand_a == 0.0:
+            if is_quant:
+                qk, sk, qv, sv, kb, vb = layer.get_qkv()
+                k_u, v_u, qc_u, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
+            else:
+                k_u = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
+                v_u = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                qc_u, page_size = None, layer.k.shape[1]
             cr = self.compress_ratio
             if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
                                       attn.num_kv_heads, attn.head_dim, cr, page_size)
@@ -736,8 +744,6 @@ class QSAIndexer(Module):
                     kp = -(-self.block_topk // 32) * 32
                     pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
                     o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
-                    k_flat = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-                    v_flat = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
                     pool_flat = layer.pooled.view(-1, self.head_dim)
                     epp = layer.pooled.shape[1]
                     bt = block_table.int()
@@ -749,9 +755,10 @@ class QSAIndexer(Module):
                             pool_idx, block_table = bt_b, epp = epp, expand = False,
                         )
                         qsa_sparse_attend_union(
-                            q[b].contiguous(), k_flat, v_flat, pool_idx, pos0,
+                            q[b].contiguous(), k_u, v_u, pool_idx, pos0,
                             self.block_topk, cr, attn.sm_scale,
                             block_table = bt_b, page_size = page_size, out = o[b],
+                            qc = qc_u, n_kv_heads = attn.num_kv_heads,
                         )
                     return o
                 except NoFittingConfig:

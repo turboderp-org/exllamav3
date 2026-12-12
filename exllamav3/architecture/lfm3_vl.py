@@ -321,10 +321,8 @@ class Lfm3VlVisionModel(Model):
         resample = getattr(Image.Resampling, self.config.resample.upper())
 
         if not isinstance(images, list):
-            mode = "image"
             images = [images]
         else:
-            mode = "video"
             frames = len(images)
             images = images[:frames]
 
@@ -386,7 +384,6 @@ class Lfm3VlVisionModel(Model):
         image,
         text_alias: str | None = None,
     ):
-        v = self.config.vision
 
         if isinstance(image, list):
             assert text_alias is None, "Cannot apply single alias to list of images"

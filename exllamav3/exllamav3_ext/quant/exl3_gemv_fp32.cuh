@@ -68,6 +68,45 @@ bool exl3_mgemm_fp32_try_launch
     Graph* graph
 );
 
+// Fused sliced mgemm + GDN causal conv1d + SiLU epilogue (mul1, c_fp32=true, M=1 for K=1..8,
+// M=2..4 for K=5..8). Slices with conv_col_off_list[mat_idx] >= 0 run depthwise conv1d + SiLU +
+// conv_state update directly after the output Hadamard transform into conv_out (skipping s.qkv
+// HBM traffic and the separate conv1d launch); slices with < 0 (z) write fp32 output normally.
+bool exl3_mgemm_fp32_conv1d_try_launch
+(
+    const half* A_ptr,
+    const uintptr_t* B_ptr_ptr,
+    void* C_ptr,
+    const uintptr_t* suh_ptr_ptr,
+    const uintptr_t* svh_ptr_ptr,
+    const int* size_n_list_ptr,
+    void** c_list_ptr,
+    const int* n_stride_list_ptr,
+    const int* had_src_list_ptr,
+    const int* conv_col_off_list_ptr,
+    void* conv_state_ptr,
+    const int* conv_slots_ptr,
+    const void* conv_weight_ptr,
+    const void* conv_bias_ptr,
+    void* conv_out_ptr,
+    int conv_dim,
+    int conv_state_size,
+    int conv_K,
+    int conv_bsz,
+    bool conv_history,
+    int size_m,
+    int size_k,
+    int size_n,
+    int bszm_in,
+    int bszm_out,
+    int K,
+    bool half_k,
+    int cb,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+);
+
 bool exl3_moe_coop_fp32_try_launch
 (
     const MoeCoopParams& p,

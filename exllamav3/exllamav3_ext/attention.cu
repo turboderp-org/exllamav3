@@ -53,7 +53,6 @@ __global__ void kv_cache_update_kernel_paged
     const int tid         = threadIdx.x;
 
     const int d0 = tid * 2;
-    const int d1 = d0 + 1;
 
     const int64_t batch  = bt_idx / kv_append_len;
     const int64_t kv_pos = bt_idx % kv_append_len;
@@ -853,7 +852,6 @@ void bighead_attn_paged
     const int64_t n_kv_heads     = k.size(2);
 
     const int64_t num_cache_pages   = k_cache.size(0);
-    const int64_t page_size         = k_cache.size(1);
     const int64_t num_pages_per_seq = block_table.size(1);
 
     TORCH_CHECK(k.size(0) == bsz, "k batch mismatch");

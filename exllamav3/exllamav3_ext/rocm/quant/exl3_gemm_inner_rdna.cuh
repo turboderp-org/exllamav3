@@ -172,8 +172,7 @@ void exl3_gemm_kernel_inner
     const int lane_id = t % 32;
 
     // RDNA C fragment mapping, used by every output path below.
-    const int c_row      = lane_id % 16;
-    const int c_col_base = (lane_id >= 16) ? 1 : 0;
+    const int c_row = lane_id & 15;
 
     // Dimensions
     const int tiles_k  = size_k / TILESIZE_K;
@@ -496,7 +495,7 @@ void exl3_gemm_kernel_inner
     // Column of the output tile owned by element j of fragment n.
     auto out_col = [&] (int n, int j)
     {
-        return (warp_id * FRAGS_N_PER_WARP + n) * 16 + j * 2 + c_col_base;
+        return (warp_id * FRAGS_N_PER_WARP + n) * 16 + rdna_wmma::frag_c_col(lane_id, j);
     };
 
     auto read_sum_gl = [&] ()
