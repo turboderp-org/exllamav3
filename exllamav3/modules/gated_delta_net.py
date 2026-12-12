@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear
-from .linear import has_runtime_lora, lora_epoch
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
@@ -912,6 +912,9 @@ class GatedDeltaNet(Module):
                 self.o_proj.inner.bc,
                 self.ba_weight_t,
                 self.ba_bias,
+                # the b/a linears behind the merged GEMV, for their runtime LoRA deltas
+                self.b_proj.inner.bc,
+                self.a_proj.inner.bc,
                 self.dt_bias,
                 self.a_log,
                 self.num_k_heads,
@@ -1200,14 +1203,17 @@ class GatedDeltaNet(Module):
 
     def _lora_refresh(self):
         # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
-        # detached (lora_epoch): the graphed decode path and sliced qkv/z bundle read base weights
-        # directly and decline while an adapter is attached
+        # detached (lora_epoch): the graphed decode path needs the qkv/z/b/a/o adapters handed
+        # to the C++ linears (lora_graphed syncs them) and, in KDA mode, none at all; the sliced
+        # qkv/z bundle carries no adapter
         self._lora_epoch = lora_epoch.value
         self._lora_qkvz = has_runtime_lora(self.qkv_proj, self.z_proj)
-        self._lora_bc = not has_runtime_lora(
-            self.qkv_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj,
-            self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj,
-            self.f_proj, self.g_proj,
+        self._lora_bc = (
+            lora_graphed(self.qkv_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj)
+            if not self.kda else
+            not has_runtime_lora(self.qkv_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj,
+                                 self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj,
+                                 self.f_proj, self.g_proj)
         )
 
     @override

@@ -12,7 +12,7 @@ from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass, replace
 from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
-from .linear import has_runtime_lora, lora_epoch
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -1148,7 +1148,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self._experts_lora = has_runtime_lora(*self.gates, *self.ups, *self.downs)
         self._shared_gate_lora = has_runtime_lora(self.shared_gate)
         self._sh_fused_lora = bool(self.bc_sh_exp) and (
-            has_runtime_lora(*self.shared_experts.gates, *self.shared_experts.ups,
+            not lora_graphed(*self.shared_experts.gates, *self.shared_experts.ups,
                              *self.shared_experts.downs) or
             self._shared_gate_lora
         )
