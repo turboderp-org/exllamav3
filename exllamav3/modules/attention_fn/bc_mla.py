@@ -66,6 +66,7 @@ class BCMLA:
         self.w_kv = m.kv_a_proj_with_mqa.out_features
 
         self.sysmem = bool(getattr(layer, "sysmem", False))
+        self.dsa_block_h = 16
         self.quant = isinstance(layer, CacheLayer_MLA_quant)
         if self.quant:
             self.cache_ckv, self.cache_scales, self.cache_kpe, self.k_bits = layer.get_qc()
@@ -511,10 +512,6 @@ class BCMLA:
                          MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
             if bsz > 1:
                 dsa_arr = g_tensor_cache.get(dev, (2, MAX_BSZ), torch.int32, "bcm_dsa_arr")
-            # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
-            ws_ml = sbuf("bcm_dsa_wsml", R * hb * N_SPLITS * BLOCK_H * 2, dtype = torch.float)
-            ws_acc = sbuf("bcm_dsa_wsacc", R * hb * N_SPLITS * BLOCK_H * D_c, dtype = torch.float)
-            self.slot_indices[(bsz, q_len)] = indices
 
             # Packed latent cache: the gather kernel reads the int32 pages through the
             # shared QC loaders (scales + H32 appended to the runtime args)
@@ -531,24 +528,6 @@ class BCMLA:
                 "H", "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "compress_rate", "scale",
                 "HAS_WINDOW", "DENSE_POOL", "BLOCK_H", "BLOCK_N", "BLOCK_W", "SEQ",
                 "MULTIROW", "DEBUG_BOUNDS", "DEBUG_PAGES", "Q_SPLIT", "OUT_LATENT", "QC")}
-            split_pr32 = ROCM if regime == 2 else pr32
-            consts_s = dict(
-                H = H, page_size = PAGE_SIZE, D_c = D_c,
-                D_c_pad = 1 << (D_c - 1).bit_length(), D_r = D_r, K_pad = kp,
-                compress_rate = 1, scale = float(self.sm_scale),
-                HAS_WINDOW = False, DENSE_POOL = False,
-                BLOCK_H = BLOCK_H, BLOCK_N = 32, BLOCK_W = 16,
-                # MULTIROW under Q_SPLIT only routes each job to its own block-table row;
-                # the per-job state args stay scalar (causality lives in the selection)
-                SEQ = q_len, MULTIROW = 1 if bsz > 1 else 0,
-                DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
-                Q_SPLIT = 1, OUT_LATENT = 1,
-                QC = self.k_bits if self.quant else 0,
-            )
-            # ROCm: 8 warps spill far less to scratch on these parts
-            k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2,
-                                          pointer_range_32 = split_pr32)
-
             sig_c = {
                 "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
                 "derot_inv_freq": "*fp32:16",
@@ -557,14 +536,53 @@ class BCMLA:
             } | {n: "constexpr" for n in (
                 "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
                 "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
-            consts_c = dict(
-                H = H, D_c = D_c, D_r = D_r, HAS_SINKS = self.sinks is not None, DEROTATE = False,
-                HPG = 0, BLOCK_H = BLOCK_H, BLOCK_D = 128,
-                SEQ = 1, MULTIROW = 0, OUT_LATENT = 1,
-                QC = self.k_bits if self.quant else 0,
-            )
-            k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
-                                            pointer_range_32 = ROCM)
+
+            if regime == 1 and self.sysmem and H >= 32:
+                # Host-backed pools bypass GPU L2: merge 32 heads into one head-block when shared
+                # memory fits so each split halves its PCIe cache reads without changing math
+                dsa_ladder = ((32, 32, 2), (32, 32, 1), (16, 32, 2))
+            else:
+                dsa_ladder = ((16, 32, 2),)
+
+            split_pr32 = ROCM if regime == 2 else pr32
+            for idx_cfg, (bh, bn, ns) in enumerate(dsa_ladder):
+                consts_s = dict(
+                    H = H, page_size = PAGE_SIZE, D_c = D_c,
+                    D_c_pad = 1 << (D_c - 1).bit_length(), D_r = D_r, K_pad = kp,
+                    compress_rate = 1, scale = float(self.sm_scale),
+                    HAS_WINDOW = False, DENSE_POOL = False,
+                    BLOCK_H = bh, BLOCK_N = bn, BLOCK_W = 16,
+                    # MULTIROW under Q_SPLIT only routes each job to its own block-table row;
+                    # the per-job state args stay scalar (causality lives in the selection)
+                    SEQ = q_len, MULTIROW = 1 if bsz > 1 else 0,
+                    DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+                    Q_SPLIT = 1, OUT_LATENT = 1,
+                    QC = self.k_bits if self.quant else 0,
+                )
+                consts_c = dict(
+                    H = H, D_c = D_c, D_r = D_r, HAS_SINKS = self.sinks is not None, DEROTATE = False,
+                    HPG = 0, BLOCK_H = bh, BLOCK_D = 128,
+                    SEQ = 1, MULTIROW = 0, OUT_LATENT = 1,
+                    QC = self.k_bits if self.quant else 0,
+                )
+                try:
+                    # ROCm: 8 warps spill far less to scratch on these parts
+                    k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, ns,
+                                                  pointer_range_32 = split_pr32)
+                    k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
+                                                    pointer_range_32 = ROCM)
+                    BLOCK_H = bh
+                    break
+                except BCKernelTooLarge:
+                    if idx_cfg == len(dsa_ladder) - 1:
+                        raise
+
+            hb = -(-H // BLOCK_H)
+            self.dsa_block_h = BLOCK_H
+            # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
+            ws_ml = sbuf("bcm_dsa_wsml", R * hb * N_SPLITS * BLOCK_H * 2, dtype = torch.float)
+            ws_acc = sbuf("bcm_dsa_wsacc", R * hb * N_SPLITS * BLOCK_H * D_c, dtype = torch.float)
+            self.slot_indices[(bsz, q_len)] = indices
 
         self.bc.configure_slot_dsa(
             bsz, q_len, regime, x_st, kidx, kidx_n, qidx, wts, scores, indices,

@@ -934,6 +934,74 @@ def _build_exl3_mla(directory, device, H = 32, hidden = 512, kv_lora = 512, nope
 
 
 @pytest.mark.parametrize("quant", [False, True])
+def test_mla_sysmem_bcmla_block_h32_bit_exact_vs_vram(tmp_path, device, quant):
+    import exllamav3.modules.attention_fn.bc_mla as bcm
+    from exllamav3.modules.attention_fn.smem import smem_limit
+    from testlib.mla import cached_params
+
+    H, hidden, topk = 32, 512, 64
+    module = _build_exl3_mla(
+        tmp_path, device, H = H, hidden = hidden, seed = 91,
+        indexer_mode = "shared", index_head_dim = 128, index_topk = topk, key_sinks = "sinks",
+    )
+
+    n_pages = 4
+    num_tokens = n_pages * PAGE_SIZE
+    cls = CacheLayer_MLA_quant if quant else CacheLayer_MLA_fp16
+    kw = dict(k_bits = 8) if quant else {}
+    gpu_l = cls(None, module, 1, num_tokens, sysmem = False, **kw)
+    sys_l = cls(None, module, 2, num_tokens, sysmem = True, **kw)
+    gpu_l.alloc(device)
+    sys_l.alloc(device)
+
+    perm = torch.randperm(n_pages, dtype = torch.int32, device = device).unsqueeze(0)
+    prefill = PAGE_SIZE - 2
+    dec_steps = 4
+    total = prefill + dec_steps
+    torch.manual_seed(92)
+    x = (torch.randn((1, total, hidden), device = device) * 0.03).half()
+
+    def step_run(layer):
+        seqlens = torch.zeros((1,), dtype = torch.int32, device = device)
+        outs = []
+        # Prefill chunk via sparse path
+        idx_pf = torch.randint(0, prefill, (prefill, topk), dtype = torch.int32, device = device)
+        p = cached_params(layer, perm, seqlens)
+        p["dsa_topk_indices"] = idx_pf
+        outs.append(module.forward(x[:, :prefill].contiguous(), p))
+        seqlens = seqlens + prefill
+        # Decode steps: BCMLA warmup -> capture -> replay -> page boundary crossing
+        for d in range(dec_steps):
+            cur = prefill + d + 1
+            idx_d = torch.randint(0, cur, (1, topk), dtype = torch.int32, device = device)
+            pd = cached_params(layer, perm, seqlens)
+            pd["dsa_topk_indices"] = idx_d
+            outs.append(module.forward(x[:, cur - 1 : cur].contiguous(), pd))
+            seqlens = seqlens + 1
+        return outs
+
+    # Reset generator cleanly for shared topk selections across gpu/sys runs
+    torch.manual_seed(93)
+    outs_gpu = step_run(gpu_l)
+    torch.manual_seed(93)
+    outs_sys = step_run(sys_l)
+
+    for og, os_ in zip(outs_gpu, outs_sys):
+        torch.testing.assert_close(os_, og, rtol = 0, atol = 0)
+
+    if bcm.bc_attn_enable:
+        bcm_gpu = module.dispatch_cache.get(("bcm", id(gpu_l)))
+        bcm_sys = module.dispatch_cache.get(("bcm", id(sys_l)))
+        assert bcm_gpu and bcm_gpu.dsa_block_h == 16
+        assert bcm_sys
+        if smem_limit(device) >= 65536:
+            assert bcm_sys.dsa_block_h == 32
+
+    gpu_l.free()
+    sys_l.free()
+
+
+@pytest.mark.parametrize("quant", [False, True])
 def test_mla_sysmem_bcmla_external_staged_parity(tmp_path, device, quant):
     import exllamav3.modules.attention_fn.bc_mla as bcm
     from testlib.mla import cached_params
