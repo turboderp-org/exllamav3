@@ -224,6 +224,40 @@ void BC_Attention::set_qsa
     qsa_pool_plane = std::move(_pool_plane);
 }
 
+void BC_Attention::set_hot
+(
+    at::Tensor _hot_k,
+    at::Tensor _hot_v,
+    c10::optional<at::Tensor> _hot_k_scales,
+    c10::optional<at::Tensor> _hot_v_scales,
+    at::Tensor _slot_of,
+    at::Tensor _owner,
+    at::Tensor _stamp,
+    at::Tensor _claim,
+    at::Tensor _state,
+    at::Tensor _misses,
+    at::Tensor _vbt
+)
+{
+    TORCH_CHECK(qsa, "BC_Attention: set_hot requires set_qsa first");
+    TORCH_CHECK(_hot_k_scales.has_value() == quant_cache && _hot_v_scales.has_value() == quant_cache,
+                "BC_Attention: hot scale planes iff quantized cache");
+    TORCH_CHECK(_vbt.dim() == 2 && _vbt.dtype() == at::kInt && _vbt.is_contiguous(),
+                "BC_Attention: vbt must be contiguous int32 (rows, stride)");
+    hot = true;
+    hot_k = std::move(_hot_k);
+    hot_v = std::move(_hot_v);
+    hot_k_scales = std::move(_hot_k_scales);
+    hot_v_scales = std::move(_hot_v_scales);
+    hot_slot_of = std::move(_slot_of);
+    hot_owner = std::move(_owner);
+    hot_stamp = std::move(_stamp);
+    hot_claim = std::move(_claim);
+    hot_state = std::move(_state);
+    hot_misses = std::move(_misses);
+    hot_vbt = std::move(_vbt);
+}
+
 void BC_Attention::set_head_clip
 (
     c10::optional<at::Tensor> _q_scale,
@@ -519,6 +553,107 @@ void BC_Attention::configure_slot_qsa
         s.qsa_splits = qsa_splits;
         s.qsa_split_len = qsa_split_len;
         s.qsa_programs = qsa_programs;
+    }
+}
+
+void BC_Attention::configure_slot_hot
+(
+    int bsz,
+    int q_len,
+    int regime,
+    std::shared_ptr<TritonKernel> k_claim,
+    std::shared_ptr<TritonKernel> k_fill,
+    std::shared_ptr<TritonKernel> k_map,
+    int gx,
+    int gy,
+    int fill_programs
+)
+{
+    TORCH_CHECK(hot, "BC_Attention: configure_slot_hot without set_hot");
+    Slot& s = slot(bsz, q_len, regime);
+    TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_hot");
+    TORCH_CHECK(k_claim && k_fill && k_map && gx > 0 && gy > 0 && fill_programs > 0,
+                "BC_Attention: hot stages missing");
+    s.k_hot_claim = std::move(k_claim);
+    s.k_hot_fill = std::move(k_fill);
+    s.k_hot_map = std::move(k_map);
+    s.hot_gx = gx;
+    s.hot_gy = gy;
+    s.hot_fill_programs = fill_programs;
+}
+
+void BC_Attention::hot_stages
+(
+    Slot& s,
+    const at::Tensor& cache_seqlens,
+    const at::Tensor& block_table,
+    void* pool_idx,
+    cudaStream_t stream,
+    Graph* graph
+)
+{
+    TORCH_CHECK(s.k_hot_claim, "BC_Attention: slot has no hot stages");
+    void* state = hot_state.data_ptr();
+    {
+        std::vector<void*> args =
+        {
+            (void*) block_table.data_ptr(),
+            (void*) cache_seqlens.data_ptr(),
+            pool_idx,
+            (void*) hot_slot_of.data_ptr(),
+            (void*) hot_owner.data_ptr(),
+            (void*) hot_stamp.data_ptr(),
+            (void*) hot_claim.data_ptr(),
+            state,
+            (void*) hot_misses.data_ptr(),
+            (void*) (intptr_t) (int) block_table.size(1),
+        };
+        s.k_hot_claim->launch(s.hot_gx, s.hot_gy, 1, args, stream);
+        if (graph)
+        {
+            graph->record_param(s.k_hot_claim->handle(), GP_attn_block_table, 0);
+            graph->record_param(s.k_hot_claim->handle(), GP_attn_seqlens, 1);
+            graph->record_param(s.k_hot_claim->handle(), GP_attn_num_pages, 9, 4);
+            graph->record_param(s.k_hot_claim->handle(), GP_end, 0);
+        }
+    }
+    {
+        void* dead = state;
+        std::vector<void*> args =
+        {
+            (void*) cache_k.data_ptr(), (void*) hot_k.data_ptr(),
+            (void*) cache_v.data_ptr(), (void*) hot_v.data_ptr(),
+            quant_cache ? (void*) cache_k_scales.value().data_ptr() : dead,
+            quant_cache ? (void*) hot_k_scales.value().data_ptr() : dead,
+            quant_cache ? (void*) cache_v_scales.value().data_ptr() : dead,
+            quant_cache ? (void*) hot_v_scales.value().data_ptr() : dead,
+            (void*) hot_slot_of.data_ptr(),
+            (void*) hot_owner.data_ptr(),
+            (void*) hot_stamp.data_ptr(),
+            state,
+            (void*) hot_misses.data_ptr(),
+        };
+        s.k_hot_fill->launch(s.hot_fill_programs, 1, 1, args, stream);
+    }
+    {
+        std::vector<void*> args =
+        {
+            (void*) block_table.data_ptr(),
+            (void*) cache_seqlens.data_ptr(),
+            pool_idx,
+            (void*) hot_slot_of.data_ptr(),
+            state,
+            (void*) hot_vbt.data_ptr(),
+            (void*) (intptr_t) (int) block_table.size(1),
+        };
+        s.k_hot_map->launch(s.hot_gx, s.hot_gy, 1, args, stream);
+        if (graph)
+        {
+            graph->record_param(s.k_hot_map->handle(), GP_attn_block_table, 0);
+            graph->record_param(s.k_hot_map->handle(), GP_attn_seqlens, 1);
+            graph->record_param(s.k_hot_map->handle(), GP_attn_num_pages, 6, 4);
+            graph->record_param(s.k_hot_map->handle(), GP_end, 0);
+        }
     }
 }
 
@@ -1062,29 +1197,35 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_expand->handle(), GP_end, 0);
             }
         }
+        if (hot)
+            hot_stages(s, cache_seqlens, block_table, (void*) s.qsa_pool_idx.data_ptr(), stream, graph);
         {
             // Single-job passes num_pages_per_seq 0 (all rows read block-table row 0); batched
             // passes the live block-table stride so row r selects job (r / SEQ)'s block-table row
+            void* att_bt = hot ? hot_vbt.data_ptr() : block_table.data_ptr();
+            int att_stride = !multirow ? 0 : hot ? (int) hot_vbt.size(1) : (int) block_table.size(1);
+            void* att_ks = quant_cache ? (hot ? hot_k_scales.value().data_ptr() : cache_k_scales.value().data_ptr()) : s.q.data_ptr();
+            void* att_vs = quant_cache ? (hot ? hot_v_scales.value().data_ptr() : cache_v_scales.value().data_ptr()) : s.q.data_ptr();
             std::vector<void*> args =
             {
                 (void*) s.q.data_ptr(),
-                (void*) cache_k.data_ptr(),
-                (void*) cache_v.data_ptr(),
-                (void*) block_table.data_ptr(),
+                hot ? hot_k.data_ptr() : cache_k.data_ptr(),
+                hot ? hot_v.data_ptr() : cache_v.data_ptr(),
+                att_bt,
                 (void*) s.qsa_indices.data_ptr(),
                 (void*) s.partial_o.data_ptr(),
                 (void*) s.partial_ml.data_ptr(),
                 (void*) (intptr_t) (int) s.qsa_indices.size(1),
-                (void*) (intptr_t) (multirow ? (int) block_table.size(1) : 0),
+                (void*) (intptr_t) att_stride,
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) (intptr_t) s.qsa_split_len,
                 // Packed K/V pages: group scales + H32 (dead args for fp16 caches)
-                (void*) (quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr()),
-                (void*) (quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr()),
+                att_ks,
+                att_vs,
                 (void*) h32.data_ptr(),
             };
             s.k_qsa_split->launch(s.qsa_programs, s.qsa_splits, 1, args, stream);
-            if (graph)
+            if (graph && !hot)
             {
                 graph->record_param(s.k_qsa_split->handle(), GP_attn_block_table, 3);
                 if (multirow)
@@ -1112,18 +1253,21 @@ void BC_Attention::run_gr
     {
 
     // Flash-decoding split kernel + combine, with the split configuration derived from the
-    // current block-table bound per call
-    void* scales_k = quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr();
-    void* scales_v = quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr();
+    // current block-table bound per call. An offloaded layer faults the active blocks into the
+    // VRAM hot pool and reads them through hot_vbt (static stride), keeping the same split geometry
+    if (hot)
+        hot_stages(s, cache_seqlens, block_table, hot_state.data_ptr(), stream, graph);
+    void* scales_k = quant_cache ? (hot ? hot_k_scales.value().data_ptr() : cache_k_scales.value().data_ptr()) : s.q.data_ptr();
+    void* scales_v = quant_cache ? (hot ? hot_v_scales.value().data_ptr() : cache_v_scales.value().data_ptr()) : s.q.data_ptr();
     int num_splits, split_len;
     split_config((int) block_table.size(1), page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
     {
         std::vector<void*> args =
         {
             (void*) s.q.data_ptr(),
-            (void*) cache_k.data_ptr(),
-            (void*) cache_v.data_ptr(),
-            (void*) block_table.data_ptr(),
+            hot ? hot_k.data_ptr() : cache_k.data_ptr(),
+            hot ? hot_v.data_ptr() : cache_v.data_ptr(),
+            hot ? hot_vbt.data_ptr() : block_table.data_ptr(),
             (void*) cache_seqlens.data_ptr(),
             (void*) s.o.data_ptr(),
             (void*) s.partial_o.data_ptr(),
@@ -1132,7 +1276,7 @@ void BC_Attention::run_gr
             scales_v,
             (void*) h32.data_ptr(),
             (void*) (intptr_t) split_len,
-            (void*) (intptr_t) (int) block_table.size(1),
+            (void*) (intptr_t) (hot ? (int) hot_vbt.size(1) : (int) block_table.size(1)),
             (void*) (intptr_t) num_splits,
             (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
         };
@@ -1147,10 +1291,12 @@ void BC_Attention::run_gr
         s.k_split->launch(s.programs, s.splits_cap, 1, args, stream);
         if (graph)
         {
-            graph->record_param(s.k_split->handle(), GP_attn_block_table, 3);
+            if (!hot)
+                graph->record_param(s.k_split->handle(), GP_attn_block_table, 3);
             graph->record_param(s.k_split->handle(), GP_attn_seqlens, 4);
             graph->record_param(s.k_split->handle(), GP_attn_split_len, 11, 4);
-            graph->record_param(s.k_split->handle(), GP_attn_num_pages, 12, 4);
+            if (!hot)
+                graph->record_param(s.k_split->handle(), GP_attn_num_pages, 12, 4);
             graph->record_param(s.k_split->handle(), GP_attn_num_splits, 13, 4);
             graph->record_param(s.k_split->handle(), GP_end, 0);
         }
@@ -1234,6 +1380,7 @@ void BC_Attention::run
     TORCH_CHECK(s.configured, "BC_Attention: slot not configured");
     TORCH_CHECK(x.is_contiguous() && y.is_contiguous(), "BC_Attention: x and y must be contiguous");
     TORCH_CHECK(regime == 0 || qsa || kv_conv, "BC_Attention: regime without a QSA indexer or convolutions");
+    TORCH_CHECK(!hot || bsz <= hot_vbt.size(0), "BC_Attention: batch exceeds hot block table rows");
     TORCH_CHECK(xk.has_value() == xv.has_value() && (!xk || (xk.value().is_contiguous() && xv.value().is_contiguous())),
                 "BC_Attention: xk and xv come together, contiguous");
     // The captured graph holds the projections of one input form
@@ -1406,6 +1553,16 @@ void BC_Attention::run
         }
     }
 
+    auto push_hot = [&]()
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        }
+    };
+
     if (qsa && regime == 1)
     {
         // Indexer-query rope (when !qsa_fused_prep), scoring/top-k bounds (in block units), tail
@@ -1439,8 +1596,13 @@ void BC_Attention::run
         {
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);        // gather
+            if (hot)
+                push_hot();
+            else
+            {
+                params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
+                params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);        // gather
+            }
         }
         else
         {
@@ -1450,17 +1612,24 @@ void BC_Attention::run
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
             params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
-            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
+            if (hot)
+                push_hot();
+            else
+                params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
         }
     }
     else
     {
         int num_splits, split_len;
         split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        if (hot)
+            push_hot();
+        else
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
-        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        if (!hot)
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);   // combine kernel
     }

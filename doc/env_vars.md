@@ -267,6 +267,15 @@ offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, a
 takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by `Cache(..., sysmem=False)` or an
 explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
 
+### `EXL3_QSA_HOT_TOKENS` (default: auto)
+
+Size (in tokens) of the per-layer VRAM hot block cache placed in front of sysmem-offloaded QSA K/V
+layers for graph-captured decode (`BC_Attention`). Selected blocks stay resident in VRAM across
+consecutive decode steps and speculative verify rows instead of being re-read over PCIe every step.
+Defaults to auto-sizing (at least `32768` tokens, capped at `65536` and the cache size) to cover the
+configured batch size and speculative draft length. Set to `0` to disable the VRAM hot cache and
+read offloaded QSA K/V planes directly over PCIe.
+
 ### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
 
 Prefill chunks (more than 8 query rows, causal, no sliding window, softcap or sinks) attend over a

@@ -1137,11 +1137,7 @@ class Attention(Module):
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
         if bca:
-            for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                bca._configure(b, q, True, 0)
-            if bca.qsa:
-                for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                    bca._configure(b, q, True, 1)
+            bca.autosplit_prepare()
 
 
     def autosplit_extra_measure(self, params):

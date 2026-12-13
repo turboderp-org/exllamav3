@@ -538,6 +538,10 @@ def mp_rotate_cache_pages(
     for cache in cache_tensors:
         buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
         ext.cache_rotate(cache, all_rotations, buffer)
+    for module in kv_modules:
+        layer = module.tp_cache_lookup[cache_id]
+        if hasattr(layer, "pages_rewritten"):
+            layer.pages_rewritten()
 
 
 # CPU page cache in TP mode. The main process owns the page table, the slot table and the eviction policy but
@@ -648,6 +652,11 @@ def mp_cpu_cache_fetch(local_context: dict, cache_ids: list[int], slot: int, pag
     buffers = pool.get(slot)        # a slot promoted from disk has not been stored into on this rank yet
     for buffer, tensor in zip(buffers, mp_cpu_cache_tensors(local_context, cache_ids)):
         tensor[page_index].copy_(buffer, non_blocking = True)
+    for cache_id in cache_ids:
+        for module in local_context["kv_modules"]:
+            layer = module.tp_cache_lookup[cache_id]
+            if hasattr(layer, "pages_rewritten"):
+                layer.pages_rewritten(page_index)
     pool.note_copies(slot)
 
 

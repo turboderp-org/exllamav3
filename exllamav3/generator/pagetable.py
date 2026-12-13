@@ -1105,6 +1105,7 @@ class PageTable:
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                     all_rotations = get_all_rotations(cache.device)
                     ext.cache_rotate(cache, all_rotations, buffer)
+                c.pages_rewritten()
 
         # Write new page indices
         for page in self.all_pages:

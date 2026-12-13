@@ -42,8 +42,9 @@ def alloc_sysmem_views(
         offsets.append((total, nbytes))
         total = (total + nbytes + align - 1) // align * align
 
-    arena = PinnedArena(total, what, mapped = True, required = True)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    with torch.cuda.device(dev_idx):
+        arena = PinnedArena(total, what, mapped = True, required = True)
     host_slices = []
     dev_views = []
     try:
@@ -256,6 +257,10 @@ class Cache:
             for instance in self.model.get_layer_instances(attn.layer_idx):
                 if eligible and (sysmem_budget < 0 or offloaded < sysmem_budget):
                     inst_kwargs = {**layer_kwargs, "sysmem": True}
+                    if hasattr(layer_type, "default_hot_tokens") and "hot_tokens" not in inst_kwargs:
+                        inst_kwargs["hot_tokens"] = layer_type.default_hot_tokens(
+                            attn, max_batch_size, max_history, self.max_num_tokens
+                        )
                     offloaded += 1
                 else:
                     inst_kwargs = layer_kwargs
@@ -419,6 +424,13 @@ class Cache:
         for layer in self.layers.values():
             tensors += layer.get_tensors()
         return tensors
+
+
+    def pages_rewritten(self, pages = None):
+        """Notify layers that hold a VRAM hot cache over host pages that pages were rewritten externally."""
+        for layer in self.layers.values():
+            if layer is not None and hasattr(layer, "pages_rewritten"):
+                layer.pages_rewritten(pages)
 
 
     def alloc_state(self, layer_instance, device: torch.Device):

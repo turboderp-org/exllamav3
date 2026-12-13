@@ -43,10 +43,10 @@ def test_qsa_sysmem_layout_storage_copy_rotate_and_cpucache(device, quant):
     attn = _fake_qsa_attn()
     num_tokens = 8 * PAGE_SIZE
     if quant:
-        layer = CacheLayer_qsa_quant(None, attn, 1, num_tokens, k_bits = 8, v_bits = 8, sysmem = True)
+        layer = CacheLayer_qsa_quant(None, attn, 1, num_tokens, k_bits = 8, v_bits = 8, sysmem = True, hot_tokens = 0)
         vram_ref = CacheLayer_qsa_quant(None, attn, 2, num_tokens, k_bits = 8, v_bits = 8, sysmem = False)
     else:
-        layer = CacheLayer_qsa(None, attn, 1, num_tokens, sysmem = True)
+        layer = CacheLayer_qsa(None, attn, 1, num_tokens, sysmem = True, hot_tokens = 0)
         vram_ref = CacheLayer_qsa(None, attn, 2, num_tokens, sysmem = False)
 
     # VRAM storage_size reports only the pooled plane
@@ -450,3 +450,143 @@ def test_cache_sysmem_kwarg_and_env_routing(monkeypatch, device):
     c_off = Cache(m, max_num_tokens = 4 * PAGE_SIZE, layer_type = CacheLayer_fp16, sysmem = False)
     assert c_off.sysmem is False and c_off.sysmem_num_layers == 0
     assert [c_off.layers[i, 0].sysmem for i in (1, 2, 3, 4, 5)] == [False, False, False, False, False]
+
+
+@pytest.mark.multi_gpu(2)
+def test_sysmem_pinned_cuda_view_second_device(devices):
+    d0, d1 = devices[0], devices[1]
+    torch.cuda.set_device(d0)
+
+    # 1) A portable mapped arena pinned while cuda:0 is current can be viewed on cuda:1
+    from exllamav3.util.pinned_arena import PinnedArena
+    arena = PinnedArena(4096, "test multi-gpu view", mapped = True, required = True)
+    try:
+        h = arena.tensor[:256].view(torch.float32)
+        h.copy_(torch.arange(64, dtype = torch.float32))
+        v1 = ext.pinned_cuda_view(h, d1.index)
+        assert v1.device == d1
+        with torch.cuda.device(d1):
+            out = (v1 * 2.0).cpu()
+        torch.testing.assert_close(out, torch.arange(64, dtype = torch.float32) * 2.0)
+        v1 = None
+    finally:
+        arena.close()
+
+    # 2) Allocating offloaded QSA and DSA layers directly on cuda:1 while cuda:0 is current
+    qsa = CacheLayer_qsa(None, _fake_qsa_attn(), 1, 8 * PAGE_SIZE, sysmem = True, hot_tokens = 1024)
+    dsa = CacheLayer_dsa(None, _fake_dsa_attn(), 2, 8 * PAGE_SIZE, k_bits = 8, sysmem = True)
+    try:
+        qsa.alloc(d1)
+        dsa.alloc(d1)
+        assert qsa.k.device == d1 and qsa.v.device == d1 and qsa.raw_k.device == d1 and qsa.pooled.device == d1
+        assert qsa.hot is not None and qsa.hot.hot[0].device == d1
+        assert dsa.pool_q.device == d1 and dsa.pool_s.device == d1 and dsa.pool_r.device == d1 and dsa.pool_idx.device == d1
+        with torch.cuda.device(d1):
+            k = torch.randn((1, 8, 2, 256), dtype = torch.half, device = d1)
+            v = torch.randn((1, 8, 2, 256), dtype = torch.half, device = d1)
+            bt = torch.arange(8, dtype = torch.int32, device = d1).unsqueeze(0)
+            cs = torch.tensor([0], dtype = torch.int32, device = d1)
+            qsa.update_kv_direct(cs, bt, k, v, 8)
+            torch.cuda.synchronize(d1)
+            torch.testing.assert_close(qsa.k[0, :8].cpu(), k[0].cpu())
+            torch.testing.assert_close(qsa.v[0, :8].cpu(), v[0].cpu())
+    finally:
+        qsa.free()
+        dsa.free()
+
+
+@pytest.mark.parametrize("quant", [False, True])
+def test_qsa_hot_cache_claim_fill_map_and_invalidation(device, quant):
+    from exllamav3.cache.qsa import QSAHotCache
+    from exllamav3.modules.attention_fn.qsa_hot import hot_step
+
+    torch.manual_seed(77)
+    attn = _fake_qsa_attn(nkv = 2, hd = 256, idx_hd = 128, cr = 4)
+    n_pages = 8
+    num_tokens = n_pages * PAGE_SIZE
+    hot_tokens = 256  # 64 slots
+    if quant:
+        layer = CacheLayer_qsa_quant(None, attn, 1, num_tokens, k_bits = 8, v_bits = 8, sysmem = True, hot_tokens = hot_tokens)
+    else:
+        layer = CacheLayer_qsa(None, attn, 1, num_tokens, sysmem = True, hot_tokens = hot_tokens)
+
+    expected_vram = (
+        (num_tokens // PAGE_SIZE) * (PAGE_SIZE // 4) * 128 * 2 +
+        QSAHotCache.vram_bytes(layer._kv_sysmem_specs(), n_pages, hot_tokens // 4, 4)
+    )
+    assert layer.storage_size() == expected_vram
+
+    layer.alloc(device)
+    try:
+        hot = layer.hot
+        assert hot is not None and hot.num_slots == 64
+
+        # Fill host pages 0..3 with distinct values
+        bt = torch.tensor([[2, 0, 3, 1], [5, 4, 6, 7]], dtype = torch.int32, device = device)
+        for p in range(n_pages):
+            if quant:
+                layer.qk[p].random_(-2**31, 2**31 - 1)
+                layer.qv[p].random_(-2**31, 2**31 - 1)
+                layer.sk[p].uniform_(0.01, 0.1)
+                layer.sv[p].uniform_(0.01, 0.1)
+            else:
+                layer.k[p].normal_()
+                layer.v[p].normal_()
+
+        vbt = torch.full((2, hot.slot_of.numel()), -1, dtype = torch.int32, device = device)
+        cs = torch.tensor([300, 310], dtype = torch.int32, device = device)
+        # Sparse step with q_len=2, overlapping selections across rows, plus -1 padding
+        pool_idx = torch.tensor([
+            [0, 5, 10, 64, 70, -1, -1, -1],
+            [0, 5, 11, 64, 70, -1, -1, -1],
+            [1, 6, 12, 65, 71, -1, -1, -1],
+            [1, 6, 12, 65, 72, -1, -1, -1],
+        ], dtype = torch.int32, device = device)
+
+        hot_step(hot, bt, cs, q_len = 2, vbt = vbt, pool_idx = pool_idx)
+        torch.cuda.synchronize(device)
+        assert int(hot.state[5].item()) == 0  # zero fill failures
+
+        # Every selected logical block and write-range block in vbt must match its host rows bit-for-bit
+        bpp = hot.blocks_per_page
+        for b in range(2):
+            js = set(int(x) for x in pool_idx[b * 2:(b + 1) * 2].reshape(-1).tolist() if x >= 0)
+            s0 = int(cs[b].item())
+            js.update(range(s0 // 4, (s0 + 1) // 4 + 1))
+            for j in js:
+                slot = int(vbt[b, j].item())
+                assert 0 <= slot < hot.num_slots
+                phys_page = int(bt[b, j // bpp].item())
+                off = (j % bpp) * 4
+                for hp, vp in zip(hot.host, hot.hot):
+                    assert torch.equal(vp[slot], hp[phys_page, off:off + 4])
+
+        # Second identical step at next token must hit all unchanged blocks (misses only for fresh write range)
+        misses_before = int(hot.state[3].item())
+        cs2 = cs + 2
+        hot_step(hot, bt, cs2, q_len = 1, vbt = vbt, pool_idx = pool_idx[::2].contiguous())
+        torch.cuda.synchronize(device)
+        misses_step2 = int(hot.state[3].item()) - misses_before
+        assert misses_step2 == 2  # only the 2 fresh tail blocks (one per job)
+
+        # Mutate host block via update_kv_direct -> must invalidate and refetch fresh contents on next step
+        k_new = torch.full((1, 4, 2, 256), 3.25, dtype = torch.half, device = device)
+        v_new = torch.full((1, 4, 2, 256), -1.75, dtype = torch.half, device = device)
+        layer.update_kv_direct(torch.tensor([20], dtype = torch.int32, device = device), bt[:1], k_new, v_new, 4)
+        # Logical block 5 on job 0 is now invalidated
+        phys_p0 = int(bt[0, 0].item())
+        assert int(hot.slot_of[phys_p0, 5].item()) == -1
+        hot_step(hot, bt, cs2, q_len = 1, vbt = vbt, pool_idx = pool_idx[::2].contiguous())
+        torch.cuda.synchronize(device)
+        slot5 = int(vbt[0, 5].item())
+        for hp, vp in zip(hot.host, hot.hot):
+            assert torch.equal(vp[slot5], hp[phys_p0, 20:24])
+
+        # pages_rewritten drops residency
+        layer.pages_rewritten(phys_p0)
+        assert bool((hot.slot_of[phys_p0] == -1).all())
+        layer.pages_rewritten()
+        assert bool((hot.slot_of == -1).all())
+    finally:
+        layer.free()
+        assert layer.hot is None
