@@ -7,6 +7,7 @@ from ..constants import PAGE_SIZE
 import numpy as np
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
+import math
 import random
 import time
 from ..ext import exllamav3_ext as ext
@@ -1529,12 +1530,15 @@ class Job:
                 if self.generator.mtp_draft and prefill_end == len(seq.sequence_ids) - 1:
                     best_match = min(best_match, prefill_ids.shape[-1] - 1)
 
+                if best_match_page:
+                    caches = [c for c in (self.generator.cache, self.generator.draft_cache) if c is not None]
+                    best_match -= best_match % math.lcm(*(c.copy_align() for c in caches))
+
                 if best_match_page and best_match > 1:
                     # The page may be another job's, with its chunk still in flight
                     self.pipeline_flush()
                     page = seq.allocated_pages[p0]
-                    for c in [self.generator.cache] if not self.generator.draft_model else \
-                            [self.generator.cache, self.generator.draft_cache]:
+                    for c in caches:
                         c.copy_page(
                             c,
                             best_match_page.page_index,

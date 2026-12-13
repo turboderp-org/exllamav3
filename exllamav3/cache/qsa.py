@@ -228,6 +228,11 @@ class QSAPlanes:
                 self.hot.invalidate_pages(pages)
 
     @override
+    def copy_align(self) -> int:
+        # raw_k is not archived, so a copied page can only be continued from a block boundary
+        return self.compress_ratio
+
+    @override
     def get_tensors(self):
         return super().get_tensors() + [self.raw_k, self.pooled]
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+import math
 import os
 from typing import Type
 import torch
@@ -131,6 +132,10 @@ class CacheLayer(ABC):
     def get_archive_tensors(self):
         """Tensors persisted for completed full pages in CPU/disk prefix cache tiers."""
         return self.get_tensors()
+
+    def copy_align(self) -> int:
+        """Token multiple a partial page copy has to end on."""
+        return 1
 
     @abstractmethod
     def storage_size(self):
@@ -395,6 +400,10 @@ class Cache:
         """
         instance = instance or 0
         return self.layers[idx, instance].update_kv_direct(cache_seqlens, block_table, k, v, length)
+
+
+    def copy_align(self) -> int:
+        return math.lcm(*(layer.copy_align() for layer in self.layers.values()))
 
 
     def copy_page(
