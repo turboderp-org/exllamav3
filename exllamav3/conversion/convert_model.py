@@ -6,6 +6,7 @@ from .. import Config, Model, Tokenizer
 from ..modules import Linear, Embedding
 from ..modules.linear import convert_exl3_group
 from ..modules.mlp import merge_out_sensitivity, finalize_out_sensitivity
+from ..modules.block_sparse_mlp import clear_capture_stacks
 from ..modules.quant.exl3_lib.quantize import auto_split, clear_temp_buffers
 from ..modules.quant.exl3_lib import quantize as exl3_quantize
 from ..util.memory import is_integrated_device
@@ -1138,6 +1139,7 @@ def capture_module_serial(
                     bad_rows.add(i)
                     print(f" !! Non-finite reference state in calibration row {i}, excluding row")
             rs = None
+    clear_capture_stacks()
     return capture_H, capture_sens, ref_states
 
 
@@ -1265,6 +1267,7 @@ def capture_module_parallel(
         cap.clear()
 
     # Keyed by row index: rows excluded as non-finite leave gaps, so a list would misalign
+    clear_capture_stacks()
     return capture_H, capture_sens, ref_map
 
 

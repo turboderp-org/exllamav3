@@ -1397,3 +1397,15 @@ Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the
 choice also sizes the quantizer's scratch buffers.
+
+### `EXL3_CAPTURE_BATCHED` (default: `1`), `EXL3_CAPTURE_CHUNK` (default: `32`)
+
+Calibration capture for block-sparse MLPs with every expert active (`_capture_all_experts`): with
+`1`, chunks of `EXL3_CAPTURE_CHUNK` experts are processed per call (stacked gate/up weights, one
+batched GEMM each, batched down Gram matrices) instead of ~20 small GPU calls per expert and row,
+which makes the capture host-bound on slower CPUs. The integer counters (rows, totals, inf/NaN,
+routed rows) match the per-expert loop exactly; the Hessian and output-sensitivity sums differ only by
+fp16 GEMM and summation order. Modules the batched path does not cover (activations other than SiLU,
+quantized, pinned or biased inner layers, LoRA, scaling, padding, affinity row weights, intermediate
+sizes that are not a multiple of 64) use the loop. `0` forces the loop. The stacked weights of one
+module (about 1 GB for a 256-expert layer of hidden size 2048) are freed when its capture ends.
