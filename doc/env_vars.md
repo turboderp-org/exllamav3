@@ -272,7 +272,7 @@ explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
 Size (in tokens) of the per-layer VRAM hot block cache placed in front of sysmem-offloaded QSA K/V
 layers for graph-captured decode (`BC_Attention`). Selected blocks stay resident in VRAM across
 consecutive decode steps and speculative verify rows instead of being re-read over PCIe every step.
-Defaults to auto-sizing (at least `32768` tokens, capped at `65536` and the cache size) to cover the
+Defaults to auto-sizing (at least `16384` tokens, capped at `65536` and the cache size) to cover the
 configured batch size and speculative draft length. Set to `0` to disable the VRAM hot cache and
 read offloaded QSA K/V planes directly over PCIe.
 

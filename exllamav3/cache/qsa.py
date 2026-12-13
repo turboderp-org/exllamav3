@@ -11,7 +11,7 @@ from ..constants import PAGE_SIZE
 # Default VRAM block cache size (tokens) per offloaded QSA layer. Sized so single-job decode and
 # speculative verification fit within half the pool while retaining blocks across consecutive steps;
 # EXL3_QSA_HOT_TOKENS=0 disables the block cache (direct PCIe reads).
-DEFAULT_HOT_TOKENS = 32768
+DEFAULT_HOT_TOKENS = 16384
 MAX_AUTO_HOT_TOKENS = 65536
 
 
