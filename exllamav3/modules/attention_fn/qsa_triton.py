@@ -867,22 +867,12 @@ def qsa_sparse_attend_union(
         kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
-    BM = 64
-    G = min(8, BM // group_size)
-    n_groups = triton.cdiv(R, G)
     nb = triton.cdiv(pos0 + R, cr)
     nb_words = triton.cdiv(nb, 4)
-    max_u = max(1, min(nb, G * k_sel + G))
     paged = block_table is not None
     bt_arg = block_table if paged else pool_idx
     ps = page_size if paged else 1
     o = out if out is not None else torch.empty((R, H, hd), dtype = torch.half, device = dev)
-
-    bitmap = torch.zeros((n_groups, nb_words), dtype = torch.int32, device = dev)
-    union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_masks = torch.empty((n_groups, max_u), dtype = torch.uint8, device = dev)
-    union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
     is_quant = k_bits > 0 or v_bits > 0
     # Quantized K/V take the split-head path as well (bit-identical to the full-head one). Tile order
@@ -909,10 +899,50 @@ def qsa_sparse_attend_union(
         bn_cands = [(128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
     else:
         bn_cands = [(128, 8, 1), (64, 4, 2), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
-    cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
+    base_cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
+    # Candidates are (BM, BLOCK_BLKS, warps, stages). BM=64 rungs come first and keep the
+    # exact pick of previous versions on devices whose smem budget fits them. BM=32 rungs are
+    # appended: on Turing the sm75-targeted compile is larger than the newer-arch one (no
+    # cp.async, more smem staging), pushing every BM=64 rung past the 64 KB limit (70-82 KB)
+    # while BM=32 fits (~37-49 KB). The kernel is exact per-query: G only changes grouping
+    # granularity, not the result.
+    cands = []
+    for bm in (64, 32):
+        # BM=32 rungs are skipped when halving would leave G < 2: a 1-row union shares nothing
+        if bm == 64 or min(8, bm // group_size) >= 2:
+            cands.extend((bm, bn, nw, ns) for bn, nw, ns in base_cands)
 
     with torch.cuda.device(dev):
         bk_sc = min(256, triton.next_power_of_2(max(k_sel, 32)))
+        # The pick must precede allocation: n_groups and max_u derive from the picked BM.
+        # The compiled footprint depends only on constexprs and arg dtypes (runtime shapes
+        # are do_not_specialize), so placeholder union tensors probe identically.
+        up0 = torch.empty((1, 1), dtype = torch.int32, device = dev)
+        um0 = torch.empty((1, 1), dtype = torch.uint8, device = dev)
+        ul0 = torch.empty((1,), dtype = torch.int32, device = dev)
+        pick_key = (H, kvh, hd, cr, split_d, k_bits, v_bits)
+        bm, block_blks, nw, ns = pick_config(
+            dev, "qsa_union_attn", pick_key, cands,
+            lambda c: shared_bytes(
+                _qsa_union_attn_kernel,
+                (q, k, v, up0, up0, um0, ul0, o,
+                 R, pos0, kv_rows, 64),
+                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
+                scale = float(sm_scale), G = min(8, c[0] // group_size), BM = c[0],
+                BLOCK_BLKS = c[1], SPLIT_D = split_d,
+                k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
+                num_warps = c[2], num_stages = c[3],
+            ),
+        )
+        G = min(8, bm // group_size)
+        n_groups = triton.cdiv(R, G)
+        max_u = max(1, min(nb, G * k_sel + G))
+        bitmap = torch.zeros((n_groups, nb_words), dtype = torch.int32, device = dev)
+        union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+        union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+        union_masks = torch.empty((n_groups, max_u), dtype = torch.uint8, device = dev)
+        union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
+
         _qsa_union_scatter_kernel[(n_groups, G)](
             pool_idx, bitmap, R, pos0, nb, nb_words,
             K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
@@ -946,24 +976,11 @@ def qsa_sparse_attend_union(
                 remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
                 union_phys = remap[union_blks.clamp(0, nb - 1)]
                 kv_rows = u_cnt * cr
-        pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
-        block_blks, nw, ns = pick_config(
-            dev, "qsa_union_attn", pick_key, cands,
-            lambda c: shared_bytes(
-                _qsa_union_attn_kernel,
-                (q, k, v, union_phys, union_blks, union_masks, union_len, o,
-                 R, pos0, kv_rows, max_u),
-                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-                scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
-                k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
-                num_warps = c[1], num_stages = c[2],
-            ),
-        )
         _qsa_union_attn_kernel[(kvh, n_groups)](
             q, k, v, union_phys, union_blks, union_masks, union_len, o,
             R, pos0, kv_rows, max_u,
             n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-            scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
+            scale = float(sm_scale), G = G, BM = bm, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
             k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
             num_warps = nw, num_stages = ns,
         )
