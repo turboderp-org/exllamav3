@@ -389,3 +389,18 @@ def test_failing_receive_sample_is_contained_in_iterate_gen():
     assert len(error_results) == 1
     assert error_results[0]["job"] is bad
     assert isinstance(error_results[0]["error"], RuntimeError)
+
+
+def test_queue_still_drains_when_the_only_job_fails():
+    """Reaping the failed job shrinks active_jobs mid-round, and the defrag check at the end of the
+    round asks whether the round emptied the queue. Capturing "was there work" after the reap would
+    read the emptied queue as an idle one and skip on_queue_drained() -- the checkpoint pruning,
+    defrag and inference-mode switch that only run on that transition"""
+    bad = StubDecodeJob("bad", fail_in = "receive_sample")
+    generator = make_decode_generator([bad])
+    drained = []
+    generator.num_remaining_jobs = lambda: len(generator.pending_jobs) + len(generator.active_jobs)
+    generator.on_queue_drained = lambda: drained.append(1)
+    generator.iterate_gen([])
+    assert bad.deallocated
+    assert drained == [1]
