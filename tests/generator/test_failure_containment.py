@@ -258,13 +258,19 @@ class StubDecodeSequence:
         self.kv_position = kv_position
         self.sequence_ids = StubTokenIds(kv_position + 1)
         self.block_index_tensor = torch.arange(16, dtype = torch.int32)
-        self.allocated_pages = [StubCachePage(p % PAGE_SIZE) for p in range(kv_position // PAGE_SIZE + 1)]
+        # Each page reports how many of its slots hold tokens: full for the pages behind, the
+        # remainder for the one the sequence ends in (reject_remainder walks those back)
+        self.allocated_pages = [
+            StubCachePage(min(kv_position - p * PAGE_SIZE, PAGE_SIZE))
+            for p in range(kv_position // PAGE_SIZE + 1)
+        ]
 
 
 class StubDecodeJob:
-    def __init__(self, name, fail_in = None):
+    def __init__(self, name, fail_in = None, fail_at = None, token = 5, draft = False):
         self.name = name
         self.fail_in = fail_in
+        self.fail_at = fail_at
         self.sequences = [StubDecodeSequence()]
         self.serial_number = 0
         self.identifier = name
@@ -276,10 +282,16 @@ class StubDecodeJob:
         self.min_new_tokens = -1
         self.time_first_token = 0.0
         self.recurrent_state = None
-        self.checkpoint = None
+        # draft keeps the job off the batched-readback path (a non-None checkpoint does that), so the
+        # verification walk runs serially and the harness needs no rng or sampler stub
+        self.checkpoint = "carried" if draft else None
         self.forced_ids = None
         self.checkpoint_rewound = False
         self.rejected_draft_tokens = 0
+        self.accepted_draft_tokens = 0
+        self.draft_stats = []
+        self.token = token
+        self.sample_count = 0
         self.deallocated = False
 
     def is_prefill_done(self):
@@ -298,23 +310,50 @@ class StubDecodeJob:
         return (torch.zeros(1, dtype = torch.long), None, None, None)
 
     def receive_sample(self, token_logits, next_token, next_k_tokens, next_k_probs, next_prob, results):
-        if self.fail_in == "receive_sample":
+        self.sample_count += 1
+        if self.fail_in == "receive_sample" and (self.fail_at is None or self.sample_count > self.fail_at):
             raise RuntimeError(f"sampling failure for {self.name}")
-        return False, next_token, None
+        return False, torch.tensor([self.token]), None
 
     def deallocate_pages(self):
         self.deallocated = True
+
+    def get_input_ids_list(self, draft_tokens = None, idx = 0, add_to_cache = False):
+        # A draft round is not a decode row, so it takes the general staging branch
+        width = 1 + (draft_tokens.shape[-1] if draft_tokens is not None else 0)
+        return [torch.zeros((1, width), dtype = torch.long)]
 
 
 class StubDecodeModel:
     caps = {}
     loaded_tp = False
 
+    def __init__(self, window = 1):
+        self.window = window      # logits positions per row: 1 for a decode round, W for a draft round
+        self.prefetched = []
+
     def forward(self, input_ids, params):
-        return torch.zeros((input_ids.shape[0], 1, 8))
+        rows = input_ids.shape[0]
+        params["export_states"] = [torch.zeros((rows, self.window, 4))]
+        return torch.zeros((rows, self.window, 8))
 
     def prefetch_tokens(self, ids):
-        pass
+        self.prefetched.extend(ids)
+
+
+class StubDraftModel:
+    """Records what a round asks of the drafter, so a failed job's row can be checked for silence"""
+    draft_verifier_params = {}
+
+    def __init__(self):
+        self.prefill_calls = []
+        self.kv_updates = []
+
+    def prefill(self, ids, params):
+        self.prefill_calls.append(ids)
+
+    def update_kv_from_target(self, target_hidden, cache, lengths, params):
+        self.kv_updates.append(lengths)
 
 
 def _cpu_stage_arena(self, rows: int, width: int, with_positions: bool):
@@ -339,15 +378,15 @@ def _cpu_staging(self, name, rows: int, width: int | None = None, dtype = torch.
     return buf[:rows]
 
 
-def make_decode_generator(jobs):
-    """A generator with one prefill-done batch of jobs, enough for a single-token decode round"""
+def make_decode_generator(jobs, window = 1, draft_model = None):
+    """A generator with one prefill-done batch of jobs, enough for a decode or a draft round"""
     generator = Generator.__new__(Generator)
     generator.active_jobs = list(jobs)
     generator.pending_jobs = []
-    generator.model = StubDecodeModel()
+    generator.model = StubDecodeModel(window)
     generator.cache = type("C", (), {"initialized": True})()
-    generator.draft_cache = None
-    generator.draft_model = None
+    generator.draft_cache = object() if draft_model is not None else None
+    generator.draft_model = draft_model
     generator.mtp_draft = False
     generator.dflash_draft = False
     generator.draft_recurrent = False
@@ -363,6 +402,7 @@ def make_decode_generator(jobs):
     generator.stage_arenas = {}
     generator.staging_buffers = {}
     generator.sample_pinned = torch.zeros((8, 1), dtype = torch.long)
+    generator.draft_sample_pinned = torch.zeros((32, max(window, 1)), dtype = torch.long)
     generator.num_remaining_jobs = lambda: 1
     generator.on_queue_drained = lambda: None
     generator._sync_verify_pass = lambda device: None
@@ -404,3 +444,59 @@ def test_queue_still_drains_when_the_only_job_fails():
     generator.iterate_gen([])
     assert bad.deallocated
     assert drained == [1]
+
+
+def test_draft_round_does_not_prefetch_a_failed_job_s_token():
+    """A job that fails at draft index i > 0 still holds position i - 1's token. Prefetching it reads
+    embedding rows for a sequence that is going away, and the round's other bookkeeping -- the draft
+    stats, the accepted length the drafter updates read -- has to see nothing accepted either"""
+    bad = StubDecodeJob("bad", fail_in = "receive_sample", fail_at = 1, token = 77, draft = True)
+    good = StubDecodeJob("good", token = 9, draft = True)
+    generator = make_decode_generator([bad, good], window = 3)
+    # Position 0 of the failing job matches its draft, so the walk reaches position 1 and fails there
+    generator.iterate_gen([], draft_tokens = torch.tensor([[77, 0], [0, 0]]))
+    assert bad.deallocated
+    assert 77 not in generator.model.prefetched
+    assert 9 in generator.model.prefetched
+
+
+def test_dflash_round_never_asks_for_an_empty_draft_update():
+    """update_kv_from_target sizes its projection from max(lengths), so a round where nothing was
+    accepted feeds it an empty tensor. Reachable without any failure at all: one rewound row is
+    already a zero. A failed row contributes nothing next to a live one"""
+    alone_model = StubDraftModel()
+    alone = make_decode_generator(
+        [StubDecodeJob("bad", fail_in = "receive_sample", draft = True)], window = 3,
+        draft_model = alone_model,
+    )
+    alone.dflash_draft = True
+    alone.iterate_gen([], draft_tokens = torch.zeros((1, 2), dtype = torch.long))
+    assert alone_model.kv_updates == []
+
+    mixed_model = StubDraftModel()
+    bad = StubDecodeJob("bad", fail_in = "receive_sample", draft = True)
+    mixed = make_decode_generator(
+        [bad, StubDecodeJob("good", draft = True)], window = 3, draft_model = mixed_model,
+    )
+    mixed.dflash_draft = True
+    mixed.iterate_gen([], draft_tokens = torch.zeros((2, 2), dtype = torch.long))
+    assert bad.deallocated
+    assert len(mixed_model.kv_updates) == 1
+    assert mixed_model.kv_updates[0][0] == 0
+    assert mixed_model.kv_updates[0][1] >= 1
+
+
+def test_mtp_carry_stays_aligned_past_a_failed_job():
+    """The MTP walk reads accepted_lengths by position. A failed job has to be skipped without
+    consuming the next job's entry, or every carry after it is off by one -- silently, since the
+    slice it would read is still in range"""
+    bad = StubDecodeJob("bad", fail_in = "receive_sample", fail_at = 1, token = 77, draft = True)
+    good = StubDecodeJob("good", token = 9, draft = True)
+    draft_model = StubDraftModel()
+    generator = make_decode_generator([bad, good], window = 3, draft_model = draft_model)
+    generator.mtp_draft = True
+    generator.iterate_gen([], draft_tokens = torch.tensor([[77, 0], [0, 0]]))
+    assert bad.deallocated
+    assert getattr(bad, "mtp_last_hidden", None) is None
+    assert getattr(good, "mtp_last_hidden", None) is not None
+    assert good.mtp_last_hidden.shape[1] == 1
