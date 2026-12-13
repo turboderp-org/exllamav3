@@ -609,6 +609,10 @@ class Ernie5_5MoE(BlockSparseMLP):
         w0 = w0_raw.float()
         w1 = w1_raw.float()
         assert w0.shape == w1.shape and w0.shape[0] == self.num_experts
+        if self.cpu_split_first is not None and getattr(self, "_split_perm", None) is not None:
+            perm_t = torch.tensor(self._split_perm, device = device)
+            w0 = w0[perm_t]
+            w1 = w1[perm_t]
         gate_tensor = torch.cat((w0, w1), dim = 0).contiguous()   # (2E, H)
         self._build_routing_cfg(gate_tensor)
 

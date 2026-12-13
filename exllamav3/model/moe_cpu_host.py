@@ -214,6 +214,10 @@ def _apply_host_affinity(threads: int, host_cores: int):
         print(f" !! CPU MoE host affinity: {err}; host threads left unpinned")
         return
     _HOST_ORIG_CPUS = orig
+    # Clamp PyTorch's OpenMP thread pool to the pinned host LPs so CPU ops in the
+    # host process (e.g. CPU Embedding / DSpark drafter inputs) don't thrash
+    if torch.get_num_threads() > len(cpus):
+        torch.set_num_threads(max(1, len(cpus)))
     print(f" -- CPU MoE host affinity: host on LPs {[enc & 0xFFFF for enc in cpus]}")
 
 

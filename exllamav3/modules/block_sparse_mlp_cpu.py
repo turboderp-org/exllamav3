@@ -593,11 +593,14 @@ class BlockSparseMLP_CPU:
         # into the same hot-to-cold expert order the weight lists were rearranged into.
         # gate_tensor is (hidden, E), logits = y @ W: permute columns
         if self.cpu_split_first is not None and self._split_perm is not None:
-            perm_t = torch.tensor(self._split_perm, device = self.routing_gate.inner.weight.device)
-            ig = self.routing_gate.inner
-            ig.weight = ig.weight[:, perm_t].contiguous()
-            if getattr(ig, "bias", None) is not None:
-                ig.bias = ig.bias[perm_t].contiguous()
+            if self.routing_gate is not None:
+                ig = self.routing_gate.inner
+                perm_t = torch.tensor(self._split_perm, device = ig.weight.device)
+                ig.weight = ig.weight[:, perm_t].contiguous()
+                if getattr(ig, "bias", None) is not None:
+                    ig.bias = ig.bias[perm_t].contiguous()
+            else:
+                perm_t = torch.tensor(self._split_perm, device = self.device)
             if self.e_score_correction_bias is not None:
                 self.e_score_correction_bias = self.e_score_correction_bias[
                     perm_t.to(self.e_score_correction_bias.device)].contiguous()
@@ -825,7 +828,8 @@ class BlockSparseMLP_CPU:
                     break
         if self.per_expert_scale_key:
             self.per_expert_scale = self.config.stc.get_tensor(
-                f"{self.key}.{self.per_expert_scale_key}", self.device, optional = True, allow_bf16 = True)
+                f"{self.key}.{self.per_expert_scale_key}", self.device, optional = True, allow_bf16 = True,
+                no_defer = True)
         if self.e_score_bias_vl_key:
             esb_vl = self.config.stc.get_tensor(
                 f"{self.key}.{self.e_score_bias_vl_key}", self.device, optional = True, allow_bf16 = True,
