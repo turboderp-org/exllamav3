@@ -65,6 +65,7 @@ class BCMLA:
         self.w_q = m.q_proj.out_features
         self.w_kv = m.kv_a_proj_with_mqa.out_features
 
+        self.sysmem = bool(getattr(layer, "sysmem", False))
         self.quant = isinstance(layer, CacheLayer_MLA_quant)
         if self.quant:
             self.cache_ckv, self.cache_scales, self.cache_kpe, self.k_bits = layer.get_qc()
@@ -209,7 +210,7 @@ class BCMLA:
     def _pointer_range_32(self) -> bool:
         """ROCm: whether every cache/plane allocation addressed by the MLA/DSA kernels fits under 2 GB
         (enables 32-bit buffer loads/stores; statics and weights are always well under 2 GB)."""
-        if not ROCM:
+        if not ROCM or self.sysmem:
             return False
         caches = (
             self.cache_ckv, self.cache_kpe, self.cache_scales,

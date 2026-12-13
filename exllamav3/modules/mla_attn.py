@@ -993,7 +993,7 @@ class MLAttention(Module):
     def _attend(self, x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
                 append, qc = None, host_seqlens = None, idx_layer = None,
                 pos_override = None, pre_dsa_indices = None, sub_chunked = False,
-                out_sel_sink = None, ring = None):
+                out_sel_sink = None, ring = None, stage_host: bool = False):
         """Projections, absorption, attention and o_proj, shared by the cached and cache-less
         paths. `append` writes the new latent/rope rows into the supplied page tensors.
         `idx_layer` is the cache layer holding the paged indexer-key plane (full-indexer layers
@@ -1126,6 +1126,7 @@ class MLAttention(Module):
             o_lat = self._attend_sparse(
                 q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, indices, qc,
                 pool_len = max(host_seqlens) + seqlen, k_len = k_len,
+                stage_host = stage_host,
             )
             del q_lat, q_pe
             o = mla_unfold(o_lat, self.w_uv_flat, self.v_head_dim)
@@ -1135,6 +1136,24 @@ class MLAttention(Module):
 
         if use_mha:
             return self._mha_form(q, q_pe, ckv_cache, kpe_cache, block_table, host_seqlens, bsz, seqlen, qc, params)
+
+        if stage_host and seqlen > 1:
+            # Dense absorbed sysmem path with multiple query rows: stage active pages once in VRAM
+            # so split/tiled attention kernels do not re-read pinned host memory over PCIe
+            if host_seqlens is None:
+                host_seqlens = _host_seqlens(params, cache_seqlens)
+            page_size = ckv_cache.shape[1]
+            max_pages = max(1, (max(host_seqlens) + seqlen + page_size - 1) // page_size)
+            bt_act = block_table[:, :max_pages]
+            uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+            uniq_p_l = uniq_p.clamp_min(0).long()
+            ckv_cache = ckv_cache.index_select(0, uniq_p_l)
+            if self.qk_rope_head_dim > 0:
+                kpe_cache = kpe_cache.index_select(0, uniq_p_l)
+            if qc is not None:
+                qc = (qc[0].index_select(0, uniq_p_l), qc[1])
+            block_table = torch.zeros_like(block_table)
+            block_table[:, :max_pages] = inv.view_as(bt_act)
 
         kernel = mla_attn_triton_decode if seqlen <= MAX_DECODE_QLEN else mla_attn_triton_prefill
         extra = {}
@@ -1311,7 +1330,8 @@ class MLAttention(Module):
 
 
     def _attend_sparse(self, q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache,
-                       block_table, indices, qc, pool_len = 0, k_len = 0):
+                       block_table, indices, qc, pool_len = 0, k_len = 0,
+                       stage_host: bool = False):
         """Gathered attention over the top-k selected latent rows, returning the head-major latent
         output (H, R, D_c) for the caller's unfold (V3.2-on-MLA form of
         dsa_attn: no window, no sinks, V is the latent). The chunk's own rows are already in
@@ -1340,6 +1360,7 @@ class MLAttention(Module):
             qc = qc,   # packed latent pages read online (scales, bits), or staged for prefill
             pool_len = pool_len,   # entries the selection can reference (context, not pool)
             sinks = self.sinks,
+            stage_host = stage_host,
         )
         return o_lat
 
@@ -1458,6 +1479,7 @@ class MLAttention(Module):
                     pre_dsa_indices = pre_dsa_sub,
                     sub_chunked = True,
                     out_sel_sink = sel_sink,
+                    stage_host = bool(getattr(layer, "sysmem", False)),
                 )
                 if out is None:
                     out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
@@ -1510,6 +1532,7 @@ class MLAttention(Module):
             qc = qc,
             host_seqlens = host_seqlens,
             idx_layer = layer if self.idx_plane_dim else None,
+            stage_host = bool(getattr(layer, "sysmem", False)),
         )
 
 
