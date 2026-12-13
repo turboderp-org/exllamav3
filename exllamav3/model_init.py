@@ -328,7 +328,13 @@ def init(
                 sysmem_num_layers = cache_sysmem_layers,
             )
             # The draft cache gets the same speculative headroom and slot count: a recurrent drafter
-            # keeps its own state pool and checkpoints alongside the target's
+            # keeps its own state pool and checkpoints alongside the target's. Forward remaining
+            # sysmem layer budget (-1 -> all eligible, N -> leftover after main cache)
+            draft_sysmem_layers = (
+                None if cache_sysmem_layers is None
+                else -1 if cache_sysmem_layers < 0
+                else max(0, cache_sysmem_layers - cache.sysmem_num_layers)
+            )
             draft_cache = Cache(
                 draft_model,
                 max_num_tokens = args.cache_size,
@@ -338,6 +344,7 @@ def init(
                 max_history = max_history,
                 max_batch_size = args.autosplit_max_batch_size,
                 recurrent_dtype = torch.float if args.recurrent_state_fp32 else torch.half,
+                sysmem_num_layers = draft_sysmem_layers,
             ) if draft_model_dir else None
         else:
             cache = Cache(
@@ -349,6 +356,11 @@ def init(
                 recurrent_dtype = torch.float if args.recurrent_state_fp32 else torch.half,
                 sysmem_num_layers = cache_sysmem_layers,
             )
+            draft_sysmem_layers = (
+                None if cache_sysmem_layers is None
+                else -1 if cache_sysmem_layers < 0
+                else max(0, cache_sysmem_layers - cache.sysmem_num_layers)
+            )
             draft_cache = Cache(
                 draft_model,
                 max_num_tokens = args.cache_size,
@@ -356,6 +368,7 @@ def init(
                 max_history = max_history,
                 max_batch_size = args.autosplit_max_batch_size,
                 recurrent_dtype = torch.float if args.recurrent_state_fp32 else torch.half,
+                sysmem_num_layers = draft_sysmem_layers,
             ) if draft_model_dir else None
     else:
         cache = None
