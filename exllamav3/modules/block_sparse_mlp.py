@@ -11,7 +11,7 @@ from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, gated_act_slopes, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -45,6 +45,37 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+
+# Batched all-experts calibration capture (EXL3_CAPTURE_BATCHED=0 restores the per-expert loop). The loop in
+# _capture_all_experts issues ~20 small GPU calls per expert and calibration row, so on hosts with a high per-call
+# cost the capture of a large MoE layer is host-bound. The batched path processes a chunk of experts per call
+# (stacked gate/up weights, one batched GEMM each, batched down Gram matrices) and reproduces every accumulator of
+# the loop: input Hessians and their counters, output-sensitivity sums and counts, down Hessians, inf/nan counts.
+# Configurations it does not cover take the loop.
+CAPTURE_BATCHED = os.environ.get("EXL3_CAPTURE_BATCHED", "1") != "0"
+CAPTURE_CHUNK = int(os.environ.get("EXL3_CAPTURE_CHUNK", "32"))
+_capture_stacks = {}    # id(module) -> (key, Wg (E, in, n) or None, Wu or None); one module at a time
+_pack_indices = {}      # (n, device) -> gather index of hessian_packed's layout
+
+
+def clear_capture_stacks():
+    """Free the stacked expert weights of the batched calibration capture"""
+    _capture_stacks.clear()
+
+
+def _pack_index(n: int, device) -> torch.Tensor:
+    """Flat indices into an (n, n) matrix in hessian_packed's block-packed upper-triangle order (n % PACK_BLOCK == 0)"""
+    k = (n, str(device))
+    idx = _pack_indices.get(k)
+    if idx is None:
+        from .quant.exl3_lib.hessian_packed import PACK_BLOCK as B
+        nb = n // B
+        r = torch.arange(B).view(B, 1)
+        c = torch.arange(B).view(1, B)
+        parts = [((bi * B + r) * n + (bj * B + c)).reshape(-1) for bi in range(nb) for bj in range(bi, nb)]
+        idx = _pack_indices[k] = torch.cat(parts).to(device)
+    return idx
+
 # Prefill internal sub-chunk size (shared experts accumulation + FUSED_DET scratch wave cap); 0 disables
 _moe_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
@@ -1822,7 +1853,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         the down matmul, the routing weighting and the scatter-add.
         """
         x = y if y.dtype == torch.half else y.half()
-        for e in selected_experts[0].tolist():
+        experts = selected_experts[0].tolist()
+        if CAPTURE_BATCHED and aff_w is None and self._capture_batched(x, experts, sens_weights, params):
+            return
+        for e in experts:
             u = self.ups[e].forward(x, params)
             g = self.gates[e].forward(x, params)
             if sens_weights is not None:
@@ -1846,6 +1880,172 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     down.capture_H(a, params)
                 finally:
                     params.pop("capture_row_w", None)
+
+
+    def _capture_stack(self, x, experts):
+        """
+        Stacked fp16 gate and up weights, (E, in, n), of the pass's experts for the batched capture, or None when the
+        batched path does not reproduce the loop for this module (other activations, quantized or pinned inners,
+        biases, LoRA, scaling, padding, or an intermediate size that is not a multiple of the Hessian block)
+        """
+        from .quant.fp16 import LinearFP16
+        from .quant.exl3_lib.hessian_packed import PACK_BLOCK
+        key = (tuple(experts), x.device, x.shape[-1])
+        ent = _capture_stacks.get(id(self))
+        if ent is not None and ent[0] == key:
+            return ent if ent[1] is not None else None
+        _capture_stacks.clear()
+        ok = (
+            self.activation_fn == "silu" and self.activation_fn_call is ext.silu_mul and
+            self.interm_dtype == torch.half and x.dtype == torch.half and x.dim() == 2 and len(experts) > 0
+        )
+        for e in experts if ok else []:
+            g, u, d = self.gates[e], self.ups[e], self.downs[e]
+            for l in (g, u):
+                inn = l.inner
+                if (type(inn) is not LinearFP16 or getattr(inn, "bias", None) is not None or
+                    getattr(inn, "_pinned_store", None) is not None or inn.weight.dtype != torch.half or
+                    inn.weight.device != x.device or tuple(inn.weight.shape) != (x.shape[-1], l.out_features) or
+                    l.lora_a_tensors or l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
+                    l.in_features != x.shape[-1] or (l.out_dtype or torch.half) != torch.half or
+                    (l.trim_padded_out and l.out_features != l.out_features_unpadded)):
+                    ok = False
+                    break
+            if not ok or u.out_features != g.out_features or d.in_features != g.out_features or \
+                    d.in_features % PACK_BLOCK:
+                ok = False
+                break
+        if ok:
+            ent = (key,
+                   torch.stack([self.gates[e].inner.weight for e in experts]),
+                   torch.stack([self.ups[e].inner.weight for e in experts]))
+        else:
+            ent = (key, None, None)
+        _capture_stacks[id(self)] = ent
+        return ent if ok else None
+
+
+    def _capture_batched(self, x, experts, sens_weights, params) -> bool:
+        """
+        _capture_all_experts (without affinity row weights) for a chunk of experts per call. Returns False, having
+        done nothing, when the batched path does not apply. Counters match the loop exactly (one host sync per
+        chunk instead of several per expert); sums differ from the loop only by fp16 GEMM / summation order.
+        """
+        st = self._capture_stack(x, experts)
+        if st is None:
+            return False
+        _, Wg, Wu = st
+        cap = params["capture"]
+        pass_qmaps = params.get("capture_qmaps")
+        T, n = x.shape[0], Wg.shape[-1]
+
+        # Gate/up inputs: the loop calls Linear.forward (and so capture_H) once per up and gate projection. Only
+        # the call of a qmap's first_key Linear accumulates H and count; every call adds num_total and inf/nan.
+        groups = {}
+        for e in experts:
+            for l in (self.ups[e], self.gates[e]):
+                if l.qmap and (pass_qmaps is None or l.qmap in pass_qmaps):
+                    if l.qmap not in cap:
+                        cap[l.qmap] = l.init_H_data(True)
+                    groups.setdefault(l.qmap, []).append(l)
+        x_inf_nan = None
+        for q, ls in groups.items():
+            d = cap[q]
+            firsts = [l for l in ls if d["first_key"] == l.key]
+            rest = len(ls) - len(firsts)
+            if rest:
+                if x_inf_nan is None:
+                    x_inf_nan = torch.stack((torch.isinf(x).sum(), torch.isnan(x).sum())).to(d["inf_nan"].dtype)
+                d["num_total"] += x.numel() * rest
+                d["inf_nan"] += x_inf_nan * rest
+            for l in firsts:
+                l.capture_H(x, params)
+
+        sens = params.get("capture_sens") if sens_weights is not None else None
+        for c0 in range(0, len(experts), CAPTURE_CHUNK):
+            ex = experts[c0 : c0 + CAPTURE_CHUNK]
+            k = len(ex)
+            g = torch.matmul(x, Wg[c0 : c0 + k])                                # (k, T, n)
+            u = torch.matmul(x, Wu[c0 : c0 + k])
+
+            # Output sensitivity, as capture_out_sensitivity over each expert's routed rows: here every row is
+            # included with its routing weight, so unrouted rows add exactly 0 (nan_to_num follows the weighting)
+            sens_items = None
+            if sens is not None:
+                slopes = gated_act_slopes(self.activation_fn, g.view(-1, n), u.view(-1, n),
+                                          self.act_limit, self.act_limit2)
+                if slopes is not None:
+                    exi = torch.tensor(ex, dtype = torch.long, device = x.device)
+                    sw = sens_weights.index_select(1, exi)                       # (T, k)
+                    w = sw.t().reshape(-1, 1).float()
+                    routed = (sw != 0).sum(dim = 0)                              # (k,)
+                    sens_items = []
+                    for which, c in zip((self.ups, self.gates), slopes):
+                        lins = [(j, which[e]) for j, e in enumerate(ex) if which[e] is not None and which[e].qmap is not None]
+                        if lins:
+                            c = torch.nan_to_num(c * w, nan = 0.0, posinf = 0.0, neginf = 0.0)
+                            sens_items.append((lins, c.double().square().view(k, T, n).sum(dim = 1)))  # (k, n)
+                    del slopes, c
+
+            # Gated activation, in place as the loop does with a half intermediate dtype
+            ext.silu_mul(g.view(-1, n), u.view(-1, n), u.view(-1, n), self.act_limit)
+            del g
+            a = u
+
+            # Down inputs: the rows capture_H would drop as non-finite are zeroed instead (same H)
+            sel = []
+            for j, e in enumerate(ex):
+                dl = self.downs[e]
+                if dl.qmap and (pass_qmaps is None or dl.qmap in pass_qmaps):
+                    if dl.qmap not in cap:
+                        cap[dl.qmap] = dl.init_H_data(True)
+                    sel.append(j)
+            finite = torch.isfinite(a).all(dim = -1, keepdim = True)              # (k, T, 1)
+
+            # One host sync per chunk for the integer counters
+            counts = torch.stack((
+                routed if sens_items else torch.zeros(k, dtype = torch.long, device = x.device),
+                finite.sum(dim = (1, 2)),
+            )).tolist()
+
+            if sens_items:
+                for lins, S in sens_items:
+                    for j, lin in lins:
+                        r = counts[0][j]
+                        if r == 0:
+                            continue            # the loop skips experts no row is routed to
+                        acc = sens.get(lin.key)
+                        if acc is None:
+                            dn = self.downs[ex[j]].inner.get_weight_tensor()[:n].float().square().sum(dim = 1).double()
+                            acc = sens[lin.key] = {
+                                "sum": torch.zeros(n, dtype = torch.double, device = x.device),
+                                "count": 0,
+                                "down": dn.to(x.device),
+                            }
+                        acc["sum"] += S[j]
+                        acc["count"] += r
+                del sens_items
+
+            if sel:
+                inf_nan = torch.stack((torch.isinf(a).sum(dim = (1, 2)), torch.isnan(a).sum(dim = (1, 2))), dim = 1)
+                for j in sel:
+                    d = cap[self.downs[ex[j]].qmap]
+                    d["num_total"] += T * n
+                    d["inf_nan"] += inf_nan[j].to(d["inf_nan"].dtype)
+                acc_j = [j for j in sel if cap[self.downs[ex[j]].qmap]["first_key"] == self.downs[ex[j]].key]
+                if acc_j:
+                    # fp16 products, fp32 accumulation: the arithmetic of hessian_packed.accumulate_
+                    ah = torch.where(finite, a, a.new_zeros(()))
+                    gram = torch.bmm(ah.transpose(1, 2), ah, out_dtype = torch.float32)  # (k, n, n)
+                    del ah
+                    packed = gram.view(k, -1).index_select(1, _pack_index(n, x.device))
+                    del gram
+                    torch._foreach_add_([cap[self.downs[ex[j]].qmap]["H"] for j in acc_j], [packed[j] for j in acc_j])
+                    for j in acc_j:
+                        cap[self.downs[ex[j]].qmap]["count"] += counts[1][j]
+                    del packed
+            del a, u, finite
+        return True
 
 
     @override
