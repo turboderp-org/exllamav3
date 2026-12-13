@@ -452,7 +452,7 @@ class BCMLA:
 
         indices = dsa_arr = ws_ml = ws_acc = None
         k_dsa_split = k_dsa_combine = None
-        if regime == 1:
+        if regime >= 1:
             if full:
                 Hi, Di = m.index_n_heads, m.index_head_dim
                 qidx = sbuf("bcm_qidx", R, Hi * Di)
@@ -531,6 +531,7 @@ class BCMLA:
                 "H", "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "compress_rate", "scale",
                 "HAS_WINDOW", "DENSE_POOL", "BLOCK_H", "BLOCK_N", "BLOCK_W", "SEQ",
                 "MULTIROW", "DEBUG_BOUNDS", "DEBUG_PAGES", "Q_SPLIT", "OUT_LATENT", "QC")}
+            split_pr32 = ROCM if regime == 2 else pr32
             consts_s = dict(
                 H = H, page_size = PAGE_SIZE, D_c = D_c,
                 D_c_pad = 1 << (D_c - 1).bit_length(), D_r = D_r, K_pad = kp,
@@ -546,7 +547,7 @@ class BCMLA:
             )
             # ROCm: 8 warps spill far less to scratch on these parts
             k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2,
-                                          pointer_range_32 = pr32)
+                                          pointer_range_32 = split_pr32)
 
             sig_c = {
                 "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
@@ -572,6 +573,47 @@ class BCMLA:
             gidx, pool_idx, k_gate_append, k_pool_update, k_pool_expand,
         )
 
+        if regime == 2:
+            from .mla_triton import _mla_stage_external_kv_kernel
+            npw = -(-kp // PAGE_SIZE)
+            if self.quant:
+                groups = D_c // 32
+                w_tot = groups * self.k_bits
+                stage_ckv = sbuf("bcm_stage_ckv_q", kp, w_tot, dtype = torch.int)
+                stage_scales = sbuf("bcm_stage_sc", kp, groups, dtype = torch.half)
+                c_ptr_t = "*i32:16"
+            else:
+                stage_ckv = sbuf("bcm_stage_ckv", kp, D_c, dtype = torch.half)
+                stage_scales = None
+                c_ptr_t = "*fp16:16"
+            stage_kpe = sbuf("bcm_stage_kpe", kp, D_r, dtype = torch.half) if D_r > 0 else None
+            stage_bt = g_tensor_cache.get(dev, (npw,), torch.int32, "bcm_stage_bt")
+            stage_bt.copy_(torch.arange(npw, dtype = torch.int32, device = dev))
+            stage_indices = sbuf("bcm_stage_idx", R, kp, dtype = torch.int32)
+
+            sig_stage = {
+                "ext_indices": "*i32:16", "block_table": "*i32:16",
+                "cache_ckv": c_ptr_t, "cache_scales": "*fp16:16", "cache_kpe": "*fp16:16",
+                "own_ckv": c_ptr_t, "own_scales": "*fp16:16", "own_kpe": "*fp16:16",
+                "stage_ckv": c_ptr_t, "stage_scales": "*fp16:16", "stage_kpe": "*fp16:16",
+                "stage_indices": "*i32:16",
+                "shared_hw": "i32", "ext_k_len": "i32",
+            } | {n: "constexpr" for n in (
+                "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "Q_LEN", "Q_PAD", "QC")}
+            consts_stage = dict(
+                page_size = PAGE_SIZE, D_c = D_c, D_c_pad = 1 << (D_c - 1).bit_length(),
+                D_r = D_r, K_pad = kp, Q_LEN = q_len, Q_PAD = 1 << (q_len - 1).bit_length(),
+                QC = self.k_bits if self.quant else 0,
+            )
+            k_stage_ext = _compile_kernel(
+                dev, _mla_stage_external_kv_kernel, sig_stage, consts_stage,
+                2, 1, pointer_range_32 = pr32,
+            )
+            self.bc.configure_slot_staged(
+                bsz, q_len, regime, stage_ckv, stage_scales, stage_kpe,
+                stage_bt, stage_indices, k_stage_ext, kp,
+            )
+
     def step(
         self,
         x: torch.Tensor,
@@ -583,6 +625,7 @@ class BCMLA:
         position_ids: torch.Tensor | None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
+        shared_hw = int(params.pop("mla_shared_history", 0) or 0)
 
         # kpool slots are single-job only: the batched scoring path derives token-unit
         # bounds on device, and the pooled scan counts pools
@@ -590,12 +633,26 @@ class BCMLA:
             return None
 
         ext_k_len = 0
+        ext_shared_hw = 0
         if self.gathered:
             sel = params.get("mla_selection")
             if sel is None or sel[0].shape[1] != self.k_pad:
                 return None
             ext_indices, ext_k_len = sel
-            regime, t_total = 1, 0
+            ext_indices = to_device(ext_indices, x.device)
+            use_staged = (
+                self.sysmem and
+                self.module.indexer_mode == "external" and
+                bsz == 1 and
+                q_len > 1 and
+                shared_hw > 0 and
+                shared_hw + q_len <= self.k_pad and
+                ext_k_len <= shared_hw + q_len
+            )
+            regime = 2 if use_staged else 1
+            if use_staged:
+                ext_shared_hw = shared_hw
+            t_total = 0
             if bsz == 1:
                 position = params["_mla_host_seqlens"][0]
         elif self.indexer_mode is None:
@@ -630,7 +687,7 @@ class BCMLA:
             "BC_MLAttention: ext_indices must be 16-byte aligned"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, regime, t_total, ext_indices, ext_k_len)
+                    position_ids, regime, t_total, ext_indices, ext_k_len, ext_shared_hw)
         if regime and self.indexer_mode == "full":
             params["dsa_topk_indices"] = self.slot_indices[(bsz, q_len)]
         return y

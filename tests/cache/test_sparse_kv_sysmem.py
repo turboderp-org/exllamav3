@@ -900,3 +900,119 @@ def test_mla_sysmem_prefill_and_decode_bit_exact_vs_vram(tmp_path, device, quant
 
     gpu_l.free()
     sys_l.free()
+
+
+def _build_exl3_mla(directory, device, H = 32, hidden = 512, kv_lora = 512, nope = 128,
+                    rope_dim = 64, v_head = 128, q_lora = 256, seed = 91, out_gate = False, **load_kw):
+    from exllamav3.util.rope import RopeStyle
+    from testlib.exl3 import checkpoint_tensors, generator
+    from testlib.mla import KEY, load_mla
+
+    g = generator(seed)
+    t = {}
+    specs = [
+        ("q_a_proj", hidden, q_lora),
+        ("q_b_proj", q_lora, H * (nope + rope_dim)),
+        ("kv_a_proj_with_mqa", hidden, kv_lora + rope_dim),
+        ("o_proj", H * v_head, hidden),
+    ]
+    if out_gate:
+        specs.append(("out_gate", hidden, H * v_head))
+    for name, k, n in specs:
+        n_pad = (n + 127) // 128 * 128
+        t.update(checkpoint_tensors(f"{KEY}.{name}", k, n_pad, 4, g, codebook = "mul1"))
+    t[f"{KEY}.q_a_layernorm.weight"] = (torch.randn(q_lora, generator = g) * 0.1 + 1).half()
+    t[f"{KEY}.kv_a_layernorm.weight"] = (torch.randn(kv_lora, generator = g) * 0.1 + 1).half()
+    t[f"{KEY}.kv_b_proj.weight"] = (torch.randn(H * (nope + v_head), kv_lora, generator = g) * 0.085).half()
+    if "key_sinks" in load_kw:
+        t[f"{KEY}.{load_kw['key_sinks']}"] = torch.randn(H, generator = g)
+    return load_mla(
+        t, directory, device, H = H, hidden = hidden, kv_lora = kv_lora, nope = nope,
+        rope_dim = rope_dim, v_head = v_head, q_lora = q_lora, rope_style = RopeStyle.GPTJ,
+        key_out_gate = "out_gate" if out_gate else None, **load_kw,
+    )
+
+
+@pytest.mark.parametrize("quant", [False, True])
+def test_mla_sysmem_bcmla_external_staged_parity(tmp_path, device, quant):
+    import exllamav3.modules.attention_fn.bc_mla as bcm
+    from testlib.mla import cached_params
+
+    H, hidden, kv_lora, rope_dim = 32, 512, 512, 64
+    hw, q_len = 288, 6
+    topk = hw + q_len
+    k_pad = -(-topk // 32) * 32   # 320 (> PAGE_SIZE, exercises multi-page stage_bt)
+    module = _build_exl3_mla(
+        tmp_path, device, H = H, hidden = hidden, kv_lora = kv_lora, rope_dim = rope_dim,
+        seed = 105, out_gate = True, indexer_mode = "external", index_head_dim = 128,
+        index_topk = topk, key_sinks = "sinks",
+    )
+
+    n_pages = 4
+    num_tokens = n_pages * PAGE_SIZE
+    cls = CacheLayer_MLA_quant if quant else CacheLayer_MLA_fp16
+    kw = dict(k_bits = 8) if quant else {}
+    gpu_l = cls(None, module, 1, num_tokens, sysmem = False, **kw)
+    sys_l = cls(None, module, 2, num_tokens, sysmem = True, **kw)
+    gpu_l.alloc(device)
+    sys_l.alloc(device)
+
+    perm = torch.tensor([[3, 1, 0, 2]], dtype = torch.int32, device = device)
+    torch.manual_seed(106)
+    seed_ckv = (torch.randn((1, num_tokens - q_len, kv_lora), device = device) * 0.1).half()
+    seed_kpe = (torch.randn((1, num_tokens - q_len, 1, rope_dim), device = device) * 0.1).half()
+    cs0 = torch.zeros((1,), dtype = torch.int32, device = device)
+    gpu_l.update_kv_direct(cs0, perm, seed_ckv, seed_kpe, num_tokens - q_len)
+    sys_l.update_kv_direct(cs0, perm, seed_ckv, seed_kpe, num_tokens - q_len)
+
+    r = torch.arange(q_len, dtype = torch.int32, device = device)
+    # (context_pos, bt_width, shared_hw_arg, ext_k_len_arg)
+    # Exercises: warmup (<hw, -1 padded), capture (page boundary), replay (>=hw, grown bt),
+    # replay (ext_k_len=0, grown bt), and unstaged fallback (shared_hw=0)
+    steps = [
+        (100, 2, hw, topk),
+        (PAGE_SIZE - 4, 2, hw, topk),
+        (350, 3, hw, topk),
+        (700, 4, hw, 0),
+        (720, 4, 0, topk),
+    ]
+    step_inputs = []
+    for pos_val, bt_w, shw, kl in steps:
+        xb = (torch.randn((1, q_len, hidden), device = device) * 0.03).half()
+        hist = torch.full((hw,), -1, dtype = torch.int32, device = device)
+        if pos_val <= hw:
+            hist[:pos_val] = torch.arange(pos_val, dtype = torch.int32, device = device)
+        else:
+            hist[:] = torch.randperm(pos_val, dtype = torch.int32, device = device)[:hw]
+        sel = torch.full((q_len, k_pad), -1, dtype = torch.int32, device = device)
+        sel[:, :hw] = hist
+        sel[:, hw : hw + q_len] = torch.where(r.view(1, q_len) <= r.view(q_len, 1), pos_val + r.view(1, q_len), -1)
+        bt_step = perm[:, :bt_w].contiguous()
+        step_inputs.append((xb, pos_val, bt_step, sel, shw, kl))
+
+    def run_steps(layer):
+        outs = []
+        for xb, pos_val, bt_step, sel, shw, kl in step_inputs:
+            sl = torch.tensor([pos_val], dtype = torch.int32, device = device)
+            p = cached_params(layer, bt_step, sl)
+            p["mla_selection"] = (sel, kl)
+            if shw:
+                p["mla_shared_history"] = shw
+            outs.append(module.forward(xb, p))
+            assert "mla_selection" not in p and "mla_shared_history" not in p
+        return outs
+
+    outs_gpu = run_steps(gpu_l)
+    outs_sys = run_steps(sys_l)
+
+    for og, os_ in zip(outs_gpu, outs_sys):
+        torch.testing.assert_close(os_, og, rtol = 0, atol = 0)
+
+    if bcm.bc_attn_enable:
+        bcm_gpu = module.dispatch_cache.get(("bcm", id(gpu_l)))
+        bcm_sys = module.dispatch_cache.get(("bcm", id(sys_l)))
+        assert bcm_gpu and (1, q_len, 1) in bcm_gpu.configured and (1, q_len, 2) not in bcm_gpu.configured
+        assert bcm_sys and (1, q_len, 2) in bcm_sys.configured and (1, q_len, 1) in bcm_sys.configured
+
+    gpu_l.free()
+    sys_l.free()

@@ -1099,6 +1099,7 @@ class MLAttention(Module):
         # A selection the graph path already made for this step (it declined after the module
         # had updated the indexer planes) is taken as it is
         pre = params.pop("mla_selection", None)
+        params.pop("mla_shared_history", None)
         k_len = 0
         if pre is not None:
             indices, k_len = pre
@@ -1577,6 +1578,7 @@ class MLAttention(Module):
         y = bcm.step(x, params, cache_seqlens, block_table, position, positions, position_ids)
         if y is not None or selection is not None:
             params.pop("mla_selection", None)
+            params.pop("mla_shared_history", None)
         return y
 
 
