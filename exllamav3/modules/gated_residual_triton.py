@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 from ..util.backend import ROCM
 from .attention_fn.smem import pick_config, shared_bytes, device_capability
+from ..ext import exllamav3_ext as ext
 
 # Row slab size for bounding dm_h / t_buf / rmr transient workspace on long prefill chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
@@ -263,6 +264,33 @@ def _ws(dev, shape, dtype):
     return buf[: numel].view(shape)
 
 
+_GR_CUDA_ENABLE = os.environ.get("EXL3_GR_CUDA", "1") != "0"
+
+
+def _try_gr_mix_cuda(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine, y_prev, post_prev):
+    if not _GR_CUDA_ENABLE or ROCM or not getattr(ext, "HAS_GR_MIX_CUDA", False):
+        return None
+    R, H, D = s3.shape
+    dev = s3.device
+    if R > 256 or (D & 31) != 0 or (rank & 15) != 0 or rank > 512 or device_capability(dev) < (8, 0):
+        return None
+    M = proj_m
+    with torch.cuda.device(dev):
+        # Per-call transient buffers via _ws (same allocation model as Triton path:
+        # thread-safe, multi-model-safe, CUDA-graph-safe, and respects cached=False)
+        xw = _ws(dev, (R, H, D), torch.half)
+        dm = _ws(dev, (R, M), torch.half)
+        t_buf = _ws(dev, (R, rank), torch.half)
+        post = _ws(dev, (R, H), torch.float) if use_combine else None
+        mixed = _ws(dev, (R, D), torch.half)
+
+        ext.gr_mix_norm_apply(s3, y_prev, post_prev, w_h, xw, rms_eps)
+        torch.mm(xw.view(R, H * D), proj_h[:M].t(), out = dm)
+        ext.gr_mix_silu_post(dm, t_buf, post, H)
+        ext.gr_mix_gate_upx(t_buf, upx_h, xw, mixed)
+    return post, mixed
+
+
 def gr_mix_triton(
     s3: torch.Tensor,               # (R, H, D) fp32 contiguous, updated in place when y_prev is not None
     w_h: torch.Tensor,              # (H, D) fp16
@@ -275,6 +303,9 @@ def gr_mix_triton(
     y_prev: torch.Tensor | None = None,     # (R, D) fp16 or fp32 contiguous
     post_prev: torch.Tensor | None = None,  # (R, H) fp32 contiguous
 ):
+    res = _try_gr_mix_cuda(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine, y_prev, post_prev)
+    if res is not None:
+        return res
     R, H, D = s3.shape
     dev = s3.device
     M = proj_m
