@@ -113,6 +113,39 @@ def test_rejections(device):
         ext.quantize_tiles_frac(x, y, i.int(), costs, edges, 2, 0xAAAA)
 
 
+@pytest.mark.skipif(not torch.version.hip, reason = "ROCm specialization")
+@pytest.mark.parametrize("K", HALF_K)
+@torch.inference_mode()
+def test_gfx1201_matches_generic(device, K, monkeypatch):
+    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
+        pytest.skip("gfx1201 specialization")
+    torch.manual_seed(157)
+    x = torch.randn((257, 256), device = device)
+    x[0] = 0
+    x[1] = 1
+    x[2:6].round_()
+    x[126:130, 128:] = x[126:130, :128]
+    x[251] = 65504
+    x[252, 0] = float("nan")
+    x[253, 127] = float("inf")
+    x[254, 128] = -float("inf")
+    x[255] *= 1e-5
+    monkeypatch.setenv("EXL3_QT_OPTIMIZED", "0")
+    expected, ids = _q(x, K)
+    monkeypatch.delenv("EXL3_QT_OPTIMIZED")
+    costs, history = get_temp_buffers_frac(device, int(K))
+    costs.fill_(-1)
+    y, idx = _q(x, K)
+    assert torch.equal(y, expected) and torch.equal(idx, ids)
+    assert (costs == -1).all()  # the specialization keeps costs in shared memory
+
+    # A contiguous short view can start halfway through a history word.
+    unaligned = history.view(-1)[1:history[0].numel() + 1].view_as(history[:1])
+    ext.quantize_tiles_frac(x[:3], y[:3], idx[:3], costs, unaligned, int(K), 0xAAAA)
+    assert torch.equal(y[:3], expected[:3]) and torch.equal(idx[:3], ids[:3])
+    assert (costs[0] != -1).any()
+
+
 @torch.inference_mode()
 def test_empty_batch(device):
     x = torch.empty((0, 256), device = device)

@@ -44,3 +44,7 @@ fp_quantize_tiles_kernel quantize_tiles_kernel_k8_cb2_row(bool optimized = false
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a1_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a2_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a3_maaaa();
+#if defined(USE_ROCM)
+constexpr int QTF_RDNA_THREADS = 1024;
+fp_quantize_tiles_kernel quantize_tiles_frac_kernel_rdna(int ka);
+#endif

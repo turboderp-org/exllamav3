@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <map>
 #include <cstdlib>
+#include <cstring>
 #include "../util.h"
 #include "../util.cuh"
 #include "codebook.cuh"
@@ -53,6 +54,18 @@ static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_optimized_in
     __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
 };
 #undef __
+
+
+#if defined(USE_ROCM)
+// An explicit EXL3_QT_OPTIMIZED selects the original kernels for comparison.
+static bool qt_use_gfx1201(const cudaDeviceProp* props)
+{
+    const char* arch = props->gcnArchName;
+    return !std::getenv("EXL3_QT_OPTIMIZED") && props->warpSize == 32 &&
+           props->maxThreadsPerBlock >= 1024 && props->sharedMemPerBlock >= 65536 &&
+           !std::strncmp(arch, "gfx1201", 7) && (arch[7] == 0 || arch[7] == ':');
+}
+#endif
 
 
 template <int cb>
@@ -307,13 +320,26 @@ void quantize_tiles_frac
     TORCH_CHECK(kernel, "quantize_tiles_frac: no instance for (KA, MASK) = (", KA, ", ", MASK, ")");
     const int num_tiles = input_tiles.size(0);
     if (!num_tiles) return;
-    const int shmem = L * sizeof(half) + 32 * sizeof(int) + 128;
-    cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
+    int threads = 512;
+    int shmem = L * sizeof(half) + 32 * sizeof(int) + 128;
+#if defined(USE_ROCM)
+    if (MASK == 0xaaaa && qt_use_gfx1201(at::cuda::getDeviceProperties(input_tiles.get_device())) &&
+        reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0)
+    {
+        if (auto rdna = quantize_tiles_frac_kernel_rdna(KA))
+        {
+            kernel = rdna;
+            threads = QTF_RDNA_THREADS;
+            shmem = 0;
+        }
+    }
+#endif
+    if (shmem) cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
     const int max_batch_size = (int) MIN(temp_costs.size(0), temp_edges.size(0));
     for (int batch_i = 0; batch_i < num_tiles; batch_i += max_batch_size)
     {
         const int bsz = MIN(max_batch_size, num_tiles - batch_i);
-        kernel<<<bsz, 512, shmem, stream>>>
+        kernel<<<bsz, threads, shmem, stream>>>
         (
             ((const float*) input_tiles.data_ptr()) + (int64_t) L * batch_i,
             ((float*) output_tiles.data_ptr()) + (int64_t) L * batch_i,
