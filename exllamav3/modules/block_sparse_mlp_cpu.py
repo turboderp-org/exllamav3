@@ -325,7 +325,9 @@ def _split_promote_decide(ps, rows):
     slot's last reader was a previous pass). (4) The worker slots promotions freed take the least-used unrouted
     residents, copied out on the promotion stream; the map flips once the copy has landed (_split_promote_land).
     Every transfer leaves the expert live where it was until its copy is complete, so a route always finds valid
-    weights. Nothing is issued after a prefill-size pass (its stager reads worker slots)."""
+    weights. Prefill-size passes return early so prompt chunks neither snapshot nor decay decode hit counts."""
+    if rows >= ps.modules[0].cpu_host.stream_min_rows:
+        return
     import time
     t0 = time.perf_counter()
     debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
@@ -344,7 +346,7 @@ def _split_promote_decide(ps, rows):
             ev.record(torch.cuda.current_stream(d))
             ps.snap_ev[d] = ev
             hist.mul_(_PROMOTE_DECAY)
-    if have and rows < ps.modules[0].cpu_host.stream_min_rows:
+    if have:
         import numpy as np
         resident = ps.mp < ps.first
         quiet = resident & ~routed & ~ps.busy                 # demotion candidates
@@ -698,7 +700,9 @@ class BlockSparseMLP_CPU:
             sel_cpu = self._split_translate(selected_experts)
             return None, self.cpu_host.submit_issue(
                 self.cpu_layer_idx, y, sel_cpu, routing_weights)
-        sel_cpu = self._split_translate(selected_experts)
+        # Prefill chunks translate through the placement map without incrementing _split_hist so
+        # multi-thousand-token prompts never drown out decode routing frequencies
+        sel_cpu = self._split_translate(selected_experts, count_hist = False)
         # Single unified histogram over all physical slots [0..first+E_cpu) so both the GPU-resident
         # path and the streamed CPU path share one host sync instead of two. Under dynamic placement,
         # _split_translate has already rewritten selected_experts to physical slot ids in place
@@ -733,8 +737,8 @@ class BlockSparseMLP_CPU:
             return None, ("streamed_prefill", pending)
         return partial, None
 
-    def _split_translate(self, selected_experts):
-        """Copy-path selection translate: dynamic placement runs the map kernel (hit counts,
+    def _split_translate(self, selected_experts, count_hist = True):
+        """Copy-path selection translate: dynamic placement runs the map kernel (optional hit counts,
         in-place physical-slot translate -- the bsz-1 routing statics are read by captured
         graphs at baked addresses -- and the worker-side selection with -1 sentinels for
         GPU-resident picks); the static split is a tail offset."""
@@ -752,7 +756,8 @@ class BlockSparseMLP_CPU:
             buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
         sel_cpu = buf.view(selected_experts.shape)
         ext.moe_split_map(
-            selected_experts.view(-1), self._split_map, self._split_hist,
+            selected_experts.view(-1), self._split_map,
+            self._split_hist if count_hist else None,
             buf, self.cpu_split_first)
         return sel_cpu
 

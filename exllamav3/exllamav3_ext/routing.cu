@@ -1476,7 +1476,7 @@ __global__ void moe_split_map_kernel
 (
     int64_t* __restrict__ sel,           // (n,) router ids in, physical slots out
     const int64_t* __restrict__ map,     // (E,) router id -> physical slot
-    float* __restrict__ hist,            // (E,) hit counts (router space)
+    float* __restrict__ hist,            // (E,) hit counts (router space), or nullptr to skip
     int64_t* __restrict__ sel_cpu,       // (n,) out: worker slot if CPU-resident else -1
     const int n,
     const int first_cpu_slot
@@ -1485,7 +1485,7 @@ __global__ void moe_split_map_kernel
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int64_t r = sel[i];
-    atomicAdd(&hist[r], 1.0f);
+    if (hist) atomicAdd(&hist[r], 1.0f);
     int64_t p = map[r];
     sel_cpu[i] = p >= first_cpu_slot ? p - first_cpu_slot : -1;
     sel[i] = p;
@@ -1495,7 +1495,7 @@ void moe_split_map
 (
     at::Tensor sel,
     const at::Tensor& map,
-    at::Tensor hist,
+    const c10::optional<at::Tensor>& hist,
     at::Tensor sel_cpu,
     const int64_t first_cpu_slot
 )
@@ -1504,7 +1504,12 @@ void moe_split_map
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(sel, kLong);
     TORCH_CHECK_DTYPE(map, kLong);
-    TORCH_CHECK_DTYPE(hist, kFloat);
+    float* hist_ptr = nullptr;
+    if (hist.has_value())
+    {
+        TORCH_CHECK_DTYPE(hist.value(), kFloat);
+        hist_ptr = (float*) hist.value().data_ptr();
+    }
     TORCH_CHECK_DTYPE(sel_cpu, kLong);
     int n = (int) sel.numel();
     TORCH_CHECK(sel_cpu.numel() >= n, "moe_split_map: sel_cpu too small");
@@ -1515,7 +1520,7 @@ void moe_split_map
     (
         (int64_t*) sel.data_ptr(),
         (const int64_t*) map.data_ptr(),
-        (float*) hist.data_ptr(),
+        hist_ptr,
         (int64_t*) sel_cpu.data_ptr(),
         n, (int) first_cpu_slot
     );

@@ -53,6 +53,19 @@ def test_moe_split_map(device, n, E, first):
 
 
 @torch.inference_mode()
+def test_moe_split_map_no_hist(device):
+    """Passing hist=None translates sel and sel_cpu without touching any histogram (used on prefill)."""
+    sel, pmap, first = _map_case(64, 512, 40, 999, device)
+    sel0, map0 = sel.clone(), pmap.clone()
+    sel_cpu = torch.full((517,), -99, dtype = torch.long, device = device)
+    ext.moe_split_map(sel, pmap, None, sel_cpu, first)
+    p = map0[sel0]
+    assert torch.equal(sel, p)
+    assert torch.equal(sel_cpu[:512], torch.where(p >= first, p - first, -1))
+    assert (sel_cpu[512:] == -99).all()
+
+
+@torch.inference_mode()
 def test_moe_split_map_rejections(device):
     sel = torch.zeros(8, dtype = torch.long, device = device)
     pmap = torch.arange(4, dtype = torch.long, device = device)
