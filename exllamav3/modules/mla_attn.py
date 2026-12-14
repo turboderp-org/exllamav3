@@ -1389,7 +1389,7 @@ class MLAttention(Module):
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
             params.get("causal", True) and params.get("inv_freq") is None and
-            not self._lora_any
+            not (self._lora_any and params.get("use_lora", True))
         ):
             y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
             if y is not None:
@@ -1534,7 +1534,7 @@ class MLAttention(Module):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path). `selection` overrides the module's
         own (window rings)."""
-        if self._lora_any:
+        if self._lora_any and params.get("use_lora", True):
             return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
@@ -1594,7 +1594,7 @@ class MLAttention(Module):
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
             params.get("causal", True) and params.get("inv_freq") is None and
-            not self._lora_any
+            not (self._lora_any and params.get("use_lora", True))
         ):
             # A decode step always fits the ring in one piece
             _, _, drops, keeps, ring_seqlens, sel = pieces[0]

@@ -164,7 +164,7 @@ def test_all_fused_modules_have_lora_guards():
         assert "lora_epoch.value" in cls, f"{fname}:{cls_name} missing lora_epoch caching"
 
     mla = _class_src(_src("exllamav3", "modules", "mla_attn.py"), "MLAttention")
-    assert "if self._lora_any:\n            return None" in mla
+    assert "if self._lora_any and params.get(\"use_lora\", True):\n            return None" in mla
     sh = _class_src(_src("exllamav3", "modules", "sparse_head.py"), "SparseHead")
     assert "self.linear.lora_a_tensors" in sh
 

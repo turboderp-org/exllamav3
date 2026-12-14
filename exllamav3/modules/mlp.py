@@ -427,12 +427,13 @@ class MLP(Module):
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
         bsz, q_len, _ = x.shape
+        use_lora = params.get("use_lora", True)
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous() and self._lora_bc
+            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora)
         ):
             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
-            self.bc.run_bsz1(x, d)
+            self.bc.run_bsz1(x, d, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
             return to2(d, out_dtype, self.out_dtype)
@@ -974,14 +975,15 @@ class GatedMLP(Module):
         bsz, q_len, dim = x.shape
         d = None
 
-        gu_lora = self._lora_gu
+        use_lora = params.get("use_lora", True)
+        gu_lora = use_lora and self._lora_gu
 
         for s in r:
 
-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and self._lora_bc:
+            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and (self._lora_bc or not use_lora):
                 d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                self.bc.run_bszN(xv, d.view(xv.shape))
+                self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
 
             elif self.multi_gu[s] is None or bsz * q_len > 32:
                 g = self.gates[s].forward(x, params)

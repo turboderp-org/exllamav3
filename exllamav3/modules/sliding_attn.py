@@ -859,8 +859,10 @@ class SlidingAttention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
+        use_lora = params.get("use_lora", True)
+
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not self._lora_qkvg
+            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
@@ -902,7 +904,7 @@ class SlidingAttention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
-            if self._lora_qg:
+            if use_lora and self._lora_qg:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -942,7 +944,7 @@ class SlidingAttention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
-            if self._lora_kv:
+            if use_lora and self._lora_kv:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -1175,7 +1177,7 @@ class SlidingAttention(Module):
         k_states, v_states = rsl.get_state_tensors()
         bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
         return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
-                        xk = xk, xv = xv, **extras)
+                        xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras)
 
 
     def decode_flash_attn_nc(
@@ -1255,7 +1257,7 @@ class SlidingAttention(Module):
         # its right window covers the whole block (the only keys past a row are the block's own)
         if (
             _bc_attn_enable and non_causal_spans is None and (causal or self.window_right >= seqlen - 1) and
-            _bc_slot_ok(bsz, seqlen) and self._lora_bc
+            _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
         ):
             rsg = params.get("recurrent_states")
             if rsg is not None:

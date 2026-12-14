@@ -131,15 +131,17 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
     const at::Tensor& y,
     int num_tokens,
     c10::optional<at::Tensor>& sh_o,
-    bool allow_aux_stream
+    bool allow_aux_stream,
+    bool use_lora
 )
 {
+    const bool se_lora = use_lora && shared_experts_lora();
 #if defined(USE_ROCM)
     // On RDNA, BC_GatedMLP::run_bszN runs the fast fdot2 GEMV graph; keep sh_coop only when
     // rdna_moe is unavailable or there is no shared_experts BC_GatedMLP.
-    const bool run_sh_coop = sh_coop && !rdna_moe && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
+    const bool run_sh_coop = sh_coop && !rdna_moe && !se_lora && (num_tokens == 1 || !shared_experts);
 #else
-    const bool run_sh_coop = sh_coop && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
+    const bool run_sh_coop = sh_coop && !se_lora && (num_tokens == 1 || !shared_experts);
 #endif
     // A runtime LoRA on the shared experts takes the BC_GatedMLP graph below: the one-expert
     // fused launch reads the pointer tables and cannot apply it
@@ -180,7 +182,7 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
         // launch above, reading the pointer tables, cannot
         at::Tensor x_dense = y.unsqueeze(0);
         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
-        shared_experts->run_bszN(x_dense, out_d_sh_n);
+        shared_experts->run_bszN(x_dense, out_d_sh_n, use_lora);
         sh_o = out_d_sh_n;
     }
 
@@ -209,7 +211,8 @@ void BC_BlockSparseMLP::run_bszN
     const at::Tensor& y,
     at::Tensor& selected_experts,
     at::Tensor& routing_weights,
-    bool allow_aux_stream
+    bool allow_aux_stream,
+    bool use_lora
 )
 {
     // Two fused launches per layer cover every (token, expert) slot of the batch (see
@@ -226,7 +229,7 @@ void BC_BlockSparseMLP::run_bszN
     // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
     // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
     c10::optional<at::Tensor> sh_o;
-    cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, allow_aux_stream);
+    cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, allow_aux_stream, use_lora);
 #if defined(USE_ROCM)
     if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
 #endif
@@ -263,7 +266,8 @@ void BC_BlockSparseMLP::run_bszN_routed
     const at::Tensor& y,
     at::Tensor scores,
     at::Tensor& selected_experts,
-    at::Tensor& routing_weights
+    at::Tensor& routing_weights,
+    bool use_lora
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
@@ -276,7 +280,7 @@ void BC_BlockSparseMLP::run_bszN_routed
         // Fork the shared expert onto the aux stream BEFORE routing so it overlaps both
         // routing and routed MoE execution, joining on main_stream right before merging.
         c10::optional<at::Tensor> sh_o;
-        cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, true);
+        cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, true, use_lora);
         if (router_mode == 1)
         {
             routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
@@ -303,7 +307,7 @@ void BC_BlockSparseMLP::run_bszN_routed
         routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
                             router_gate_t, router_act, router_gate_i8, router_gate_sb);
     }
-    run_bszN(y, selected_experts, routing_weights);
+    run_bszN(y, selected_experts, routing_weights, true, use_lora);
 }
 
 #if defined(USE_ROCM)

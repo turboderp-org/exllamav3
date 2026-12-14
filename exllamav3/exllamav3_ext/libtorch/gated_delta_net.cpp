@@ -146,7 +146,8 @@ void BC_GatedDeltaNetSplit::configure_slot
                 s.core_attn_out_f.is_contiguous(),
                 "BC_GatedDeltaNetSplit: statics must be contiguous");
 
-    s.graph = std::make_unique<Graph>();
+    s.graphs[0] = Slot::SlotGraph{std::make_unique<Graph>()};
+    s.graphs[1] = Slot::SlotGraph{};
     s.stage_key = 0;
     s.configured = true;
 }
@@ -197,7 +198,8 @@ void BC_GatedDeltaNetSplit::configure_slot_kda
                 s.core_attn_out_f.is_contiguous(),
                 "BC_GatedDeltaNetSplit (KDA): statics must be contiguous");
 
-    s.graph = std::make_unique<Graph>();
+    s.graphs[0] = Slot::SlotGraph{std::make_unique<Graph>()};
+    s.graphs[1] = Slot::SlotGraph{};
     s.stage_key = 0;
     s.configured = true;
 }
@@ -252,6 +254,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     bool history,
     const c10::optional<at::Tensor>& slots_in,
     Slot& s,
+    bool active_lora,
+    Slot::SlotGraph& sg,
     Graph* graph
 )
 {
@@ -269,8 +273,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
         // A runtime LoRA on qkv adds its delta to s.qkv before the conv1d reads it, which the
-        // fused mgemm + conv1d epilogue cannot do: with one attached, take the separate launches
-        if (!qkv_proj->has_lora() &&
+        // fused mgemm + conv1d epilogue cannot do: when active, take the separate launches
+        if (!(active_lora && qkv_proj->has_lora()) &&
             gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
             x.scalar_type() == at::kHalf &&
             conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
@@ -368,20 +372,20 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
                           c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
                           1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
-            qkv_proj->lora_gr(x, s.qkv, graph);
+            if (active_lora) qkv_proj->lora_gr(x, s.qkv, graph);
         }
         // z is not a conv input, so its delta follows either form (no-op without an adapter)
-        z_proj->lora_gr(x, s.z_flat, graph);
+        if (active_lora) z_proj->lora_gr(x, s.z_flat, graph);
     }
     else
     {
         exl3_gemm_gr(x, qkv_proj->trellis, s.qkv, qkv_proj->suh, s.qkv_xh, qkv_proj->svh, -1, qkv_proj->mcg, qkv_proj->mul1, 0, graph);
         if (qkv_proj->bias)
             add_gr(s.qkv, qkv_proj->bias.value(), s.qkv, graph);
-        if (!kda)
+        if (active_lora && !kda)
             qkv_proj->lora_gr(x, s.qkv, graph);
     }
-    if (graph) s.graph_conv_fused = conv_fused;
+    if (graph) sg.conv_fused = conv_fused;
 
     if (kda)
     {
@@ -421,10 +425,10 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             exl3_gemm_gr(x, z_proj->trellis, s.z_flat, z_proj->suh, s.z_xh, z_proj->svh, -1, z_proj->mcg, z_proj->mul1, 0, graph);
             if (z_proj->bias)
                 add_gr(s.z_flat, z_proj->bias.value(), s.z_flat, graph);
-            z_proj->lora_gr(x, s.z_flat, graph);
+            if (active_lora) z_proj->lora_gr(x, s.z_flat, graph);
         }
 
-        if ((b_proj && b_proj->has_lora()) || (a_proj && a_proj->has_lora()))
+        if (active_lora && ((b_proj && b_proj->has_lora()) || (a_proj && a_proj->has_lora())))
         {
             // A runtime LoRA on b / a adds to the raw projection output, ahead of the gate: the
             // separate GEMV into the ba static, the deltas onto its two halves (column slices;
@@ -493,7 +497,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     exl3_gemm_gr(s.core_attn_out_f, o_proj->trellis, y, o_proj->suh, s.o_xh, o_proj->svh, -1, o_proj->mcg, o_proj->mul1, 0, graph);
     if (o_proj->bias)
         add_gr(y, o_proj->bias.value(), y, graph);
-    if (!kda)
+    if (active_lora && !kda)
         o_proj->lora_gr(s.core_attn_out_f, y, graph);
 }
 
@@ -506,7 +510,8 @@ void BC_GatedDeltaNetSplit::run_bszN
     const at::Tensor& slots,
     const at::Tensor& slots_scan,
     bool history,
-    const c10::optional<at::Tensor>& slots_in
+    const c10::optional<at::Tensor>& slots_in,
+    bool use_lora
 )
 {
     py::gil_scoped_release release;
@@ -519,39 +524,46 @@ void BC_GatedDeltaNetSplit::run_bszN
                 "BC_GatedDeltaNetSplit::run_bszN: shape out of range");
     Slot& s = slot(bsz, seqlen, history);
     TORCH_CHECK(s.configured, "BC_GatedDeltaNetSplit::run_bszN: slot not configured");
-    // A runtime LoRA attached or detached since capture changes the node list: re-record
-    s.graph->refresh();
 
-    if (s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))
+    // Separate graphs for LoRA-off (index 0) and LoRA-on (index 1, lazy) so toggling use_lora
+    // per forward pass never invalidates either graph
+    const bool active_lora = use_lora && any_lora();
+    Slot::SlotGraph& sg = s.graphs[active_lora ? 1 : 0];
+    if (!sg.graph) sg.graph = std::make_unique<Graph>();
+
+    // A runtime LoRA attached or detached since capture changes graphs[1]'s node list: re-record
+    if (active_lora) sg.graph->refresh();
+
+    if (sg.graph->disabled || (!sg.graph->ready && !sg.graph->ready_to_record))
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, nullptr);
-        s.graph->ready_to_record = true;
-        s.graph_state_size = (int) conv_state.size(2);
-        s.graph_hist_stride = (int) recurrent_state.size(1);
-        s.graph_state_half = recurrent_state.scalar_type() == at::kHalf;
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, nullptr);
+        sg.graph->ready_to_record = true;
+        sg.state_size = (int) conv_state.size(2);
+        sg.hist_stride = (int) recurrent_state.size(1);
+        sg.state_half = recurrent_state.scalar_type() == at::kHalf;
         return;
     }
 
     // The captured graph bakes in the state-buffer geometry (scalar kernel args can't be patched),
     // so a cache with different dimensions or state element type falls back to the eager path. The snapshot is per slot:
     // another slot's eager run against a second cache must not re-arm this slot's replay
-    if ((int) conv_state.size(2) != s.graph_state_size ||
-        (int) recurrent_state.size(1) != s.graph_hist_stride ||
-        (recurrent_state.scalar_type() == at::kHalf) != s.graph_state_half)
+    if ((int) conv_state.size(2) != sg.state_size ||
+        (int) recurrent_state.size(1) != sg.hist_stride ||
+        (recurrent_state.scalar_type() == at::kHalf) != sg.state_half)
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, nullptr);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, nullptr);
         return;
     }
 
-    if (!s.graph->ready)
+    if (!sg.graph->ready)
     {
-        GraphCapture capture(*s.graph);
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, s.graph.get());
+        GraphCapture capture(*sg.graph);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, sg.graph.get());
         capture.finish();
     }
 
     // Runtime LoRA sites follow their projections in run_bszN_gr and are patched in the same
-    // order (static outputs with their own addresses); no entries without an adapter
+    // order (static outputs with their own addresses); no entries without an active adapter
     void* xptr = (void*) x.data_ptr();
     std::vector<PPTR> args;
     args.reserve(24);
@@ -565,20 +577,20 @@ void BC_GatedDeltaNetSplit::run_bszN
     else if (qkvz_ptrs_trellis.has_value() && (int) (x.size(0) * x.size(1)) <= 32)
     {
         args.emplace_back(GP_mgemm_A, xptr);                          // sliced qkv+z(+conv1d) bundle input
-        if (s.graph_conv_fused)
+        if (sg.conv_fused)
         {
-            // conv1d ran in the mgemm epilogue (never with a qkv adapter): its params follow here
+            // conv1d ran in the mgemm epilogue (never with an active qkv adapter): its params follow here
             args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
             args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
         }
-        else if (qkv_proj->has_lora())
+        else if (active_lora && qkv_proj->has_lora())
             qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
-        if (z_proj->has_lora())
+        if (active_lora && z_proj->has_lora())
             z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj && b_proj->has_lora())
+        if (active_lora && b_proj && b_proj->has_lora())
             b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj && a_proj->has_lora())
+        if (active_lora && a_proj && a_proj->has_lora())
         {
             void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
             a_proj->lora_args(args, xptr, ba_a_ptr);
@@ -587,21 +599,21 @@ void BC_GatedDeltaNetSplit::run_bszN
     else
     {
         args.emplace_back(GP_gemm_A, xptr);                           // qkv_proj input
-        if (qkv_proj->has_lora())
+        if (active_lora && qkv_proj->has_lora())
             qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
         args.emplace_back(GP_gemm_A, xptr);                           // z_proj input
-        if (z_proj->has_lora())
+        if (active_lora && z_proj->has_lora())
             z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj && b_proj->has_lora())
+        if (active_lora && b_proj && b_proj->has_lora())
             b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj && a_proj->has_lora())
+        if (active_lora && a_proj && a_proj->has_lora())
         {
             void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
             a_proj->lora_args(args, xptr, ba_a_ptr);
         }
     }
-    if (!s.graph_conv_fused)
+    if (!sg.conv_fused)
     {
         args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
         args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
@@ -619,9 +631,9 @@ void BC_GatedDeltaNetSplit::run_bszN
         args.emplace_back(GP_add_x, (void*) y.data_ptr());
         args.emplace_back(GP_add_z, (void*) y.data_ptr());
     }
-    if (!kda)
+    if (active_lora && !kda)
         o_proj->lora_args(args, s.core_attn_out_f.data_ptr(), (void*) y.data_ptr());
-    s.graph->launch(args, stream);
+    sg.graph->launch(args, stream);
 }
 
 bool BC_Mamba2::needs_configure(int bsz, int seqlen, bool history, int64_t stage_key)

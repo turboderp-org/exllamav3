@@ -1326,11 +1326,12 @@ class GatedDeltaNet(Module):
         # (_BC_MAX_BSZ, _BC_MAX_QLEN) and over save_history (needed for MTP draft/verify). Runs
         # the entire layer in one call, replayed through an internal CUDA graph per (bsz, seqlen,
         # history) shape from the third invocation of that shape on
+        use_lora = params.get("use_lora", True)
         if (
             self.bc_split and save_state and
             recurrent_slots is not None and
             bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
-            not spec_step and self._lora_bc
+            not spec_step and (self._lora_bc or not use_lora)
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):
@@ -1341,7 +1342,7 @@ class GatedDeltaNet(Module):
             if save_history:
                 stage(bsz, seqlen)   # records the pass shape for the rewind (step 0 shares the one-token slot's rows)
             y = torch.empty_like(x, dtype = self.out_dtype or torch.half)
-            self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in)
+            self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
@@ -1503,7 +1504,7 @@ class GatedDeltaNet(Module):
         else:
             if (
                 getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32 and
-                not self._lora_qkvz
+                not (self._lora_qkvz and params.get("use_lora", True))
             ):
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
             else:

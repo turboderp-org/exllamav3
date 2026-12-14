@@ -213,7 +213,7 @@ struct BC_Attention
     struct Slot
     {
         bool configured = false;
-        int runs = 0;
+        int runs[2] = {0, 0};     // [0] = LoRA off (or none attached), [1] = LoRA on
         int in_form = -1;     // inputs of the runs so far: 0 one, 1 separate, 2 separate and stacked
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
@@ -267,9 +267,21 @@ struct BC_Attention
         at::Tensor rel;          // (R, qh, extent) relative bias table
         at::Tensor qsinks;       // (R, qh) fp32 sink logits
 
-        std::unique_ptr<Graph> graph;
+        std::unique_ptr<Graph> graph[2];   // [0] base (no LoRA), [1] with LoRA (lazy)
     };
     std::vector<Slot> slots;
+
+    bool any_lora() const
+    {
+        return (q_proj && q_proj->has_lora()) ||
+               (k_proj && k_proj->has_lora()) ||
+               (v_proj && v_proj->has_lora()) ||
+               (o_proj && o_proj->has_lora()) ||
+               (g_proj && g_proj->has_lora()) ||
+               (g_proj_fp16 && g_proj_fp16->has_lora()) ||
+               (rel_proj && rel_proj->has_lora()) ||
+               (qsa_qk_proj && qsa_qk_proj->has_lora());
+    }
 
     BC_Attention
     (
@@ -498,7 +510,8 @@ struct BC_Attention
         const c10::optional<at::Tensor>& xv,
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
-        const c10::optional<at::Tensor>& clip_positions
+        const c10::optional<at::Tensor>& clip_positions,
+        bool use_lora = true
     );
 
     void run_gr
@@ -521,6 +534,7 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
+        bool active_lora,
         Graph* graph
     );
 

@@ -882,6 +882,7 @@ class BCAttn:
         conv_slots: torch.Tensor | None = None,
         conv_mode: int = 0,
         clip_positions: torch.Tensor | None = None,
+        use_lora: bool = True,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
@@ -926,7 +927,8 @@ class BCAttn:
             "BC_Attention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions)
+                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
+                    use_lora = use_lora)
         return y
 
 

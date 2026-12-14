@@ -471,6 +471,20 @@ and synchronize after each probe and measurement launch, naming it first, so a l
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
 
+## Runtime LoRA
+
+### `EXL3_LORA_GRAPH` (default: `1`)
+
+Apply attached runtime LoRA adapters (`LoRA.from_directory()`) inside the captured C++/CUDA decode graphs (`BC_Attention`, `BC_GatedDeltaNetSplit`, `BC_GatedMLP`, `BC_MLP`, and `BC_BlockSparseMLP` shared experts) via `BC_LoRA`. Keeps adapted decode on the graphed path with zero overhead when no adapter is attached. Set to `0` to force adapted modules onto the unfused per-linear Python path (useful as an A/B reference).
+
+### `EXL3_MOE_LORA_BANK` (default: `1`)
+
+Batch routed-expert runtime LoRA deltas in `BlockSparseMLP` for decode-sized batches by stacking a layer's uniform-shape expert `A`/`B` tensors into contiguous `[E, r, in]` / `[E, r, out]` views (`_ExpertLoRABank`). Up to 64 `(token, expert)` assignments (and always when `num_experts > 128`) it gathers active experts with `index_select` + `bmm`; above that up to `EXL3_MOE_LORA_BANK_MAX` it uses dense masked `addmm_`. Set to `0` to run the per-expert Python loop everywhere.
+
+### `EXL3_MOE_LORA_BANK_MAX` (default: `256`)
+
+Maximum total `(token, expert)` assignments per layer routed through `_ExpertLoRABank` before handing back to the per-expert loop (prefill-sized batches where each active expert already has enough rows for efficient GEMMs).
+
 ## Sampling
 
 ### `EXL3_FUSED_SAMPLER` (default: `1`)

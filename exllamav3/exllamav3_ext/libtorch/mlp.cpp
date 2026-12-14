@@ -16,6 +16,7 @@ void BC_GatedMLP::run_bszN_gr
     const at::Tensor& x,
     at::Tensor& d,
     int num_tokens,
+    bool active_lora,
     Graph* graph
 )
 {
@@ -70,7 +71,8 @@ void BC_GatedMLP::run_bszN_gr
     }
 
     // Runtime LoRA deltas on the gate/up outputs, before the activation (the handles are bound
-    // in both configurations; without an adapter these are no-ops)
+    // in both configurations; without an active adapter these are no-ops)
+    if (active_lora)
     {
         at::Tensor g2 = gu_n.select(0, 0);
         at::Tensor u2 = gu_n.select(0, 1);
@@ -91,13 +93,14 @@ void BC_GatedMLP::run_bszN_gr
     exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, graph);
     if (down->bias)
         add_gr(d, down->bias.value(), d, graph);
-    down->lora_gr(a_n, d, graph);
+    if (active_lora) down->lora_gr(a_n, d, graph);
 }
 
 void BC_GatedMLP::run_bszN
 (
     const at::Tensor& x,
-    at::Tensor& d
+    at::Tensor& d,
+    bool use_lora
 )
 {
     int num_tokens = (int) x.numel() / (int) x.size(-1);
@@ -107,13 +110,16 @@ void BC_GatedMLP::run_bszN
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    Graph& g = graph_bszN[graphidx];
-    // A runtime LoRA attached or detached since capture changes the node list: re-record
-    g.refresh();
+    const bool active_lora = use_lora && any_lora();
+    if (active_lora && !graph_bszN_lora[graphidx])
+        graph_bszN_lora[graphidx] = std::make_unique<Graph>();
+    Graph& g = active_lora ? *graph_bszN_lora[graphidx] : graph_bszN[graphidx];
+    // A runtime LoRA attached or detached since capture changes the adapted graph's node list
+    if (active_lora) g.refresh();
 
     if (g.disabled || (!g.ready && !g.ready_to_record))
     {
-        run_bszN_gr(x, d, num_tokens, nullptr);
+        run_bszN_gr(x, d, num_tokens, active_lora, nullptr);
         g.ready_to_record = true;
     }
     else
@@ -121,7 +127,7 @@ void BC_GatedMLP::run_bszN
         if (!g.ready)
         {
             GraphCapture capture(g);
-            run_bszN_gr(x, d, num_tokens, &g);
+            run_bszN_gr(x, d, num_tokens, active_lora, &g);
             capture.finish();
         }
 
@@ -145,7 +151,7 @@ void BC_GatedMLP::run_bszN
             args.emplace_back(GP_gemm_C, gu1);
         }
         // Runtime LoRA sites, in run_bszN_gr's order (static outputs patched with their own values)
-        if ((gate && gate->has_lora()) || (up && up->has_lora()))
+        if (active_lora && ((gate && gate->has_lora()) || (up && up->has_lora())))
         {
             void* gu0 = (void*) gu.data_ptr();
             if (gate && gate->has_lora())
@@ -162,7 +168,7 @@ void BC_GatedMLP::run_bszN
             args.emplace_back(GP_add_x, (void*) d.data_ptr());
             args.emplace_back(GP_add_z, (void*) d.data_ptr());
         }
-        if (down->has_lora())
+        if (active_lora && down->has_lora())
             down->lora_args(args, (void*) a.data_ptr(), (void*) d.data_ptr());
 
         g.launch(args, stream);
@@ -173,6 +179,7 @@ void BC_MLP::run_bsz1_gr
 (
     const at::Tensor& x,
     at::Tensor& d,
+    bool active_lora,
     Graph* graph
 )
 {
@@ -187,7 +194,7 @@ void BC_MLP::run_bsz1_gr
     }
 
     up->run_gr(x_in, u, graph);
-    up->lora_gr(x_in, u, graph);
+    if (active_lora) up->lora_gr(x_in, u, graph);
 
     if (act_silu)
         silu_mul_gr(u, ones, u, act_limit, graph);
@@ -201,7 +208,7 @@ void BC_MLP::run_bsz1_gr
     {
         at::Tensor yp3 = yp.value().view({1, 1, -1});
         down->run_gr(u, yp3, graph);
-        down->lora_gr(u, yp3, graph);
+        if (active_lora) down->lora_gr(u, yp3, graph);
         at::Tensor d2 = d.view({1, out_size});
         at::Tensor yp2 = yp.value();
         copy2d_gr(yp2, d2, graph);
@@ -209,31 +216,37 @@ void BC_MLP::run_bsz1_gr
     else
     {
         down->run_gr(u, d, graph);
-        down->lora_gr(u, d, graph);
+        if (active_lora) down->lora_gr(u, d, graph);
     }
 }
 
 void BC_MLP::run_bsz1
 (
     const at::Tensor& x,
-    at::Tensor& d
+    at::Tensor& d,
+    bool use_lora
 )
 {
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    graph_bsz1.refresh();
 
-    if (graph_bsz1.disabled || (!graph_bsz1.ready && !graph_bsz1.ready_to_record))
+    const bool active_lora = use_lora && any_lora();
+    if (active_lora && !graph_bsz1_lora)
+        graph_bsz1_lora = std::make_unique<Graph>();
+    Graph& g = active_lora ? *graph_bsz1_lora : graph_bsz1;
+    if (active_lora) g.refresh();
+
+    if (g.disabled || (!g.ready && !g.ready_to_record))
     {
-        run_bsz1_gr(x, d, nullptr);
-        graph_bsz1.ready_to_record = true;
+        run_bsz1_gr(x, d, active_lora, nullptr);
+        g.ready_to_record = true;
     }
     else
     {
-        if (!graph_bsz1.ready)
+        if (!g.ready)
         {
-            GraphCapture capture(graph_bsz1);
-            run_bsz1_gr(x, d, &graph_bsz1);
+            GraphCapture capture(g);
+            run_bsz1_gr(x, d, active_lora, &g);
             capture.finish();
         }
 
@@ -250,10 +263,10 @@ void BC_MLP::run_bsz1
         else
             args.emplace_back(GP_gemm_A, x_in);
         args.emplace_back(GP_gemm_C, (void*) u.data_ptr());
-        up->lora_args(args, x_in, (void*) u.data_ptr());
+        if (active_lora) up->lora_args(args, x_in, (void*) u.data_ptr());
         if (yp)
         {
-            down->lora_args(args, (void*) u.data_ptr(), (void*) yp.value().data_ptr());
+            if (active_lora) down->lora_args(args, (void*) u.data_ptr(), (void*) yp.value().data_ptr());
             args.emplace_back(GP_copy2d_src, (void*) yp.value().data_ptr());
             args.emplace_back(GP_copy2d_dst, (void*) d.data_ptr());
         }
@@ -265,9 +278,9 @@ void BC_MLP::run_bsz1
                 args.emplace_back(GP_add_x, (void*) d.data_ptr());
                 args.emplace_back(GP_add_z, (void*) d.data_ptr());
             }
-            down->lora_args(args, (void*) u.data_ptr(), (void*) d.data_ptr());
+            if (active_lora) down->lora_args(args, (void*) u.data_ptr(), (void*) d.data_ptr());
         }
 
-        graph_bsz1.launch(args, stream);
+        g.launch(args, stream);
     }
 }

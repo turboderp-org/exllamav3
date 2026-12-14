@@ -243,7 +243,7 @@ class DSV4Compressor:
             self._lora_any = has_runtime_lora(self.wkv, self.wgate)
         # The BC companion bypasses Linear.forward, which must run during conversion so the
         # capture/override machinery sees the projection inputs, and while a runtime LoRA is attached
-        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and not self._lora_any and \
+        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and not (self._lora_any and params.get("use_lora", True)) and \
             not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         if use_bc:
             self.bc.run(x[0], buf_kv, buf_gate, ovl, dest_a, dest_b, position, None, None,
@@ -1135,7 +1135,7 @@ class DSV4Attention(Module):
             self._build_woa_multi()
 
         use_mg = (
-            self.wo_a_multi is not None and bsz == 1 and seq <= 32 and not self._lora_any
+            self.wo_a_multi is not None and bsz == 1 and seq <= 32 and not (self._lora_any and params.get("use_lora", True))
             and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         )
         if use_mg:
@@ -1539,7 +1539,7 @@ class DSV4Attention(Module):
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 and not self._lora_any:
+        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 and not (self._lora_any and params.get("use_lora", True)):
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1630,7 +1630,7 @@ class DSV4Attention(Module):
                     qi[..., -self.rope_head_dim:], qi[..., -self.rope_head_dim:],
                     None, None, self.inv_freq_compress, 0, a_pos, None,
                     int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0)
-                if self._lora_any:
+                if self._lora_any and params.get("use_lora", True):
                     wts = self.idx_weights.forward(x.view(1, R, -1), params, out_dtype = torch.half).view(R, Hi)
                 else:
                     wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
@@ -1715,7 +1715,8 @@ class DSV4Attention(Module):
         comp_kv = comp_gate = idx_kv = idx_gate = q_idx = None
         need_q_idx = self.indexer is not None
 
-        if self.x_fan is not None and rows <= 32 and not self._lora_any:
+        lora_any = self._lora_any and params.get("use_lora", True)
+        if self.x_fan is not None and rows <= 32 and not lora_any:
             f = self.x_fan
             shapes = [(self.q_a.out_features,), (self.head_dim,)]
             if self.compressor is not None:
@@ -1752,7 +1753,7 @@ class DSV4Attention(Module):
                 idx_kv = self.indexer.wkv.forward(xf, params)[0]
                 idx_gate = self.indexer.wgate.forward(xf, params)[0]
 
-        if need_q_idx and self.q_fan is not None and rows <= 32 and not self._lora_any:
+        if need_q_idx and self.q_fan is not None and rows <= 32 and not lora_any:
             f2 = self.q_fan
             o2, cptr2, ahad2 = self._fan_outs(f2, "q", rows, [
                 (self.num_q_heads * self.head_dim,),
@@ -1764,7 +1765,7 @@ class DSV4Attention(Module):
                 f2["n"], cptr2)
             q = o2[0]
             q_idx = o2[1].view(1, rows, -1)
-        elif self.qb_multi is not None and rows <= 32 and not self._lora_any:
+        elif self.qb_multi is not None and rows <= 32 and not lora_any:
             q = self._mgemm1(self.qb_multi, q_res, torch.half, "dsv4_qb1_ah")
             # qb_multi stands in when q_b and idx_wq_b can't share a fan, so the indexer query
             # still needs its own projection
@@ -1810,7 +1811,7 @@ class DSV4Attention(Module):
         # (it takes a layer without the per-head q norm): V4.1's pool readers, the owners whose
         # index keys come from idx_wk, the shared top-k and the candidate blocks are not in it
         if pre is None and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
-                and not self._lora_any \
+                and not (self._lora_any and params.get("use_lora", True)) \
                 and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
                 and self.candidate_mode is None:
             if not hasattr(self, "_bc_dsa"):
@@ -1958,7 +1959,7 @@ class DSV4Attention(Module):
             self._build_x_fan()
 
         converting = any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
-        use_fan = self.x_fan is not None and seq <= 32 and not converting and not self._lora_any
+        use_fan = self.x_fan is not None and seq <= 32 and not converting and not (self._lora_any and params.get("use_lora", True))
         ec = (pos0 + seq) // self.compress_rate if self.kv_source is not None else 0
         topk_regime = self.indexer_mode is not None and ec > self.index_topk
         q_idx_pre = None

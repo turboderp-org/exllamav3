@@ -116,7 +116,8 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("y"),
     py::arg("selected_experts"),
     py::arg("routing_weights"),
-    py::arg("allow_aux_stream") = true
+    py::arg("allow_aux_stream") = true,
+    py::arg("use_lora") = true
 )
 .def("set_router", &BC_BlockSparseMLP::set_router,
     py::arg("gate"),
@@ -129,6 +130,12 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("mode") = 0,
     py::arg("per_expert_scale") = py::none()
 )
-.def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed)
+.def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed,
+    py::arg("y"),
+    py::arg("scores"),
+    py::arg("selected_experts"),
+    py::arg("routing_weights"),
+    py::arg("use_lora") = true
+)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
 .def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);

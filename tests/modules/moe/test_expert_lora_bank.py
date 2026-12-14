@@ -193,3 +193,18 @@ def test_expert_lora_bank_releases_prestack_and_unload_allocations():
 
     assert layer._lora_bank is None
     assert all(ref() is None for ref in stack_refs)
+
+
+def test_expert_lora_bank_declines_without_mutating_earlier_groups():
+    """If a later projection group fails validation, earlier groups must remain unmutated."""
+    owner = object()
+    cpu = torch.device("cpu")
+    ups = _make_expert_linears(4, 128, 128, 4, cpu, owner)
+    downs = _make_expert_linears(4, 128, 128, 4, cpu, owner)
+    # Break rank uniformity on down[1] while up is valid
+    downs[1].lora_a_tensors[owner] = torch.randn(8, 128, dtype = torch.half)
+    downs[1].lora_b_tensors[owner] = torch.randn(8, 128, dtype = torch.half)
+    orig_up_ptrs = [(l.lora_a_tensors[owner].data_ptr(), l.lora_b_tensors[owner].data_ptr()) for l in ups]
+
+    assert _ExpertLoRABank.build([], ups, downs) is None
+    assert [(l.lora_a_tensors[owner].data_ptr(), l.lora_b_tensors[owner].data_ptr()) for l in ups] == orig_up_ptrs

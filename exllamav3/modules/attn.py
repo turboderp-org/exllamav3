@@ -739,12 +739,14 @@ class Attention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
+        use_lora = params.get("use_lora", True)
+
         # The fused mgemm paths bypass Linear.forward, which applies a runtime LoRA.
         # The sliced Q/K/V(/G) bundle carries no LoRA epilogue, so while an adapter is
-        # loaded decode falls through to the pairwise bundles below, which add the delta
+        # active decode falls through to the pairwise bundles below, which add the delta
         # onto their output directly.
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not self._lora_qkvg
+            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
@@ -796,7 +798,7 @@ class Attention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
-            if self._lora_qg:
+            if use_lora and self._lora_qg:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -836,7 +838,7 @@ class Attention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
-            if self._lora_kv:
+            if use_lora and self._lora_kv:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -1126,7 +1128,7 @@ class Attention(Module):
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
             causal = params.get("causal", True), host_seqlens = host_seqlens,
-            xk = xk, xv = xv, **extras
+            xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras
         )
 
 
@@ -1278,7 +1280,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
-            _bc_slot_ok(bsz, seqlen) and self._lora_bc
+            _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
                                   host_seqlens = qsa_seqlens_cpu)

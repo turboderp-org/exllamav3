@@ -901,7 +901,7 @@ class Linear(Module):
             if pass_qmaps is None or self.qmap in pass_qmaps:
                 self.capture_H(x, params)
 
-        if self.lora_a_tensors:
+        if self.lora_a_tensors and params.get("use_lora", True):
             lora_input = x
         else:
             lora_input = None

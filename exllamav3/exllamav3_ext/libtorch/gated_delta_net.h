@@ -189,21 +189,36 @@ struct BC_GatedDeltaNetSplit
         at::Tensor qkv_xh, z_xh, o_xh;
         at::Tensor qkvz_c_ptrs, qkvz_xh;   // sliced qkv+z bundle: per-slice output pointers, (2, R, hidden) scratch
 
-        // State-buffer geometry baked into this slot's captured graph (scalar kernel args can't
-        // be patched): set on the slot's first eager run, checked before every replay
-        int graph_state_size = -1;
-        int graph_hist_stride = -1;
-        bool graph_state_half = false;
-        bool graph_conv_fused = false;
+        // Per-graph state: [0] = LoRA off (or none attached), [1] = LoRA on (lazy).
+        // State-buffer geometry and conv_fused are baked into each captured graph independently,
+        // so toggling use_lora per forward pass never invalidates either graph
+        struct SlotGraph
+        {
+            std::unique_ptr<Graph> graph;
+            int state_size = -1;
+            int hist_stride = -1;
+            bool state_half = false;
+            bool conv_fused = false;
+        };
+        SlotGraph graphs[2];
         // Speculative-pass slots: the conv_out/beta/g statics view one cache's staged scan-input
         // buffers (the rewind replays from them), so the slot is bound to that cache; a pass for
         // another cache reconfigures (and recaptures)
         int64_t stage_key = 0;
-
-        std::unique_ptr<Graph> graph;
     };
     std::vector<Slot> slots;        // history == false (only seqlen == 1 ever populated)
     std::vector<Slot> slots_hist;   // history == true
+
+    bool any_lora() const
+    {
+        return !kda && (
+            (qkv_proj && qkv_proj->has_lora()) ||
+            (z_proj && z_proj->has_lora()) ||
+            (b_proj && b_proj->has_lora()) ||
+            (a_proj && a_proj->has_lora()) ||
+            (o_proj && o_proj->has_lora())
+        );
+    }
 
 
     BC_GatedDeltaNetSplit
@@ -355,6 +370,8 @@ struct BC_GatedDeltaNetSplit
         bool history,
         const c10::optional<at::Tensor>& slots_in,   // pool rows a speculative pass starts from
         Slot& s,
+        bool active_lora,
+        Slot::SlotGraph& sg,
         Graph* graph
     );
 
@@ -367,7 +384,8 @@ struct BC_GatedDeltaNetSplit
         const at::Tensor& slots,
         const at::Tensor& slots_scan,
         bool history,
-        const c10::optional<at::Tensor>& slots_in
+        const c10::optional<at::Tensor>& slots_in,
+        bool use_lora = true
     );
 };
 

@@ -443,7 +443,7 @@ class Mamba2(Module):
             recurrent_slots is not None and
             x.dtype == torch.float16 and x.is_contiguous() and
             1 <= bsz <= _BC_MAX_BSZ and 1 <= seqlen <= _BC_MAX_QLEN and
-            not spec_step and not self._lora_any
+            not spec_step and not (self._lora_any and params.get("use_lora", True))
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):

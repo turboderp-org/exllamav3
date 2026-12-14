@@ -113,8 +113,8 @@ class _ExpertLoRABank:
                     key = k
                 if k is not key or k not in l.lora_b_tensors:
                     return None
-        stacks = {}
-        for name, linears in groups.items():
+        # Validate all groups before stacking or mutating any Linear's adapter dicts
+        for linears in groups.values():
             a0, b0 = linears[0].lora_a_tensors[key], linears[0].lora_b_tensors[key]
             for l in linears:
                 a, b = l.lora_a_tensors[key], l.lora_b_tensors[key]
@@ -124,6 +124,8 @@ class _ExpertLoRABank:
                     a.shape[1] != l.in_features or b.shape[1] < l.out_features_unpadded
                 ):
                     return None
+        stacks = {}
+        for name, linears in groups.items():
             sa = torch.stack([l.lora_a_tensors[key] for l in linears])
             sb = torch.stack([l.lora_b_tensors[key] for l in linears])
             for i, l in enumerate(linears):
@@ -1369,6 +1371,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Refresh runtime-LoRA routing state once per epoch change
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
+        use_lora = params.get("use_lora", True)
+        experts_lora = use_lora and self._experts_lora
+        sh_fused_lora = use_lora and self._sh_fused_lora
+        router_lora_cfg = self._router_lora_cfg if use_lora else None
 
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
         if bsz <= self._bszn_max() and self.bc_routable is not False:
@@ -1376,7 +1382,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.bc_routable = self._bc_route_arm()
             if (
                 self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
-                not self._experts_lora and not self._sh_fused_lora and self._router_lora_cfg is None and
+                not experts_lora and not sh_fused_lora and router_lora_cfg is None and
                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                      params.get("tp_warmup") or "capture_sens" in params)
             ):
@@ -1385,7 +1391,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     logits, sel, w = cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
                 else:
                     logits, sel, w = _routing_buffers(cfg, bsz, y.device)
-                self.bc.run_bszN_routed(y, logits, sel, w)
+                if use_lora:
+                    self.bc.run_bszN_routed(y, logits, sel, w)
+                else:
+                    self.bc.run_bszN_routed(y, logits, sel, w, False)
                 out = self.experts_cfg.out_bszn[:bsz].view(eshape)
                 return out if out_dtype is None else out.to(out_dtype)
 
@@ -1403,7 +1412,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         else:
             z = y
 
-        routing_cfg = self._router_lora_cfg or self.routing_cfg
+        routing_cfg = router_lora_cfg or self.routing_cfg
         if self.routing_gate is not None:
             selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
@@ -1480,10 +1489,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
 
-        # Runtime-LoRA guards: fused expert paths read trellis weights directly and never see
-        # a runtime LoRA; force the per-expert torch path while an expert carries an adapter.
-        experts_lora = self._experts_lora
-        sh_fused_lora = self._sh_fused_lora
+        # Runtime-LoRA guards (experts_lora / sh_fused_lora computed above, gated by use_lora)
 
         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
         # share to the worker now so it computes concurrently with the GPU expert paths below
@@ -1949,9 +1955,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
             # pure-GPU decode keeps the aux-stream overlap.
             if torch.version.hip and cpu_pending is not None:
-                self.bc.run_bszN(y, selected_experts, routing_weights, False)
-            else:
+                if use_lora:
+                    self.bc.run_bszN(y, selected_experts, routing_weights, False)
+                else:
+                    self.bc.run_bszN(y, selected_experts, routing_weights, False, False)
+            elif use_lora:
                 self.bc.run_bszN(y, selected_experts, routing_weights)
+            else:
+                self.bc.run_bszN(y, selected_experts, routing_weights, True, False)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
 
@@ -2018,7 +2029,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     xs = x2[:, r0:r1]
                     ys = self.shared_experts.forward(xs, params)
                     if self.shared_gate:
-                        if r1 - r0 > 32 or self._shared_gate_lora:
+                        if r1 - r0 > 32 or (use_lora and self._shared_gate_lora):
                             zs = self.shared_gate.forward(xs, params)
                             ext.add_sigmoid_gate(ys, zs, fhs2[:, r0:r1])
                         else:
@@ -2035,7 +2046,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if self.shared_experts_post_norm:
                     y = self.shared_experts_post_norm.forward(y, params)
                 if self.shared_gate:
-                    if bsz > 32 or self._shared_gate_lora:
+                    if bsz > 32 or (use_lora and self._shared_gate_lora):
                         z = self.shared_gate.forward(x, params)
                         ext.add_sigmoid_gate(y, z, final_hidden_states)
                     else:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <memory>
 #include <vector>
 #include <pybind11/pybind11.h>
 namespace py = pybind11;
@@ -39,9 +40,15 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
-    // the original dedicated bsz-1 path)
+    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (LoRA off / none attached);
+    // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
     Graph graph_bszN[MAX_BSZN];
+    std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
+
+    bool any_lora() const
+    {
+        return (gate && gate->has_lora()) || (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
@@ -104,13 +111,15 @@ struct BC_GatedMLP
         const at::Tensor& x,
         at::Tensor& d,
         int num_tokens,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bszN
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };
 
@@ -135,6 +144,12 @@ struct BC_MLP
     int out_size;                   // exact width of d
 
     Graph graph_bsz1;
+    std::unique_ptr<Graph> graph_bsz1_lora;
+
+    bool any_lora() const
+    {
+        return (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     BC_MLP
     (
@@ -169,12 +184,14 @@ struct BC_MLP
     (
         const at::Tensor& x,
         at::Tensor& d,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bsz1
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };

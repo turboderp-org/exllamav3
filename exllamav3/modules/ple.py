@@ -551,7 +551,7 @@ class PLELayer(Module):
         if self._lora_epoch != lora_epoch.value:
             self._lora_epoch = lora_epoch.value
             self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
-        adapted = self._lora_any
+        adapted = self._lora_any and params.get("use_lora", True)
         if self.key_proj is not None and self.conv_kernel_size and not adapted \
                 and self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16" \
                 and streams.dtype == torch.float and streams.is_contiguous() \

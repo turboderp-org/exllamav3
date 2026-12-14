@@ -226,7 +226,7 @@ class SharedKVAttention(Module):
             k_cache, v_cache, block_table, cache_seqlens, max_kv_len = self._ring_pages(rsg, params.get("layer_instance") or 0)
         if (
             _bc_attn_enable and x.dtype == torch.float16 and x.is_contiguous() and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen and not self._lora_any
+            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen and not (self._lora_any and params.get("use_lora", True))
         ):
             o = self._bc_step(x, k_cache, v_cache, block_table, cache_seqlens, params, qc = qc)
             if o is not None:
