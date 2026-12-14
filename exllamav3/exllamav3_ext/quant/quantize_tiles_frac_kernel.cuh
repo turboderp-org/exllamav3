@@ -16,12 +16,17 @@
 #include "../util.h"
 #include "../util.cuh"
 #include "codebook.cuh"
+#include "comp_units/quantize_tiles_instances.cuh"
 
 #ifndef H_INF
 #define H_INF __ushort_as_half(0x7c00)
 #endif
 
 #define QTF_NT 512
+
+// The out-node supplies the low 16 - KOUT bits of the window. Save just the
+// winning branch, padding three-bit indices so pairs never cross a byte.
+__device__ constexpr int qt_frac_branch_bits(int kout) { return kout == 3 ? 4 : kout; }
 
 // mul1 codebook only: the fractional rates exist for new quants, the 3INST/MCG codebooks are legacy
 template <int KIN, int KOUT>
@@ -30,7 +35,7 @@ __device__ __forceinline__ void qt_frac_step
     const half w,
     const half* __restrict__ costs_in,
     half* __restrict__ costs_out,
-    uint16_t* __restrict__ hist_row,
+    uint8_t* __restrict__ hist_row,
     const bool first,
     const int pre_state,
     const bool write_hist,
@@ -40,9 +45,15 @@ __device__ __forceinline__ void qt_frac_step
     constexpr int Kr = 16 - KOUT;
     constexpr int max_q = 1 << KOUT;
     constexpr int edges_out = 65536 >> KOUT;
+    constexpr int bits = qt_frac_branch_bits(KOUT);
+    constexpr int pairs_per_byte = 4 / bits;
+    static_assert(KOUT <= 4 && edges_out * bits <= 16 * QTF_HISTORY_WORDS);
+    static_assert(edges_out % (2 * QTF_NT * pairs_per_byte) == 0);
+    uint32_t packed = 0;
     const half2 w2 = __half2half2(w);
     const half2 inf2 = __half2half2(H_INF);
 
+    #pragma unroll pairs_per_byte
     for (int out_edge_idx = 2 * thread; out_edge_idx < edges_out; out_edge_idx += 2 * QTF_NT)
     {
         int in_edge_idx = out_edge_idx >> KIN;
@@ -58,8 +69,8 @@ __device__ __forceinline__ void qt_frac_step
         }
         else
             min_err2 = __hfma2(dh2, dh2, __half2half2(costs_in[in_edge_idx]));
-        int min_in_edge0 = in_edge_idx;
-        int min_in_edge1 = in_edge_idx;
+        int branch0 = 0;
+        int branch1 = 0;
 
         #pragma unroll
         for (int k = 1; k < max_q; ++k)
@@ -82,20 +93,22 @@ __device__ __forceinline__ void qt_frac_step
             if (__hlt(__low2half(err2), __low2half(min_err2)))
             {
                 min_err2 = __halves2half2(__low2half(err2), __high2half(min_err2));
-                min_in_edge0 = in_edge_idx;
+                branch0 = k;
             }
             if (__hlt(__high2half(err2), __high2half(min_err2)))
             {
                 min_err2 = __halves2half2(__low2half(min_err2), __high2half(err2));
-                min_in_edge1 = in_edge_idx;
+                branch1 = k;
             }
         }
 
         reinterpret_cast<half2*>(costs_out)[out_edge_idx >> 1] = min_err2;
-        if (write_hist)
+        const int bit = (out_edge_idx / (2 * QTF_NT)) * 2 * bits;
+        packed |= (branch0 | (branch1 << bits)) << (bit % 8);
+        if (bit % 8 == 8 - 2 * bits)
         {
-            hist_row[out_edge_idx] = (uint16_t) min_in_edge0;
-            hist_row[out_edge_idx + 1] = (uint16_t) min_in_edge1;
+            if (write_hist) hist_row[(bit / 8) * QTF_NT + thread] = (uint8_t) packed;
+            packed = 0;
         }
     }
 }
@@ -103,7 +116,12 @@ __device__ __forceinline__ void qt_frac_step
 // D(i) = KA + bit (i mod 16) of MASK: a period-16 pattern of KA- and (KA+1)-bit steps, so the rate is
 // KA + popcount(MASK) / 16 in steps of 1/16 bit (MASK 0xAAAA = alternating = KA + 0.5)
 template <int KA, uint32_t MASK, int L = 256>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+// Keep the 1.5 bpw kernel within the three-block register budget on Blackwell (nvcc 12.8).
+__global__ __launch_bounds__(QTF_NT, KA == 1 ? 3 : 2)
+#else
 __global__ __launch_bounds__(QTF_NT, 2)
+#endif
 void quantize_tiles_frac_kernel
 (
     const float* __restrict__ input_tiles_ptr,
@@ -130,7 +148,8 @@ void quantize_tiles_frac_kernel
     const float* input_tile = input_tiles_ptr + L * tile_idx;
     float* output_tile = output_tiles_ptr + L * tile_idx;
     uint16_t* output_indices = output_indices_ptr + L * tile_idx;
-    uint16_t* temp_edges = temp_edges_ptr + (size_t) L * edges_max * tile_idx;
+    constexpr int row_bytes = QTF_HISTORY_WORDS * sizeof(uint16_t);
+    uint8_t* history = reinterpret_cast<uint8_t*>(temp_edges_ptr) + (size_t) L * row_bytes * tile_idx;
 
     half* sh_input_tile = (half*) sh; sh += L * sizeof(half);
     int* sh_idx = (int*) sh; sh += 32 * sizeof(int);
@@ -160,7 +179,7 @@ void quantize_tiles_frac_kernel
             // The first pass only traces back to position 0, so its history for the rolled second
             // half (ri >= L / 2) is never read
             const bool write_hist = pre_state >= 0 || ri < L / 2;
-            uint16_t* hist_row = temp_edges + (size_t) edges_max * ri;
+            uint8_t* hist_row = history + (size_t) row_bytes * ri;
             const half w = sh_input_tile[ri];
             // KIN = D(ri), KOUT = D(ri + 1)
             const int din = (MASK >> (ri & 15)) & 1, dout = (MASK >> ((ri + 1) & 15)) & 1;
@@ -210,10 +229,16 @@ void quantize_tiles_frac_kernel
             for (int i = L - 1; i >= 0; --i)
             {
                 const int ri = ring(i, roll);
-                const int prev_edge = (int) temp_edges[(size_t) edges_max * ri + edge];
                 const int kin = KA + ((MASK >> (ri & 15)) & 1);
-                const int encoded = ((prev_edge << kin) | edge) & 0xFFFF;
-                edge = prev_edge;
+                const int kout = KA + ((MASK >> ((ri + 1) & 15)) & 1);
+                const int bits = qt_frac_branch_bits(kout);
+                // Pairs are striped over threads, then packed within each thread.
+                const int lane = (edge / 2) % NT;
+                const int bit = (2 * (edge / (2 * NT)) + (edge & 1)) * bits;
+                const int packed = history[ri * row_bytes + (bit / 8) * NT + lane];
+                const int branch = (packed >> (bit % 8)) & ((1 << kout) - 1);
+                const int encoded = (branch << (16 - kout)) | edge;
+                edge = encoded >> kin;
                 if (write)
                 {
                     output_indices[ri] = (uint16_t) encoded;

@@ -41,6 +41,7 @@ fp_quantize_tiles_kernel quantize_tiles_kernel_k8_cb2_row(bool optimized = false
 
 
 // Fractional-rate instances (mul1 codebook only): quantize_tiles_frac_kernel<KA, MASK>, rate KA + popcount(MASK)/16
+constexpr int QTF_HISTORY_WORDS = 2048;  // 32768 branch bits per step
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a1_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a2_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a3_maaaa();

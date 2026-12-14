@@ -1,7 +1,7 @@
 """
 Conversion releases the quantizer's memoized scratch before each module and before each module reloads. Both caches
-must go: the half-integer bitrates (1.5 / 2.5 / 3.5 bpw) keep their own scratch, 2 GiB at 1.5 bpw, which otherwise
-stays allocated for the rest of the run and leaves no room to reload the module.
+must go: the half-integer bitrates (1.5 / 2.5 / 3.5 bpw) keep their own scratch, which otherwise stays allocated
+for the rest of the run and can leave too little room to reload the module.
 """
 
 import ast

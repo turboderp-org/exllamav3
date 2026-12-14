@@ -264,7 +264,7 @@ void quantize_tiles
 
 // Fractional-rate quantizer, mul1 codebook only: KA bits per position plus one extra bit where the 16-position MASK is set.
 // Costs and history live in the caller's scratch: temp_costs (batch, 2, 65536 >> KA) half,
-// temp_edges (batch, 256, 65536 >> KA) short
+// temp_edges (batch, 256, QTF_HISTORY_WORDS) short, packed winning branches
 void quantize_tiles_frac
 (
     at::Tensor input_tiles,
@@ -288,13 +288,16 @@ void quantize_tiles_frac
     TORCH_CHECK_DTYPE(output_indices, kShort);
     TORCH_CHECK_DTYPE(temp_costs, kHalf);
     TORCH_CHECK_DTYPE(temp_edges, kShort);
+    TORCH_CHECK(KA >= 1 && KA <= 3, "quantize_tiles_frac: no instance for KA = ", KA);
     const int edges_max = 65536 >> KA;
     TORCH_CHECK_DIM(temp_costs, 3);
     TORCH_CHECK_SIZE(temp_costs, 1, 2);
     TORCH_CHECK_SIZE(temp_costs, 2, edges_max);
     TORCH_CHECK_DIM(temp_edges, 3);
     TORCH_CHECK_SIZE(temp_edges, 1, L);
-    TORCH_CHECK_SIZE(temp_edges, 2, edges_max);
+    // Also accept the original full-width scratch from callers that allocate their own.
+    TORCH_CHECK(temp_edges.size(2) == QTF_HISTORY_WORDS || temp_edges.size(2) == edges_max,
+                "quantize_tiles_frac: incorrect history width");
     for (const auto& tensor : {input_tiles, output_tiles, output_indices, temp_costs, temp_edges})
         TORCH_CHECK(tensor.is_contiguous() && tensor.device() == input_tiles.device(), "quantize_tiles_frac: layout");
     fp_quantize_tiles_kernel kernel = nullptr;
@@ -310,6 +313,7 @@ void quantize_tiles_frac
     const int shmem = L * sizeof(half) + 32 * sizeof(int) + 128;
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
     const int max_batch_size = (int) MIN(temp_costs.size(0), temp_edges.size(0));
+    TORCH_CHECK(max_batch_size > 0, "quantize_tiles_frac scratch must hold at least one tile");
     for (int batch_i = 0; batch_i < num_tiles; batch_i += max_batch_size)
     {
         const int bsz = MIN(max_batch_size, num_tiles - batch_i);
