@@ -90,15 +90,15 @@ def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
         temp_edges = torch.empty((wave, tile_len, history_cols), dtype = torch.uint8, device = device)
         return temp_costs, temp_edges
 
-    # The kernel runs one block per tile and caps each wave at min(temp_costs.size(0), 2 * SMs). At K >= 4 the
-    # temp buffers are cheap enough to size for full occupancy on large GPUs (+17% throughput on GB202 at big
-    # batches); at lower K, temp_edges is multiple GB already and 256 stays the cap
+    # The generic kernel launches at most one resident wave. Keep the existing memory
+    # caps on large GPUs, where the low-bitrate history can already take several GiB.
     max_batch_size = 256
-    if K >= 4:
+    if K >= 4 and wave > max_batch_size:
         mp_count = torch.cuda.get_device_properties(device).multi_processor_count
         # The kernel may run up to 1024 / threads blocks per SM (see quantize_tiles_kernel.cuh)
         blocks_per_sm = {7: 4, 8: 8}.get(K, 2)
         max_batch_size = max(256, blocks_per_sm * mp_count)
+    max_batch_size = min(max_batch_size, wave)
     temp_costs = torch.zeros((max_batch_size, 2, 65536 >> K), dtype = torch.half, device = device)
     temp_edges = torch.zeros((max_batch_size, tile_len, 65536 >> K), dtype = torch.short, device = device)
     return temp_costs, temp_edges
