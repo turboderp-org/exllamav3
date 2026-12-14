@@ -491,7 +491,7 @@ class SparseHead:
         When the sparse head is off, probe rounds keep measuring the miss rate so it can come back
         """
         self.rounds += 1
-        if not self.populated:
+        if not self.populated or self.linear.lora_a_tensors:
             return False
         if self.probe_interval and self.rounds % self.probe_interval == 0:
             return "probe"

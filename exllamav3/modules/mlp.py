@@ -7,6 +7,7 @@ from torch import nn
 from ..model.config import Config
 from ..util.tensor import to2
 from . import Module, Linear
+from .linear import has_runtime_lora, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
@@ -294,6 +295,9 @@ class MLP(Module):
 
         self.bc = None
         self.bsz1_pa_args = []
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached
+        self._lora_epoch = -1
+        self._lora_bc = True
 
 
     @override
@@ -404,6 +408,10 @@ class MLP(Module):
         return y
 
 
+    def _lora_refresh(self):
+        self._lora_epoch = lora_epoch.value
+        self._lora_bc = not has_runtime_lora(*self.ups, *self.downs)
+
     @override
     def forward(
         self,
@@ -414,10 +422,12 @@ class MLP(Module):
 
         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
         # the third invocation on
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
         bsz, q_len, _ = x.shape
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous()
+            x.dtype == torch.float16 and x.is_contiguous() and self._lora_bc
         ):
             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
             self.bc.run_bsz1(x, d)
@@ -770,6 +780,10 @@ class GatedMLP(Module):
 
         self.bc = None
         self.bsz1_pa_args = []
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached
+        self._lora_epoch = -1
+        self._lora_gu = False
+        self._lora_bc = True
 
 
     @override
@@ -889,6 +903,14 @@ class GatedMLP(Module):
         self.load_local(self.device, 0)
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA routing, recomputed only when an adapter was attached or detached:
+        # the BC graph declines while adapted; the mgemm branch adds gate/up deltas onto
+        # its output pre-activation itself (_lora_gu), and down goes through Linear.forward.
+        self._lora_epoch = lora_epoch.value
+        self._lora_gu = has_runtime_lora(*self.gates, *self.ups)
+        self._lora_bc = not has_runtime_lora(*self.gates, *self.ups, *self.downs)
+
     @override
     def forward(
         self,
@@ -897,6 +919,8 @@ class GatedMLP(Module):
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
         bsz, q_len, dim = x.shape
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         if self.num_slices == 0:
             d = torch.zeros_like(x, dtype = self.out_dtype)
@@ -942,9 +966,11 @@ class GatedMLP(Module):
         bsz, q_len, dim = x.shape
         d = None
 
+        gu_lora = self._lora_gu
+
         for s in r:
 
-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ:
+            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and self._lora_bc:
                 d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                 self.bc.run_bszN(xv, d.view(xv.shape))
@@ -1029,6 +1055,10 @@ class GatedMLP(Module):
                     1, None, None)
                 g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
                 u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
+                if gu_lora:
+                    xf = x.view(bsz * q_len, dim)
+                    self.gates[s].apply_lora(xf, g.view(bsz * q_len, -1))
+                    self.ups[s].apply_lora(xf, u.view(bsz * q_len, -1))
 
                 a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
                 if self.interm_div != 1.0:

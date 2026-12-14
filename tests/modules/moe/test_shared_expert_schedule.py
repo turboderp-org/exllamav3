@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from exllamav3.modules.block_sparse_mlp import BlockSparseMLP, MAX_BSZN
+from exllamav3.modules.linear import lora_epoch
 
 pytestmark = pytest.mark.nogpu
 
@@ -46,6 +47,7 @@ def test_shared_schedule(rows, pending, tp, offload):
 
     layer = SimpleNamespace(
         alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32, bc = None, bc_routable = False,
+        _lora_epoch = lora_epoch.value, _experts_lora = False, _sh_fused_lora = False, _router_lora_cfg = None,
         router_pre_norm = None, routed_pre_norm = None, latent_in = None, latent_out = None,
         routing_gate = object(), routing_cfg = None,
         routing_fn = lambda *args: (torch.zeros(rows, 1, dtype = torch.long), torch.ones(rows, 1)),
@@ -85,6 +87,7 @@ def test_fused_shared_expert_is_not_run_twice():
     layer = SimpleNamespace(
         alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32,
         bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True, bc_routable = False,
+        _lora_epoch = lora_epoch.value, _experts_lora = False, _sh_fused_lora = False, _router_lora_cfg = None,
         experts_cfg = SimpleNamespace(out_bszn = output), f_threshold = 128,
         is_quantized = True, config = SimpleNamespace(infer_params = SimpleNamespace(no_reconstruct = False)),
         support_quant_paths = True, router_pre_norm = None, routed_pre_norm = None,
@@ -120,6 +123,7 @@ def test_rocm_cpu_split_disables_aux_stream(monkeypatch, hip, pending, expect_di
     layer = SimpleNamespace(
         alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32,
         bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True, bc_routable = False,
+        _lora_epoch = lora_epoch.value, _experts_lora = False, _sh_fused_lora = False, _router_lora_cfg = None,
         experts_cfg = SimpleNamespace(out_bszn = output), f_threshold = 128,
         is_quantized = True, config = SimpleNamespace(infer_params = SimpleNamespace(no_reconstruct = False)),
         support_quant_paths = True, router_pre_norm = None, routed_pre_norm = None,
