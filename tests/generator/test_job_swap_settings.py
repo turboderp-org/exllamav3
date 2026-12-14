@@ -151,6 +151,44 @@ def test_set_banned_strings_releases_held_text(gen, tok, ids):
     assert state["held"] in text, f"held text {state['held']!r} was not emitted"
 
 
+def test_set_stop_conditions(gen, tok, ids):
+    # Swap in a stop condition for the token the sampler is about to force. The job must end when
+    # that token is sampled next. exllamav3 accepts each sampled token into the sequence before the
+    # stop check runs, so the stop token is the last token in the sequence and generation ends there
+    # instead of running to max_new_tokens.
+    target = tok.single_id(" fox")
+    mark = {}
+    def on_step(job, step):
+        if step == 6:
+            mark["len"] = len(job.sequences[0].sequence_ids)
+            job.set_sampler(forced_sampler(target))
+            job.set_stop_conditions([target])
+    job = Job(input_ids = ids, max_new_tokens = 24, sampler = ArgmaxSampler())
+    run(gen, job, on_step)
+    seq = sequence(job)
+    assert len(seq) == mark["len"] + 1, f"job did not stop on the swapped-in stop condition: {seq[mark['len']:]}"
+    assert seq[-1] == target, f"last token is not the stop condition: {seq[-1]} != {target}"
+
+
+def test_set_stop_conditions_after_requeue(gen, tok, ids):
+    # A stop condition swapped in while the job is requeued takes effect on the requeued job:
+    # prepare_for_requeue captures stop_tokens and the sampler from live state, so the swap survives
+    # the requeue and ends the job when the token is sampled.
+    target = tok.single_id(" fox")
+    mark = {}
+    def on_step(job, step):
+        if "a" not in mark and job.is_requeued and job.new_tokens > 2:
+            mark["a"] = len(job.sequences[0].sequence_ids)
+            job.set_sampler(forced_sampler(target))
+            job.set_stop_conditions([target])
+    job = Job(input_ids = ids, max_new_tokens = 300, max_rq_tokens = 16, sampler = ArgmaxSampler())
+    run(gen, job, on_step)
+    assert "a" in mark, "job never requeued"
+    seq = sequence(job)
+    assert len(seq) == mark["a"] + 1, f"requeued job did not stop on the swapped-in stop condition: {seq[mark['a']:]}"
+    assert seq[-1] == target, f"last token is not the stop condition: {seq[-1]} != {target}"
+
+
 def test_async_set_sampler(lm, tok, ids):
     target = tok.single_id(" fox")
     async def main():
