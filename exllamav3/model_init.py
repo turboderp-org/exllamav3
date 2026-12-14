@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from . import Model, Config, Cache, Tokenizer
+from .model.lora import LoRA
 from .loader import SafetensorsCollection, VariantSafetensorsCollection
 import torch
 from .cache import CacheLayer_fp16, CacheLayer_quant
@@ -89,6 +90,8 @@ def add_args(
     parser.add_argument("-nw", "--no_warmup", action = "store_true", help = "Skip the post-load warmup (kernel compilation, GEMM autotuning and graph workspaces are then paid on the first requests instead)")
 
     parser.add_argument("-layer_map", "--layer_map", type = str, help = "RYS layer map as a list of ints or (inclusive) ranges, example: 0..15,11..31 (repeats layers 11 through 15 once)", default = None)
+    parser.add_argument("-lora", "--lora", action = "append", default = None, help = "Path to PEFT LoRA adapter directory (may be specified multiple times to stack adapters; layer-split mode only)")
+    parser.add_argument("-lora_scale", "--lora_scale", type = float, default = 1.0, help = "Additional scaling factor applied to --lora adapter(s) on top of alpha/r (default: 1.0)")
 
 
     if add_sampling_args:
@@ -432,6 +435,16 @@ def init(
         draft_model = draft_model,
         **kwargs
     )
+
+    # Load LoRA adapter(s) before warmup so warmup allocates LoRA scratch and captures adapted graphs
+    lora_dirs = getattr(args, "lora", None)
+    if lora_dirs:
+        if isinstance(lora_dirs, str):
+            lora_dirs = [lora_dirs]
+        lora_scale = getattr(args, "lora_scale", 1.0)
+        for lora_dir in lora_dirs:
+            printp(not quiet, f" -- Loading LoRA: {lora_dir}")
+            LoRA.from_directory(model, lora_dir, lora_scaling = lora_scale)
 
     # Warmup (before any generator is attached to the cache)
     if not getattr(args, "no_warmup", False):
