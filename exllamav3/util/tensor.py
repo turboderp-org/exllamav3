@@ -196,7 +196,7 @@ def save_tensor_image(
     t: torch.Tensor,
     path: str,
 ):
-    import matplotlib.cm as cm
+    import matplotlib
     from PIL import Image
 
     t = t.detach().to("cpu", copy = True).float()
@@ -208,7 +208,7 @@ def save_tensor_image(
     t -= lo
     t /= (hi - lo + 1e-8)
 
-    rgba = cm.get_cmap("berlin")(t.numpy())
+    rgba = matplotlib.colormaps["berlin"](t.numpy())
     rgb8 = (rgba[..., :3] * 255).astype("uint8")
     im = Image.fromarray(rgb8)
     im.save(path)
