@@ -91,6 +91,7 @@ def make_table(monkeypatch):
     def make(cache_mb = 1, dtype = torch.int16):
         gather = FakeGather()
         monkeypatch.setattr(rt, "ext", gather)
+        monkeypatch.setattr(rt, "_WINDOWS", False)   # FakeGather returns deferred handles
         monkeypatch.setenv("EXL3_NGRAM_CACHE_MB", str(cache_mb))
         # staging sets are pinned in production; this test runs without a device
         def grow(pin, n, row_words, row_dtype):
@@ -161,6 +162,61 @@ def test_out_of_range_id_raises_before_any_read(make_table, bad):
     with pytest.raises(IndexError):
         gather_rows(table, torch.tensor([bad]))
     assert gather.starts == 0
+
+
+@pytest.mark.parametrize("cache_mb", [0, 1], ids = ["nocache", "cache"])
+def test_windows_decode_prefetch_counts_only_cache_hits(make_table, monkeypatch, cache_mb):
+    table, gather, ref = make_table(cache_mb)
+    monkeypatch.setattr(rt, "_WINDOWS", True)
+    caller = threading.get_ident()
+    reads = []
+
+    def start(fd, abs_offset, row_bytes, uids, base, num_rows, out):
+        reads.append(threading.get_ident())
+        gather._read(fd, uids, base, out)
+        return 0
+
+    monkeypatch.setattr(gather, "ngram_gather_start_cpu", start)
+    ids = torch.tensor([3, 5])
+    for _ in range(5):
+        table.prefetch_decode(ids, 2, resolve)
+        assert torch.equal(table.lookup(ids, 2, resolve, decode, "cpu"), ref[ids])
+    assert table._decode_warm_streak == (4 if cache_mb else 0)
+    assert len(reads) == (1 if cache_mb else 5)
+    assert caller not in reads
+
+    # A partial miss after the warm cutoff must restart prefetching.
+    mixed = torch.tensor([3, 7])
+    table.prefetch_decode(mixed, 2, resolve)
+    assert bool(table._pending) == (not cache_mb)
+    assert torch.equal(table.lookup(mixed, 2, resolve, decode, "cpu"), ref[mixed])
+    assert table._decode_warm_streak == 0
+    cold = torch.tensor([11, 13])
+    table.prefetch_decode(cold, 2, resolve)
+    assert torch.equal(table.lookup(cold, 2, resolve, decode, "cpu"), ref[cold])
+    assert reads[-1] != caller
+    assert not any(pin.held for pin in table._pins)
+
+
+def test_windows_decode_prefetch_mismatch_and_error(make_table, monkeypatch):
+    table, gather, ref = make_table(0)
+    monkeypatch.setattr(rt, "_WINDOWS", True)
+
+    def start(fd, abs_offset, row_bytes, uids, base, num_rows, out):
+        if uids[0] == 3:
+            raise OSError("short read")
+        gather._read(fd, uids, base, out)
+        return 0
+
+    monkeypatch.setattr(gather, "ngram_gather_start_cpu", start)
+    bad, good = torch.tensor([3]), torch.tensor([7])
+    table.prefetch_decode(bad, 1, resolve)
+    assert torch.equal(table.lookup(good, 1, resolve, decode, "cpu"), ref[good])
+    with pytest.raises(OSError, match = "short read"):
+        table.lookup(bad, 1, resolve, decode, "cpu")
+    table.prefetch_decode(good, 1, resolve)
+    table.drain_prefetch()
+    assert not table._pending and not any(pin.held for pin in table._pins)
 
 
 def test_decode_prefetch_stays_async_and_fills_cache(make_table):

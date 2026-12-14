@@ -25,6 +25,7 @@ ids can only cost time. A set's CUDA event marks the last lookup's uploads from 
 writer waits on it before reusing the buffers.
 """
 
+_WINDOWS = os.name == "nt"
 PREFETCH_ENABLED = os.environ.get("EXL3_NGRAM_PREFETCH", "1") != "0"   # debug/A-B switch
 PREFETCH_MIN_TOKENS = 256   # positions (bsz * seq) below which prefetch() declines (decode-sized)
 MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads in flight, one being staged
@@ -411,17 +412,17 @@ class RowTable:
                 return e
         return None
 
-    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> tuple[list[int], object | None]:
-        """Start gathering rows into the pinned staging buffer. Returns (handles, commit_cb) where
-        handles is a list of non-zero C++ async gather handles (empty when all reads completed
-        inline or came from RAM) and commit_cb, if not None, must be called once all handles have
-        been waited on to copy missed rows into `out` and populate the RAM cache."""
+    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> tuple[list[int], object | None, bool]:
+        """Return (handles, commit_cb, full_cache_hit) for a gather into the staging buffer.
+        A synchronous read and a full cache hit both return no handles.
+        Call commit_cb, if present, after waiting on the handles to copy missed rows into
+        `out` and populate the RAM cache."""
         rc = self._rc
         if rc is not None and uids.numel() > 0:
             miss_idx, miss_uids = rc.lookup(uids, out)
             n_miss = miss_uids.numel()
             if n_miss == 0:
-                return [], None
+                return [], None, True
             miss_out = torch.empty((n_miss, *self.stores[0].row_shape), dtype = self.row_dtype)
             handles = self._gather_rows_uncached(miss_uids, miss_out)
 
@@ -430,9 +431,9 @@ class RowTable:
 
             if not handles:
                 _commit(copy_out = True)
-                return [], None
-            return handles, _commit
-        return self._gather_rows_uncached(uids, out), None
+                return [], None, False
+            return handles, _commit, False
+        return self._gather_rows_uncached(uids, out), None, False
 
     def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
@@ -483,24 +484,25 @@ class RowTable:
     def _gather_rows(self, uids: torch.Tensor, out: torch.Tensor):
         """Gather rows into the pinned staging buffer, routing shard segments (contiguous in
         the list, which must be sorted for a table of several shards) to their tensor/handle."""
-        handles, commit = self._gather_rows_async(uids, out)
+        handles, commit, hit = self._gather_rows_async(uids, out)
         if handles:
             _wait_gathers(handles)
             if commit is not None:
                 commit(copy_out = True)
-            if self.on_disk and uids.numel() <= 64:
-                self._decode_warm_streak = 0
-        elif self.on_disk and uids.numel() <= 64:
-            self._decode_warm_streak += 1
+        if self.on_disk and uids.numel() <= 64:
+            warm = hit if _WINDOWS else not handles
+            self._decode_warm_streak = self._decode_warm_streak + 1 if warm else 0
 
     @torch.inference_mode()
     def prefetch_decode(self, ids: torch.Tensor, n: int, resolve):
-        """Lightweight C++ async prefetch for single-token disk-streamed decode: resolves hashes
-        inline, tries RWF_NOWAIT for page-cache hits, and submits any cold misses directly to the
-        C++ GatherPool without a Python ThreadPoolExecutor hop."""
+        """Stage decode rows on the prefetch worker on Windows, where the native gather
+        completes inline. Elsewhere resolve here and let the C++ pool handle cold reads."""
         if not PREFETCH_ENABLED or self.stores is None or not self.on_disk:
             return
         if self._decode_warm_streak >= 4:
+            return
+        if _WINDOWS:
+            self.prefetch(ids, n, resolve)
             return
         self._retire_decode()
         ids_c = ids.clone() if (ids.device.type == "cpu" and ids.dtype == torch.int64 and ids.is_contiguous()) \
@@ -511,7 +513,7 @@ class RowTable:
                 pin.event.synchronize()
             uids, in_order = resolve(ids_c, pin)
             U = uids.numel()
-            handles, commit = self._gather_rows_async(uids, pin.packed[:U])
+            handles, commit, _ = self._gather_rows_async(uids, pin.packed[:U])
         except BaseException:
             pin.held = False
             raise
