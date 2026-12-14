@@ -297,8 +297,10 @@ class NgramSource:
             self.head_offsets = self.head_vocab_sizes.cumsum(0) - self.head_vocab_sizes
             self.layer_multipliers = torch.tensor(layer_multipliers, dtype = torch.long)
         else:
+            parent = prefix.rsplit(".", 1)[0]
             def load_aux(suffix):
-                key = find(suffix)
+                cand = f"{parent}{suffix}"
+                key = cand if cand in file_map else find(suffix)
                 with safe_open(file_map[key], framework = "pt") as f:
                     return f.get_tensor(key)
             self.head_offsets = load_aux(".ngram_heads_offsets")
@@ -434,10 +436,10 @@ def quantize_ngram_table(
     **kwargs,
 ) -> dict:
     """
-    Quantize the n-gram embedding table of the model at model_dir (found by its shard tensors) into
-    out_path. util/convert_ngram.py is the CLI wrapper.
+    Quantize the n-gram embedding table(s) of the model at model_dir into out_path.
+    util/convert_ngram.py is the CLI wrapper.
     """
-    return quantize_ngram_tables([NgramSource(model_dir)], out_path, K, devices, **kwargs)
+    return quantize_ngram_tables(ngram_sources_from_dir(model_dir), out_path, K, devices, **kwargs)
 
 
 def quantize_ngram_tables(
@@ -797,3 +799,35 @@ def ngram_source_for(module, stc) -> NgramSource:
         layer_multipliers = mult,
         row_filter = module._fp8_round_trip if module.fp8_rows else None,
     )
+
+
+def ngram_sources_from_dir(model_dir: str) -> list[NgramSource]:
+    """
+    Discover all trellis-quantizable NGramEmbedding source tables for the HF model at model_dir,
+    matching prepare_ngram_table_for_conversion() without loading any model weights.
+    """
+    from ..model.config import Config
+    from ..model.model import Model
+    from ..modules.ngram_embedding import NGramEmbedding
+
+    config = Config.from_directory(model_dir)
+    model = Model.from_config(config)
+    ngram_modules = [m for mod in model.modules for m in mod if isinstance(m, NGramEmbedding)]
+    if not ngram_modules:
+        raise ValueError(f"No NGramEmbedding modules found in {model_dir} ({config.architecture})")
+
+    stc = config.stc
+    fixed = []
+    for m in ngram_modules:
+        name = f"{m.key}.shard_0.weight" if stc.has_tensor(f"{m.key}.shard_0.weight") else f"{m.key}.weight"
+        if name not in stc.tensor_file_map:
+            raise ValueError(f"Unquantized source tensor {name} not found in {model_dir}")
+        if stc.file_headers[stc.tensor_file_map[name]][name]["dtype"] in ("F8_E4M3", "F8_E5M2"):
+            fixed.append(m.key)
+    if fixed:
+        raise ValueError(
+            f"Fixed-width FP8 n-gram table(s) ({', '.join(fixed)}) have no trellis codec; "
+            f"convert.py copies them unquantized"
+        )
+
+    return [ngram_source_for(m, stc) for m in ngram_modules]
