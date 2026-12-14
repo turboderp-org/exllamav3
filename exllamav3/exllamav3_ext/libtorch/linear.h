@@ -7,20 +7,24 @@ namespace py = pybind11;
 
 #include "../graph.cuh"
 
-// Runtime LoRA attached to a linear: y += (x @ A) @ B on top of the base product, emitted by gr()
-// as two graph nodes (lora.cuh) right after the GEMM of a captured decode block. A is stored
-// transposed, (R, K) with K the linear's (padded) in_features; B is (R, N) with the alpha/r scale
-// folded in; several adapters on one linear are stacked along R. t is the fp32 rank intermediate
-// for up to MAX_ROWS tokens (the largest graphed shape, BC_Attention::MAX_BSZ * MAX_QLEN). The
-// linears' run_gr() stays adapter-free: the python Linear.forward applies the adapter on that
-// path, graph owners call lora_gr() explicitly per projection and lora_args() to patch its sites
-// at replay. Owned by BC_LinearEXL3 and BC_LinearFP16, which forward to it
+// Runtime LoRA delta attached to a linear: y += (x @ A) @ B on top of the base product, emitted by
+// gr() right after the GEMM of a captured decode block (single-launch fused tensor-core kernel on
+// SM80+ when m > 8 || R > 32, scalar two-launch fallback otherwise). A is stored transposed, (R, K)
+// with K the linear's (padded) in_features; B is (R, N) with the alpha/r scale folded in; several
+// adapters on one linear are stacked along R. Scratch holds the split-K fp32 partials (also reused
+// on the scalar path), fp16 rank intermediate, and sense-reversing barrier + done counters, sized
+// for up to MAX_ROWS tokens (BC_Attention::MAX_BSZ * MAX_QLEN). The linears' run_gr() stays
+// adapter-free: the python Linear.forward applies the adapter on that path, graph owners call
+// lora_gr() explicitly per projection and lora_args() to patch its sites at replay. Owned by
+// BC_LinearEXL3 and BC_LinearFP16, which forward to it
 struct BC_LoRA
 {
     static constexpr int MAX_ROWS = 128;
     c10::optional<at::Tensor> a;
     c10::optional<at::Tensor> b;
     at::Tensor t;
+    at::Tensor t_h;
+    at::Tensor barrier;
 
     // Attach (both given) or detach (both nullopt); K and N are the owner's padded in/out widths.
     // Bumps the graph structure epoch so every captured graph re-records on its next run. The

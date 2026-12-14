@@ -96,6 +96,8 @@ void BC_LoRA::set(c10::optional<at::Tensor> a_, c10::optional<at::Tensor> b_, in
     // Release any previous scratch; gr() allocates on the first eager warmup run so non-graphed
     // linears (routed MoE experts, lm_head) never hold unused scratch memory
     t = at::Tensor();
+    t_h = at::Tensor();
+    barrier = at::Tensor();
     a = std::move(a_);
     b = std::move(b_);
     Graph::bump_structure_epoch();
@@ -108,8 +110,13 @@ void BC_LoRA::gr(const at::Tensor& x, at::Tensor& y, Graph* graph)
     if (!t.defined())
     {
         TORCH_CHECK(!graph, "BC_LoRA::gr: scratch must be allocated on an eager run before graph capture");
-        t = at::empty({MAX_ROWS, a->size(0)}, a->options().dtype(at::kFloat));
+        const int64_t R = a->size(0);
+        const int64_t R_blocks = (R + 15) / 16;
+        const int64_t R_pad = R_blocks * 16;
+        const int64_t t_elems = std::max<int64_t>(16LL * 32 * R_pad, (int64_t) MAX_ROWS * R_pad);
+        t = at::empty({t_elems}, a->options().dtype(at::kFloat));
+        t_h = at::empty({MAX_ROWS, R}, a->options().dtype(at::kHalf));
+        barrier = at::zeros({2 + (MAX_ROWS / 16) * R_blocks}, a->options().dtype(at::kInt));
     }
-    lora_a_gr(x, a.value(), t, graph);
-    lora_b_gr(t, b.value(), y, graph);
+    lora_fused_gr(x, a.value(), b.value(), y, t, t_h, barrier, graph);
 }

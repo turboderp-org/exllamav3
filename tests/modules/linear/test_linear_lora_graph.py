@@ -73,12 +73,14 @@ def test_run_lora_matches_reference(tmp_path, device, rows, out_fp32):
     bc.run_lora(x, y_lora)
     ref = y.float().view(-1, n) + delta_ref(x, a, b)
     err = rel_max_err(y_lora.view(-1, n), ref)
-    # fp16 output: one rounding of y + delta; fp32: accumulation order only
-    assert err <= (4e-3 if not out_fp32 else 1e-4), f"rows {rows}: rel max err {err:.2e}"
+    # Fused tensor-core path (m > 8 || r > 32) quantizes intermediate t to fp16 for m16n8k16 MMA;
+    # scalar path (m <= 8 && r <= 32) keeps fp32 t. Both stay well within 4e-3 relative max error.
+    tol = 4e-3 if (not out_fp32 or rows > 8 or r > 32) else 1e-4
+    assert err <= tol, f"rows {rows}: rel max err {err:.2e}"
     # The delta itself is what the kernels add, so it must also be visible against a zero base
     z = torch.zeros_like(y)
     bc.run_lora(x, z)
-    assert rel_max_err(z.view(-1, n), delta_ref(x, a, b)) <= (4e-3 if not out_fp32 else 1e-4)
+    assert rel_max_err(z.view(-1, n), delta_ref(x, a, b)) <= tol
 
     bc.set_lora(None, None)
     assert not bc.has_lora()
@@ -522,3 +524,68 @@ def test_use_lora_toggle_without_graph_invalidation(tmp_path, device):
         c, rs = conv0.clone(), rec0.clone()
         bc_gdn.run_bszN(xg, yg_tmp, c, rs, slots, slots, False, None, True)
         assert torch.equal(yg_tmp, yg_on_ref), "BC_GatedDeltaNetSplit use_lora=True drifted after toggle"
+
+
+@pytest.mark.parametrize("r", [16, 64, 128, 192])
+@pytest.mark.parametrize("out_fp32", [False, True])
+@torch.inference_mode()
+def test_fused_mma_varying_rows_and_graph_patching(tmp_path, device, r, out_fp32):
+    """Exercise single-launch lora_fused_mma_kernel across ranks > 32, > 128, mixed scalar/fused
+    row sequences on the same BC_LoRA, and captured CUDA-graph replay with changing x/y pointers."""
+    from exllamav3.ext import exllamav3_ext as ext
+    from exllamav3.modules.mlp import MAX_BSZN
+
+    k, n = 1024, 512
+    module = build(tmp_path / "lin", device, k, n, seed = 91 + r)
+    bc = module.inner.bc
+    gen = generator(97 + r + int(out_fp32))
+    a, b = adapter(k, n, r, gen, device, std = 0.03)
+    bc.set_lora(a, b)
+
+    # Interleave scalar (m <= 8 when r <= 32) and fused (m > 8 or r > 32) on the same BC_LoRA
+    # to verify disjoint scratch & sense-reversing dirty-range clearing across varying m
+    for m in [32, 1, 16, 32, 4, 17, 128, 7, 32]:
+        x = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        y0 = (torch.randn((1, m, n), generator = gen) * 0.5).to(device = device, dtype = torch.float if out_fp32 else torch.half)
+        y = y0.clone()
+        bc.run_lora(x, y)
+        y_rep = y0.clone()
+        bc.run_lora(x, y_rep)
+        assert torch.equal(y, y_rep), f"non-deterministic fused LoRA output for r={r} m={m} out_fp32={out_fp32}"
+        ref = y0.float().view(-1, n) + delta_ref(x, a, b)
+        assert rel_max_err(y.view(-1, n), ref) <= 5e-3, f"r={r} m={m} out_fp32={out_fp32}"
+
+    # Verify captured CUDA-graph pointer patching (GP_lora_x & GP_lora_y on the single fused node)
+    # when distinct x and y buffers are passed on successive replays at m=16
+    if r == 64 and not out_fp32:
+        gate = build(tmp_path / "g", device, k, n, seed = 101)
+        up = build(tmp_path / "u", device, k, n, seed = 102)
+        down = build(tmp_path / "d", device, n, k, seed = 103)
+        guh = torch.empty((2, MAX_BSZN, k), dtype = torch.half, device = device)
+        gu = torch.empty((2, MAX_BSZN, n), dtype = torch.half, device = device)
+        act_buf = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+        down_xh = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+        bc_mlp = ext.BC_GatedMLP(
+            guh, gu, act_buf, down_xh, None, None, None, 0.0, False, False,
+            True, False, False, gate.inner.bc, up.inner.bc, down.inner.bc, 0.0,
+        )
+        ag, bg = adapter(k, n, r, gen, device, std = 0.02)
+        ad, bd = adapter(n, k, r, gen, device, std = 0.02)
+        gate.inner.bc.set_lora(ag, bg)
+        down.inner.bc.set_lora(ad, bd)
+
+        m = 16
+        # Warmup + capture + replay on buffer set 1, then replay on distinct buffer set 2
+        x1 = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        x2 = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        y1 = torch.empty((1, m, k), dtype = torch.float, device = device)
+        y2 = torch.empty((1, m, k), dtype = torch.float, device = device)
+        y2_ref = torch.empty((1, m, k), dtype = torch.float, device = device)
+
+        # Compute reference on x2 eagerly via base + LoRA by running warmup on x2 first
+        bc_mlp.run_bszN(x2, y2_ref, True)   # eager warmup run (captures on 2nd run)
+        bc_mlp.run_bszN(x1, y1, True)       # capture run on (x1, y1)
+        bc_mlp.run_bszN(x1, y1, True)       # replay 1 on (x1, y1)
+        bc_mlp.run_bszN(x2, y2, True)       # replay 2 patched to (x2, y2)!
+        assert rel_max_err(y2.view(-1, k), y2_ref.view(-1, k)) <= 5e-3, "Fused LoRA graph pointer patching mismatch"
+        assert not torch.allclose(y1, y2, atol = 1e-3), "Patched replay reused stale x1/y1 buffer"
