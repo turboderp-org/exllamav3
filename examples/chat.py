@@ -103,9 +103,9 @@ def main(args):
         max_chunk_size = args.generator_chunk_size,
     )
     vra_last = None   # previous /vra report, for the delta column
-    stop_conditions = [sc for sc in prompt_format.stop_conditions(tokenizer) if sc]
-    if config.eos_token_id_list and all(config.eos_token_id_list):
-        stop_conditions += config.eos_token_id_list
+    # Ignore missing tokens and empty stop strings, but keep token ID 0.
+    stop_conditions = [sc for sc in prompt_format.stop_conditions(tokenizer) if sc is not None and sc != ""]
+    stop_conditions.extend(e for e in config.eos_token_id_list if e is not None)
 
     # Sampler
     sampler = model_init.get_arg_sampler(args)

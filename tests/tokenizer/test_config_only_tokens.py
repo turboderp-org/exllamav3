@@ -48,3 +48,24 @@ def test_decode_ordinary_token_declared_only_in_config(tokenizer):
 def test_decode_ignores_config_only_pad_and_unknown_id(tokenizer, decode_special_tokens):
     ids = torch.tensor([[12, 0, 99, 0]])
     assert tokenizer.decode(ids, decode_special_tokens = decode_special_tokens) == ["tt"]
+
+
+@pytest.mark.parametrize("source", ["tokenizer", "generation"])
+def test_zero_eos_id_is_registered_as_a_stop_token(tmp_path, source):
+    backend = HFTokenizer(models.BPE(vocab = {"<|endoftext|>": 0, "Ġ": 1, "Ċ": 2, "</s>": 3}, merges = []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
+    backend.decoder = decoders.ByteLevel()
+    backend.save(str(tmp_path / "tokenizer.json"))
+
+    config = SimpleNamespace(
+        directory = tmp_path, bos_token_id = None, pad_token_id = 12,
+        eos_token_id = 3, eos_token_id_list = [3],
+    )
+    if source == "tokenizer":
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|endoftext|>"}))
+    else:
+        (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": 0}))
+
+    Tokenizer(config)
+    assert config.eos_token_id_list == [3, 0]
+    assert config.eos_token_id == (0 if source == "tokenizer" else 3)
