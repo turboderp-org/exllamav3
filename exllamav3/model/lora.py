@@ -257,6 +257,10 @@ class LoRA:
                 f"adapter for deployment)"
             )
 
+        # Hand the adapter to the graph-captured decode paths now (one graph re-record for the
+        # whole model) rather than module by module on the first decode step
+        self._sync_graphs()
+
     def _module_scaling(self, full_path: str, module_r: int) -> float:
         """
         Effective B pre-scale for one module: ``user_scaling * alpha / r`` with
@@ -291,6 +295,14 @@ class LoRA:
                 return ".".join(parts[:j]), p
         return None, None
 
+    def _sync_graphs(self):
+        """Mirror the attached state of every target Linear into its C++ linear (Linear.lora_sync), so the
+        captured decode graphs pick the adapter up, or drop it, on their next run."""
+        for target in self.target_modules.values():
+            sync = getattr(target, "lora_sync", None)
+            if sync is not None:
+                sync()
+
     def unload(self):
         """Remove this adapter's tensors from all target modules."""
         for target in self.target_modules.values():
@@ -298,4 +310,5 @@ class LoRA:
             target.lora_b_tensors.pop(self, None)
         if self.target_modules:
             bump_runtime_lora_epoch()
+            self._sync_graphs()
         self.target_modules = {}

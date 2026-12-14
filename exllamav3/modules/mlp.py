@@ -7,7 +7,7 @@ from torch import nn
 from ..model.config import Config
 from ..util.tensor import to2
 from . import Module, Linear
-from .linear import has_runtime_lora, lora_epoch
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
@@ -409,8 +409,10 @@ class MLP(Module):
 
 
     def _lora_refresh(self):
+        # The graphed decode path needs the up/down adapters handed to the C++ linears
+        # (lora_graphed syncs them); recomputed only when an adapter was attached or detached
         self._lora_epoch = lora_epoch.value
-        self._lora_bc = not has_runtime_lora(*self.ups, *self.downs)
+        self._lora_bc = lora_graphed(*self.ups, *self.downs)
 
     @override
     def forward(
@@ -865,8 +867,10 @@ class GatedMLP(Module):
                     self.activation_fn == "silu",
                     self.activation_fn == "gelu",
                     self.activation_fn == "relu2",
-                    g0.inner.bc if mgu is None else None,
-                    u0.inner.bc if mgu is None else None,
+                    # gate/up handles are bound in the fused form too, for their runtime LoRA
+                    # nodes (the fused mgemm reads the pointer tables, not the handles)
+                    g0.inner.bc if g0.quant_type == "exl3" else None,
+                    u0.inner.bc if u0.quant_type == "exl3" else None,
                     self.downs[0].inner.bc,
                     self.act_limit,
                 )
@@ -904,12 +908,16 @@ class GatedMLP(Module):
 
 
     def _lora_refresh(self):
-        # Runtime LoRA routing, recomputed only when an adapter was attached or detached:
-        # the BC graph declines while adapted; the mgemm branch adds gate/up deltas onto
-        # its output pre-activation itself (_lora_gu), and down goes through Linear.forward.
+        # The fused paths bypass Linear.forward, which is what applies a runtime LoRA. The BC
+        # graph fuses the whole MLP (gate/up/act/down) and adds the gate/up deltas before the
+        # activation and the down delta on its output itself, once the adapters are handed to
+        # the projections' C++ linears (lora_graphed syncs them); an adapter it can't take
+        # forces the slower branches. The mgemm branch adds the gate/up deltas onto its output
+        # pre-activation itself (_lora_gu), and down goes through Linear.forward. Recomputed
+        # only when an adapter was attached or detached
         self._lora_epoch = lora_epoch.value
         self._lora_gu = has_runtime_lora(*self.gates, *self.ups)
-        self._lora_bc = not has_runtime_lora(*self.gates, *self.ups, *self.downs)
+        self._lora_bc = lora_graphed(*self.gates, *self.ups, *self.downs)
 
     @override
     def forward(

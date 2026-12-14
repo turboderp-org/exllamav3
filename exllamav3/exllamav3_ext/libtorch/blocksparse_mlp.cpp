@@ -137,10 +137,12 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
 #if defined(USE_ROCM)
     // On RDNA, BC_GatedMLP::run_bszN runs the fast fdot2 GEMV graph; keep sh_coop only when
     // rdna_moe is unavailable or there is no shared_experts BC_GatedMLP.
-    const bool run_sh_coop = sh_coop && !rdna_moe && (num_tokens == 1 || !shared_experts);
+    const bool run_sh_coop = sh_coop && !rdna_moe && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
 #else
-    const bool run_sh_coop = sh_coop && (num_tokens == 1 || !shared_experts);
+    const bool run_sh_coop = sh_coop && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
 #endif
+    // A runtime LoRA on the shared experts takes the BC_GatedMLP graph below: the one-expert
+    // fused launch reads the pointer tables and cannot apply it
     if (!run_sh_coop && !shared_experts)
         return nullptr;
 
@@ -173,6 +175,9 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
     }
     else if (shared_experts)
     {
+        // The BC_GatedMLP graph: three launches, but its gate/up/down handles emit the runtime
+        // LoRA nodes (and the graph re-records on an adapter change), which the one-expert fused
+        // launch above, reading the pointer tables, cannot
         at::Tensor x_dense = y.unsqueeze(0);
         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, num_tokens);
         shared_experts->run_bszN(x_dense, out_d_sh_n);

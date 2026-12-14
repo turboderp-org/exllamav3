@@ -5,7 +5,7 @@ from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm, LayerNorm
-from .linear import has_runtime_lora, lora_epoch
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
@@ -710,17 +710,19 @@ class Attention(Module):
         # Runtime LoRA routing for this block, recomputed only when an adapter was attached or
         # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
         # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
-        # declines while any involved projection carries an adapter
+        # needs every adapter handed to the C++ linears (lora_graphed syncs them) and none on
+        # kv_proj / sink_proj
         self._lora_epoch = lora_epoch.value
         self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
         self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
-        self._lora_bc = not has_runtime_lora(
-            self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
-            getattr(self, "kv_proj", None),
-            getattr(self.qsa_indexer, "index_qk_proj", None),
-            getattr(self.rel_bias, "proj", None),
-            self.sink_proj,
+        self._lora_bc = (
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.qsa_indexer, "index_qk_proj", None),
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
         )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:

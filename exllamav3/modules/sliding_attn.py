@@ -7,7 +7,7 @@ from ..util.device_copy import host_to_device
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
-from .linear import has_runtime_lora, lora_epoch
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
@@ -832,15 +832,17 @@ class SlidingAttention(Module):
         # Runtime LoRA routing for this block, recomputed only when an adapter was attached or
         # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
         # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
-        # declines while any involved projection carries an adapter
+        # needs every adapter handed to the C++ linears (lora_graphed syncs them)
         self._lora_epoch = lora_epoch.value
         self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
         self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
-        self._lora_bc = not has_runtime_lora(
-            self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
-            getattr(self.rel_bias, "proj", None),
-            self.sink_proj,
+        self._lora_bc = (
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(self.sink_proj)
         )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
