@@ -61,7 +61,7 @@ void moe_split_map
 (
     at::Tensor sel,
     const at::Tensor& map,
-    at::Tensor hist,
+    const c10::optional<at::Tensor>& hist,
     at::Tensor sel_cpu,
     const int64_t first_cpu_slot
 );
