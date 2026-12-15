@@ -301,11 +301,13 @@ def init(
     ) if draft_model_dir else None
 
     # Cache
+    solospec_extra = 1 if (draft_model and draft_model.caps.get("solospec_draft")) else 0
+    ndt_arg = vars(args).get("num_draft_tokens") or 0
     max_history = max(
         min_draft_len or 0,
-        draft_model.caps.get("default_draft_size", 4) if draft_model else 0,
-        vars(args).get("num_draft_tokens") or 0,
-        4 if (vars(args).get("ngram_match_min") and not vars(args).get("num_draft_tokens")) else 0,
+        (draft_model.caps.get("default_draft_size", 4) + solospec_extra) if draft_model else 0,
+        (ndt_arg + solospec_extra) if ndt_arg else 0,
+        4 if (vars(args).get("ngram_match_min") and not ndt_arg) else 0,
         vars(args).get("hybrid_draft_tokens") or 0,
     )
     if "cache_size" in vars(args):

@@ -79,6 +79,7 @@ class SparseHead:
         profile_path: str | None = None,
         embedding = None,
         int8: bool | None = None,
+        exclude_ids: list[int] | None = None,
     ):
         """
         :param linear:
@@ -124,6 +125,8 @@ class SparseHead:
         self.enabled = True
 
         dev = self.device
+        excl = [i for i in (exclude_ids or ()) if 0 <= i < vocab_size]
+        self._exclude_ids = torch.tensor(excl, dtype = torch.long, device = dev) if excl else None
         self.counts = torch.zeros((vocab_size,), dtype = torch.float, device = dev)
         # Sized like the largest column buffer (capacity rounded to the kernel's 128-column tiles)
         self.cols = torch.full(((self.capacity + 127) // 128 * 128,), -1, dtype = torch.long, device = dev)
@@ -366,6 +369,9 @@ class SparseHead:
     def rebuild(self):
         """Move the subset toward the current top-capacity ids, with hysteresis against near-tie churn"""
         counts = self.counts
+        if self._exclude_ids is not None:
+            counts = counts.clone()
+            counts[self._exclude_ids] = 0.0
         cand_counts, cand = torch.topk(counts, self.capacity)
         valid = cand_counts > 0
         cand, cand_counts = cand[valid], cand_counts[valid]

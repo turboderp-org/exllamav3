@@ -263,6 +263,10 @@ class Sequence:
         # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
         self.mtp_carry_hidden = None
 
+        # SoloSpec soft-embedding carry — (ids (L, K), weights (L, K)) from the previous verifier
+        # pass's unverified tail, fed into positions 1..L of the next draft block.
+        self.solospec_carry = None
+
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int):
         self.page_hashes = []

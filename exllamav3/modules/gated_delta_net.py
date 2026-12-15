@@ -199,6 +199,24 @@ class GDNState:
         self.spec_shape = None
 
 
+    def discard(self):
+        """Discard the entire last speculative pass (prefix 0): restore conv rings from history,
+        leave the untouched base row as the live recurrent state (do not flip parity), and restore
+        position. Used by self-speculative drafters (SoloSpec) whose draft pass runs through the
+        target's GDN layers before causal verification."""
+        last_history = self.last_history
+        if last_history > 0:
+            num_tokens = last_history + 1
+            args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
+                    self.base_row(), self.scratch_row())
+            assert not self.cache.model.loaded_tp, "GDN discard: tensor-parallel not supported"
+            _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
+            self.position -= num_tokens
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
+
+
     def rollback_capacity(self):
         # The state advances destructively; rewinding is only possible immediately after a forward pass that
         # recorded per-token history (speculative decoding), never at an arbitrary later point

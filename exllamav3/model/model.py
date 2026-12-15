@@ -47,6 +47,10 @@ class Model(Model_TPMixin, Model_LSMixin):
         # Modules dict
         self.modules_dict = None
 
+        # Default use_lora state for forward/prefill when caller does not specify params["use_lora"]
+        # (SoloSpec sets this to False on the target so non-drafting callers run pure base weights)
+        self.default_use_lora = True
+
         # Check compatibility
         self.check_compat()
 
@@ -400,6 +404,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        if not self.default_use_lora and "use_lora" not in params:
+            params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
@@ -446,7 +452,11 @@ class Model(Model_TPMixin, Model_LSMixin):
                 params["draft_embedding"] = emb
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
-        logits = logits[..., :getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)]
+        vlim = params.get("vocab_limit") or getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)
+        logits = logits[..., :vlim]
+        suppress = params.get("suppress_token_id")
+        if suppress is not None and suppress < logits.shape[-1]:
+            logits[..., suppress] = float("-inf")
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
             full_ids = torch.argmax(logits, dim = -1)
@@ -471,6 +481,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        if not self.default_use_lora and "use_lora" not in params:
+            params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
@@ -838,7 +850,12 @@ class Model(Model_TPMixin, Model_LSMixin):
             self._mark_caches_initialized()
             # A drafter loaded alongside: finished the way its own load would have
             if with_draft:
-                draft_model.output_device = draft_model.modules[-1].device
+                post_load = getattr(draft_model, "load_with_target", None)
+                if post_load is not None:
+                    post_load(self)
+                draft_model.output_device = (
+                    draft_model.modules[-1].device if draft_model.modules else self.output_device
+                )
                 draft_model._mark_caches_initialized()
         finally:
             self._shutdown_idle_moe_cpu_host()

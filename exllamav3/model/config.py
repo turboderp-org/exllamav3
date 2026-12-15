@@ -286,6 +286,10 @@ class Config(ABC):
         architectures = get_architectures()
 
         config_filename = os.path.join(directory, "config.json")
+        if not os.path.exists(config_filename):
+            from exllamav3.architecture.solospec import is_solospec_dir, SoloSpecConfig
+            if is_solospec_dir(directory):
+                return SoloSpecConfig(directory, **kwargs)
         with open(config_filename, encoding = "utf8") as f:
             config_dict = json.load(f)
 

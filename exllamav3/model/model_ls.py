@@ -654,7 +654,13 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        end = len(self.fwd_modules)
+        if params.get("skip_lm_head"):
+            for i in range(end - 1, -1, -1):
+                if self.fwd_modules[i][0].caps.get("logits_output"):
+                    end = i
+                    break
+        x = self.run_section(x, params, 0, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)

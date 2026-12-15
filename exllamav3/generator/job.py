@@ -1741,6 +1741,8 @@ class Job:
         prefill_ids may run past prefill_end (atomic multimodal prefill), in which case the draft side's recurrent
         state is brought back to prefill_end afterwards, as prefill does for the target side.
         """
+        if self.generator.solospec_draft:
+            return
         if self.generator.dflash_draft:
             self.generator.draft_model.update_kv_from_target(
                 target_hidden = params.get("export_states"),

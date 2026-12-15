@@ -904,6 +904,10 @@ class BCAttn:
         if self.kv_conv:
             # The conv mode picks the convolution kernel, so each mode has its own slots
             regime = conv_mode
+        elif not causal and regime == 0:
+            # Dedicated non-causal dense slot so bidirectional drafting (SoloSpec) and causal
+            # verification at the same (bsz, q_len) keep separate captured graphs without thrashing
+            regime = 2
         if self.hot is not None and not self._hot_serves(bsz, q_len, regime):
             return None
 

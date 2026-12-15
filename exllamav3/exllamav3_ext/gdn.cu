@@ -3074,10 +3074,10 @@ void rewind_recurrent_layers
     int scratch_row
 )
 {
-    TORCH_CHECK(0 <= num_tokens && num_tokens <= last_history,
+    TORCH_CHECK(0 <= num_tokens && num_tokens <= last_history + 1,
                 "rewind_recurrent_layers: ", num_tokens, " tokens outside the recorded history of ", last_history);
     int prefix = last_history + 1 - num_tokens;
-    TORCH_CHECK(num_tokens == 0 || (prefix <= seqlen && 0 <= spec_row && spec_row < bsz),
+    TORCH_CHECK(num_tokens == 0 || prefix == 0 || (prefix <= seqlen && 0 <= spec_row && spec_row < bsz),
                 "rewind_recurrent_layers: prefix or batch row outside the staged pass");
     // Row-major pass: row b's tokens start at b * seqlen, one row apart; token-major: at b, bsz apart
     size_t row0 = tstride == 1 ? (size_t) spec_row * seqlen : spec_row;
@@ -3091,7 +3091,7 @@ void rewind_recurrent_layers
         uintptr_t ring = l.conv + (size_t) slot * l.qkv_dim * l.conv_cols * sizeof(bfloat16);
         size_t window = (size_t) (l.conv_cols - num_tokens - l.conv_k) * sizeof(bfloat16);
         conv[l.device_index].emplace_back(ring + window, ring, l.qkv_dim, l.conv_k, l.conv_cols);
-        if (num_tokens == 0) continue;
+        if (num_tokens == 0 || prefix == 0) continue;
 
         size_t state_row = (size_t) l.num_v_heads * l.k_head_dim * l.v_head_dim * (l.state_half ? sizeof(__half) : sizeof(float));
         replay[{l.device_index, l.kind, l.num_k_heads, l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_half}].emplace_back(
