@@ -80,7 +80,7 @@ BC_MLAttention::BC_MLAttention
 {
     TORCH_CHECK((q_lora_rank > 0) == (q_a_proj != nullptr), "BC_MLAttention: q_a_proj iff q_lora");
     TORCH_CHECK(!quant_cache || cache_scales, "BC_MLAttention: quantized cache requires scales");
-    slots.resize(2 * MAX_BSZ * MAX_QLEN);
+    slots.resize(3 * MAX_BSZ * MAX_QLEN);
 }
 
 void BC_MLAttention::set_indexer
@@ -152,7 +152,7 @@ void BC_MLAttention::configure_slot_gate(int bsz, int q_len, int regime, at::Ten
 bool BC_MLAttention::needs_configure(int bsz, int q_len, int regime)
 {
     TORCH_CHECK(1 <= bsz && bsz <= MAX_BSZ && 1 <= q_len && q_len <= MAX_QLEN, "BC_MLAttention: shape out of range");
-    TORCH_CHECK(regime == 0 || regime == 1, "BC_MLAttention: bad regime");
+    TORCH_CHECK(0 <= regime && regime <= 2, "BC_MLAttention: bad regime");
     return !slot(bsz, q_len, regime).configured;
 }
 
@@ -285,8 +285,10 @@ void BC_MLAttention::configure_slot_dsa
             s.k_pool_update = k_pool_update;
         }
     }
-    if (regime == 1)
+    if (regime >= 1)
     {
+        TORCH_CHECK(regime == 1 || (idx_mode == 2 && bsz == 1),
+                    "BC_MLAttention: staged regime requires external/shared indexer and bsz 1");
         TORCH_CHECK(indices && dsa_ws_ml && dsa_ws_acc,
                     "BC_MLAttention: sparse statics missing");
         TORCH_CHECK(bsz == 1 || dsa_arr, "BC_MLAttention: batched sparse slot without state array");
@@ -319,6 +321,36 @@ void BC_MLAttention::configure_slot_dsa
     }
 }
 
+void BC_MLAttention::configure_slot_staged
+(
+    int bsz,
+    int q_len,
+    int regime,
+    at::Tensor stage_ckv,
+    c10::optional<at::Tensor> stage_scales,
+    c10::optional<at::Tensor> stage_kpe,
+    at::Tensor stage_bt,
+    at::Tensor stage_indices,
+    std::shared_ptr<TritonKernel> k_stage_ext,
+    int stage_kp
+)
+{
+    TORCH_CHECK(regime == 2, "BC_MLAttention: configure_slot_staged requires regime 2");
+    Slot& s = slot(bsz, q_len, regime);
+    TORCH_CHECK(s.configured, "BC_MLAttention: configure_slot before configure_slot_staged");
+    TORCH_CHECK(!quant_cache || stage_scales, "BC_MLAttention: staged quantized cache requires stage_scales");
+    TORCH_CHECK(qk_rope_head_dim == 0 || stage_kpe, "BC_MLAttention: staged rope cache requires stage_kpe");
+    TORCH_CHECK(stage_ckv.is_contiguous() && stage_bt.is_contiguous() && stage_indices.is_contiguous(),
+                "BC_MLAttention: staged buffers must be contiguous");
+    s.stage_ckv = std::move(stage_ckv);
+    if (stage_scales) s.stage_scales = stage_scales.value();
+    if (stage_kpe) s.stage_kpe = stage_kpe.value();
+    s.stage_bt = std::move(stage_bt);
+    s.stage_indices = std::move(stage_indices);
+    s.k_stage_ext = k_stage_ext;
+    s.stage_kp = stage_kp;
+}
+
 // Live split configuration from the current block-table bound. Mirrors the dispatch wrapper
 // (mla_attn_triton_decode) exactly, so the two paths produce identical numerics; note the MLA
 // bound is num_pages * page_size, without the q_len term the MHA path adds
@@ -346,6 +378,7 @@ void BC_MLAttention::run_gr
     int64_t t_total,
     const c10::optional<at::Tensor>& ext_indices,
     int ext_k_len,
+    int ext_shared_hw,
     Graph* graph
 )
 {
@@ -598,7 +631,7 @@ void BC_MLAttention::run_gr
         }
     }
 
-    if (regime == 1)
+    if (regime >= 1)
     {
         // Sparse regime: score + select (full) or take the external selection (shared), pack
         // the absorbed queries, and gather-attend over the selected latent rows. Batched
@@ -714,21 +747,56 @@ void BC_MLAttention::run_gr
             // kernels read the q_lat/q_pe statics directly (Q_SPLIT: ring carries q_pe,
             // ring_stride carries R) and never build the rope half of the output. The
             // indices pointer is patched every call (own static for full layers, the
-            // producing layer's tensor for shared ones)
+            // producing layer's tensor for shared ones).
+            // In regime 2 (external selection with shared history on a sysmem cache), gather
+            // the shared prefix once into transient VRAM, append this step's own VRAM rows,
+            // and let k_dsa_split attend over the contiguous staged pool.
             at::Tensor idx_t = ext_indices ? ext_indices.value() : s.indices;
             int k_pad = (int) idx_t.size(1);
             // An external selection may fill only its leading columns (a window or prefix still
             // shorter than the stride); the live width is patched per call
             int k_len = (ext_indices && ext_k_len > 0) ? MIN(ext_k_len, k_pad) : k_pad;
+            bool staged = (regime == 2);
+            if (staged)
+            {
+                std::vector<void*> sargs =
+                {
+                    (void*) idx_t.data_ptr(),
+                    (void*) block_table.data_ptr(),
+                    (void*) cache_ckv.data_ptr(),
+                    (void*) (quant_cache ? cache_scales.value().data_ptr() : cache_ckv.data_ptr()),
+                    (void*) (qk_rope_head_dim > 0 ? cache_kpe.data_ptr() : cache_ckv.data_ptr()),
+                    (void*) (quant_cache ? s.qtmp.data_ptr() : s.ckv.data_ptr()),
+                    (void*) (quant_cache ? s.stmp.data_ptr() : s.ckv.data_ptr()),
+                    (void*) (qk_rope_head_dim > 0 ? s.kpe.data_ptr() : s.ckv.data_ptr()),
+                    (void*) s.stage_ckv.data_ptr(),
+                    (void*) (quant_cache ? s.stage_scales.data_ptr() : s.stage_ckv.data_ptr()),
+                    (void*) (qk_rope_head_dim > 0 ? s.stage_kpe.data_ptr() : s.stage_ckv.data_ptr()),
+                    (void*) s.stage_indices.data_ptr(),
+                    (void*) (uintptr_t) (uint32_t) ext_shared_hw,
+                    (void*) (uintptr_t) (uint32_t) k_len,
+                };
+                s.k_stage_ext->launch(s.stage_kp, 1, 1, sargs, stream);
+                dbg("stage_external_kv");
+                if (graph)
+                {
+                    graph->record_param(s.k_stage_ext->handle(), GP_dsa_indices, 0);
+                    graph->record_param(s.k_stage_ext->handle(), GP_attn_block_table, 1);
+                    graph->record_param(s.k_stage_ext->handle(), GP_dsa_shared_hw, 12, 4);
+                    graph->record_param(s.k_stage_ext->handle(), GP_dsa_k_len, 13, 4);
+                    graph->record_param(s.k_stage_ext->handle(), GP_end, 0);
+                }
+            }
             std::vector<void*> args =
             {
                 (void*) s.q_lat.data_ptr(),
                 (void*) s.q_pe.data_ptr(),       // ring slot: token-major rope queries
                 (void*) s.q_lat.data_ptr(),      // kv_chunk (unused, HAS_WINDOW = False)
-                (void*) cache_ckv.data_ptr(),
-                (void*) cache_kpe.data_ptr(),
-                (void*) block_table.data_ptr(),
-                (void*) idx_t.data_ptr(),
+                (void*) (staged ? s.stage_ckv.data_ptr() : cache_ckv.data_ptr()),
+                (void*) (staged ? (qk_rope_head_dim > 0 ? s.stage_kpe.data_ptr() : s.stage_ckv.data_ptr())
+                                : cache_kpe.data_ptr()),
+                (void*) (staged ? s.stage_bt.data_ptr() : block_table.data_ptr()),
+                (void*) (staged ? s.stage_indices.data_ptr() : idx_t.data_ptr()),
                 (void*) s.dsa_ws_ml.data_ptr(),
                 (void*) s.dsa_ws_acc.data_ptr(),
                 (void*) (uintptr_t) (uint32_t) k_len,
@@ -742,18 +810,22 @@ void BC_MLAttention::run_gr
                 (void*) (uintptr_t) (uint32_t) 0,   // slot_ids
                 (void*) (uintptr_t) (uint32_t) R,   // ring_stride slot: q_lat row stride
                 // Packed latent cache: group scales + H32 (dead args for fp16 pages)
-                (void*) (quant_cache ? cache_scales.value().data_ptr() : cache_kpe.data_ptr()),
+                (void*) (staged ? (quant_cache ? s.stage_scales.data_ptr() : s.stage_ckv.data_ptr())
+                                : (quant_cache ? cache_scales.value().data_ptr() : cache_kpe.data_ptr())),
                 (void*) h32.data_ptr(),
             };
             s.k_dsa_split->launch(R * s.dsa_hb, s.dsa_splits, 1, args, stream);
             dbg("dsa_split");
             if (graph)
             {
-                graph->record_param(s.k_dsa_split->handle(), GP_attn_block_table, 5);
-                graph->record_param(s.k_dsa_split->handle(), GP_dsa_indices, 6);
+                if (!staged)
+                {
+                    graph->record_param(s.k_dsa_split->handle(), GP_attn_block_table, 5);
+                    graph->record_param(s.k_dsa_split->handle(), GP_dsa_indices, 6);
+                }
                 if (idx_mode == 2)
                     graph->record_param(s.k_dsa_split->handle(), GP_dsa_k_len, 9, 4);
-                if (multirow)
+                if (multirow && !staged)
                     graph->record_param(s.k_dsa_split->handle(), GP_attn_num_pages, 12, 4);
                 graph->record_param(s.k_dsa_split->handle(), GP_end, 0);
             }
@@ -882,7 +954,8 @@ void BC_MLAttention::run
     int regime,
     int64_t t_total,
     const c10::optional<at::Tensor>& ext_indices,
-    int ext_k_len
+    int ext_k_len,
+    int ext_shared_hw
 )
 {
     py::gil_scoped_release release;
@@ -896,16 +969,18 @@ void BC_MLAttention::run
     TORCH_CHECK(idx_mode != 2 || regime == 0 || ext_indices,
                 "BC_MLAttention: shared-indexer sparse step requires external indices");
     TORCH_CHECK(!index_kpool || bsz == 1, "BC_MLAttention: kpool indexer requires bsz 1");
-    TORCH_CHECK(!(sinks || out_gate) || (regime == 1 && idx_mode == 2 && ext_indices),
+    TORCH_CHECK(!(sinks || out_gate) || (regime >= 1 && idx_mode == 2 && ext_indices),
                 "BC_MLAttention: sinks and the output gate run on an external selection");
     TORCH_CHECK(!out_gate || s.gate.defined(), "BC_MLAttention: output gate static missing");
+    TORCH_CHECK(regime != 2 || (bsz == 1 && idx_mode == 2 && ext_shared_hw > 0 && s.k_stage_ext),
+                "BC_MLAttention: staged regime requires bsz=1, external/shared indexer and ext_shared_hw > 0");
 
     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
     // captured, then launched below like every later run, with only the I/O pointers patched.
     // A disabled graph runs the same C++ path eagerly every time
     if (s.runs == 0 || s.graph->disabled)
     {
-        run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, regime, t_total, ext_indices, ext_k_len, nullptr);
+        run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, regime, t_total, ext_indices, ext_k_len, ext_shared_hw, nullptr);
         s.runs = 1;
         return;
     }
@@ -913,13 +988,13 @@ void BC_MLAttention::run
     if (!s.graph->ready)
     {
         GraphCapture capture(*s.graph);
-        run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, regime, t_total, ext_indices, ext_k_len, s.graph.get());
+        run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, regime, t_total, ext_indices, ext_k_len, ext_shared_hw, s.graph.get());
         capture.finish();
         s.runs = 2;
     }
 
     std::vector<PPTR> params;
-    params.reserve(20);
+    params.reserve(24);
 
     // Q / latent projections. The q_b GEMM of the LoRA path reads the q_a static -- its entry is
     // a no-op that keeps the sequential patcher aligned (two same-id sites in a row)
@@ -983,7 +1058,7 @@ void BC_MLAttention::run
         }
     }
 
-    if (regime == 1)
+    if (regime >= 1)
     {
         bool multirow = bsz > 1;
         if (idx_mode == 1)
@@ -1022,16 +1097,25 @@ void BC_MLAttention::run
             }
         }
         at::Tensor idx_t = ext_indices ? ext_indices.value() : s.indices;
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_dsa_indices, (void*) idx_t.data_ptr());
-        if (idx_mode == 2)
+        int k_pad = (int) idx_t.size(1);
+        int k_len = (ext_indices && ext_k_len > 0) ? MIN(ext_k_len, k_pad) : k_pad;
+        if (regime == 2)
         {
-            int k_pad = (int) idx_t.size(1);
-            int k_len = (ext_indices && ext_k_len > 0) ? MIN(ext_k_len, k_pad) : k_pad;
+            params.emplace_back(GP_dsa_indices, (void*) idx_t.data_ptr());
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_dsa_shared_hw, (void*) (uintptr_t) (uint32_t) ext_shared_hw);
             params.emplace_back(GP_dsa_k_len, (void*) (uintptr_t) (uint32_t) k_len);
+            params.emplace_back(GP_dsa_k_len, (void*) (uintptr_t) (uint32_t) k_len);   // dsa_split
         }
-        if (multirow)
-            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);   // gather
+        else
+        {
+            params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            params.emplace_back(GP_dsa_indices, (void*) idx_t.data_ptr());
+            if (idx_mode == 2)
+                params.emplace_back(GP_dsa_k_len, (void*) (uintptr_t) (uint32_t) k_len);
+            if (multirow)
+                params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);   // gather
+        }
     }
     else
     {

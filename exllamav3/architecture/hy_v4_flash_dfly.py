@@ -396,6 +396,7 @@ class HyV4FlashDFlyModel(Model):
             layer = i - self.first_block_idx
             if 0 <= layer < len(self.attn_modules):
                 params["mla_selection"] = self.block_selection(layer, params, bsz, x.shape[1])
+                params["mla_shared_history"] = self.history_width
             x = m.forward(x, params)
         return x
 

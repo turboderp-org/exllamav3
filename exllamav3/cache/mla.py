@@ -1,8 +1,9 @@
 from __future__ import annotations
+import math
 from typing_extensions import override
 import torch
 from ..constants import PAGE_SIZE
-from .cache import CacheLayer
+from .cache import CacheLayer, alloc_sysmem_views
 from .recurrent import host_copy, new_checkpoint_handle, mp_cache_recurrent_stash, mp_cache_recurrent_unstash
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -10,6 +11,39 @@ if TYPE_CHECKING:
     from ..model import Config
     from .cache import Cache
 import numpy as np
+
+
+def _alloc_mla_sysmem(layer, latent_specs: list, device: torch.device) -> list[torch.Tensor]:
+    """Allocate latent tensors and optional rope/raw-indexer planes in one PinnedArena, keeping
+    k_pool (or k_idx when kpool == 0) in VRAM."""
+    has_rope = math.prod(layer.shape_r) > 0
+    specs = list(latent_specs)
+    if has_rope:
+        specs.append((layer.shape_r, torch.half))
+    if layer.kpool and layer.shape_i:
+        specs.append((layer.shape_i, torch.half))
+    layer._arena, layer._host_slices, views = alloc_sysmem_views(
+        specs, device,
+        what = f"MLA sysmem KV cache (layer {getattr(layer.attention, 'layer_idx', '?')})",
+    )
+    latents = views[: len(latent_specs)]
+    idx = len(latent_specs)
+    layer.v = views[idx] if has_rope else torch.zeros(layer.shape_r, dtype = torch.half, device = device)
+    idx += int(has_rope)
+    if layer.kpool and layer.shape_i:
+        layer.k_idx = views[idx]
+    else:
+        layer.k_idx = torch.zeros(layer.shape_i, dtype = torch.half, device = device) if layer.shape_i else None
+    layer.k_pool = torch.zeros(layer.shape_p, dtype = torch.half, device = device) if layer.shape_p else None
+    return latents
+
+
+def _mla_sysmem_storage_size(layer) -> int:
+    if layer.kpool and layer.shape_p:
+        return int(np.prod(layer.shape_p) * torch.half.itemsize)
+    if layer.shape_i:
+        return int(np.prod(layer.shape_i) * torch.half.itemsize)
+    return 0
 
 
 class CacheLayer_MLA_fp16(CacheLayer):
@@ -28,7 +62,15 @@ class CacheLayer_MLA_fp16(CacheLayer):
 
     For a 128-head model this is 1152 bytes per token per layer against 81920 for the same model's
     expanded K/V, which is the entire reason to run attention in absorbed form.
+
+    With sysmem=True on a sparse indexed MLA layer (`indexer_mode is not None`), the large `k`/`v`
+    tensors (plus `k_idx` when `kpool > 0`) live in a single mapped PinnedArena exposed as zero-copy
+    CUDA views (`pinned_cuda_view`), keeping only `k_pool` (or `k_idx` when `kpool == 0`) in VRAM.
     """
+
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        return getattr(attention, "indexer_mode", None) is not None
 
     def __init__(
         self,
@@ -36,6 +78,7 @@ class CacheLayer_MLA_fp16(CacheLayer):
         attention: MLAttention,
         cache_id: int,
         max_num_tokens: int,
+        sysmem: bool = False,
     ):
         super().__init__(config, attention, cache_id, max_num_tokens)
 
@@ -68,6 +111,9 @@ class CacheLayer_MLA_fp16(CacheLayer):
             self.kpool = 0
             self.shape_p = None
 
+        self.sysmem = bool(sysmem) and attention is not None and self.can_sysmem(attention)
+        self._arena = None
+        self._host_slices = []
         self.k = None      # latent, (pages, PAGE_SIZE, 1, kv_lora_rank)
         self.v = None      # rope key, (pages, PAGE_SIZE, 1, qk_rope_head_dim)
         self.k_idx = None  # indexer keys, (pages, PAGE_SIZE, index_head_dim), roped
@@ -77,11 +123,19 @@ class CacheLayer_MLA_fp16(CacheLayer):
 
     @override
     def alloc(self, device: torch.device):
-        self.device = device
-        self.k = torch.zeros(self.shape_c, dtype = torch.half, device = device) if self.shape_c else None
-        self.v = torch.zeros(self.shape_r, dtype = torch.half, device = device) if self.shape_r else None
-        self.k_idx = torch.zeros(self.shape_i, dtype = torch.half, device = device) if self.shape_i else None
-        self.k_pool = torch.zeros(self.shape_p, dtype = torch.half, device = device) if self.shape_p else None
+        self.free()
+        try:
+            self.device = device
+            if self.sysmem and self.shape_c:
+                (self.k,) = _alloc_mla_sysmem(self, [(self.shape_c, torch.half)], device)
+            else:
+                self.k = torch.zeros(self.shape_c, dtype = torch.half, device = device) if self.shape_c else None
+                self.v = torch.zeros(self.shape_r, dtype = torch.half, device = device) if self.shape_r else None
+                self.k_idx = torch.zeros(self.shape_i, dtype = torch.half, device = device) if self.shape_i else None
+                self.k_pool = torch.zeros(self.shape_p, dtype = torch.half, device = device) if self.shape_p else None
+        except BaseException:
+            self.free()
+            raise
 
 
     @override
@@ -91,6 +145,10 @@ class CacheLayer_MLA_fp16(CacheLayer):
         self.v = None
         self.k_idx = None
         self.k_pool = None
+        self._host_slices = []
+        if self._arena is not None:
+            self._arena.close()
+            self._arena = None
 
 
     @override
@@ -157,6 +215,11 @@ class CacheLayer_MLA_fp16(CacheLayer):
 
 
     @override
+    def copy_align(self) -> int:
+        return self.kpool or 1
+
+
+    @override
     def copy_page(self, source: CacheLayer_MLA_fp16, from_page: int, to_page: int, num_tokens: int):
         assert self.shape_c == source.shape_c and self.shape_r == source.shape_r
         self.k[to_page, :num_tokens, :, :].copy_(source.k[from_page, :num_tokens, :, :], non_blocking = True)
@@ -175,10 +238,25 @@ class CacheLayer_MLA_fp16(CacheLayer):
 
 
     @override
+    def get_archive_tensors(self):
+        # With kpool, archived prefix pages are always full (PAGE_SIZE tokens, divisible by kpool),
+        # so every pooled key on the page is complete in k_pool and k_idx is never read again;
+        # without kpool, k_idx is the scored plane and must be archived.
+        if self.k_pool is not None:
+            return [t for t in [self.k, self.v, self.k_pool] if t is not None]
+        return self.get_tensors()
+
+
+    @override
     def storage_size(self):
-        return (np.prod(self.shape_c) + np.prod(self.shape_r) +
-                (np.prod(self.shape_i) if self.shape_i else 0) +
-                (np.prod(self.shape_p) if self.shape_p else 0)) * torch.half.itemsize
+        if self.sysmem:
+            return _mla_sysmem_storage_size(self)
+        return int((
+            (np.prod(self.shape_c) if self.shape_c else 0) +
+            (np.prod(self.shape_r) if self.shape_r else 0) +
+            (np.prod(self.shape_i) if self.shape_i else 0) +
+            (np.prod(self.shape_p) if self.shape_p else 0)
+        ) * torch.half.itemsize)
 
 
     @override
@@ -194,7 +272,8 @@ class CacheLayer_MLA_fp16(CacheLayer):
             "cls": CacheLayer_MLA_fp16,
             "args": {
                 "cache_id": self.cache_id,
-                "max_num_tokens": self.max_num_tokens
+                "max_num_tokens": self.max_num_tokens,
+                "sysmem": self.sysmem,
             }
         }
 
@@ -213,7 +292,15 @@ class CacheLayer_MLA_quant(CacheLayer):
     separate V -- the latent is both).
 
     Per token at 512/64: fp16 1152 B; Q8 672 B (1.7x); Q6 544 B (2.1x); Q4 416 B (2.8x).
+
+    With sysmem=True on a sparse indexed MLA layer (`indexer_mode is not None`), `qk`/`sk`/`v`
+    (plus `k_idx` when `kpool > 0`) live in a single mapped PinnedArena exposed as zero-copy CUDA
+    views (`pinned_cuda_view`), keeping only `k_pool` (or `k_idx` when `kpool == 0`) in VRAM.
     """
+
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        return getattr(attention, "indexer_mode", None) is not None
 
     def __init__(
         self,
@@ -224,6 +311,7 @@ class CacheLayer_MLA_quant(CacheLayer):
         k_bits: int,
         v_bits: int | None = None,
         compand_a: float = 0.0,
+        sysmem: bool = False,
     ):
         super().__init__(config, attention, cache_id, max_num_tokens)
 
@@ -260,6 +348,9 @@ class CacheLayer_MLA_quant(CacheLayer):
             self.kpool = 0
             self.shape_p = None
 
+        self.sysmem = bool(sysmem) and attention is not None and self.can_sysmem(attention)
+        self._arena = None
+        self._host_slices = []
         self.qk = None     # packed latent, int32
         self.sk = None     # fp16 group scales
         self.v = None      # rope key, fp16
@@ -271,12 +362,22 @@ class CacheLayer_MLA_quant(CacheLayer):
 
     @override
     def alloc(self, device: torch.device):
-        self.device = device
-        self.qk = torch.zeros(self.qshape, dtype = torch.int, device = device) if self.qshape else None
-        self.sk = torch.zeros(self.sshape, dtype = torch.half, device = device) if self.sshape else None
-        self.v = torch.zeros(self.shape_r, dtype = torch.half, device = device) if self.shape_r else None
-        self.k_idx = torch.zeros(self.shape_i, dtype = torch.half, device = device) if self.shape_i else None
-        self.k_pool = torch.zeros(self.shape_p, dtype = torch.half, device = device) if self.shape_p else None
+        self.free()
+        try:
+            self.device = device
+            if self.sysmem and self.qshape:
+                self.qk, self.sk = _alloc_mla_sysmem(
+                    self, [(self.qshape, torch.int), (self.sshape, torch.half)], device,
+                )
+            else:
+                self.qk = torch.zeros(self.qshape, dtype = torch.int, device = device) if self.qshape else None
+                self.sk = torch.zeros(self.sshape, dtype = torch.half, device = device) if self.sshape else None
+                self.v = torch.zeros(self.shape_r, dtype = torch.half, device = device) if self.shape_r else None
+                self.k_idx = torch.zeros(self.shape_i, dtype = torch.half, device = device) if self.shape_i else None
+                self.k_pool = torch.zeros(self.shape_p, dtype = torch.half, device = device) if self.shape_p else None
+        except BaseException:
+            self.free()
+            raise
 
 
     @override
@@ -288,6 +389,10 @@ class CacheLayer_MLA_quant(CacheLayer):
         self.k_idx = None
         self.k_pool = None
         self._scratch = {}
+        self._host_slices = []
+        if self._arena is not None:
+            self._arena.close()
+            self._arena = None
 
 
     def get_qc(self):
@@ -363,6 +468,11 @@ class CacheLayer_MLA_quant(CacheLayer):
 
 
     @override
+    def copy_align(self) -> int:
+        return self.kpool or 1
+
+
+    @override
     def copy_page(self, source: CacheLayer_MLA_quant, from_page: int, to_page: int, num_tokens: int):
         assert self.qshape == source.qshape and self.shape_r == source.shape_r
         self.qk[to_page, :num_tokens, :].copy_(source.qk[from_page, :num_tokens, :], non_blocking = True)
@@ -381,11 +491,21 @@ class CacheLayer_MLA_quant(CacheLayer):
 
 
     @override
+    def get_archive_tensors(self):
+        if self.k_pool is not None:
+            return [t for t in [self.qk, self.sk, self.v, self.k_pool] if t is not None]
+        return self.get_tensors()
+
+
+    @override
     def storage_size(self):
-        return (
-            np.prod(self.qshape) * torch.int.itemsize +
-            np.prod(self.sshape) * torch.half.itemsize +
-            (np.prod(self.shape_r) + (np.prod(self.shape_i) if self.shape_i else 0) +
+        if self.sysmem:
+            return _mla_sysmem_storage_size(self)
+        return int(
+            (np.prod(self.qshape) if self.qshape else 0) * torch.int.itemsize +
+            (np.prod(self.sshape) if self.sshape else 0) * torch.half.itemsize +
+            ((np.prod(self.shape_r) if self.shape_r else 0) +
+             (np.prod(self.shape_i) if self.shape_i else 0) +
              (np.prod(self.shape_p) if self.shape_p else 0)) * torch.half.itemsize
         )
 
@@ -406,6 +526,7 @@ class CacheLayer_MLA_quant(CacheLayer):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+                "sysmem": self.sysmem,
             }
         }
 

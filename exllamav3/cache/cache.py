@@ -208,10 +208,10 @@ class Cache:
             If layer_type == CacheLayer_quant, bits per element of the quantized values tensor
 
         :param sysmem:
-            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools) to pinned host RAM
-            accessed via zero-copy device views (pinned_cuda_view), keeping only the compact indexer
-            planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if unset). Setting sysmem=False
-            disables offload even if an environment variable is set
+            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools, sparse indexed MLA
+            caches) to pinned host RAM accessed via zero-copy device views (pinned_cuda_view), keeping
+            only the compact indexer planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if
+            unset). Setting sysmem=False disables offload even if an environment variable is set
 
         :param sysmem_num_layers:
             Maximum number of eligible sparse layers to offload to pinned host RAM (first N layers;

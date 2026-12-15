@@ -178,6 +178,104 @@ def _mla_plane_update_kernel(
     tl.store(plane_cache + tok * dst_d + DST_OFF + offs, tl.load(rows_new + row * D + offs))
 
 
+@triton.jit
+def _mla_stage_copy_row(
+    src_ckv, src_scales, src_kpe, src_row,
+    dst_ckv, dst_scales, dst_kpe, dst_row,
+    D_c: tl.constexpr, D_c_pad: tl.constexpr, D_r: tl.constexpr, QC: tl.constexpr,
+):
+    if QC > 0:
+        N_G: tl.constexpr = D_c // 32
+        N_G_PAD: tl.constexpr = 1 << (N_G - 1).bit_length()
+        W_Q: tl.constexpr = N_G * QC
+        W_Q_PAD: tl.constexpr = 1 << (W_Q - 1).bit_length()
+        offs_wq = tl.arange(0, W_Q_PAD)
+        mask_wq = offs_wq < W_Q
+        tl.store(dst_ckv + dst_row * W_Q + offs_wq,
+                 tl.load(src_ckv + src_row * W_Q + offs_wq, mask = mask_wq, other = 0),
+                 mask = mask_wq)
+        offs_s = tl.arange(0, N_G_PAD)
+        mask_s = offs_s < N_G
+        tl.store(dst_scales + dst_row * N_G + offs_s,
+                 tl.load(src_scales + src_row * N_G + offs_s, mask = mask_s, other = 0.0),
+                 mask = mask_s)
+    else:
+        offs_c = tl.arange(0, D_c_pad)
+        mask_c = offs_c < D_c
+        tl.store(dst_ckv + dst_row * D_c + offs_c,
+                 tl.load(src_ckv + src_row * D_c + offs_c, mask = mask_c, other = 0.0),
+                 mask = mask_c)
+    if D_r > 0:
+        offs_r = tl.arange(0, D_r if D_r > 0 else 1)
+        tl.store(dst_kpe + dst_row * D_r + offs_r,
+                 tl.load(src_kpe + src_row * D_r + offs_r))
+
+
+@triton.jit(do_not_specialize = ["shared_hw", "ext_k_len"])
+def _mla_stage_external_kv_kernel(
+    ext_indices,         # (Q_LEN, K_pad) int32
+    block_table,         # (1, bt_stride) int32
+    cache_ckv,           # (pages, page_size, ...) fp16 or int32 (QC > 0)
+    cache_scales,        # (pages, page_size, D_c // 32) fp16 (QC > 0, else dummy)
+    cache_kpe,           # (pages, page_size, D_r) fp16 (D_r > 0, else dummy)
+    own_ckv,             # (Q_LEN, ...) fp16 (s.ckv) or int32 (s.qtmp) in VRAM
+    own_scales,          # (Q_LEN, D_c // 32) fp16 (s.stmp, QC > 0, else dummy)
+    own_kpe,             # (Q_LEN, D_r) fp16 (s.kpe, D_r > 0, else dummy)
+    stage_ckv,           # (K_pad, ...) fp16 or int32 VRAM scratch
+    stage_scales,        # (K_pad, D_c // 32) fp16 VRAM scratch (QC > 0, else dummy)
+    stage_kpe,           # (K_pad, D_r) fp16 VRAM scratch (D_r > 0, else dummy)
+    stage_indices,       # (Q_LEN, K_pad) int32 VRAM scratch
+    shared_hw,           # int32: prefix columns shared by all Q_LEN rows
+    ext_k_len,           # int32: live columns (<= K_pad)
+    page_size: tl.constexpr,
+    D_c: tl.constexpr,
+    D_c_pad: tl.constexpr,
+    D_r: tl.constexpr,
+    K_pad: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    QC: tl.constexpr,
+):
+    """Single-gather VRAM staging for external-selection MLA slots with a shared history prefix:
+    columns [0, shared_hw) are gathered once from cache (pinned sysmem) and mapped identically
+    for every query row in stage_indices; columns [shared_hw, ext_k_len) copy the step's own
+    appended rows from VRAM (s.ckv/s.qtmp, s.stmp, s.kpe) while preserving each row's mask."""
+    col = tl.program_id(0)
+    if col >= ext_k_len:
+        return
+
+    offs_q = tl.arange(0, Q_PAD)
+    q_mask = offs_q < Q_LEN
+    col64 = col.to(tl.int64)
+
+    if col < shared_hw:
+        idx = tl.load(ext_indices + col)
+        valid = idx >= 0
+        tl.store(stage_indices + offs_q * K_pad + col, tl.where(valid, col, -1), mask = q_mask)
+        if not valid:
+            return
+        page = idx // page_size
+        phys = tl.load(block_table + page)
+        src_row = phys.to(tl.int64) * page_size + (idx % page_size)
+        _mla_stage_copy_row(
+            cache_ckv, cache_scales, cache_kpe, src_row,
+            stage_ckv, stage_scales, stage_kpe, col64,
+            D_c, D_c_pad, D_r, QC,
+        )
+    else:
+        own_r = col - shared_hw
+        if own_r >= Q_LEN:
+            tl.store(stage_indices + offs_q * K_pad + col, -1, mask = q_mask)
+            return
+        idx_r = tl.load(ext_indices + offs_q * K_pad + col, mask = q_mask, other = -1)
+        tl.store(stage_indices + offs_q * K_pad + col, tl.where(idx_r >= 0, col, -1), mask = q_mask)
+        _mla_stage_copy_row(
+            own_ckv, own_scales, own_kpe, own_r.to(tl.int64),
+            stage_ckv, stage_scales, stage_kpe, col64,
+            D_c, D_c_pad, D_r, QC,
+        )
+
+
 @triton.jit(do_not_specialize = ["R"])
 def _mla_idx_norm_kernel(
     k_raw,               # (R, D) fp16
