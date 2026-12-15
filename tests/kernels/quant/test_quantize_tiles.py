@@ -11,6 +11,8 @@ quantize_tiles (the Viterbi trellis quantizer) and ext.decode, for every K and c
   does not, both is rejected; the encoder and the stored marker follow the same selection
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -139,6 +141,24 @@ def test_quantize_rejects_empty_history(device):
     with pytest.raises(RuntimeError, match = "scratch must hold at least one tile"):
         ext.quantize_tiles(x, torch.empty_like(x), torch.empty_like(x, dtype = torch.short),
                            costs, edges[:0], 4, False, True)
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K, sms, wave, expected", [
+    (1, 32, 64, 64),
+    (3, 160, 320, 256),
+    (6, 32, 32, 32),
+    (7, 96, 384, 384),
+    (8, 96, 1152, 768),
+])
+def test_generic_scratch_capacity(monkeypatch, K, sms, wave, expected):
+    props = SimpleNamespace(multi_processor_count = sms)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(ext, "quantize_tiles_scratch", lambda *args: (False, wave))
+    # Inspect sizes without allocating several GiB or caching the simulated device.
+    costs, history = get_temp_buffers.__wrapped__(torch.device("meta", 0), K)
+    assert costs.shape == (expected, 2, 65536 >> K)
+    assert history.shape == (expected, 256, 65536 >> K)
 
 
 @pytest.mark.parametrize("K", range(1, 9))
