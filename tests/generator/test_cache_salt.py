@@ -27,11 +27,15 @@ class _TrackedCache:
     def __init__(self, max_pages: int):
         self.max_num_tokens = max_pages * PAGE_SIZE
         self.num_pages = max_pages
+        self.align = 1
         self.model = _FakeModel(self)
         # Per-(page, offset) KV provenance: salt_hash (bytes | None) or _UNSET, and token id
         self.owners = [[_UNSET] * PAGE_SIZE for _ in range(max_pages)]
         self.tokens = [[-1] * PAGE_SIZE for _ in range(max_pages)]
         self.copy_log = []
+
+    def copy_align(self) -> int:
+        return self.align
 
     def copy_page(self, dst_cache, src_page: int, dst_page: int, num_tokens: int):
         assert dst_cache is self
@@ -474,6 +478,50 @@ class TestCacheSalt(unittest.TestCase):
         for j in (job_a1, job_a2, job_none, job_b):
             j.deallocate_pages()
         pt.validate_pagetable([])
+
+    def test_partial_copy_ends_on_copy_align(self):
+        gen = _StubGenerator(max_pages = 16)
+        gen.cache.align = 4
+        ids = _prompt(64)
+
+        job_a = gen.start_job(ids)
+        gen.prefill_all(job_a)
+        job_a.deallocate_pages()
+
+        gen.model.prefill_calls.clear()
+        job_b = gen.start_job(ids)
+        gen.prefill_all(job_b)
+        self.assertEqual(gen.cache.copy_log[-1][2], 60)
+        self.assertEqual(job_b.cached_tokens, 60)
+        self.assertEqual(gen.model.prefill_calls[0][:2], (60, 3))
+        gen.pagetable.validate_pagetable([job_b])
+        job_b.deallocate_pages()
+
+    def test_partial_copy_align_with_target_cache_draft(self):
+        class _TargetCacheDraft:
+            caps = {"draft_uses_target_cache": True}
+            draft_verifier_params = {}
+            def prefill(self, input_ids, params):
+                pass
+
+        gen = _StubGenerator(max_pages = 16)
+        gen.cache.align = 4
+        gen.draft_model = _TargetCacheDraft()
+        gen.draft_cache = None
+        ids = _prompt(64)
+
+        job_a = gen.start_job(ids)
+        gen.prefill_all(job_a)
+        job_a.deallocate_pages()
+
+        gen.model.prefill_calls.clear()
+        job_b = gen.start_job(ids)
+        gen.prefill_all(job_b)
+        self.assertEqual(gen.cache.copy_log[-1][2], 60)
+        self.assertEqual(job_b.cached_tokens, 60)
+        self.assertEqual(gen.model.prefill_calls[0][:2], (60, 3))
+        gen.pagetable.validate_pagetable([job_b])
+        job_b.deallocate_pages()
 
     def test_partial_page0_full_copy_preserves_salt_hash(self):
         """
