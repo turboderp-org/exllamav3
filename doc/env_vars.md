@@ -1413,4 +1413,6 @@ on Ada and Ampere where measured faster; the original kernels elsewhere). For ex
 choice also sizes the quantizer's scratch buffers.
 
 On ROCm gfx1201 the alternating half-integer quantizer uses a separate kernel by default.
-Setting this variable to either `0` or `1` selects the generic half-integer kernel.
+Setting this variable to either `0` or `1` selects the generic half-integer kernel. On CUDA
+(sm_80+), the shared-memory half-integer specialization is enabled by default and `0` selects
+the generic kernel.

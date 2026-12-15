@@ -65,6 +65,14 @@ static bool qt_use_gfx1201(const cudaDeviceProp* props)
            props->maxThreadsPerBlock >= 1024 && props->sharedMemPerBlock >= 65536 &&
            !std::strncmp(arch, "gfx1201", 7) && (arch[7] == 0 || arch[7] == ':');
 }
+#else
+static bool qt_use_frac_opt(const cudaDeviceProp* props, int smem)
+{
+    const char* env = std::getenv("EXL3_QT_OPTIMIZED");
+    if (env && std::atoi(env) == 0) return false;
+    return props->major >= 8 && props->maxThreadsPerBlock >= QTF_OPT_THREADS &&
+           (int) props->sharedMemPerBlockOptin >= smem;
+}
 #endif
 
 
@@ -334,6 +342,20 @@ void quantize_tiles_frac
             kernel = rdna;
             threads = QTF_RDNA_THREADS;
             shmem = 0;
+        }
+    }
+#else
+    if (MASK == 0xaaaa && reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0)
+    {
+        const int opt_smem = quantize_tiles_frac_opt_smem(KA);
+        if (opt_smem > 0 && qt_use_frac_opt(at::cuda::getDeviceProperties(input_tiles.get_device()), opt_smem))
+        {
+            if (auto opt = quantize_tiles_frac_kernel_opt(KA))
+            {
+                kernel = opt;
+                threads = QTF_OPT_THREADS;
+                shmem = opt_smem;
+            }
         }
     }
 #endif

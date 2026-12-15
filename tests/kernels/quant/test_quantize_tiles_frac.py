@@ -145,12 +145,16 @@ def test_rejections(device):
         ext.quantize_tiles_frac(x, y, i.int(), costs, edges, 2, 0xAAAA)
 
 
-@pytest.mark.skipif(not torch.version.hip, reason = "ROCm specialization")
 @pytest.mark.parametrize("K", HALF_K)
 @torch.inference_mode()
-def test_gfx1201_matches_generic(device, K, monkeypatch):
-    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
-        pytest.skip("gfx1201 specialization")
+def test_specialized_matches_generic(device, K, monkeypatch):
+    if torch.version.hip:
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
+            pytest.skip("gfx1201 specialization")
+    else:
+        props = torch.cuda.get_device_properties(device)
+        if props.major < 8:
+            pytest.skip("CUDA sm_80+ specialization")
     torch.manual_seed(157)
     x = torch.randn((257, 256), device = device)
     x[0] = 0
