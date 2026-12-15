@@ -45,3 +45,7 @@ constexpr int QTF_HISTORY_WORDS = 2048;  // 32768 branch bits per step
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a1_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a2_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a3_maaaa();
+#if defined(USE_ROCM)
+constexpr int QTF_RDNA_THREADS = 1024;
+fp_quantize_tiles_kernel quantize_tiles_frac_kernel_rdna(int ka);
+#endif

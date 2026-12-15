@@ -1411,3 +1411,6 @@ Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the
 choice also sizes the quantizer's scratch buffers.
+
+On ROCm gfx1201 the alternating half-integer quantizer uses a separate kernel by default.
+Setting this variable to either `0` or `1` selects the generic half-integer kernel.
