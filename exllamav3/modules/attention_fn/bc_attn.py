@@ -672,7 +672,7 @@ class BCAttn:
     def _configure_qsa(self, bsz: int, q_len: int, regime: int):
         import triton
         from .mla_triton import _mla_plane_update_kernel
-        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel
+        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel, fewq_grid_y
         from .qsa_triton import (
             _qsa_stage_kernel,
             _qsa_pool_update_kernel,
@@ -776,7 +776,7 @@ class BCAttn:
                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
                      BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                      DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = s_max // 128
+            fewq_gy = fewq_grid_y(dev, R, s_max // 128)
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
                 {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}

@@ -381,6 +381,7 @@ class BCMLA:
         )
         from .dsa_triton import (
             _dsa_indexer_fewq_kernel,
+            fewq_grid_y,
             _dsa_attn_split_kernel,
             _dsa_attn_combine_kernel,
         )
@@ -492,7 +493,7 @@ class BCMLA:
                 )
                 k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
                                          pointer_range_32 = pr32)
-                fewq_gy = s_max // 128
+                fewq_gy = fewq_grid_y(dev, R, s_max // 128)
 
             # The indices static is deliberately SHARED between layers (one tag): layers run
             # in order on one stream, so a full layer's selection is in place when its shared
