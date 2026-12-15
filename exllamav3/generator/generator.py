@@ -1137,6 +1137,9 @@ class Generator:
         """
         if self.sparse_head is not None:
             self.sparse_head.save_profile()
+        if self.disk_page_cache is not None:
+            # Stash releases the disk tier's writer thread parked instead of running them itself
+            self.disk_page_cache.drain_deferred_releases()
         if self.disk_page_cache is not None and self.disk_cache_flush_on_idle and \
                 not self.disk_page_cache.write_disabled:
             # Before pruning: a checkpoint stranded in VRAM/RAM terms may be anchored by pages on disk. One
