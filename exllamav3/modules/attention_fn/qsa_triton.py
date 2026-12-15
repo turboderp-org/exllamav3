@@ -804,6 +804,53 @@ def _qsa_union_attn_kernel(
         tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
+# ---- Dequantize-once staging of a quantized cache's selected blocks (QSAIndexer._union_dequant_slabs) -------------
+# Block = compress_ratio tokens; physical block pb = page * blocks_per_page + block_in_page
+
+@triton.jit(do_not_specialize = ["n_cols", "stride", "pos0", "row0"])
+def _qsa_block_mark_kernel(
+    pool_idx,       # (rows, stride) i32 logical block ids, -1 padded
+    n_cols,         # leading columns of each row to scan
+    stride,
+    block_table,    # (pages,) i32, one sequence
+    pos0,           # absolute position of row 0
+    row0,           # first row of the launch
+    mark,           # (num_pages * BPP,) u8, set to 1 for every physical block read
+    CR: tl.constexpr,
+    BPP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Marks the blocks rows row0 + program_id read: their selected blocks and their own (tail) block."""
+    r = row0 + tl.program_id(0)
+    base = pool_idx + r.to(tl.int64) * stride
+    for c0 in range(0, n_cols, BLOCK):
+        c = c0 + tl.arange(0, BLOCK)
+        blk = tl.load(base + c, mask = c < n_cols, other = -1)
+        ok = blk >= 0
+        blk = tl.where(ok, blk, 0)
+        page = tl.load(block_table + blk // BPP, mask = ok, other = 0)
+        tl.store(mark + page.to(tl.int64) * BPP + blk % BPP, 1, mask = ok)
+    blk = (pos0 + r) // CR
+    page = tl.load(block_table + blk // BPP)
+    tl.store(mark + page.to(tl.int64) * BPP + blk % BPP, 1)
+
+
+@triton.jit(do_not_specialize = ["nb"])
+def _qsa_block_table_kernel(
+    block_table,    # (pages,) i32, one sequence
+    slot_end,       # (num_pages * BPP,) i32 inclusive count of staged blocks: pb is staged at slot_end[pb] - 1
+    table,          # (nb,) i32 out: logical block -> staged block
+    nb,
+    BPP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    blk = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = blk < nb
+    page = tl.load(block_table + blk // BPP, mask = m, other = 0)
+    s = tl.load(slot_end + page.to(tl.int64) * BPP + blk % BPP, mask = m, other = 0)
+    tl.store(table + blk, s - 1, mask = m)
+
+
 def qsa_union_eligible(
     R: int,
     pos0: int,

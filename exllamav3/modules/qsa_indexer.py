@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from .module import Module
 from .linear import Linear
 from .rmsnorm import RMSNorm
+from ..constants import PAGE_SIZE
 from ..model.config import Config
 
 """
@@ -269,6 +270,12 @@ class QSAIndexer(Module):
     # calls: MTP verify, bsz > 1 fallbacks, where allocation latency matters); prefill chunks
     # allocate per call, the static cache being meant for small buffers only
     STATIC_ROWS = 32
+    # Quantized caches: VRAM budget, in tokens, of the fp16 K/V a union sparse prefill call dequantizes once
+    # (every page of the sequence within budget, else selected blocks in slabs of query rows). Set to 0 to
+    # keep online per-group dequantization with no transient fp16 K/V buffer.
+    DEQUANT_TOKENS = int(os.environ.get("EXL3_QSA_DEQUANT_TOKENS", 131072))
+    # Packed blocks of a slab pass through a buffer of this many tokens on their way to the fp16 planes
+    DEQUANT_PIECE_TOKENS = 16384
 
     @staticmethod
     def _workspace(rows: int, numel: int, dtype, tag: str, device):
@@ -722,45 +729,79 @@ class QSAIndexer(Module):
         (bsz > 1, MTP verify). K/V for the current tokens must already be written to the cache.
         q: (bsz, seq, num_q_heads, head_dim) roped; q_idx: roped indexer queries from
         update_planes. Returns (bsz, seq, num_q_heads, head_dim) fp16.
+
+        When DEQUANT_TOKENS > 0, a quantized cache's union calls run the FP16 union kernel on K/V
+        dequantized once per call rather than dequantizing each selected block on every row group
+        that loads it: every page of the sequence when it fits DEQUANT_TOKENS, else only the
+        selected blocks in budget-sized slabs of query rows (_union_dequant_slabs). Both forms
+        dequantize with the same kernels and feed the same FP16 kernel, so they are bit-identical.
         """
         from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
         from .attention_fn.smem import NoFittingConfig
+        from .attention_fn.triton_paged import _get_identity_bt, _get_zeros_i32
         from ..cache.quant import CacheLayer_quant
+        from ..ext import exllamav3_ext as ext
         bsz, seq = q.shape[:2]
+        kvh, hd = attn.num_kv_heads, attn.head_dim
         is_quant = isinstance(layer, CacheLayer_quant)
-        if (not is_quant) or layer.compand_a == 0.0:
+        use_dequant_once = is_quant and self.DEQUANT_TOKENS > 0
+        if (not is_quant) or use_dequant_once or layer.compand_a == 0.0:
             if is_quant:
                 qk, sk, qv, sv, kb, vb = layer.get_qkv()
                 k_u, v_u, qc_u, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
             else:
-                k_u = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-                v_u = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                k_u = layer.k.view(-1, kvh, hd)
+                v_u = layer.v.view(-1, kvh, hd)
                 qc_u, page_size = None, layer.k.shape[1]
             cr = self.compress_ratio
-            if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
-                                      attn.num_kv_heads, attn.head_dim, cr, page_size)
+            lens = [int(cache_seqlens_cpu[b]) for b in range(bsz)]
+            if all(qsa_union_eligible(seq, lens[b], attn.num_q_heads, kvh, hd, cr, page_size)
                    for b in range(bsz)):
                 try:
                     kp = -(-self.block_topk // 32) * 32
                     pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
-                    o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                    o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
                     pool_flat = layer.pooled.view(-1, self.head_dim)
                     epp = layer.pooled.shape[1]
                     bt = block_table.int()
+                    window = False
+                    kd = vd = None
+                    if use_dequant_once:
+                        n_win = [-(-(l + seq) // PAGE_SIZE) for l in lens]
+                        window = max(n_win) * PAGE_SIZE <= self.DEQUANT_TOKENS
+                        if window:
+                            kd = torch.empty((max(n_win), PAGE_SIZE, kvh, hd), dtype = torch.half, device = q.device)
+                            vd = torch.empty_like(kd)
                     for b in range(bsz):
-                        pos0 = int(cache_seqlens_cpu[b])
+                        pos0 = lens[b]
                         bt_b = bt[b].contiguous()
                         self._select_rows(
                             q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
                             pool_idx, block_table = bt_b, epp = epp, expand = False,
                         )
-                        qsa_sparse_attend_union(
-                            q[b].contiguous(), k_u, v_u, pool_idx, pos0,
-                            self.block_topk, cr, attn.sm_scale,
-                            block_table = bt_b, page_size = page_size, out = o[b],
-                            qc = qc_u, n_kv_heads = attn.num_kv_heads,
-                            stage_unique = bool(getattr(layer, "sysmem", False)),
-                        )
+                        if not is_quant or not use_dequant_once:
+                            qsa_sparse_attend_union(
+                                q[b].contiguous(), k_u, v_u, pool_idx, pos0,
+                                self.block_topk, cr, attn.sm_scale,
+                                block_table = bt_b, page_size = page_size, out = o[b],
+                                qc = qc_u, n_kv_heads = kvh,
+                                stage_unique = bool(getattr(layer, "sysmem", False)),
+                            )
+                        elif window:
+                            # Whole pages: rows past the sequence are loaded too (masked), so they must be finite
+                            n = n_win[b]
+                            kd_n, vd_n = kd[:n], vd[:n]
+                            ext.dequant_cache_paged_window(
+                                layer.qk, layer.sk, kd_n, layer.qv, layer.sv, vd_n, _get_zeros_i32(q.device, 1),
+                                bt[b : b + 1, : n].contiguous(), PAGE_SIZE, n * PAGE_SIZE, layer.compand_a,
+                            )
+                            qsa_sparse_attend_union(
+                                q[b].contiguous(), kd_n.view(-1, kvh, hd), vd_n.view(-1, kvh, hd), pool_idx, pos0,
+                                self.block_topk, cr, attn.sm_scale,
+                                block_table = _get_identity_bt(q.device, n), page_size = PAGE_SIZE, out = o[b],
+                            )
+                        else:
+                            self._union_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, pos0, bt_b, o[b])
                     return o
                 except NoFittingConfig:
                     pass
@@ -772,13 +813,109 @@ class QSAIndexer(Module):
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
         else:
-            k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-            v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+            k_arg = layer.k.view(-1, kvh, hd)
+            v_arg = layer.v.view(-1, kvh, hd)
             qc, page_size = None, layer.k.shape[1]
         o = qsa_sparse_attend_rows(
-            q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
+            q.reshape(bsz * seq, attn.num_q_heads, hd).contiguous(),
             k_arg, v_arg, indices, attn.sm_scale,
             block_table = bt_rows, page_size = page_size,
-            qc = qc, n_kv_heads = attn.num_kv_heads,
+            qc = qc, n_kv_heads = kvh,
         )
-        return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)
+        return o.view(bsz, seq, attn.num_q_heads, hd)
+
+    def _dequant_slabs(self, layer, dev, mark_rows, R: int, unit: int, min_rows: int, tail_min: int):
+        """
+        FP16 dequant of the K/V blocks a quantized cache's sparse call reads. Splits R query rows into consecutive
+        slabs whose blocks fit DEQUANT_TOKENS and dequantizes each slab's blocks. Yields (r0, r1, k, v, slot_end) per
+        slab: k / v (cap, block, token_dim) fp16 holding the slab's physical blocks in ascending order; slot_end the
+        inclusive running count of staged physical blocks, (num_pages * blocks_per_page,) i32, so a block pb the slab
+        reads sits at slot_end[pb] - 1. mark_rows(mark, r0, r1) sets mark[pb] for every block rows [r0, r1) read.
+        """
+        from ..ext import exllamav3_ext as ext
+        source = [layer.qk, layer.qv, layer.sk, layer.sv]
+        block = self.compress_ratio
+        bpp = PAGE_SIZE // block
+        budget = max(1, self.DEQUANT_TOKENS // block)
+        n_phys = source[0].shape[0] * bpp
+        full = min(-(-budget // bpp) * bpp, n_phys)
+        piece = max(1, min(self.DEQUANT_PIECE_TOKENS // block, full))
+        mark = torch.empty((n_phys,), dtype = torch.uint8, device = dev)
+        packed = [torch.empty((piece, block, *p.shape[2:]), dtype = p.dtype, device = dev) for p in source]
+        qk, qv, sk, sv = packed
+
+        def fit(s, rest):
+            if s >= rest:
+                return rest
+            s = max(min_rows, s // unit * unit)
+            if s >= rest:
+                return rest
+            if rest - s < tail_min:
+                s = rest - tail_min if rest - tail_min >= min_rows else rest
+            return s
+
+        fp16, cap = None, 0
+        slabs = []
+        # Diagnostics (tests, benchmarks): (rows, blocks dequantized) per slab
+        self.last_dequant_slabs = slabs
+        r0, s = 0, R
+        while r0 < R:
+            s = fit(s, R - r0)
+            while True:
+                mark.zero_()
+                mark_rows(mark, r0, r0 + s)
+                slot_end = torch.cumsum(mark, 0, dtype = torch.int32)
+                d = int(slot_end[-1])
+                if d <= budget:
+                    break
+                s2 = fit(s * budget // d, R - r0)
+                if s2 >= s:
+                    break
+                s = s2
+            if d > cap:
+                cap = max(full, -(-d // bpp) * bpp)
+                fp16 = None
+                fp16 = [torch.empty((cap, block, layer.token_dim), dtype = torch.half, device = dev) for _ in range(2)]
+            src = torch.nonzero_static(mark, size = d).view(-1)
+            for c0 in range(0, d, piece):
+                n = min(piece, d - c0)
+                for p, st in zip(source, packed):
+                    torch.index_select(p.view(n_phys, -1), 0, src[c0 : c0 + n], out = st.view(piece, -1)[:n])
+                ext.dequant_cache_cont(qk[:n], sk[:n], fp16[0][c0 : c0 + n], layer.compand_a)
+                ext.dequant_cache_cont(qv[:n], sv[:n], fp16[1][c0 : c0 + n], layer.compand_a)
+            slabs.append((s, d))
+            yield r0, r0 + s, fp16[0], fp16[1], slot_end
+            r0 += s
+
+    def _union_dequant_slabs(self, layer, attn, q_b, pool_idx, pos0: int, bt_b, o_b):
+        """qsa_sparse_attend_union of one sequence on its selected blocks dequantized to fp16, through a
+        block-granular table (page = block)."""
+        import triton
+        from .attention_fn.qsa_triton import qsa_sparse_attend_union, _qsa_block_mark_kernel, _qsa_block_table_kernel
+        seq = q_b.shape[0]
+        cr, kvh, hd = self.compress_ratio, attn.num_kv_heads, attn.head_dim
+        dev = q_b.device
+        bpp = PAGE_SIZE // cr
+        # The kernel attends groups of G = min(8, 64 // group_size) consecutive rows over the union of their
+        # blocks, the group boundaries counted from the call's first row: slabs start on one
+        G = min(8, 64 // (attn.num_q_heads // kvh))
+
+        def mark_rows(mark, r0, r1):
+            # Selected pools (the first block_topk columns, as the kernel's scatter reads) and each row's own
+            # block, which holds its incomplete tail
+            with torch.cuda.device(dev):
+                _qsa_block_mark_kernel[(r1 - r0,)](
+                    pool_idx, self.block_topk, pool_idx.shape[1], bt_b, pos0, r0, mark,
+                    CR = cr, BPP = bpp, BLOCK = 512,
+                )
+
+        for r0, r1, k, v, slot_end in self._dequant_slabs(layer, dev, mark_rows, seq, G, G, 1):
+            nb = -(-(pos0 + r1) // cr)
+            table = torch.empty((nb,), dtype = torch.int32, device = dev)
+            with torch.cuda.device(dev):
+                _qsa_block_table_kernel[(triton.cdiv(nb, 1024),)](bt_b, slot_end, table, nb, BPP = bpp, BLOCK = 1024)
+            qsa_sparse_attend_union(
+                q_b[r0 : r1], k.view(-1, kvh, hd), v.view(-1, kvh, hd), pool_idx[r0 : r1],
+                pos0 + r0, self.block_topk, cr, attn.sm_scale, block_table = table, page_size = cr,
+                out = o_b[r0 : r1],
+            )

@@ -249,7 +249,18 @@ Union-grouped sparse prefill for QSA layers. Consecutive query rows are processe
 blocks any row of a group selected are loaded from the K/V cache once and masked per
 (query, block), which gives the same result as attending row by row. Applies to single-sequence
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
-in the supported range. Set to `0` to disable.
+in the supported range. Quantized caches dequantize to FP16 once per chunk and run the FP16 union
+kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
+
+### `EXL3_QSA_DEQUANT_TOKENS` (default: `131072`)
+
+Transient VRAM budget, in tokens, of the FP16 K/V that a quantized QSA cache's union sparse
+prefill dequantizes once instead of dequantizing each selected block every time a row group loads
+it. Sequences fitting within the budget dequantize every page of their window once; longer
+sequences dequantize only the selected blocks in budget-sized slabs of query rows. At the default
+`131072`, peak transient VRAM is up to ~256 MiB per device on Qwen3.8 / Qwen4 (2 KiB/token). Lower
+to tighten VRAM headroom, or set to `0` to fall back to online per-group dequantization with no
+FP16 staging buffer.
 
 ### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
 
