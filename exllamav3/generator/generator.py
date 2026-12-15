@@ -175,10 +175,10 @@ class Generator:
             drafted position only yields a token if every position before it is accepted too, so
             drafting stops (AR, sequential MTP) or the drafted block is truncated before verification
             (DFlash, block MTP) where the running product of conditional estimates falls below the
-            target. Defaults to 0.25 for block drafters (fixed drafting cost, only marginal target
-            verify cost per kept position) and 0.4 for sequential drafters (one drafter forward per
-            position). Lower values keep longer drafts; higher values truncate more aggressively.
-            Ignored for n-gram drafting.
+            target. Defaults to 0.25 for block and MTP drafters (cheap marginal draft/verify cost per
+            kept position) and 0.4 for standalone sequential draft models (full multi-layer drafter
+            forward per position). Lower values keep longer drafts; higher values truncate more
+            aggressively. Ignored for n-gram drafting.
 
         :param record_draft_stats:
             Append (position, window, accepted) per verification round to job.draft_stats, for analysis.
@@ -483,8 +483,11 @@ class Generator:
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
             if draft_confidence is None:
-                is_block = self.dflash_draft or self.solospec_draft or self.draft_model.caps.get("block_draft", False)
-                draft_confidence = 0.25 if is_block else 0.4
+                low_step_cost = (
+                    self.dflash_draft or self.solospec_draft or self.mtp_draft
+                    or self.draft_model.caps.get("block_draft", False)
+                )
+                draft_confidence = 0.25 if low_step_cost else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
