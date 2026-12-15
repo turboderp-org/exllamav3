@@ -258,7 +258,7 @@ class Tokenizer:
         # Update EOS token ID in config if tokenizer_config.json disagrees with config.json (no eos_token there:
         # leave config.json alone rather than forcing the id-2 fallback onto it)
         e = get_default_token_id("eos_token", None, None)
-        if e:
+        if e is not None:
             if config.eos_token_id != e:
                 config.eos_token_id = e
             if e not in config.eos_token_id_list:
@@ -266,7 +266,7 @@ class Tokenizer:
 
         # Read extra additional bonus EOS tokens from generation_config.json because nothing matters anymore
         ee = self.generation_config_dict.get("eos_token_id")
-        if ee:
+        if ee is not None:
             if not isinstance(ee, list):
                 ee = [ee]
             for e in ee:
