@@ -631,9 +631,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
         self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
 
-        # MultiLinear stores one K per projection, so rates must match across its experts.
+        # MultiLinear stores one bitrate and codebook per projection, so both must match across its experts.
         uniform_k = self.is_quantized and all(
-            len({l.inner.K for l in group}) <= 1 for group in (self.gates, self.ups, self.downs)
+            len({(l.inner.K, l.inner.mcg, l.inner.mul1) for l in group}) <= 1
+            for group in (self.gates, self.ups, self.downs)
         )
 
         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
