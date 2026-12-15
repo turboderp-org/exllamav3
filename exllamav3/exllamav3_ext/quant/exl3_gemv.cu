@@ -54,6 +54,9 @@ static int exl3_gemv_cfg(int cc, int size_m, int size_k, int size_n, int K, int 
     if (mode == 2) return size_n <= 8192 ? 0 : 1;
     if (mode == 3) return 0;   // testing: force narrow config
     if (mode == 4) return 1;   // testing: force wide config
+    // On Blackwell (sm_120, 170-188 SMs), the cooperative GEMM with slot reduction beats this
+    // scalar GEMV across K=2..4 and m=1..8 (both RTX 5090 and RTX PRO 6000)
+    if (cc >= CC_BLACKWELL) return -1;
 
     // The narrow config wins (up to ~30%) whenever its grid fits in a single co-resident wave;
     // in the 1..2-wave zone the trailing partial wave costs more than the kernel gains unless

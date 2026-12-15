@@ -641,33 +641,56 @@ void exl3_gemm_kernel_inner
         }
     };
 
-    // A block's partial sum of a column, to and from its slot: rows below EXL3_SLOT_ROWS only, so the
-    // fragments' first row pair
+    // A block's partial sum of a column, to and from its slot (up to EXL3_SLOT_ROWS = 16 rows)
     auto write_slot = [&] (int slot)
     {
         const int r0 = lane_id / 4;
-        if (r0 >= size_m) return;
-        float* dst = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N) + r0 * TILESIZE_N
-                     + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
-        #pragma unroll
-        for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+        const int r1 = r0 + 8;
+        float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                      + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
         {
-            dst[n * 8] = frag_c[0][n][0];
-            dst[n * 8 + 1] = frag_c[0][n][1];
+            float* dst0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst0 + n * 8) = make_float2(frag_c[0][n][0], frag_c[0][n][1]);
+        }
+        if (r1 < size_m)
+        {
+            float* dst1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst1 + n * 8) = make_float2(frag_c[0][n][2], frag_c[0][n][3]);
         }
     };
 
     auto read_slot = [&] (int slot)
     {
         const int r0 = lane_id / 4;
-        if (r0 >= size_m) return;
-        const float* src = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N) + r0 * TILESIZE_N
-                           + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
-        #pragma unroll
-        for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+        const int r1 = r0 + 8;
+        const float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                            + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
         {
-            frag_c[0][n][0] += src[n * 8];
-            frag_c[0][n][1] += src[n * 8 + 1];
+            const float* src0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src0 + n * 8);
+                frag_c[0][n][0] += v.x;
+                frag_c[0][n][1] += v.y;
+            }
+        }
+        if (r1 < size_m)
+        {
+            const float* src1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src1 + n * 8);
+                frag_c[0][n][2] += v.x;
+                frag_c[0][n][3] += v.y;
+            }
         }
     };
 
