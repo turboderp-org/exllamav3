@@ -1257,8 +1257,11 @@ def sample_scale_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
     num_x = max(8, (diag_len * width) // 16)
     tile_ms = w4.square().mean(dim = (1, 3)).flatten()
     num_x = min(num_x, (tile_ms.shape[0] + 1) // 2)
-    hi = torch.topk(tile_ms, num_x).indices
-    lo = torch.topk(tile_ms, num_x, largest = False).indices
+    # The coarse search subsamples by position, so even reordering tied tiles can change the fit.
+    # Rank by (mean square, flat tile index) and take the two tails in opposite directions.
+    order = torch.argsort(tile_ms, stable = True)
+    hi = order[-num_x:].flip(0)
+    lo = order[:num_x]
     xk = torch.cat((hi, lo)) // tiles_n
     xn = torch.cat((hi, lo)) % tiles_n
 
