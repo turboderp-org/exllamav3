@@ -1407,6 +1407,9 @@ kernels are unaffected (compiled with asserts off).
 
 ### `EXL3_QT_OPTIMIZED`
 
+On ROCm gfx1201, leaving this variable unset enables the grouped kernels for 256-weight integer tiles.
+Either override bypasses them and selects one of the two original implementations.
+
 Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.cuh`) on (`1`) or
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the

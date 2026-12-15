@@ -80,9 +80,8 @@ def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
     index = torch.device(device).index if not isinstance(device, int) else device
     if index is None:
         index = torch.cuda.current_device()
-    # The extension picks the kernel per architecture / K / codebook and reports the wave it can
-    # keep resident (blocks per SM x SMs); the dense specializations keep costs in shared memory
-    # and store one branch bit (K = 1) or byte (K >= 2) per state
+    # The extension sizes one resident wave in units of the original history layout
+    # (one bit per state at K = 1, one byte otherwise). Packed kernels can use fewer rows.
     optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
     if optimized:
         history_cols = (65536 >> K) // (8 if K == 1 else 1)

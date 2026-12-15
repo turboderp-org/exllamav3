@@ -18,7 +18,7 @@
 #define H_INF __ushort_as_half(0x7c00)
 
 #include "comp_units/quantize_tiles_instances.cuh"
-#include "quantize_tiles_kernel.cuh"
+#include "quantize_tiles_optimized.cuh"
 
 #define __(i, cb) quantize_tiles_kernel_k##i##_cb##cb()
 static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_kernel_instances
@@ -36,6 +36,17 @@ static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_kernel_insta
     __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
 };
 #undef __
+
+#if defined(USE_ROCM)
+#define __(i, cb) quantize_tiles_optimized_kernel<i, cb, 256, true>
+static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_rdna_instances
+{
+    __(1, 0), __(2, 0), __(3, 0), __(4, 0), __(5, 0), __(6, 0), __(7, 0), __(8, 0),
+    __(1, 1), __(2, 1), __(3, 1), __(4, 1), __(5, 1), __(6, 1), __(7, 1), __(8, 1),
+    __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2)
+};
+#undef __
+#endif
 
 // Keep original instances for architectures outside the sm_120 tuning target.
 #define __(i, cb) quantize_tiles_kernel_k##i##_cb##cb(true)
@@ -148,12 +159,19 @@ struct QtLaunch
     int num_threads;
     int shmem;
     int blocks_per_sm;
+    int history_stride;  // bytes per step in the optimized kernels
 };
 
-static QtLaunch qt_launch(int device, int K, int cb, int L)
+static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 {
     const auto* props = at::cuda::getDeviceProperties(device);
-    const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
+    bool rdna = false;
+#if defined(USE_ROCM)
+    // A small K=8 batch runs faster with the original block size. Scratch queries
+    // reserve a full wave, and both K=8 kernels use the same history layout.
+    rdna = L == 256 && (K != 8 || !tiles || tiles > props->multiProcessorCount) && qt_use_gfx1201(props);
+#endif
+    const bool optimized = rdna || quantize_tiles_use_optimized(props->major, props->minor, K, cb);
     const int edges = 65536 >> K;
     const int cost_arrays = optimized ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
     // The costs-only layout (ROCm) drops the staged input tile and the argmin scratch from the
@@ -164,6 +182,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     const auto& instances_row = optimized ? quantize_tiles_optimized_instances_row : quantize_tiles_kernel_instances_row;
     auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_row[K - 1];
 #if defined(USE_ROCM)
+    if (rdna) kernel = quantize_tiles_rdna_instances[K - 1 + 8 * cb];
     // Fail with a usable message rather than the attribute call's generic CUDA error
     TORCH_CHECK(shmem <= (int) props->sharedMemPerBlock,
                 "quantize_tiles: K = ", K, " needs ", shmem, " bytes of shared memory, the device has ",
@@ -174,11 +193,11 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     cuda_check(cudaFuncGetAttributes(&attr, kernel));
     int blocks_per_sm;
     cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, attr.maxThreadsPerBlock, shmem));
-    return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
+    return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm, qt_history_stride(K, cb, rdna)};
 }
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration
-// (byte / bit history layout) and the number of tiles one wave keeps resident
+// (byte / bit history layout) and the number of standard history buffers needed for one wave
 std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
 {
     const c10::cuda::CUDAGuard device_guard(device);
@@ -186,7 +205,10 @@ std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bo
     TORCH_CHECK(L == 256 || (qt_row_length_ok(L) && mul1),
                 "quantize_tiles_scratch: tile length must be 256, or an even row length with the mul1 codebook");
     auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
-    return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
+    const int64_t wave = (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device);
+    // The Python allocator measures capacity in units of the original stride.
+    const int stride = qt_history_stride(K, 0, false);
+    return {launch.optimized, (wave * launch.history_stride + stride - 1) / stride};
 }
 
 
@@ -235,7 +257,7 @@ void quantize_tiles
     TORCH_CHECK(temp_costs.numel() > 0, "quantize_tiles requires nonempty cost scratch");
     int device;
     cuda_check(cudaGetDevice(&device));
-    const auto launch = qt_launch(device, K, cb, L);
+    const auto launch = qt_launch(device, K, cb, L, num_tiles);
     const bool optimized = launch.optimized;
     const auto kernel = launch.kernel;
     const int num_threads = launch.num_threads;
@@ -248,7 +270,7 @@ void quantize_tiles
                     "quantize_tiles optimized history must be byte or short storage");
         TORCH_CHECK(reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % (K == 1 ? 4 : 2) == 0,
                     "quantize_tiles history has insufficient alignment");
-        const int history_bytes = L * edges / (K == 1 ? 8 : 1);
+        const int history_bytes = L * launch.history_stride;
         scratch_tiles = temp_edges.numel() * temp_edges.element_size() / history_bytes;
     }
     else
