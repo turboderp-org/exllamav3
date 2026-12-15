@@ -37,16 +37,18 @@ def _default_allocator_settings():
     Skipped on Windows (virtual-memory API support is uneven there) and on torch builds that reject
     the option. Opt-in on ROCm (EXL3_EXPANDABLE_SEGMENTS=1): the HIP allocator accepts the option,
     but where the driver cannot reserve virtual address ranges every later allocation fails as out
-    of memory, so it stays off there unless asked for, and an allocator configured through
-    PYTORCH_HIP_ALLOC_CONF or PYTORCH_ALLOC_CONF is left alone as well.
+    of memory, so it stays off there unless asked for. Respect PYTORCH_ALLOC_CONF on both
+    backends, as well as their backend-specific allocator variables.
     """
     import os, sys
-    if "PYTORCH_CUDA_ALLOC_CONF" in os.environ or sys.platform == "win32":
+    if sys.platform == "win32":
+        return
+    if "PYTORCH_ALLOC_CONF" in os.environ or "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
         return
     if torch.version.hip:
         if os.environ.get("EXL3_EXPANDABLE_SEGMENTS") != "1":
             return
-        if "PYTORCH_HIP_ALLOC_CONF" in os.environ or "PYTORCH_ALLOC_CONF" in os.environ:
+        if "PYTORCH_HIP_ALLOC_CONF" in os.environ:
             return
     elif os.environ.get("EXL3_EXPANDABLE_SEGMENTS", "1") == "0":
         return
