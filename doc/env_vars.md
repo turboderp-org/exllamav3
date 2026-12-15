@@ -131,6 +131,13 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_GR_CUDA` (default: `1`)
+
+Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R = 9..256` range
+(`hc_mix.cu`: `gr_mix_norm_apply`, `gr_mix_silu_post`, `gr_mix_gate_upx`), reading `upx_h` directly
+without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
+for A/B testing.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -1407,8 +1414,9 @@ kernels are unaffected (compiled with asserts off).
 
 ### `EXL3_QT_OPTIMIZED`
 
-On ROCm gfx1201, leaving this variable unset enables the grouped kernels for 256-weight integer tiles.
-Either override bypasses them and selects one of the two original implementations.
+On ROCm gfx1201 and CUDA (sm_80+), leaving this variable unset enables the grouped kernels for
+256-weight integer tiles. Either override (`0` or `1`) bypasses them and selects one of the two
+original implementations.
 
 Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.cuh`) on (`1`) or
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
