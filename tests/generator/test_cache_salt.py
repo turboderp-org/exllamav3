@@ -68,6 +68,9 @@ class _TrackedCache:
     def get_all_tensors(self):
         return [torch.zeros((self.num_pages, PAGE_SIZE), dtype = torch.long)]
 
+    def pages_rewritten(self, pages = None):
+        pass
+
 
 class _FakeModel:
     def __init__(self, cache: _TrackedCache):
@@ -219,6 +222,7 @@ class _StubGenerator:
         self.draft_cache = None
         self.draft_model = None
         self.dflash_draft = False
+        self.solospec_draft = False
         self.mtp_draft = mtp_draft
         self.pipeline = None
         self.tokenizer = _FakeTokenizer()
