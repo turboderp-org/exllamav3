@@ -127,7 +127,8 @@ def trellis_words(K) -> int:
 def get_temp_buffers_frac(device, ka: int):
     edges = 65536 >> ka
     temp_costs = torch.zeros((128, 2, edges), dtype = torch.half, device = device)
-    temp_edges = torch.zeros((128, 256, edges), dtype = torch.short, device = device)
+    # One, two or four bits per winning branch, at most 2048 shorts per step (QTF_HISTORY_WORDS).
+    temp_edges = torch.empty((128, 256, 2048), dtype = torch.short, device = device)
     return temp_costs, temp_edges
 
 
