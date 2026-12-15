@@ -39,6 +39,17 @@ fp_quantize_tiles_kernel quantize_tiles_kernel_k6_cb2_row(bool optimized = false
 fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb2_row(bool optimized = false);
 fp_quantize_tiles_kernel quantize_tiles_kernel_k8_cb2_row(bool optimized = false);
 
+#if !defined(USE_ROCM)
+fp_quantize_tiles_kernel quantize_tiles_grouped_k1(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k2(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k3(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k4(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k5(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k6(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k7(int cb);
+fp_quantize_tiles_kernel quantize_tiles_grouped_k8(int cb);
+#endif
+
 
 // Fractional-rate instances (mul1 codebook only): quantize_tiles_frac_kernel<KA, MASK>, rate KA + popcount(MASK)/16
 constexpr int QTF_HISTORY_WORDS = 2048;  // 32768 branch bits per step

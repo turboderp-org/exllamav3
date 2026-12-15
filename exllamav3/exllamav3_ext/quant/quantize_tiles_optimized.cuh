@@ -4,6 +4,8 @@
 #include "quantize_tiles_kernel.cuh"
 #if defined(USE_ROCM)
 #include "../rocm/quant/quantize_tiles_rdna.cuh"
+#else
+#include "quantize_tiles_grouped.cuh"
 #endif
 
 // Block geometry for the dense kernels.
@@ -102,11 +104,13 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb, RDNA), 1) void quantize
             {
                 const int ri = ring(i, roll);
                 int branch;
-#if defined(USE_ROCM)
                 if constexpr (RDNA && K <= 4)
+#if defined(USE_ROCM)
                     branch = qt_branch_rdna<K, NT>(temp_edges, ri, edge);
-                else
+#else
+                    branch = qt_branch_grouped<K, NT>(temp_edges, ri, edge);
 #endif
+                else
                 if constexpr (K == 1)
                 {
                     const auto* bits = reinterpret_cast<const uint32_t*>(temp_edges);
@@ -143,14 +147,16 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb, RDNA), 1) void quantize
         backward(0, true, end_state);
     };
 
-#if defined(USE_ROCM)
     if constexpr (RDNA)
     {
         static_assert(LT == 256);
+#if defined(USE_ROCM)
         qt_solve_rdna<K, cb, NT>(input_tile, temp_costs, temp_edges, lut, solve);
+#else
+        qt_solve_grouped<K, cb, NT>(input_tile, temp_costs, temp_edges, lut, solve);
+#endif
     }
     else
-#endif
     // K=1: procedural decode, register-staged costs, and one traceback bit per state.
     if constexpr (K == 1)
     {

@@ -46,6 +46,15 @@ static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_rdna_instan
     __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2)
 };
 #undef __
+#else
+#define __(i, cb) quantize_tiles_grouped_k##i(cb)
+static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_grouped_instances
+{
+    __(1, 0), __(2, 0), __(3, 0), __(4, 0), __(5, 0), __(6, 0), __(7, 0), __(8, 0),
+    __(1, 1), __(2, 1), __(3, 1), __(4, 1), __(5, 1), __(6, 1), __(7, 1), __(8, 1),
+    __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2)
+};
+#undef __
 #endif
 
 // Keep original instances for architectures outside the sm_120 tuning target.
@@ -77,6 +86,13 @@ static bool qt_use_gfx1201(const cudaDeviceProp* props)
            !std::strncmp(arch, "gfx1201", 7) && (arch[7] == 0 || arch[7] == ':');
 }
 #else
+static bool qt_use_grouped_cuda(const cudaDeviceProp* props, int K, int L, int shmem)
+{
+    // An explicit EXL3_QT_OPTIMIZED (0 or 1) selects the original generic / dense kernels for comparison.
+    return !std::getenv("EXL3_QT_OPTIMIZED") && L == 256 && props->major >= 8 &&
+           props->maxThreadsPerBlock >= 1024 && (int) props->sharedMemPerBlockOptin >= shmem;
+}
+
 static bool qt_use_frac_opt(const cudaDeviceProp* props, int smem)
 {
     const char* env = std::getenv("EXL3_QT_OPTIMIZED");
@@ -165,14 +181,17 @@ struct QtLaunch
 static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 {
     const auto* props = at::cuda::getDeviceProperties(device);
-    bool rdna = false;
+    const int edges = 65536 >> K;
+    bool grouped = false;
 #if defined(USE_ROCM)
     // A small K=8 batch runs faster with the original block size. Scratch queries
     // reserve a full wave, and both K=8 kernels use the same history layout.
-    rdna = L == 256 && (K != 8 || !tiles || tiles > props->multiProcessorCount) && qt_use_gfx1201(props);
+    grouped = L == 256 && (K != 8 || !tiles || tiles > props->multiProcessorCount) && qt_use_gfx1201(props);
+#else
+    const int opt_shmem = (K == 1 ? 1 : 2) * edges * (int) sizeof(half) + L * (int) sizeof(half) + 64 + 128;
+    grouped = qt_use_grouped_cuda(props, K, L, opt_shmem);
 #endif
-    const bool optimized = rdna || quantize_tiles_use_optimized(props->major, props->minor, K, cb);
-    const int edges = 65536 >> K;
+    const bool optimized = grouped || quantize_tiles_use_optimized(props->major, props->minor, K, cb);
     const int cost_arrays = optimized ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
     // The costs-only layout (ROCm) drops the staged input tile and the argmin scratch from the
     // optimized kernels' shared memory; the generic kernels keep their layout
@@ -182,18 +201,20 @@ static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
     const auto& instances_row = optimized ? quantize_tiles_optimized_instances_row : quantize_tiles_kernel_instances_row;
     auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_row[K - 1];
 #if defined(USE_ROCM)
-    if (rdna) kernel = quantize_tiles_rdna_instances[K - 1 + 8 * cb];
+    if (grouped) kernel = quantize_tiles_rdna_instances[K - 1 + 8 * cb];
     // Fail with a usable message rather than the attribute call's generic CUDA error
     TORCH_CHECK(shmem <= (int) props->sharedMemPerBlock,
                 "quantize_tiles: K = ", K, " needs ", shmem, " bytes of shared memory, the device has ",
                 (int) props->sharedMemPerBlock);
+#else
+    if (grouped) kernel = quantize_tiles_grouped_instances[K - 1 + 8 * cb];
 #endif
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
     cudaFuncAttributes attr;
     cuda_check(cudaFuncGetAttributes(&attr, kernel));
     int blocks_per_sm;
     cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, attr.maxThreadsPerBlock, shmem));
-    return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm, qt_history_stride(K, cb, rdna)};
+    return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm, qt_history_stride(K, cb, grouped)};
 }
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration

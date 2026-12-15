@@ -134,14 +134,19 @@ def test_quantize_lut_stream_reuse(device):
         assert torch.equal(idx, other_idx)
 
 
-@pytest.mark.skipif(not torch.version.hip, reason = "ROCm specialization")
 @pytest.mark.parametrize("cb", CODEBOOKS, ids = CB_IDS)
 @pytest.mark.parametrize("K", range(1, 9))
 @torch.inference_mode()
-def test_rdna_grouped(device, cb, K, monkeypatch):
-    """Compare ties, sentinel handling and partial waves with the old gfx1201 defaults."""
-    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
-        pytest.skip("gfx1201 specialization")
+def test_grouped_integer(device, cb, K, monkeypatch):
+    """Compare ties, sentinel handling and partial waves with the original dense/generic defaults."""
+    if torch.version.hip:
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
+            pytest.skip("gfx1201 specialization")
+        ref_env = "0" if K == 6 or (K == 7 and cb[0] == 2) else "1"
+    else:
+        if torch.cuda.get_device_properties(device).major < 8:
+            pytest.skip("CUDA sm_80+ specialization")
+        ref_env = "0" if K == 6 else "1"
     torch.manual_seed(867)
     x = torch.randn((513, 256), device = device)
     x[0] = 0
@@ -155,7 +160,7 @@ def test_rdna_grouped(device, cb, K, monkeypatch):
     x[256] = 65504.0
     params = args(K, cb[0])
     try:
-        monkeypatch.setenv("EXL3_QT_OPTIMIZED", "0" if K == 6 or (K == 7 and cb[0] == 2) else "1")
+        monkeypatch.setenv("EXL3_QT_OPTIMIZED", ref_env)
         get_temp_buffers.cache_clear()
         values, indices = quantize_tiles(x, params)
         monkeypatch.delenv("EXL3_QT_OPTIMIZED")
