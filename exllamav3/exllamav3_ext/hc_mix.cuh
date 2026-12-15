@@ -140,3 +140,30 @@ void gr_mix_tiled
     const c10::optional<at::Tensor>& y_prev = c10::nullopt,
     const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );
+
+// Direct-upx FP16 Tensor-Core GatedResidual mix for sm_80+ (hc_mix.cu)
+void gr_mix_norm_apply
+(
+    at::Tensor s3,
+    const c10::optional<at::Tensor>& y_prev,
+    const c10::optional<at::Tensor>& post_prev,
+    const at::Tensor& w_h,
+    at::Tensor xw_out,
+    double eps
+);
+
+void gr_mix_silu_post
+(
+    const at::Tensor& dm,
+    at::Tensor t_out,
+    c10::optional<at::Tensor> post_out,
+    int64_t H
+);
+
+void gr_mix_gate_upx
+(
+    const at::Tensor& t_in,
+    const at::Tensor& upx_h,
+    const at::Tensor& xw_in,
+    at::Tensor mixed_out
+);

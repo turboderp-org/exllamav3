@@ -12,6 +12,7 @@ import torch
 
 from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.modules.hyperconnections import GatedResidual, hc_flush
+import exllamav3.modules.gated_residual_triton as grt
 
 pytestmark = [
     pytest.mark.cc(8, 0),
@@ -349,7 +350,9 @@ def test_link_sites_chain(device):
     (1024, 320, True),     # Mpad = 384 (Qwen3.8 shape)
     (512, 448, True),      # Mpad = 512
 ])
-def test_fast_triton_matches_tp_and_spikes(device, D, rank, use_combine):
+@pytest.mark.parametrize("use_cuda", [False, True], ids = ["triton", "cuda"])
+def test_fast_triton_matches_tp_and_spikes(device, D, rank, use_combine, use_cuda, monkeypatch):
+    monkeypatch.setattr(grt, "_GR_CUDA_ENABLE", use_cuda)
     m = make_site(device, D, rank, use_combine)
     for R in (9, 33, 257, 1025):
         torch.manual_seed(R)
@@ -373,7 +376,9 @@ def test_fast_triton_matches_tp_and_spikes(device, D, rank, use_combine):
 
 
 @pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
-def test_prefill_folded_apply_and_flush(device, y_dtype):
+@pytest.mark.parametrize("use_cuda", [False, True], ids = ["triton", "cuda"])
+def test_prefill_folded_apply_and_flush(device, y_dtype, use_cuda, monkeypatch):
+    monkeypatch.setattr(grt, "_GR_CUDA_ENABLE", use_cuda)
     D, rank = 1024, 320
     a = make_site(device, D, rank, True, seed = 10)
     b = make_site(device, D, rank, True, seed = 11)
@@ -518,7 +523,9 @@ def test_load_exl3_projections(device, tmp_path, deferred):
 
 
 @pytest.mark.parametrize("R", [4, 128], ids = ["decode", "prefill"])
-def test_monkeypatched_forward_flushes_hc_pending(device, R, recwarn):
+@pytest.mark.parametrize("use_cuda", [False, True], ids = ["triton", "cuda"])
+def test_monkeypatched_forward_flushes_hc_pending(device, R, use_cuda, recwarn, monkeypatch):
+    monkeypatch.setattr(grt, "_GR_CUDA_ENABLE", use_cuda)
     # Issue #723: monkey-patching Module.forward (steering via out-of-place `o + delta`, or read-only
     # activation capture) must flush params["hc_pending"] at the patched boundary so neither the
     # inspected tensor nor the next site's mix loses a sublayer residual, while unpatched blocks keep
@@ -629,7 +636,9 @@ def test_monkeypatched_forward_flushes_hc_pending(device, R, recwarn):
 
 
 @pytest.mark.parametrize("R", [4, 128], ids = ["decode", "prefill"])
-def test_hc_pending_pointer_mismatch_warns_once(device, R, monkeypatch):
+@pytest.mark.parametrize("use_cuda", [False, True], ids = ["triton", "cuda"])
+def test_hc_pending_pointer_mismatch_warns_once(device, R, use_cuda, monkeypatch):
+    monkeypatch.setattr(grt, "_GR_CUDA_ENABLE", use_cuda)
     # Outside a monkey-patched Module.forward (e.g. a custom loop that does `x = x + delta`),
     # replacing the stream tensor while hc_pending is live emits a one-shot RuntimeWarning.
     import warnings

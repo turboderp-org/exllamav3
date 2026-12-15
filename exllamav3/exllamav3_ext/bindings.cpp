@@ -93,6 +93,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     const bool cuda_only = true;
 #endif
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
+    m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
@@ -190,6 +191,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("t_i8"), py::arg("t_s"), py::arg("post"), py::arg("mixed"),
           py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
     m.def("gr_mix_tiled_slices", &gr_mix_tiled_slices, "gr_mix_tiled_slices");
+    m.def("gr_mix_norm_apply", &gr_mix_norm_apply, "gr_mix_norm_apply",
+          py::arg("s3"), py::arg("y_prev"), py::arg("post_prev"),
+          py::arg("w_h"), py::arg("xw_out"), py::arg("eps"));
+    m.def("gr_mix_silu_post", &gr_mix_silu_post, "gr_mix_silu_post",
+          py::arg("dm"), py::arg("t_out"), py::arg("post_out"), py::arg("H"));
+    m.def("gr_mix_gate_upx", &gr_mix_gate_upx, "gr_mix_gate_upx",
+          py::arg("t_in"), py::arg("upx_h"), py::arg("xw_in"), py::arg("mixed_out"));
     m.def("routing_std", &routing_std, "routing_std");
     m.def("routing_gemm_det", &routing_gemm_det, "routing_gemm_det");
     m.def("det_quant_weight", &det_quant_weight, "det_quant_weight");

@@ -2551,3 +2551,352 @@ void gr_mix
     #undef ARGS
     cuda_check(cudaPeekAtLastError());
 }
+
+// ----------------------------------------------------------------------------
+// Direct-upx FP16 Tensor-Core GatedResidual mix for sm_80+ (R = 9..256)
+// Eliminates Triton 8-block SM underutilization and per-call upx_h transpose.
+// ----------------------------------------------------------------------------
+
+#if !defined(USE_ROCM)
+
+template <bool HAS_APPLY, bool Y_F32>
+__global__ void __launch_bounds__(256)
+gr_mix_norm_apply_kernel(
+    float* __restrict__ s3,
+    const void* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ w_h,
+    half* __restrict__ xw_out,
+    const int R,
+    const int H,
+    const int D,
+    const float eps
+)
+{
+    const int bid = blockIdx.x;
+    const int r = bid / H;
+    const int h = bid - r * H;
+    if (r >= R) return;
+
+    const int tid = threadIdx.x;
+    const int n_vec = D >> 2;
+    float* s_row = s3 + (int64_t)bid * D;
+    const half* w_row = w_h + (int64_t)h * D;
+    half* xw_row = xw_out + (int64_t)bid * D;
+    const float p_prev = HAS_APPLY ? post_prev[bid] : 0.0f;
+
+    float4 reg[4];
+    float ss = 0.0f;
+    const bool fits_reg = (n_vec <= 1024);
+
+    if (fits_reg) {
+        int iter = 0;
+        for (int v = tid; v < n_vec; v += 256, ++iter) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            if constexpr (HAS_APPLY) {
+                float4 yv;
+                if constexpr (Y_F32) {
+                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
+                } else {
+                    const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
+                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
+                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
+                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                }
+                sv.x += p_prev * yv.x;
+                sv.y += p_prev * yv.y;
+                sv.z += p_prev * yv.z;
+                sv.w += p_prev * yv.w;
+                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+            }
+            reg[iter] = sv;
+            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+        }
+    } else {
+        for (int v = tid; v < n_vec; v += 256) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            if constexpr (HAS_APPLY) {
+                float4 yv;
+                if constexpr (Y_F32) {
+                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
+                } else {
+                    const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
+                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
+                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
+                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                }
+                sv.x += p_prev * yv.x;
+                sv.y += p_prev * yv.y;
+                sv.z += p_prev * yv.z;
+                sv.w += p_prev * yv.w;
+                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+            }
+            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    __shared__ float smem_ss[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) smem_ss[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = smem_ss[0] + smem_ss[1] + smem_ss[2] + smem_ss[3]
+                  + smem_ss[4] + smem_ss[5] + smem_ss[6] + smem_ss[7];
+        smem_ss[0] = rsqrtf(tot / (float)D + eps) / (float)H;
+    }
+    __syncthreads();
+    const float scale = smem_ss[0];
+
+    if (fits_reg) {
+        int iter = 0;
+        for (int v = tid; v < n_vec; v += 256, ++iter) {
+            float4 sv = reg[iter];
+            const half* wp = w_row + (v << 2);
+            float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
+            float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
+            half* dst = xw_row + (v << 2);
+            *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
+            *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+        }
+    } else {
+        for (int v = tid; v < n_vec; v += 256) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            const half* wp = w_row + (v << 2);
+            float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
+            float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
+            half* dst = xw_row + (v << 2);
+            *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
+            *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gr_mix_silu_post_kernel(
+    const half* __restrict__ dm,
+    half* __restrict__ t_out,
+    float* __restrict__ post_out,
+    const int R,
+    const int M,
+    const int RANK,
+    const int H
+)
+{
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    const half* dm_row = dm + (int64_t)r * M;
+    half* t_row = t_out + (int64_t)r * RANK;
+    for (int k = threadIdx.x; k < RANK; k += blockDim.x) {
+        float v = __half2float(dm_row[k]);
+        t_row[k] = __float2half(v / (1.0f + __expf(-v)));
+    }
+    if (post_out != nullptr && threadIdx.x < H) {
+        float v = __half2float(dm_row[RANK + threadIdx.x]);
+        post_out[r * H + threadIdx.x] = 2.0f / (1.0f + __expf(-v));
+    }
+}
+
+__device__ __forceinline__ void gr_mma_m16n8k16_f16(
+    float d[4], const uint32_t a[4], const uint32_t b[2]
+)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])
+    );
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+gr_mix_gate_upx_kernel(
+    const half* __restrict__ t_in,
+    const half* __restrict__ upx_h,
+    const half* __restrict__ xw_in,
+    half* __restrict__ mixed_out,
+    const int R,
+    const int H,
+    const int D,
+    const int RANK
+)
+{
+    extern __shared__ half smem_raw[];
+    half* smem_A = smem_raw;
+    half* smem_B = smem_raw + 16 * RANK;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int group_id = lane_id >> 2;
+    const int tid_in_g = lane_id & 3;
+
+    const int r_base = blockIdx.y * 16;
+    const int d_warp = blockIdx.x * 32 + warp_id * 8;
+    const int dg0 = d_warp >> 2;
+    const int n_dg = D >> 2;
+
+    const int total_v8 = (16 * RANK) >> 3;
+    for (int idx = tid; idx < total_v8; idx += 128) {
+        int elem = idx << 3;
+        int lr = elem / RANK;
+        int lk = elem - lr * RANK;
+        int gr = r_base + lr;
+        uint4 v = (gr < R) ? *reinterpret_cast<const uint4*>(t_in + (int64_t)gr * RANK + lk) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(smem_A + elem) = v;
+    }
+    __syncthreads();
+
+    float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
+    const int gr0 = r_base + group_id;
+    const int gr1 = gr0 + 8;
+    const int gd0 = d_warp + 2 * tid_in_g;
+
+    const int sub_dg = lane_id >> 4;
+    const int dk = lane_id & 15;
+    half* my_B = smem_B + warp_id * 128;
+
+    for (int h = 0; h < H; ++h) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const half* upx_dg = upx_h + (((int64_t)h * n_dg + (dg0 + sub_dg)) * RANK) * 4;
+
+        for (int k0 = 0; k0 < RANK; k0 += 16) {
+            uint64_t raw = *reinterpret_cast<const uint64_t*>(upx_dg + (int64_t)(k0 + dk) * 4);
+            const half* hp = reinterpret_cast<const half*>(&raw);
+            int n_base = sub_dg * 4;
+            my_B[(n_base + 0) * 16 + dk] = hp[0];
+            my_B[(n_base + 1) * 16 + dk] = hp[1];
+            my_B[(n_base + 2) * 16 + dk] = hp[2];
+            my_B[(n_base + 3) * 16 + dk] = hp[3];
+            __syncwarp();
+
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(smem_A + group_id * RANK + k0 + 2 * tid_in_g);
+            a[1] = *reinterpret_cast<const uint32_t*>(smem_A + (group_id + 8) * RANK + k0 + 2 * tid_in_g);
+            a[2] = *reinterpret_cast<const uint32_t*>(smem_A + group_id * RANK + k0 + 2 * tid_in_g + 8);
+            a[3] = *reinterpret_cast<const uint32_t*>(smem_A + (group_id + 8) * RANK + k0 + 2 * tid_in_g + 8);
+
+            uint32_t b[2];
+            b[0] = *reinterpret_cast<const uint32_t*>(my_B + group_id * 16 + 2 * tid_in_g);
+            b[1] = *reinterpret_cast<const uint32_t*>(my_B + group_id * 16 + 2 * tid_in_g + 8);
+
+            gr_mma_m16n8k16_f16(acc, a, b);
+            __syncwarp();
+        }
+
+        if (gr0 < R) {
+            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(xw_in + ((int64_t)gr0 * H + h) * D + gd0));
+            out0 += (1.0f / (1.0f + __expf(-acc[0]))) * x01.x;
+            out1 += (1.0f / (1.0f + __expf(-acc[1]))) * x01.y;
+        }
+        if (gr1 < R) {
+            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(xw_in + ((int64_t)gr1 * H + h) * D + gd0));
+            out2 += (1.0f / (1.0f + __expf(-acc[2]))) * x23.x;
+            out3 += (1.0f / (1.0f + __expf(-acc[3]))) * x23.y;
+        }
+    }
+
+    if (gr0 < R) {
+        *reinterpret_cast<half2*>(mixed_out + (int64_t)gr0 * D + gd0) = __floats2half2_rn(out0, out1);
+    }
+    if (gr1 < R) {
+        *reinterpret_cast<half2*>(mixed_out + (int64_t)gr1 * D + gd0) = __floats2half2_rn(out2, out3);
+    }
+}
+
+void gr_mix_norm_apply(
+    at::Tensor s3,
+    const c10::optional<at::Tensor>& y_prev,
+    const c10::optional<at::Tensor>& post_prev,
+    const at::Tensor& w_h,
+    at::Tensor xw_out,
+    double eps
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(s3.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)s3.size(0);
+    int H = (int)s3.size(1);
+    int D = (int)s3.size(2);
+    int blocks = R * H;
+    if (blocks == 0) return;
+    TORCH_CHECK((D & 3) == 0, "gr_mix_norm_apply: D must be a multiple of 4");
+    bool has_apply = y_prev.has_value() && y_prev->defined();
+    TORCH_CHECK(has_apply == (post_prev.has_value() && post_prev->defined()), "gr_mix_norm_apply: y_prev/post_prev mismatch");
+    const half* wp = (const half*)w_h.data_ptr();
+    half* xwp = (half*)xw_out.data_ptr();
+    if (!has_apply) {
+        gr_mix_norm_apply_kernel<false, false><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), nullptr, nullptr, wp, xwp, R, H, D, (float)eps);
+    } else if (y_prev->dtype() == at::kFloat) {
+        gr_mix_norm_apply_kernel<true, true><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), y_prev->data_ptr(), (const float*)post_prev->data_ptr(),
+            wp, xwp, R, H, D, (float)eps);
+    } else {
+        gr_mix_norm_apply_kernel<true, false><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), y_prev->data_ptr(), (const float*)post_prev->data_ptr(),
+            wp, xwp, R, H, D, (float)eps);
+    }
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gr_mix_silu_post(
+    const at::Tensor& dm,
+    at::Tensor t_out,
+    c10::optional<at::Tensor> post_out,
+    int64_t H
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(dm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)dm.size(0);
+    int M = (int)dm.size(1);
+    int RANK = (int)t_out.size(1);
+    if (R == 0) return;
+    float* pp = (post_out.has_value() && post_out->defined()) ? (float*)post_out->data_ptr() : nullptr;
+    gr_mix_silu_post_kernel<<<R, 256, 0, stream>>>(
+        (const half*)dm.data_ptr(), (half*)t_out.data_ptr(), pp, R, M, RANK, (int)H);
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gr_mix_gate_upx(
+    const at::Tensor& t_in,
+    const at::Tensor& upx_h,
+    const at::Tensor& xw_in,
+    at::Tensor mixed_out
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(t_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)t_in.size(0);
+    int RANK = (int)t_in.size(1);
+    int H = (int)upx_h.size(0);
+    int D = (int)mixed_out.size(1);
+    if (R == 0) return;
+    TORCH_CHECK((D & 31) == 0 && (RANK & 15) == 0, "gr_mix_gate_upx: D%32==0 and RANK%16==0 required");
+    dim3 grid(D / 32, (R + 15) / 16);
+    size_t smem_bytes = (size_t)(16 * RANK + 512) * sizeof(half);
+    gr_mix_gate_upx_kernel<<<grid, 128, smem_bytes, stream>>>(
+        (const half*)t_in.data_ptr(), (const half*)upx_h.data_ptr(),
+        (const half*)xw_in.data_ptr(), (half*)mixed_out.data_ptr(),
+        R, H, D, RANK);
+    cuda_check(cudaPeekAtLastError());
+}
+
+#else
+
+void gr_mix_norm_apply(at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const at::Tensor&, at::Tensor, double) {
+    TORCH_CHECK(false, "gr_mix_norm_apply is CUDA-only");
+}
+void gr_mix_silu_post(const at::Tensor&, at::Tensor, c10::optional<at::Tensor>, int64_t) {
+    TORCH_CHECK(false, "gr_mix_silu_post is CUDA-only");
+}
+void gr_mix_gate_upx(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor) {
+    TORCH_CHECK(false, "gr_mix_gate_upx is CUDA-only");
+}
+
+#endif
