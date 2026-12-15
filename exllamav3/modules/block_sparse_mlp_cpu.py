@@ -1109,16 +1109,20 @@ class BlockSparseMLP_CPU:
         reg = ip.moe_cpu_swap_modules
         if reg[0] is not self:
             return
-        self._swap_tick_count += 1
-        self._split_step_count += 1
-        if self._split_step_count % _STATS_SAVE_INTERVAL == 0:
-            save_expert_stats(ip)
+        is_prefill = self._split_submit_rows >= self.cpu_host.stream_min_rows
+        if not is_prefill:
+            self._swap_tick_count += 1
+            self._split_step_count += 1
+            if self._split_step_count % _STATS_SAVE_INTERVAL == 0:
+                save_expert_stats(ip)
         if self._split_spares:
             # Promote-on-miss replaces the sweep: the landed transfers take effect ahead of this pass's translates,
             # and the pass is decided once its launches are queued (promote_tick)
             promote_tick(ip)
             ps = _split_promote_land(ip, reg)
             ps.decide_rows = self._split_submit_rows
+            return
+        if is_prefill:
             return
         interval = int(os.environ.get("EXL3_MOE_CPU_SWAP_INTERVAL", 128))
         if self._swap_tick_count < interval:
