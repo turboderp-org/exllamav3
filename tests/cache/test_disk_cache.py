@@ -185,6 +185,7 @@ def test_state_round_trip_and_deferred_release(device, tmp_path):
     # Released before the write is done: must be deferred, not run
     disk.release_after_write(stashed, lambda s: released.append(s))
     disk.flush()
+    disk.drain_deferred_releases()
     assert released == [stashed], "release did not run after the write completed"
     disk.close()
     tier.close()
