@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC
 import os, json
+from pathlib import Path
 import torch
 from ..util.backend import INT8_GEMV_MODE
 from dataclasses import dataclass
@@ -223,6 +224,7 @@ class Config(ABC):
 
         # Inference parameters
         self.infer_params = InferParams()
+        self.engram_dir = None
 
 
     def get_tensor_name_fixes(self):
@@ -265,14 +267,63 @@ class Config(ABC):
                 raise ValueError(f"Key {keys} expected to have value {expected_value} but was {value}")
 
 
+    def resolve_engram_layer_ids(self) -> list[int]:
+        """Return configured Engram layer indices from the architecture config or config.json."""
+        layer_ids = getattr(self, "engram_layer_ids", None)
+        if layer_ids is None:
+            layer_ids = self.read_cfg(list, ["engram_layer_ids", "text_config->engram_layer_ids"], [])
+        return [int(i) for i in layer_ids]
+
+
+    def register_external_engram_dir(
+        self,
+        engram_dir: str | Path,
+        explicit: bool = True,
+    ) -> list[str]:
+        """
+        Register only layers.<id>.engram.embed.{weight,scale} from an external Engram directory.
+
+        Skips registration when the model defines no Engram layers, or when from_directory()
+        fell back to EXL3_ENGRAM_DIR for a checkpoint that already contains all embed tables.
+        Never overwrites quantized/dequantized engram.{q,k,wkv} or leaks FP8 wkv.scale tensors.
+        """
+        layer_ids = self.resolve_engram_layer_ids()
+        if not layer_ids:
+            return []
+
+        if not explicit and all(
+            self.stc.has_tensor(f"layers.{lid}.engram.embed.weight")
+            or self.stc.has_tensor(f"layers.{lid}.engram.embed.trellis")
+            for lid in layer_ids
+        ):
+            return []
+
+        allowed_keys = []
+        for lid in layer_ids:
+            allowed_keys.append(f"layers.{lid}.engram.embed.weight")
+            allowed_keys.append(f"layers.{lid}.engram.embed.scale")
+
+        registered = self.stc.add_filtered_tensor_files(engram_dir, allowed_keys, overwrite = False)
+        self.engram_dir = os.fspath(engram_dir)
+        return registered
+
+
     @staticmethod
     # def from_directory(directory: str, arch_override: str | None = None, **kwargs) -> Config:
-    def from_directory(directory: str, **kwargs) -> Config:
+    def from_directory(
+        directory: str,
+        engram_dir: str | Path | None = None,
+        **kwargs,
+    ) -> Config:
         """
         Create config from the specified directory if it contains a HF model of a supported architecture
 
         :param directory:
             Directory containing model files
+
+        :param engram_dir:
+            Optional directory containing external Engram embedding shards (falls back to EXL3_ENGRAM_DIR).
+            Only layers.<id>.engram.embed.{weight,scale} keys for configured engram_layer_ids are registered.
 
         :param kwargs:
             load_method:
@@ -303,6 +354,11 @@ class Config(ABC):
         config_class = arch_def["config_class"]
         # config = config_class(directory, arch_override = arch_override, **kwargs)
         config = config_class(directory, **kwargs)
+
+        resolved_engram_dir = engram_dir if engram_dir is not None else (os.environ.get("EXL3_ENGRAM_DIR") or None)
+        if resolved_engram_dir is not None:
+            config.register_external_engram_dir(resolved_engram_dir, explicit = engram_dir is not None)
+
         return config
 
 
