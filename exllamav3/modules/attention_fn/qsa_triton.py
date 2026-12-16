@@ -804,6 +804,16 @@ def _qsa_union_attn_kernel(
         tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
+def _qsa_union_rows_per_chunk(R: int, pos0: int, cr: int, G: int) -> int:
+    """Bound every chunk's bitmap using the full request's largest block index."""
+    if R <= 0:
+        return 0
+    nb = triton.cdiv(pos0 + R, cr)
+    bytes_per_group = triton.cdiv(nb, 4) * 4
+    groups_per_chunk = _QSA_UNION_MAX_BM_BYTES // bytes_per_group
+    return min(R, groups_per_chunk * G)
+
+
 def qsa_union_eligible(
     R: int,
     pos0: int,
@@ -826,11 +836,7 @@ def qsa_union_eligible(
     G = min(8, 64 // group_size)
     if G < 2:
         return False
-    nb = triton.cdiv(pos0 + R, cr)
-    n_groups = triton.cdiv(R, G)
-    if n_groups * triton.cdiv(nb, 4) * 4 > _QSA_UNION_MAX_BM_BYTES:
-        return False
-    return True
+    return _qsa_union_rows_per_chunk(R, pos0, cr, G) >= _QSA_UNION_MIN_R
 
 
 def qsa_sparse_attend_union(
@@ -877,6 +883,19 @@ def qsa_sparse_attend_union(
     bt_arg = block_table if paged else pool_idx
     ps = page_size if paged else 1
     o = out if out is not None else torch.empty((R, H, hd), dtype = torch.half, device = dev)
+
+    chunk_rows = _qsa_union_rows_per_chunk(R, pos0, cr, G)
+    if chunk_rows < R:
+        if chunk_rows == 0:
+            raise NoFittingConfig("qsa_union_attn: one query group exceeds the bitmap budget")
+        for r0 in range(0, R, chunk_rows):
+            r1 = min(R, r0 + chunk_rows)
+            qsa_sparse_attend_union(
+                q[r0:r1], k, v, pool_idx[r0:r1], pos0 + r0,
+                k_sel, cr, sm_scale, block_table = block_table, page_size = page_size,
+                out = o[r0:r1], qc = qc, n_kv_heads = n_kv_heads, stage_unique = stage_unique,
+            )
+        return o
 
     bitmap = torch.zeros((n_groups, nb_words), dtype = torch.int32, device = dev)
     union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
