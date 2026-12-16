@@ -768,7 +768,8 @@ class QSAIndexer(Module):
                     kd = vd = None
                     if use_dequant_once:
                         n_win = [-(-(l + seq) // PAGE_SIZE) for l in lens]
-                        window = max(n_win) * PAGE_SIZE <= self.DEQUANT_TOKENS
+                        is_sysmem = bool(getattr(layer, "sysmem", False))
+                        window = (not is_sysmem) and max(n_win) * PAGE_SIZE <= self.DEQUANT_TOKENS
                         if window:
                             kd = torch.empty((max(n_win), PAGE_SIZE, kvh, hd), dtype = torch.half, device = q.device)
                             vd = torch.empty_like(kd)
@@ -805,6 +806,27 @@ class QSAIndexer(Module):
                     return o
                 except NoFittingConfig:
                     pass
+        if is_quant and layer.compand_a != 0.0:
+            # Online _qc_load_kt/_qc_load_v does not support companding: dequantize only the
+            # selected blocks through _dequant_slabs and run the fp16 row-gather kernel.
+            o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
+            bt = block_table.int()
+            pool_flat = layer.pooled.view(-1, self.head_dim)
+            epp = layer.pooled.shape[1]
+            cr = self.compress_ratio
+            kp = -(-self.block_topk // 32) * 32
+            k_pad = self.k_pad()
+            pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+            indices_b = torch.empty((seq, k_pad), dtype = torch.int32, device = q.device)
+            for b in range(bsz):
+                pos0 = int(cache_seqlens_cpu[b])
+                bt_b = bt[b].contiguous()
+                self._select_rows(
+                    q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
+                    pool_idx, block_table = bt_b, epp = epp, expand = False,
+                )
+                self._rows_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, indices_b, pos0, bt_b, o[b])
+            return o
         indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
         bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
             .reshape(bsz * seq, -1).contiguous()
@@ -836,7 +858,8 @@ class QSAIndexer(Module):
         source = [layer.qk, layer.qv, layer.sk, layer.sv]
         block = self.compress_ratio
         bpp = PAGE_SIZE // block
-        budget = max(1, self.DEQUANT_TOKENS // block)
+        budget_tok = self.DEQUANT_TOKENS if self.DEQUANT_TOKENS > 0 else 131072
+        budget = max(1, budget_tok // block)
         n_phys = source[0].shape[0] * bpp
         full = min(-(-budget // bpp) * bpp, n_phys)
         piece = max(1, min(self.DEQUANT_PIECE_TOKENS // block, full))
@@ -918,4 +941,44 @@ class QSAIndexer(Module):
                 q_b[r0 : r1], k.view(-1, kvh, hd), v.view(-1, kvh, hd), pool_idx[r0 : r1],
                 pos0 + r0, self.block_topk, cr, attn.sm_scale, block_table = table, page_size = cr,
                 out = o_b[r0 : r1],
+            )
+
+    def _rows_dequant_slabs(self, layer, attn, q_b, pool_idx, indices_b, pos0: int, bt_b, o_b):
+        """qsa_sparse_attend_rows fallback for companded quantized caches: dequantizes only the
+        selected blocks (with compand_a) into fp16 slabs and gathers through a block-granular table."""
+        import triton
+        from .attention_fn.dsa_triton import _dsa_pool_expand_kernel
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, _qsa_block_mark_kernel, _qsa_block_table_kernel
+        seq = q_b.shape[0]
+        cr, kvh, hd = self.compress_ratio, attn.num_kv_heads, attn.head_dim
+        dev = q_b.device
+        bpp = PAGE_SIZE // cr
+        k_pad = indices_b.shape[1]
+        kp = pool_idx.shape[1]
+
+        with torch.cuda.device(dev):
+            for r0 in range(0, seq, self.SEL_SLAB):
+                r1 = min(r0 + self.SEL_SLAB, seq)
+                _dsa_pool_expand_kernel[(r1 - r0, triton.cdiv(k_pad, 256))](
+                    pool_idx[r0 : r1], indices_b[r0 : r1], pos0 + r0,
+                    P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
+                    SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
+                )
+
+        def mark_rows(mark, r0, r1):
+            with torch.cuda.device(dev):
+                _qsa_block_mark_kernel[(r1 - r0,)](
+                    pool_idx, self.block_topk, kp, bt_b, pos0, r0, mark,
+                    CR = cr, BPP = bpp, BLOCK = 512,
+                )
+
+        for r0, r1, k, v, slot_end in self._dequant_slabs(layer, dev, mark_rows, seq, 1, 1, 1):
+            nb = -(-(pos0 + r1) // cr)
+            table = torch.empty((nb,), dtype = torch.int32, device = dev)
+            with torch.cuda.device(dev):
+                _qsa_block_table_kernel[(triton.cdiv(nb, 1024),)](bt_b, slot_end, table, nb, BPP = bpp, BLOCK = 1024)
+            o_b[r0 : r1] = qsa_sparse_attend_rows(
+                q_b[r0 : r1].contiguous(), k.view(-1, kvh, hd), v.view(-1, kvh, hd),
+                indices_b[r0 : r1].contiguous(), attn.sm_scale,
+                block_table = table, page_size = cr,
             )
