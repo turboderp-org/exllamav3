@@ -89,6 +89,64 @@ def test_drafting_is_lossless(case, model_registry, device):
     assert_greedy_equivalent(ref_tokens, ref_logits, tokens, NEAR_TIE, tag = case)
 
 
+@pytest.mark.model("mtp")
+@torch.inference_mode()
+def test_mtp_private_kv(model_dir, device):
+    """Skipping a draft or retrying a banned token must leave the same K/V as uninterrupted drafting."""
+    from exllamav3 import Job
+    from exllamav3.constants import PAGE_SIZE
+    from exllamav3.generator.sampler import CustomSampler, SS_Argmax, SS_LogitBias
+
+    with load_model(model_dir, device, "-mtp") as lm:
+        ids = lm.encode(max_tokens = 32)
+        token = lm.tokenizer.encode("A", add_bos = False).item()
+        replacement = lm.tokenizer.encode("B", add_bos = False).item()
+
+        def run(width, ban = None):
+            gen = lm.generator(draft_max_rows = 1, num_draft_tokens = 2)
+            # End the verified prefix on a four-token boundary so the retry completes a QSA pool.
+            job = Job(input_ids = ids[:, :-(width + 1)], max_new_tokens = 16, stop_conditions = [],
+                      sampler = CustomSampler([SS_LogitBias({token: 500.0, replacement: 250.0}), SS_Argmax()]))
+            gen.enqueue(job)
+            gen.iterate()
+            seq = job.sequences[0]
+            start, end = seq.kv_position, ids.shape[-1]
+            # Generators share cache storage. Poison the next rows, including any completed pooled
+            # keys, so a missing write can't pass by reading the reference run's rows.
+            page = seq.allocated_pages[0].page_index
+            kv = [t[page, start * t.shape[1] // PAGE_SIZE:end * t.shape[1] // PAGE_SIZE]
+                  for t in gen.draft_cache.get_all_tensors()]
+            for t in kv:
+                t.fill_(float("nan"))
+            if ban:
+                job.set_banned_strings([ban])
+            if width:
+                # Start the match inside verification, after accepting exactly width proposals.
+                draft = gen.iterate_draftmodel_mtp_gen([], width)
+                job.constrain_output_now(draft[:1].clone())
+                events = []
+                gen.iterate_gen(events, draft)
+            elif not ban:
+                gen.iterate_draftmodel_mtp_gen([], 1)
+            else:
+                events = gen.iterate()
+            if ban:
+                if ban == "AA":
+                    events = gen.iterate()
+                assert any(e.get("suppressed_text") == ban for e in events)
+                assert any(e.get("text") == "B" for e in gen.iterate())
+                assert seq.kv_position == end
+            result = [t.clone() for t in kv]
+            gen.cancel(job)
+            return result
+
+        for width in (0, 1, 2):
+            ref = run(width)
+            assert ref
+            for ban in ("A", "AA"):  # rewind immediately or in the next round
+                torch.testing.assert_close(run(width, ban), ref, rtol = 0, atol = 0)
+
+
 @pytest.mark.tp
 @pytest.mark.multi_gpu(2)
 @pytest.mark.parametrize("case", ["gemma4-assistant", "gemma4-assistant-swa-full"])
