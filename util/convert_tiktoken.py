@@ -120,10 +120,18 @@ def extract_pattern(in_dir):
         except SyntaxError:
             continue
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Assign):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            else:
                 continue
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if not any("pat" in n.lower() for n in names):
+            # Match pat_str / PATTERN (including self.pat_str), not e.g. MODEL_PATH.
+            names = [
+                (t.id if isinstance(t, ast.Name) else t.attr).lower()
+                for t in targets if isinstance(t, (ast.Name, ast.Attribute))
+            ]
+            if not any("pat" in n.split("_") or "pattern" in n or n == "patstr" for n in names):
                 continue
             v = node.value
             if isinstance(v, ast.Constant) and isinstance(v.value, str):
