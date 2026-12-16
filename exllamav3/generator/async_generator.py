@@ -225,6 +225,12 @@ class AsyncJob:
         """
         self.job.set_banned_strings(banned_strings)
 
+    def set_stop_conditions(self, stop_conditions):
+        """
+        Replace the stop conditions mid-generation; see Job.set_stop_conditions and set_sampler above.
+        """
+        self.job.set_stop_conditions(stop_conditions)
+
     async def cancel(self):
         # Delegate cancellation to the wrapper so it can update both the sync generator queue and the async job map,
         # then mark this iterator as closed for any current or future consumers.
