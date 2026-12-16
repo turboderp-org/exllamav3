@@ -41,6 +41,7 @@ def _speculative_generator(monkeypatch, job):
     g.active_jobs = [job]
     g.model = SimpleNamespace(caps = (), forward = lambda input_ids, params: torch.zeros(1, 3, 8))
     g.draft_model = g.cache = None
+    g.solospec_draft = False
     g.target_recurrent = False
     g.prev_ids = 0
     g.draft_sample_pinned = torch.empty((32, 8), dtype = torch.long)
@@ -97,7 +98,7 @@ def _mtp_generator(monkeypatch, calls, verify):
     g.pending_jobs, g.active_jobs = [], [_PrefilledJob()]
     g.max_batch_size, g.max_chunk_size, g.shared_chunk_size = 16, 2048, 2048
     g.prefill_cooldown = g.prefill_cooldown_left = g.prefill_rotation = 0
-    g.draft_model, g.mtp_draft, g.dflash_draft = object(), True, False
+    g.draft_model, g.mtp_draft, g.dflash_draft, g.solospec_draft = object(), True, False, False
     g.num_draft_tokens, g.draft_max_rows, g.hybrid_draft_tokens, g.disk_cache_write_interval = 3, 0, 0, 0
     g.model = SimpleNamespace(config = SimpleNamespace())
     g.iterate_draftmodel_mtp_gen = lambda results, window: None
