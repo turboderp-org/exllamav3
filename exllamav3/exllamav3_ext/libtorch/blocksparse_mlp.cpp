@@ -14,6 +14,7 @@
 #include "../quant/hadamard.cuh"
 #include "../quant/reconstruct.cuh"
 #include "../quant/exl3_devctx.cuh"
+#include "../quant/util.cuh"
 #include "../activation.cuh"
 #include "../add.cuh"
 #include "../routing.cuh"
@@ -970,4 +971,100 @@ void BC_BlockSparseMLP::run_single_expert_dq
     reconstruct(dq_temp_down, downs[expert_idx]->trellis, down_K, down_mcg, down_mul1);
     hgemm_recon(interm_a, dq_temp_down, out);
     had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
+}
+
+void moe_capture_experts
+(
+    const at::Tensor& x,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& ups,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& gates,
+    int act_id,
+    float act_limit,
+    float act_limit2,
+    bool interm_fp32,
+    const std::vector<c10::optional<at::Tensor>>& down_H,
+    const std::vector<c10::optional<at::Tensor>>& down_inf_nan,
+    at::Tensor down_bad_rows,
+    const c10::optional<at::Tensor>& tok_all,
+    const std::vector<int64_t>& r_counts,
+    const c10::optional<at::Tensor>& g_routed,
+    const c10::optional<at::Tensor>& u_routed
+)
+{
+    const size_t E = ups.size();
+    if (!E) return;
+    TORCH_CHECK(gates.size() == E && down_H.size() == E && down_inf_nan.size() == E,
+                "moe_capture_experts: mismatched expert list lengths");
+    TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.dtype() == at::kHalf,
+                "moe_capture_experts: x must be 2D contiguous fp16");
+
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const int64_t T = x.size(0);
+    const int64_t I = ups[0]->weight.size(1);
+    const bool has_sens = tok_all.has_value() && g_routed.has_value() && u_routed.has_value();
+    if (has_sens)
+        TORCH_CHECK(r_counts.size() == E, "moe_capture_experts: r_counts length mismatch");
+
+    py::gil_scoped_release release;
+    static std::mutex dev_mutexes[32];
+    std::lock_guard<std::mutex> dev_lock(dev_mutexes[x.device().index() & 31]);
+
+    auto interm_opts = x.options().dtype(interm_fp32 ? at::kFloat : at::kHalf);
+    at::Tensor u = at::empty({T, I}, interm_opts);
+    at::Tensor g = at::empty({T, I}, interm_opts);
+    at::Tensor a = interm_fp32 ? at::empty({T, I}, x.options()) : u;
+    at::Tensor gram;
+    for (size_t j = 0; j < E; ++j)
+    {
+        if (down_H[j].has_value())
+        {
+            gram = at::empty({I, I}, x.options().dtype(at::kFloat));
+            break;
+        }
+    }
+
+    int64_t r_off = 0;
+    for (size_t j = 0; j < E; ++j)
+    {
+        ups[j]->run(x, u);
+        gates[j]->run(x, g);
+
+        if (has_sens)
+        {
+            int64_t cnt = r_counts[j];
+            if (cnt > 0)
+            {
+                at::Tensor rt = tok_all->narrow(0, r_off, cnt);
+                at::Tensor gr_s = g_routed->narrow(0, r_off, cnt);
+                at::Tensor ur_s = u_routed->narrow(0, r_off, cnt);
+                at::index_select_out(gr_s, g, 0, rt);
+                at::index_select_out(ur_s, u, 0, rt);
+                r_off += cnt;
+            }
+        }
+
+        switch (act_id)
+        {
+            case 0: silu_mul(g, u, a, act_limit); break;
+            case 1: gelu_mul(g, u, a, act_limit); break;
+            case 2: relu2_mul(g, u, a, act_limit); break;
+            case 3: silu_oai_mul(g, u, a, act_limit); break;
+            case 4: softcap_swiglu_mul(g, u, a, act_limit, act_limit2); break;
+            default: TORCH_CHECK(false, "moe_capture_experts: unsupported act_id");
+        }
+
+        if (down_inf_nan[j].has_value())
+        {
+            bool need_H = down_H[j].has_value();
+            count_inf_nan_rows(
+                a,
+                *down_inf_nan[j],
+                c10::nullopt,
+                need_H ? c10::optional<at::Tensor>(down_bad_rows.narrow(0, (int64_t) j, 1)) : c10::nullopt,
+                need_H
+            );
+            if (need_H)
+                syrk_packed_add(*down_H[j], a, gram);
+        }
+    }
 }

@@ -278,3 +278,21 @@ struct BC_BlockSparseMLP
         at::Tensor& out
     );
 };
+
+void moe_capture_experts
+(
+    const at::Tensor& x,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& ups,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& gates,
+    int act_id,
+    float act_limit,
+    float act_limit2,
+    bool interm_fp32,
+    const std::vector<c10::optional<at::Tensor>>& down_H,
+    const std::vector<c10::optional<at::Tensor>>& down_inf_nan,
+    at::Tensor down_bad_rows,
+    const c10::optional<at::Tensor>& tok_all,
+    const std::vector<int64_t>& r_counts,
+    const c10::optional<at::Tensor>& g_routed,
+    const c10::optional<at::Tensor>& u_routed
+);

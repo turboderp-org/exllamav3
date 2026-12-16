@@ -828,46 +828,58 @@ class Linear(Module):
         }
 
 
-    def capture_H(self, x: torch.Tensor, params: dict):
+    def capture_H(self, x: torch.Tensor, params: dict, bad_rows_out: torch.Tensor | None = None):
         if self.qmap not in params["capture"]:
             params["capture"][self.qmap] = self.init_H_data(True)
 
-        params["capture"][self.qmap]["num_total"] += x.numel()
-        ext.count_inf_nan(x, params["capture"][self.qmap]["inf_nan"])
+        hd = params["capture"][self.qmap]
+        hd["num_total"] += x.numel()
 
-        if params["capture"][self.qmap]["first_key"] == self.key:
-            rows = np.prod(x.shape[:-1])
-            dim = x.shape[-1]
-            x = x.reshape((rows, dim))
+        if hd["first_key"] != self.key:
+            ext.count_inf_nan(x, hd["inf_nan"])
+            return
 
-            # fp16 activation overflow (+-inf) would poison entire rows/columns of H through the
-            # accumulation, and no diagonal damping can repair non-finite entries afterwards.
-            # Drop the affected rows; the inf_nan counter above still reports them
+        rows = int(np.prod(x.shape[:-1]))
+        dim = x.shape[-1]
+        x = x.reshape((rows, dim))
+
+        # fp16 activation overflow (+-inf) would poison entire rows/columns of H through the
+        # accumulation, and no diagonal damping can repair non-finite entries afterwards.
+        # Count inf/nan and mark finite rows in one pass; accumulate_ masks bad rows in-kernel
+        # (no host sync or copy when bad_rows_out defers the count update)
+        if x.dtype in (torch.half, torch.float):
+            x = x if x.is_contiguous() else x.contiguous()
+            finite = torch.empty((rows,), dtype = torch.uint8, device = x.device)
+            bad = bad_rows_out if bad_rows_out is not None else torch.zeros((1,), dtype = torch.long, device = x.device)
+            ext.count_inf_nan_rows(x, hd["inf_nan"], finite, bad, False)
+        else:
+            ext.count_inf_nan(x, hd["inf_nan"])
             finite = torch.isfinite(x).all(dim = 1)
-            row_w = params.get("capture_row_w")
-            if not finite.all():
-                x = x[finite]
-                rows = x.shape[0]
-                if row_w is not None:
-                    row_w = row_w[finite]
+            bad = None
 
-            accumulate_(params["capture"][self.qmap]["H"], x)
-            params["capture"][self.qmap]["count"] += rows
+        row_w = params.get("capture_row_w")
+        accumulate_(hd["H"], x, row_mask = finite)
+        if bad_rows_out is not None:
+            if bad is None:
+                bad_rows_out.add_(rows - finite.sum())
+        else:
+            bad_n = int(bad.item()) if bad is not None else int((~finite).sum().item())
+            hd["count"] += rows - bad_n
 
-            # Row-weighted Hessian alongside the plain one (affinity-weighted expert Hessians, see
-            # conversion/moe_affinity.py), combined with it before quantization. The weights are an
-            # expert's routing weights, so most rows are zero and only the routed ones accumulate
-            if row_w is not None:
-                hd = params["capture"][self.qmap]
-                if "H_aff" not in hd:
-                    hd["H_aff"] = torch.zeros_like(hd["H"])
-                    hd["aff_sum"] = torch.zeros((), dtype = torch.float, device = hd["H"].device)
-                row_w = row_w.to(torch.float).clamp_min(0)
-                routed = row_w.nonzero().flatten()
-                if routed.numel():
-                    xw = x[routed] * row_w[routed].sqrt().unsqueeze(1).to(x.dtype)
-                    accumulate_(hd["H_aff"], xw)
-                    hd["aff_sum"] += row_w.sum()
+        # Row-weighted Hessian alongside the plain one (affinity-weighted expert Hessians, see
+        # conversion/moe_affinity.py), combined with it before quantization. The weights are an
+        # expert's routing weights, so most rows are zero and only the routed ones accumulate
+        if row_w is not None:
+            if "H_aff" not in hd:
+                hd["H_aff"] = torch.zeros_like(hd["H"])
+                hd["aff_sum"] = torch.zeros((), dtype = torch.float, device = hd["H"].device)
+            f_bool = finite if finite.dtype == torch.bool else (finite != 0)
+            row_w = torch.where(f_bool, row_w.to(torch.float).clamp_min(0), row_w.new_zeros((), dtype = torch.float))
+            routed = row_w.nonzero().flatten()
+            if routed.numel():
+                xw = x[routed] * row_w[routed].sqrt().unsqueeze(1).to(x.dtype)
+                accumulate_(hd["H_aff"], xw)
+                hd["aff_sum"] += row_w.sum()
 
 
     @override

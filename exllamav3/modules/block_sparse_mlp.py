@@ -11,7 +11,7 @@ from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass, replace
-from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, capture_out_sensitivity_batched, MAX_BSZN
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
@@ -2083,30 +2083,166 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         the down matmul, the routing weighting and the scatter-add.
         """
         x = y if y.dtype == torch.half else y.half()
-        for e in selected_experts[0].tolist():
-            u = self.ups[e].forward(x, params)
-            g = self.gates[e].forward(x, params)
-            if sens_weights is not None:
-                sw = sens_weights[:, e]
-                routed = sw.nonzero().flatten()
-                if routed.numel():
-                    capture_out_sensitivity(
-                        params["capture_sens"], self.gates[e], self.ups[e], self.downs[e],
-                        g[routed], u[routed], self.activation_fn, self.act_limit, sw[routed], self.act_limit2
-                    )
-            a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
-            self.activation_fn_call(g, u, a, self.act_limit)
-            if a.shape[-1] < self.downs[e].in_features:
-                a = torch.nn.functional.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
-            pass_qmaps = params.get("capture_qmaps")
-            down = self.downs[e]
-            if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
-                if aff_w is not None:
-                    params["capture_row_w"] = aff_w[:, e]
-                try:
-                    down.capture_H(a, params)
-                finally:
-                    params.pop("capture_row_w", None)
+        experts = selected_experts[0].tolist()
+        cap = params["capture"]
+        pass_qmaps = params.get("capture_qmaps")
+
+        # Deduplicate input capture_H across experts sharing the same qmap (typically all ups/gates
+        # share one input qmap and receive the exact same x): call capture_H once per (qmap, width)
+        # instead of 2*E redundant count_inf_nan launches, while still running real Linear.forward
+        groups = {}
+        for e in experts:
+            for l in (self.ups[e], self.gates[e]):
+                if l.out_features and l.qmap and (pass_qmaps is None or l.qmap in pass_qmaps):
+                    groups.setdefault((l.qmap, l.in_features), []).append(l)
+        for (qmap, in_f), ls in groups.items():
+            x_in = x if x.shape[-1] >= in_f else F.pad(x, (0, in_f - x.shape[-1]))
+            if qmap not in cap:
+                cap[qmap] = ls[0].init_H_data(True)
+            d = cap[qmap]
+            first_key = d["first_key"]
+            first = next((l for l in ls if l.key == first_key), ls[0])
+            before = d["inf_nan"].clone()
+            first.capture_H(x_in, params)
+            rest = len(ls) - 1
+            if rest:
+                delta = d["inf_nan"] - before
+                d["num_total"] += x_in.numel() * rest
+                d["inf_nan"] += delta * rest
+        no_cap_params = {k: v for k, v in params.items() if k != "capture"}
+
+        # Pre-extract routed (expert, token) pairs once across all experts (1 sync instead of E)
+        # so output sensitivity runs a single batched gated_act_slopes over only the routed rows
+        sens = params.get("capture_sens") if sens_weights is not None else None
+        r_counts = None
+        tok_all = exp_all = w_all = g_routed = u_routed = None
+        if sens is not None and len(experts):
+            sw_sel = sens_weights if (len(experts) == sens_weights.shape[1] and
+                                      experts == list(range(len(experts)))) else sens_weights[:, experts]
+            nz = sw_sel.t().nonzero()
+            if nz.numel():
+                exp_all = nz[:, 0]
+                tok_all = nz[:, 1]
+                w_all = sw_sel[tok_all, exp_all]
+                r_counts = torch.bincount(exp_all, minlength = len(experts)).tolist()
+
+        # Defer per-expert non-finite row count sync to one .tolist() after the loop
+        down_bad = torch.zeros((len(experts),), dtype = torch.long, device = x.device)
+        down_slots = []
+        T = x.shape[0]
+        use_cpp = self._can_capture_cpp(x, experts, aff_w)
+        if use_cpp:
+            from .quant.fp16 import LinearFP16  # noqa: F401
+            act_id = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn]
+            interm_n = self.ups[experts[0]].out_features
+            interm_fp32 = self.interm_dtype == torch.float
+            xc = x if x.is_contiguous() else x.contiguous()
+            ups_bc = [self.ups[e].inner.bc for e in experts]
+            gates_bc = [self.gates[e].inner.bc for e in experts]
+            down_H = []
+            down_inf = []
+            for j, e in enumerate(experts):
+                down = self.downs[e]
+                if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
+                    if down.qmap not in cap:
+                        cap[down.qmap] = down.init_H_data(True)
+                    hd = cap[down.qmap]
+                    hd["num_total"] += T * down.in_features
+                    down_inf.append(hd["inf_nan"])
+                    if hd["first_key"] == down.key:
+                        down_H.append(hd["H"])
+                        down_slots.append((j, down.qmap))
+                    else:
+                        down_H.append(None)
+                else:
+                    down_inf.append(None)
+                    down_H.append(None)
+            if r_counts is not None:
+                total_r = tok_all.shape[0]
+                dt = torch.float if interm_fp32 else torch.half
+                g_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
+                u_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
+            ext.moe_capture_experts(
+                xc, ups_bc, gates_bc, act_id, float(self.act_limit), float(self.act_limit2), interm_fp32,
+                down_H, down_inf, down_bad, tok_all, r_counts or [], g_routed, u_routed,
+            )
+        else:
+            r_off = 0
+            for j, e in enumerate(experts):
+                u = self.ups[e].forward(x, no_cap_params)
+                g = self.gates[e].forward(x, no_cap_params)
+                if r_counts is not None:
+                    cnt = r_counts[j]
+                    if cnt:
+                        if g_routed is None:
+                            total_r = tok_all.shape[0]
+                            g_routed = torch.empty((total_r, g.shape[-1]), dtype = g.dtype, device = g.device)
+                            u_routed = torch.empty((total_r, u.shape[-1]), dtype = u.dtype, device = u.device)
+                        rt = tok_all[r_off : r_off + cnt]
+                        torch.index_select(g, 0, rt, out = g_routed[r_off : r_off + cnt])
+                        torch.index_select(u, 0, rt, out = u_routed[r_off : r_off + cnt])
+                        r_off += cnt
+                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                self.activation_fn_call(g, u, a, self.act_limit)
+                if a.shape[-1] < self.downs[e].in_features:
+                    a = F.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
+                down = self.downs[e]
+                if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
+                    if aff_w is not None:
+                        params["capture_row_w"] = aff_w[:, e]
+                    try:
+                        down.capture_H(a, params, bad_rows_out = down_bad[j : j + 1])
+                    finally:
+                        params.pop("capture_row_w", None)
+                    if cap[down.qmap]["first_key"] == down.key:
+                        down_slots.append((j, down.qmap))
+
+        if down_slots:
+            bad_list = down_bad.tolist()
+            for j, qmap in down_slots:
+                c = T - bad_list[j]
+                if c:
+                    cap[qmap]["count"] += c
+
+        if g_routed is not None:
+            capture_out_sensitivity_batched(
+                sens,
+                [self.gates[e] for e in experts],
+                [self.ups[e] for e in experts],
+                [self.downs[e] for e in experts],
+                g_routed, u_routed, exp_all, r_counts,
+                self.activation_fn, self.act_limit, w_all, self.act_limit2,
+            )
+
+
+    def _can_capture_cpp(self, x, experts, aff_w) -> bool:
+        """True when ext.moe_capture_experts runs the exact same BC_LinearFP16 + C++ activation +
+        down Hessian capture without Python inner-loop overhead (zero weight duplication)."""
+        if aff_w is not None or not experts or x.dim() != 2 or x.dtype != torch.half:
+            return False
+        if self.activation_fn not in ("silu", "gelu", "relu2", "swiglu_oai", "swiglu_softcap"):
+            return False
+        if self.interm_dtype not in (torch.half, torch.float):
+            return False
+        from .quant.fp16 import LinearFP16
+        interm_n = self.ups[experts[0]].out_features
+        if interm_n <= 0 or interm_n > 4096:
+            return False
+        in_f = x.shape[-1]
+        for e in experts:
+            u, g, d = self.ups[e], self.gates[e], self.downs[e]
+            if u.out_features != interm_n or g.out_features != interm_n or d.in_features != interm_n:
+                return False
+            for l in (u, g):
+                inn = l.inner
+                if (type(inn) is not LinearFP16 or inn._pinned_store is not None or
+                    inn.weight.device != x.device or inn.weight.dtype != torch.half or
+                    l.in_features != in_f or l.lora_a_tensors or
+                    l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
+                    (l.out_dtype or torch.half) != self.interm_dtype or
+                    (l.trim_padded_out and l.out_features != l.out_features_unpadded)):
+                    return False
+        return True
 
 
     @override

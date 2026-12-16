@@ -137,6 +137,63 @@ def capture_out_sensitivity(
         acc["count"] += rows
 
 
+def capture_out_sensitivity_batched(
+    capture: dict,
+    gates: list,
+    ups: list,
+    downs: list,
+    g: torch.Tensor,
+    u: torch.Tensor,
+    expert_ids: torch.Tensor,
+    counts: list[int],
+    activation_fn: str,
+    act_limit: float,
+    weights: torch.Tensor,
+    act_limit2: float = 0.0,
+):
+    """
+    Batched equivalent of capture_out_sensitivity over only the routed rows of a group of experts:
+    g, u: (total_routed, n) concatenated routed outputs; expert_ids: (total_routed,) local slot
+    index in [0, len(gates)); counts: number of routed rows per slot; weights: (total_routed,)
+    routing weights. Runs gated_act_slopes once over only the routed rows and reduces per expert
+    with index_add_, preserving exact counts, accumulator schema, and never-routed omissions.
+    """
+    if g.numel() == 0:
+        return
+    n = g.shape[-1]
+    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit, act_limit2)
+    if slopes is None:
+        return
+    num_e = len(gates)
+    w = weights.float().view(-1, 1)
+    dn_cache = {}
+    for linears, c in zip((ups, gates), slopes):
+        active = [(j, linears[j], counts[j]) for j in range(num_e)
+                  if counts[j] > 0 and linears[j] is not None and linears[j].qmap is not None]
+        if not active:
+            continue
+        c = torch.nan_to_num(c * w, nan = 0.0, posinf = 0.0, neginf = 0.0)
+        sums = torch.zeros((num_e, n), dtype = torch.double, device = g.device)
+        sums.index_add_(0, expert_ids, c.double().square())
+        dst_list = []
+        src_list = []
+        for j, linear, cnt in active:
+            acc = capture.get(linear.key)
+            if acc is None:
+                dn = dn_cache.get(j)
+                if dn is None:
+                    dn = dn_cache[j] = downs[j].inner.get_weight_tensor()[:n].float().square().sum(dim = 1).double().to(g.device)
+                acc = capture[linear.key] = {
+                    "sum": torch.zeros(n, dtype = torch.double, device = g.device),
+                    "count": 0,
+                    "down": dn,
+                }
+            dst_list.append(acc["sum"])
+            src_list.append(sums[j])
+            acc["count"] += cnt
+        torch._foreach_add_(dst_list, src_list)
+
+
 def merge_out_sensitivity(capture: dict, other: dict):
     """Fold the accumulators of another device's calibration shard into capture"""
     for key, acc in other.items():

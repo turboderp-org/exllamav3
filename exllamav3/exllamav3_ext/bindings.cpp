@@ -417,6 +417,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dequant_cache_paged_window", &dequant_cache_paged_window, "dequant_cache_paged_window");
 
     m.def("count_inf_nan", &count_inf_nan, "count_inf_nan");
+    m.def("count_inf_nan_rows", &count_inf_nan_rows, "count_inf_nan_rows",
+          py::arg("x"), py::arg("inf_nan"),
+          py::arg("row_finite") = py::none(), py::arg("bad_rows") = py::none(),
+          py::arg("zero_bad_inplace") = false);
+    m.def("syrk_packed_add", &syrk_packed_add, "syrk_packed_add");
+    m.def("moe_capture_experts", &moe_capture_experts, "moe_capture_experts");
     m.def("histogram", &histogram, "histogram");
 
     m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");

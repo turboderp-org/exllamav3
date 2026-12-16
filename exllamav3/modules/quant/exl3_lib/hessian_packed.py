@@ -35,8 +35,8 @@ _NUM_STAGES = 3
 
 @triton.jit
 def _syrk_packed_kernel(
-    x_ptr, out_ptr, T, n, nb, stride_t,
-    B: tl.constexpr, BK: tl.constexpr, FLUSH: tl.constexpr, IEEE: tl.constexpr,
+    x_ptr, mask_ptr, out_ptr, T, n, nb, stride_t,
+    B: tl.constexpr, BK: tl.constexpr, FLUSH: tl.constexpr, IEEE: tl.constexpr, HAS_MASK: tl.constexpr,
 ):
     # One program per upper-triangular block pair, enumerated row-major over the packed index
     pid = tl.program_id(0)
@@ -64,6 +64,8 @@ def _syrk_packed_kernel(
     for k0 in range(0, T, BK):
         kk = k0 + offs_k
         mask_k = kk < T
+        if HAS_MASK:
+            mask_k = mask_k & (tl.load(mask_ptr + kk, mask = mask_k, other = 0) != 0)
         a = tl.load(x_ptr + kk[:, None] * stride_t + offs_i[None, :], mask = mask_k[:, None] & mask_i[None, :], other = 0.0)
         b = tl.load(x_ptr + kk[:, None] * stride_t + offs_j[None, :], mask = mask_k[:, None] & mask_j[None, :], other = 0.0)
         if IEEE:
@@ -80,9 +82,10 @@ def _syrk_packed_kernel(
     tl.store(out, tl.load(out) + acc)
 
 
-def accumulate_(packed: torch.Tensor, x: torch.Tensor):
+def accumulate_(packed: torch.Tensor, x: torch.Tensor, row_mask: torch.Tensor | None = None):
     """packed += x^T x over the rows of x (T, n), fp32 accumulation. Half/bfloat16 inputs run on the tensor
-    cores (their products are exact in fp32); fp32 inputs take the IEEE path"""
+    cores (their products are exact in fp32); fp32 inputs take the IEEE path. Optional row_mask (T,) bool/uint8
+    skips zeroed rows in-kernel without host sync or compacting x."""
     assert x.dim() == 2 and packed.dtype == torch.float and packed.is_cuda
     T, n = x.shape
     assert packed.numel() == packed_numel(n), "packed Hessian size"
@@ -92,10 +95,15 @@ def accumulate_(packed: torch.Tensor, x: torch.Tensor):
         x = x.contiguous()
     if T == 0:
         return
+    has_mask = row_mask is not None
+    if has_mask:
+        assert row_mask.dim() == 1 and row_mask.shape[0] == T
+        if not row_mask.is_contiguous():
+            row_mask = row_mask.contiguous()
     with torch.cuda.device(packed.device):
         _syrk_packed_kernel[(num_blocks(n),)](
-            x, packed, T, n, -(-n // PACK_BLOCK), x.stride(0),
-            B = PACK_BLOCK, BK = _BK, FLUSH = _FLUSH, IEEE = x.dtype == torch.float,
+            x, row_mask if has_mask else x, packed, T, n, -(-n // PACK_BLOCK), x.stride(0),
+            B = PACK_BLOCK, BK = _BK, FLUSH = _FLUSH, IEEE = x.dtype == torch.float, HAS_MASK = has_mask,
             num_warps = _NUM_WARPS, num_stages = _NUM_STAGES,
         )
 
