@@ -839,6 +839,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
 
 
+    @override
+    def pin_linears(self):
+        # Pinning swaps the expert linears' inner handles; the fused expert machinery built by
+        # load_local (the MultiLinear pointer tables, BC_BlockSparseMLP and its per-expert BC
+        # lists, the raw trellis data_ptr tables) captured the original VRAM addresses and
+        # would keep reading freed memory after the trellis moves to the pinned arena (same
+        # contract as MLP.pin_linears). Rebuild it against the pinned linears. The lazily
+        # built batched-reconstruct state captures the bundles' pointers too, so drop it.
+        super().pin_linears()
+        if self.device is None:
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        self.batch_recon = None
+        self.load_local()
+        self.load_routing()
+
+
     def load(self, device: torch.Device, **kwargs):
         # CPU expert offload (see block_sparse_mlp_cpu.py): a whole-layer claim replaces the
         # GPU load entirely; a split registration shrinks the module to its GPU slice first

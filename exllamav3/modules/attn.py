@@ -460,16 +460,19 @@ class Attention(Module):
         return [[q, k + v, o]]
 
 
-    def load_local(self, device, **kwargs):
+    def load_local(self, device, alloc_cache = True, **kwargs):
 
         if self.num_kv_heads == 0:
             return
 
-        # Cache
-        for cl in self.cache_layers:
-            cl.alloc(device)
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
+        # Cache / recurrent state (skipped when rebuilding the bundles after pinning: the layers
+        # are already allocated, and re-allocating them would transiently double the KV cache
+        # or the conv-tail state pool)
+        if alloc_cache:
+            for cl in self.cache_layers:
+                cl.alloc(device)
+            for rl in self.recurrent_layers:
+                rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -614,6 +617,23 @@ class Attention(Module):
             else:
                 self.q_norm_tensor = self.q_norm.weight.data
                 self.k_norm_tensor = self.k_norm.weight.data
+
+
+    @override
+    def pin_linears(self):
+        # Pinning swaps the child linears' native handles; the fused q/kv/qg bundles built by
+        # load_local captured the original VRAM trellis addresses in their pointer tables and
+        # would keep reading freed memory after the trellis moves to the pinned arena (same
+        # contract as MLP.pin_linears and GatedDeltaNet.pin_linears). Rebuild them against the
+        # pinned linears; the KV cache layers and any conv-tail state pool are already allocated,
+        # so skip their allocation.
+        super().pin_linears()
+        if self.device is None:
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        self.load_local(device, alloc_cache = False)
 
 
     @override
