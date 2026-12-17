@@ -473,6 +473,7 @@ class Generator:
             draft_model.resolve_mask_token(self.tokenizer)
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
+        self._mtp_stepped = False
 
         # Confidence-calibrated draft truncation (draft model + dynamic draft, any mode). For
         # DFlash the fixed-size drafted block is truncated before verification; for AR draft
@@ -863,6 +864,7 @@ class Generator:
             self.reap_pipeline_failures(results)
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
+        self._mtp_stepped = False
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
@@ -1419,6 +1421,7 @@ class Generator:
                 params["draft_window"] = window
                 params["draft_block_window"] = block_window
             batch_state = self.draft_model.forward(batch_ids, params)
+            self._mtp_stepped = True
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
@@ -1923,6 +1926,8 @@ class Generator:
 
 
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+        mtp_stepped = getattr(self, "_mtp_stepped", False)
+        self._mtp_stepped = False
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -2056,26 +2061,10 @@ class Generator:
         p_cache_seqlens = params.get("cache_seqlens")
         params = None
 
-        # A zero window or a job without a carry skips the MTP pass for the whole batch. A hybrid
-        # suffix match can still supply proposals, but hasn't written the input token's K/V either.
         private_mtp = self.draft_model and self.mtp_draft and not self.draft_model.caps.get("draft_uses_target_cache")
-        if private_mtp and (draft_tokens is None or self.hybrid_draft_tokens and
-                            any(job.mtp_last_hidden is None for job in batch_jobs)):
-            # At position zero use the same zero state as prompt prefill. A retry after a rewind
-            # also has no carry, but its input is unchanged and already has valid K/V.
-            rows = [i for i, job in enumerate(batch_jobs) if job.mtp_last_hidden is not None or not seq_kvp[i]]
-            if rows:
-                hidden = [batch_jobs[i].mtp_last_hidden if seq_kvp[i] else torch.zeros_like(p_export_states[-1][:1, :1])
-                          for i in rows]
-                sel = slice(None) if len(rows) == batch_size else rows
-                self.draft_model.prefill(batch_ids[sel, :1], {
-                    "attn_mode": "flash_attn",
-                    "block_table": block_index[sel],
-                    "cache": self.draft_cache,
-                    "cache_seqlens": p_cache_seqlens[sel],
-                    "indexed_embeddings": active_embeddings,
-                    "target_hidden": hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim = 0),
-                })
+        # Snapshot each row's pre-step carry before sampling: a banned-string rewind clears
+        # job.mtp_last_hidden, but position K still needs its K/V written when the rewind lands at K.
+        pre_mtp_hidden = [job.mtp_last_hidden for job in batch_jobs] if private_mtp and not mtp_stepped else None
 
         # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
         # queued GPU execution as much as possible.
@@ -2464,6 +2453,25 @@ class Generator:
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.mtp_draft:
             target_hidden = p_export_states[-1]
+            # A zero draft window or a batch peer without a carry skips the MTP pass for the whole batch
+            # (even when a hybrid suffix match still supplies proposals). Populate position K's K/V here
+            # after _sync_verify_pass() has handed CPU MoE hot-polling to the draft worker.
+            if pre_mtp_hidden is not None:
+                # At position zero use the same zero state as prompt prefill. A retry after a rewind
+                # also has no carry, but its input is unchanged and already has valid K/V.
+                rows = [i for i in range(len(pre_mtp_hidden)) if pre_mtp_hidden[i] is not None or not seq_kvp[i]]
+                if rows:
+                    hidden = [pre_mtp_hidden[i] if seq_kvp[i] else torch.zeros_like(target_hidden[:1, :1])
+                              for i in rows]
+                    sel = slice(None) if len(rows) == batch_size else rows
+                    self.draft_model.prefill(batch_ids[sel, :1], {
+                        "attn_mode": "flash_attn",
+                        "block_table": block_index[sel],
+                        "cache": self.draft_cache,
+                        "cache_seqlens": p_cache_seqlens[sel],
+                        "indexed_embeddings": active_embeddings,
+                        "target_hidden": hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim = 0),
+                    })
             accepted_idx = 0
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx:

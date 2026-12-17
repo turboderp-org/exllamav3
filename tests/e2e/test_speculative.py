@@ -97,7 +97,9 @@ def test_mtp_private_kv(model_dir, device):
     from exllamav3.constants import PAGE_SIZE
     from exllamav3.generator.sampler import CustomSampler, SS_Argmax, SS_LogitBias
 
-    with load_model(model_dir, device, "-mtp") as lm:
+    with load_model(model_dir, device, "-mtp", "-ambs", "2") as lm:
+        if lm.draft_model.caps.get("draft_uses_target_cache"):
+            pytest.skip("shared-KV MTP drafter has no private draft cache")
         ids = lm.encode(max_tokens = 32)
         token = lm.tokenizer.encode("A", add_bos = False).item()
         replacement = lm.tokenizer.encode("B", add_bos = False).item()
@@ -145,6 +147,75 @@ def test_mtp_private_kv(model_dir, device):
             assert ref
             for ban in ("A", "AA"):  # rewind immediately or in the next round
                 torch.testing.assert_close(run(width, ban), ref, rtol = 0, atol = 0)
+
+        # Multi-step pause (crossing a 4-token QSA pool boundary) followed by resumed drafting.
+        # Comparing paused gen.iterate() (draft_max_rows=1) against manual draft-then-single-token
+        # steps keeps identical target q_len at every step, so the K/V must match bit-for-bit.
+        def run_pause_resume(paused):
+            gen = lm.generator(draft_max_rows = 1, num_draft_tokens = 2)
+            # Plain greedy so resumed MTP proposals match the target and get accepted.
+            job = Job(input_ids = ids[:, :-4], max_new_tokens = 24, stop_conditions = [],
+                      sampler = CustomSampler([SS_Argmax()]))
+            gen.enqueue(job)
+            gen.iterate()
+            seq = job.sequences[0]
+            start = seq.kv_position
+            end = start + 16
+            page = seq.allocated_pages[0].page_index
+            kv = [t[page, start * t.shape[1] // PAGE_SIZE:end * t.shape[1] // PAGE_SIZE]
+                  for t in gen.draft_cache.get_all_tensors()]
+            for t in kv:
+                t.fill_(float("nan"))
+            steps = 0
+            while seq.kv_position < end:
+                if steps < 5:
+                    if paused:
+                        gen.iterate()
+                    else:
+                        gen.iterate_draftmodel_mtp_gen([], 1)
+                        gen.iterate_gen([], None)
+                else:
+                    gen.draft_max_rows = 0
+                    gen.iterate()
+                steps += 1
+            result = [t.clone() for t in kv]
+            accepted = job.accepted_draft_tokens
+            gen.cancel(job)
+            return result, accepted
+
+        ref_pr, _ = run_pause_resume(False)
+        res_pr, accepted_pr = run_pause_resume(True)
+        assert accepted_pr > 0, "expected resumed MTP drafting to accept tokens after pause"
+        torch.testing.assert_close(res_pr, ref_pr, rtol = 0, atol = 0)
+
+        # Mixed batch: one job carries a valid mtp_last_hidden while its peer just rewound
+        # (mtp_last_hidden is None, kv_position > 0), exercising the subset-row prefill path.
+        gen = lm.generator(draft_max_rows = 0, num_draft_tokens = 2, max_batch_size = 2)
+        job_a = Job(input_ids = ids[:, :-2], max_new_tokens = 16, stop_conditions = [],
+                    sampler = CustomSampler([SS_LogitBias({token: 500.0}), SS_Argmax()]))
+        job_b = Job(input_ids = ids[:, :-1], max_new_tokens = 16, stop_conditions = [],
+                    sampler = CustomSampler([SS_LogitBias({token: 500.0, replacement: 250.0}), SS_Argmax()]))
+        gen.enqueue(job_a)
+        gen.enqueue(job_b)
+        while not (job_a.is_prefill_done() and job_b.is_prefill_done()):
+            gen.iterate()
+        job_b.set_banned_strings(["A"])
+        events = gen.iterate()
+        assert any(e["job"] is job_b and e.get("suppressed_text") == "A" for e in events)
+        assert job_a.mtp_last_hidden is not None and job_b.mtp_last_hidden is None
+        seq_a, seq_b = job_a.sequences[0], job_b.sequences[0]
+        page_a, page_b = seq_a.allocated_pages[0].page_index, seq_b.allocated_pages[0].page_index
+        assert page_a != page_b
+        pos_a = seq_a.kv_position
+        kv_a = [t[page_a, pos_a:pos_a + 1] for t in gen.draft_cache.get_all_tensors() if t.shape[1] == PAGE_SIZE]
+        for t in kv_a:
+            t.fill_(float("nan"))
+        events = gen.iterate()
+        assert any(e["job"] is job_b and e.get("text") == "B" for e in events)
+        for t in kv_a:
+            assert not torch.isnan(t).any(), "subset-row MTP prefill left NaN in peer job's draft cache"
+        gen.cancel(job_a)
+        gen.cancel(job_b)
 
 
 @pytest.mark.tp
