@@ -207,14 +207,20 @@ class StreamingSafetensorsWriter:
             if ex_hj != hj:
                 raise ValueError(
                     f"cannot resume {path}: existing header does not match this run's parameters")
-            done = max(0, os.path.getsize(path) - stream_abs)
+            cur_size = os.path.getsize(path)
+            done = max(0, cur_size - stream_abs)
             if done >= stream_bytes:
                 done = stream_bytes    # complete file (final chunk may be smaller than chunk_rows)
             else:
                 done -= done % (chunk_rows * row_bytes)
-            self.file = open(path, "r+b")
-            self.file.truncate(stream_abs + done)
-            self.file.seek(stream_abs + done)
+            if done == stream_bytes and cur_size == stream_abs + stream_bytes:
+                # Already complete and exact size: don't open r+b or truncate (which updates st_mtime
+                # even when size is unchanged and would invalidate symlinked caches)
+                self.file = None
+            else:
+                self.file = open(path, "r+b")
+                self.file.truncate(stream_abs + done)
+                self.file.seek(stream_abs + done)
             self.streamed = done
             self.resume_rows = done // row_bytes
         else:
@@ -234,7 +240,8 @@ class StreamingSafetensorsWriter:
     def finalize(self):
         assert self.streamed == self.stream_bytes, \
             f"streamed tensor underflow ({self.streamed} of {self.stream_bytes} bytes)"
-        self.file.close()
+        if self.file is not None:
+            self.file.close()
 
 
 class NgramSource:
