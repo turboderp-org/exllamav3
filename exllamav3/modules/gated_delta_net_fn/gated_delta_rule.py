@@ -96,10 +96,10 @@ _scan_sub_range = int(os.environ.get("EXL3_GDN_SUB_CHUNK", "2048"))
 
 def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
     """
-    fn (chunk_gated_delta_rule / chunk_kda) over one batch row in sub-ranges of the sequence.
-    q, k: (1, T, H, K); v: (1, T, HV, V); state: (1, HV, K, V) fp32 or None. Returns the
-    concatenated output (1, T, HV, V) in fn's output dtype and the final state (None unless
-    save_state)
+    fn (chunk_gated_delta_rule / chunk_kda) over a batch in sub-ranges of the sequence.
+    q, k: (B, T, H, K); v: (B, T, HV, V); state: (B, HV, K, V) fp32 or None. Returns the
+    concatenated output (B, T, HV, V) in fn's output dtype and the final state (None unless
+    save_state). Sub-range length scales inversely with B so peak FLA scratch stays bounded.
     """
     from ...util.backend import gfx_arch
     orig_dtype = q.dtype
@@ -113,8 +113,8 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
         if beta is not None and beta.dtype == torch.bfloat16:
             beta = beta.half()
 
-    T = q.shape[1]
-    sub = _scan_sub_range if _scan_sub_range > 0 else T
+    bsz, T = q.shape[0], q.shape[1]
+    sub = max(64, (_scan_sub_range // bsz) // 64 * 64) if _scan_sub_range > 0 else T
     if T <= sub:
         out, final_state = fn(q, k, v, g = g, beta = beta, initial_state = state, output_final_state = save_state,
                               use_qk_l2norm_in_kernel = True)
@@ -125,7 +125,7 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
         o, state = fn(q[:, t0:t1], k[:, t0:t1], v[:, t0:t1], g = g[:, t0:t1], beta = beta[:, t0:t1],
                       initial_state = state, output_final_state = True, use_qk_l2norm_in_kernel = True)
         if out is None:
-            out = torch.empty((1, T) + o.shape[2:], dtype = orig_dtype if cast_fp16 else o.dtype, device = o.device)
+            out = torch.empty((bsz, T) + o.shape[2:], dtype = orig_dtype if cast_fp16 else o.dtype, device = o.device)
         out[:, t0:t1] = o.to(orig_dtype) if cast_fp16 else o
     return out, state if save_state else None
 
@@ -166,30 +166,51 @@ def gated_delta_rule_fn(
         rows_in = rows_in.tolist() if rows_in is not None else rows_out
         return rows_out, rows_in
 
+    def run_chunked(fn):
+        q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
+        q = q.view(bsz, seqlen, -1, k_head_dim)
+        k = k.view(bsz, seqlen, -1, k_head_dim)
+        v = v.view(bsz, seqlen, -1, v_head_dim)
+
+        # Keep the zero-overhead slice path for B == 1 outside CUDA-graph capture; use the
+        # GPU-only batched gather/scatter path for B > 1 (or while capturing a graph).
+        if bsz == 1 and not torch.cuda.is_current_stream_capturing():
+            rows_out, rows_in = chunked_rows()
+            so, si = rows_out[0], rows_in[0]
+            # .float(): the chunk kernels take and return fp32; an fp16 pool is converted on the
+            # way in and by the copy_ on the way out
+            state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
+            core_attn, new_state = _chunked_scan(fn, q, k, v, g, beta, state, save_state)
+            if save_state and state is not None:
+                recurrent_state[so, 0].copy_(new_state.squeeze(0))
+            return core_attn
+
+        if recurrent_state is not None:
+            dev = mixed_qkv.device
+            idx_out = (
+                recurrent_slots.to(device = dev, dtype = torch.long)
+                if recurrent_slots is not None
+                else buffered_arange(bsz, dev).long()
+            )
+            idx_in = (
+                slots_in.to(device = dev, dtype = torch.long)
+                if (history and slots_in is not None)
+                else idx_out
+            )
+            state = recurrent_state.index_select(0, idx_in)[:, 0].float()
+        else:
+            state = None
+        core_attn, new_state = _chunked_scan(fn, q, k, v, g, beta, state, save_state)
+        if save_state and state is not None:
+            recurrent_state[:, 0].index_copy_(0, idx_out, new_state.to(recurrent_state.dtype))
+        return core_attn
+
     # KDA (per-k-channel decay, g shaped (b, s, h, dk)): fla chunk kernel for long passes, the
     # channelwise CUDA recurrent kernel (in-kernel q/k l2norm) otherwise
     if channelwise_g:
         if seqlen >= num_v_heads:
             from ...vendor.fla import chunk_kda
-            q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
-            q = q.view(bsz, seqlen, -1, k_head_dim)
-            k = k.view(bsz, seqlen, -1, k_head_dim)
-            v = v.view(bsz, seqlen, -1, v_head_dim)
-
-            rows_out, rows_in = chunked_rows()
-            core_attn_out = []
-            for i, (so, si) in enumerate(zip(rows_out, rows_in)):
-                # .float(): the chunk kernels take and return fp32; an fp16 pool is converted on the way in and
-                # by the copy_ on the way out
-                state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-                core_attn, new_state = _chunked_scan(
-                    chunk_kda, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                    state, save_state,
-                )
-                if save_state and state is not None:
-                    recurrent_state[so, 0].copy_(new_state.squeeze(0))
-                core_attn_out.append(core_attn)
-            out_cat = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+            out_cat = run_chunked(chunk_kda)
             return out_cat if out_cat.dtype == torch.bfloat16 else out_cat.to(torch.bfloat16)
 
         core_attn_out = torch.empty(
@@ -222,26 +243,8 @@ def gated_delta_rule_fn(
     # Chunked rule
     if seqlen >= num_v_heads:
         from ...vendor.fla import chunk_gated_delta_rule
-
-        q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
-        q = q.view(bsz, seqlen, -1, k_head_dim)
-        k = k.view(bsz, seqlen, -1, k_head_dim)
-        v = v.view(bsz, seqlen, -1, v_head_dim)
-
         # (Grouped attn supported in fla-core now)
-        rows_out, rows_in = chunked_rows()
-        core_attn_out = []
-        for i, (so, si) in enumerate(zip(rows_out, rows_in)):
-            state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-            core_attn, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                state, save_state,
-            )
-            if save_state and state is not None:
-                recurrent_state[so, 0].copy_(new_state.squeeze(0))
-            core_attn_out.append(core_attn)
-
-        core_attn_out = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+        core_attn_out = run_chunked(chunk_gated_delta_rule)
 
     # Fused recurrent rule
     else:
