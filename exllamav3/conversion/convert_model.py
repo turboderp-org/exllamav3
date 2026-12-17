@@ -523,9 +523,16 @@ def prepare_state(args, job_state, config, model, tokenizer):
 state_dtype = None
 state_slot = None
 
-def store_state(rs: torch.Tensor) -> torch.Tensor:
-    rs = rs.cpu()
-    return rs.to(state_dtype) if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 else rs
+def store_state(rs: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+    if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 and rs.dtype != state_dtype:
+        rs = rs.to(state_dtype)
+    if (
+        dst is not None and dst.device.type == "cpu" and
+        dst.shape == rs.shape and dst.dtype == rs.dtype and dst.is_contiguous()
+    ):
+        dst.copy_(rs)
+        return dst
+    return rs.cpu()
 
 
 def get_state_error(x, ref):
@@ -814,22 +821,11 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     allow_grouping = state is not None and not args["verbose"] and not args.get("hessians_two_sided")
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
-    # Split workload by group
-    all_dev_groups = [[] for _ in devices]
-
-    tot_numel = sum(linear.weights_numel() for linear in linears)
-    if device_ratios is None:
-        dev_numel = [tot_numel // len(devices) for _ in devices]
-    else:
-        tot_split = sum(device_ratios)
-        dev_numel = [tot_numel * r // tot_split for _, r in zip(devices, device_ratios)]
-
-    for group in groups:
-        g_numel = sum(linear.weights_numel() for linear in group)
-        fit = [d_numel - g_numel for d_numel in dev_numel]
-        bestfit = max(range(len(fit)), key = lambda x: fit[x])
-        dev_numel[bestfit] -= g_numel
-        all_dev_groups[bestfit].append(group)
+    # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
+    # don't divide evenly across GPUs or device speeds vary between gate/up and down groups
+    work_groups = sorted(groups, key = lambda g: -sum(l.weights_numel() for l in g))
+    work_idx = [0]
+    work_lock = threading.Lock()
 
     with progress_lock:
         curr_progress = 0
@@ -840,20 +836,30 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     # compiling a broken model at the end with only a warning in the scrollback
     errors = []
 
-    def work_thread(device_idx, dev_groups):
+    def work_thread(device_idx):
         try:
-            work_thread_(device_idx, dev_groups)
+            work_thread_(device_idx)
         except BaseException as e:
             errors.append(e)
 
-    def work_thread_(device_idx, dev_groups):
+    def work_thread_(device_idx):
         global curr_progress
 
         with torch.inference_mode():
             t0 = time.time()
-            work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
+            work_numel = 0
 
-            for group in dev_groups:
+            while True:
+                if errors:
+                    return
+                with work_lock:
+                    gi = work_idx[0]
+                    if gi >= len(work_groups):
+                        break
+                    work_idx[0] = gi + 1
+                    group = work_groups[gi]
+
+                work_numel += sum(l.weights_numel() for l in group)
                 if len(group) > 1:
                     quant_args_list = [
                         make_quant_args(
@@ -899,18 +905,16 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     curr_progress += 1
                 malloc_trim()
 
-            # The device is idle from here until the slowest thread finishes; its measured speed
-            # steers the next module's split
-            torch.cuda.synchronize(torch.device(device_idx))
-            auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
+            if work_numel:
+                torch.cuda.synchronize(torch.device(device_idx))
+                auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
 
-    # Launch
+    # Launch up to min(len(devices), len(work_groups)) workers
     threads = []
-    for i, device_idx in enumerate(devices):
-        if len(all_dev_groups[i]):
-            t = threading.Thread(target = work_thread, args = (device_idx, all_dev_groups[i]))
-            t.daemon = True
-            threads.append(t)
+    for device_idx in devices[:len(work_groups)]:
+        t = threading.Thread(target = work_thread, args = (device_idx,))
+        t.daemon = True
+        threads.append(t)
     try:
         for t in threads:
             t.start()
@@ -1310,7 +1314,10 @@ def advance_state_parallel(
     summed rfn/cos/sqnr over the reference rows and the number of rows measured. Rows in bad_rows are
     skipped; rows whose advanced state comes out non-finite are added to it.
     """
-    shards = calibration_row_shards(len(state), devices, device_ratios)
+    # Dynamic row work queue: advance_state_parallel is often PCIe-bound on wide multi-stream
+    # states, so pulling rows dynamically balances heterogeneous PCIe links without tail idle
+    next_row = [0]
+    num_rows = len(state)
     lock = threading.Lock()
     progress_count = [0]
     sums = [0.0, 0.0, 0.0, 0]
@@ -1318,9 +1325,12 @@ def advance_state_parallel(
     def make_worker(t_idx):
         def worker():
             module = modules[t_idx]
-            t0 = time.time()
-            done_rows = 0
-            for i in shards[t_idx]:
+            while True:
+                with lock:
+                    i = next_row[0]
+                    if i >= num_rows:
+                        break
+                    next_row[0] = i + 1
                 if i in bad_rows:
                     with lock:
                         progress_count[0] += 1
@@ -1329,18 +1339,22 @@ def advance_state_parallel(
                     "attn_mode": "flash_attn_nc",
                     "input_ids": original_input_ids[i],
                 }
-                state[i] = module.prepare_for_device(state[i], params)
                 row_bad = False
                 if i < num_ref_states or not is_last_module:
+                    cpu_state = state[i]
+                    x_dev = module.prepare_for_device(cpu_state, params)
                     get_preserve(i, params)
-                    rs = module.forward(state[i], params)
-                    if not torch.isfinite(rs).all().item():
+                    rs = module.forward(x_dev, params)
+                    finite_t = torch.isfinite(rs).all()
+                    state[i] = store_state(rs, cpu_state)
+                    if not finite_t.item():
                         row_bad = True
                         with lock:
                             bad_rows.add(i)
                         print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-                    state[i] = store_state(rs)
                     put_preserve(i, params)
+                    rs = None
+                    x_dev = None
                 ref = ref_states.get(i) if i < num_ref_states else None
                 if ref is not None and have_linears and not row_bad:
                     ref = ref.to(state[i].device)
@@ -1351,11 +1365,9 @@ def advance_state_parallel(
                         sums[1] += cos
                         sums[2] += sq
                         sums[3] += 1
-                done_rows += 1
                 with lock:
                     progress_count[0] += 1
             torch.cuda.synchronize(torch.device(devices[t_idx]))
-            auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
         return worker
 
     run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
@@ -1914,15 +1926,19 @@ def main(args, job_state):
                             "attn_mode": "flash_attn_nc",
                             "input_ids": original_input_ids[i],
                         }
-                        state[i] = module.prepare_for_device(state[i], params)
                         if i < num_ref_states or idx < len(model.modules) - 1:
+                            cpu_state = state[i]
+                            x_dev = module.prepare_for_device(cpu_state, params)
                             get_preserve(i, params)
-                            rs = module.forward(state[i], params)
-                            if not torch.isfinite(rs).all().item():
+                            rs = module.forward(x_dev, params)
+                            finite_t = torch.isfinite(rs).all()
+                            state[i] = store_state(rs, cpu_state)
+                            if not finite_t.item():
                                 bad_rows.add(i)
                                 print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-                            state[i] = store_state(rs)
                             put_preserve(i, params)
+                            rs = None
+                            x_dev = None
                         ref = ref_states.get(i) if i < num_ref_states else None
                         if ref is not None and len(linears) and i not in bad_rows:
                             ref = ref.to(state[i].device)
