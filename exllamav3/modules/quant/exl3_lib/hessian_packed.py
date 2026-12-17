@@ -8,7 +8,9 @@ Block (bi, bj) with bi <= bj lives at index bi * nb - bi * (bi - 1) / 2 + (bj - 
 triangle of the nb x nb block grid.
 """
 
+import os
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -80,6 +82,46 @@ def _syrk_packed_kernel(
     tl.store(out, tl.load(out) + acc)
 
 
+_DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
+
+
+def _use_cublas_accumulate(device: torch.device) -> bool:
+    """Use cuBLAS FP32 SYRK on SM103 (GB300), where Triton _syrk_packed_kernel deadlocks a single SM.
+
+    Override explicitly via EXLLAMA_HESSIAN_CUBLAS=1 (force cuBLAS) or =0 (force Triton).
+    """
+    override = os.environ.get("EXLLAMA_HESSIAN_CUBLAS")
+    if override is not None:
+        return override.strip().lower() in ("1", "true", "yes")
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cap = _DEVICE_CAP_CACHE.get(idx)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(device)
+        _DEVICE_CAP_CACHE[idx] = cap
+    return cap == (10, 3)
+
+
+def _accumulate_cublas_(packed: torch.Tensor, x: torch.Tensor):
+    """Fallback packed upper-triangle accumulation via cuBLAS FP32 GEMM (H += x^T x)."""
+    B = PACK_BLOCK
+    T, n = x.shape
+    if T == 0:
+        return
+    nb = -(-n // B)
+    pad = nb * B - n
+    xf = x.float()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    h_full = xf.T @ xf
+    hv = h_full.view(nb, B, nb, B).permute(0, 2, 1, 3)
+    blocks = packed.view(-1, B, B)
+    start = 0
+    for bi in range(nb):
+        row_len = nb - bi
+        blocks[start : start + row_len].add_(hv[bi, bi:])
+        start += row_len
+
+
 def accumulate_(packed: torch.Tensor, x: torch.Tensor):
     """packed += x^T x over the rows of x (T, n), fp32 accumulation. Half/bfloat16 inputs run on the tensor
     cores (their products are exact in fp32); fp32 inputs take the IEEE path"""
@@ -93,6 +135,9 @@ def accumulate_(packed: torch.Tensor, x: torch.Tensor):
     if T == 0:
         return
     with torch.cuda.device(packed.device):
+        if _use_cublas_accumulate(packed.device):
+            _accumulate_cublas_(packed, x)
+            return
         _syrk_packed_kernel[(num_blocks(n),)](
             x, packed, T, n, -(-n // PACK_BLOCK), x.stride(0),
             B = PACK_BLOCK, BK = _BK, FLUSH = _FLUSH, IEEE = x.dtype == torch.float,
