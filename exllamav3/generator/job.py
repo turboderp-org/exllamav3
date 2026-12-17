@@ -1760,6 +1760,10 @@ class Job:
             )
         elif self.generator.draft_model:
             if self.generator.mtp_draft:
+                # After the first decode this is a recurrent target replay. A private MTP cache
+                # isn't recurrent: its prefix is intact, including the input to retry.
+                if self.time_first_token is not None and not self.generator.draft_model.caps.get("draft_uses_target_cache"):
+                    return
                 target_hidden = params.get("export_states")[-1]
                 self.mtp_last_aux = [s[:, -1:].clone() for s in params["export_states"][:-1]]
                 carry_hidden = seq.mtp_carry_hidden

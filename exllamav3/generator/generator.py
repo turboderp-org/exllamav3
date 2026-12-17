@@ -2056,6 +2056,27 @@ class Generator:
         p_cache_seqlens = params.get("cache_seqlens")
         params = None
 
+        # A zero window or a job without a carry skips the MTP pass for the whole batch. A hybrid
+        # suffix match can still supply proposals, but hasn't written the input token's K/V either.
+        private_mtp = self.draft_model and self.mtp_draft and not self.draft_model.caps.get("draft_uses_target_cache")
+        if private_mtp and (draft_tokens is None or self.hybrid_draft_tokens and
+                            any(job.mtp_last_hidden is None for job in batch_jobs)):
+            # At position zero use the same zero state as prompt prefill. A retry after a rewind
+            # also has no carry, but its input is unchanged and already has valid K/V.
+            rows = [i for i, job in enumerate(batch_jobs) if job.mtp_last_hidden is not None or not seq_kvp[i]]
+            if rows:
+                hidden = [batch_jobs[i].mtp_last_hidden if seq_kvp[i] else torch.zeros_like(p_export_states[-1][:1, :1])
+                          for i in rows]
+                sel = slice(None) if len(rows) == batch_size else rows
+                self.draft_model.prefill(batch_ids[sel, :1], {
+                    "attn_mode": "flash_attn",
+                    "block_table": block_index[sel],
+                    "cache": self.draft_cache,
+                    "cache_seqlens": p_cache_seqlens[sel],
+                    "indexed_embeddings": active_embeddings,
+                    "target_hidden": hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim = 0),
+                })
+
         # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
         # queued GPU execution as much as possible.
         for job in batch_jobs:
@@ -2450,11 +2471,13 @@ class Generator:
                 accepted_length = accepted_lengths[accepted_idx]
                 accepted_idx += 1
 
-                # A banned-string rewind invalidated this job's carry; leave it unset so drafting pauses until the
-                # next target forward provides a fresh one, and don't propagate hidden states from the abandoned
-                # window into the draft cache
-                if id(job) in rewound_jobs:
-                    continue
+                # On a banned-string rewind the retry reuses its input token. If it falls inside
+                # this window, repair through that input, not through the abandoned proposals.
+                rewound = id(job) in rewound_jobs
+                if rewound:
+                    accepted_length = len(job.sequences[0].sequence_ids) - seq_kvp[a_idx]
+                    if not private_mtp or accepted_length <= 1:
+                        continue
 
                 # Position K was drafted from the last target state already. Replace accepted
                 # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
@@ -2469,6 +2492,9 @@ class Generator:
                             "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
                         },
                     )
+
+                if rewound:
+                    continue
 
                 # The next unprocessed token is paired with the preceding target hidden state, and with
                 # anything else the drafter had the target export for that position
