@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include "hc_mix.cuh"
 #include <c10/cuda/CUDAGuard.h>
@@ -1083,8 +1084,8 @@ void gr_dots_decode_tiled_kernel
     }
 }
 
-template <int H, int UNROLL, int RB, bool HALF_OUT, bool FOLD_APPLY, typename Y_T>
-__global__ __launch_bounds__(H * 32)
+template <int H, int UNROLL, int RB, bool HALF_OUT, bool FOLD_APPLY, typename Y_T, int CPB = 1>
+__global__ __launch_bounds__(H * 32 * CPB)
 void gr_finalize_decode_kernel
 (
     float* __restrict__ streams,         // (R, H, D), updated in place when FOLD_APPLY
@@ -1101,10 +1102,14 @@ void gr_finalize_decode_kernel
     const float rms_eps
 )
 {
+    // CPB column quads per block (one group of H warps each): rmr_s / t_s are computed once per block
+    // and shared by all CPB quads, which divides the per-block re-reads of dots (R * (LR + H) floats)
+    // by CPB. Every output is still produced by the same arithmetic in the same order.
     const int R = (RB == 1) ? 1 : R_arg;
-    const int c = blockIdx.x;
     const int tid = threadIdx.x;
-    const int h = tid >> 5;
+    const int cq = (CPB == 1) ? 0 : (tid >> 5) / H;
+    const int c = blockIdx.x * CPB + cq;
+    const int h = (CPB == 1) ? (tid >> 5) : ((tid >> 5) - cq * H);
     const int lane = tid & 31;
     const int D4 = D / 4;
     const int lr2 = LR / 2;
@@ -1132,7 +1137,7 @@ void gr_finalize_decode_kernel
 
     const float inv_h = 1.0f / (float) H;
     const float4* dots4 = (const float4*) dots;
-    for (int idx = tid; idx < R * LR; idx += H * 32)
+    for (int idx = tid; idx < R * LR; idx += H * 32 * CPB)
     {
         const int r = idx / LR, i = idx - r * LR;
         float4 d4 = dots4[(size_t) r * (M + 1) + i];
@@ -1191,7 +1196,7 @@ void gr_finalize_decode_kernel
         }
     }
 
-    __shared__ float4 sh_o[RB][H];
+    __shared__ float4 sh_o[CPB][RB][H];
     const half2* wq = (const half2*) (w + (size_t) h * D + 4 * c);
     float2 w0, w1;
     if (lane == 0) { w0 = __half22float2(wq[0]); w1 = __half22float2(wq[1]); }
@@ -1236,7 +1241,7 @@ void gr_finalize_decode_kernel
                 s4[c] = sv;
             }
             const float coef = rmr_s[r * H + h] * inv_h;
-            sh_o[q][h] = make_float4(
+            sh_o[cq][q][h] = make_float4(
                 sigmoidf_(gx) * coef * w0.x * sv.x,
                 sigmoidf_(gy) * coef * w0.y * sv.y,
                 sigmoidf_(gz) * coef * w1.x * sv.z,
@@ -1245,25 +1250,93 @@ void gr_finalize_decode_kernel
         }
     }
     __syncthreads();
-    if (tid < R)
+    if (tid < R * CPB)
     {
-        const int r = tid;
-        float4 o = sh_o[r][0];
+        const int oq = (CPB == 1) ? 0 : tid / R;
+        const int r = tid - oq * R;
+        const int oc = blockIdx.x * CPB + oq;
+        float4 o = sh_o[oq][r][0];
         #pragma unroll
         for (int hh = 1; hh < H; ++hh)
         {
-            o.x += sh_o[r][hh].x; o.y += sh_o[r][hh].y;
-            o.z += sh_o[r][hh].z; o.w += sh_o[r][hh].w;
+            o.x += sh_o[oq][r][hh].x; o.y += sh_o[oq][r][hh].y;
+            o.z += sh_o[oq][r][hh].z; o.w += sh_o[oq][r][hh].w;
         }
         if constexpr (HALF_OUT)
         {
             half2* out2 = (half2*) ((half*) mixed + (size_t) r * D);
-            out2[c * 2] = __floats2half2_rn(o.x, o.y);
-            out2[c * 2 + 1] = __floats2half2_rn(o.z, o.w);
+            out2[oc * 2] = __floats2half2_rn(o.x, o.y);
+            out2[oc * 2 + 1] = __floats2half2_rn(o.z, o.w);
         }
         else
-            ((float4*) ((float*) mixed + (size_t) r * D))[c] = o;
+            ((float4*) ((float*) mixed + (size_t) r * D))[oc] = o;
     }
+}
+
+// Column quads per gr_finalize_decode_kernel block (EXL3_ROCM_GR_FIN_CPB, ROCm only; CUDA keeps 1):
+// unset = auto (gfx1201: 2 up to 4 rows, 4 above; other devices 1), 1 = off, 2 / 4 = fixed.
+// Auto stays at 1 off gfx1201: on gfx1200 (RX 9060 XT) 2 or 4 quads per block cost ~5 % single-row decode.
+#if defined(USE_ROCM)
+static inline bool gr_fin_cpb_auto_device()
+{
+    static int ok[64] = {};   // 0 = unknown, 1 = yes, 2 = no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!ok[dev])
+    {
+        cudaDeviceProp prop;
+        ok[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                   std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0) ? 1 : 2;
+    }
+    return ok[dev] == 1;
+}
+#endif
+
+static inline int gr_fin_cpb(int R, int D)
+{
+#if defined(USE_ROCM)
+    static const int mode = []{
+        const char* e = std::getenv("EXL3_ROCM_GR_FIN_CPB");
+        if (!e || !e[0]) return 0;
+        const int v = std::atoi(e);
+        return (v == 2 || v == 4) ? v : 1;
+    }();
+    const int cpb = mode ? mode : (gr_fin_cpb_auto_device() ? (R <= 4 ? 2 : 4) : 1);
+    if (cpb > 1 && (D / 4) % cpb == 0) return cpb;
+#endif
+    return 1;
+}
+
+template <int RB, bool HALF_OUT, bool FOLD_APPLY, typename Y_T>
+static void gr_finalize_decode_launch
+(
+    const int cpb,
+    const int grid_c,
+    const size_t smem,
+    cudaStream_t stream,
+    float* streams,
+    const Y_T* y_prev,
+    const float* post_prev,
+    const float* dots,
+    const half* upt,
+    const half* w,
+    float* post,
+    void* mixed,
+    const int D,
+    const int LR,
+    const int R,
+    const float rms_eps
+)
+{
+    if (cpb == 4)
+        gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB, HALF_OUT, FOLD_APPLY, Y_T, 4><<<grid_c / 4, 4 * 32 * 4, smem, stream>>>
+            (streams, y_prev, post_prev, dots, upt, w, post, mixed, D, LR, R, rms_eps);
+    else if (cpb == 2)
+        gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB, HALF_OUT, FOLD_APPLY, Y_T, 2><<<grid_c / 2, 4 * 32 * 2, smem, stream>>>
+            (streams, y_prev, post_prev, dots, upt, w, post, mixed, D, LR, R, rms_eps);
+    else
+        gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB, HALF_OUT, FOLD_APPLY, Y_T, 1><<<grid_c, 4 * 32, smem, stream>>>
+            (streams, y_prev, post_prev, dots, upt, w, post, mixed, D, LR, R, rms_eps);
 }
 
 #if !defined(USE_ROCM)
@@ -2457,6 +2530,11 @@ void gr_mix
         const int grid_a = M * 4 + 4;
         const int grid_a_tiled = ((M + GR_DECODE_TILED_JB - 1) / GR_DECODE_TILED_JB) * 4 + 4;
         const int grid_c = D / 4;
+        const int fin_cpb = gr_fin_cpb(R, D);
+
+        #define GR_FIN_EXPAND(...) __VA_ARGS__
+        #define GR_FIN_LAUNCH(RB_, HO, FOLD, Y_T, ARGS) \
+            gr_finalize_decode_launch<RB_, HO, FOLD, Y_T>(fin_cpb, grid_c, smem_dec, stream, GR_FIN_EXPAND ARGS)
 
         if (fold_fast)
         {
@@ -2464,19 +2542,15 @@ void gr_mix
                 gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                if (hout) GR_FIN_LAUNCH(1, true, true, Y_T, (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps)); \
+                else      GR_FIN_LAUNCH(1, false, true, Y_T, (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps));
 
             #define LAUNCH_FOLD_TILED(RB_, Y_T) \
                 gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, false, true, Y_T><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                if (hout) GR_FIN_LAUNCH(RB_, true, true, Y_T, (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps)); \
+                else      GR_FIN_LAUNCH(RB_, false, true, Y_T, (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps));
 
             if (R == 1)      { if (yp_half) { LAUNCH_FOLD_1(half) }          else { LAUNCH_FOLD_1(float) } }
             else if (R == 2) { if (yp_half) { LAUNCH_FOLD_TILED(2, half) }   else { LAUNCH_FOLD_TILED(2, float) } }
@@ -2493,10 +2567,8 @@ void gr_mix
                 else      gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                if (hout) GR_FIN_LAUNCH(1, true, false, float, (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps)); \
+                else      GR_FIN_LAUNCH(1, false, false, float, (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps));
 
             #define LAUNCH_DEC_TILED(RB_) \
                 if (ws_p) gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, true, false, float><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
@@ -2504,10 +2576,8 @@ void gr_mix
                 else      gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, false, false, float><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                if (hout) GR_FIN_LAUNCH(RB_, true, false, float, (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps)); \
+                else      GR_FIN_LAUNCH(RB_, false, false, float, (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps));
 
             if (R == 1)      { LAUNCH_DEC_1() }
             else if (R == 2) { LAUNCH_DEC_TILED(2) }
@@ -2515,6 +2585,8 @@ void gr_mix
             else             { LAUNCH_DEC_TILED(8) }
             #undef LAUNCH_DEC_1
             #undef LAUNCH_DEC_TILED
+            #undef GR_FIN_LAUNCH
+            #undef GR_FIN_EXPAND
         }
         cuda_check(cudaPeekAtLastError());
         return;
