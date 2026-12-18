@@ -3,8 +3,9 @@ from abc import ABC, abstractmethod
 from collections import deque
 import math
 import os
-from typing import Type
+from typing import NamedTuple, Type
 import torch
+from ..ext import exllamav3_ext as ext
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..model import Model, Config
@@ -32,7 +33,6 @@ def alloc_sysmem_views(
         return None, ts, ts
 
     import math
-    from ..ext import exllamav3_ext as ext
     from ..util.pinned_arena import PinnedArena
 
     align = 256
@@ -60,6 +60,39 @@ def alloc_sysmem_views(
         arena.close()
         raise
     return arena, host_slices, dev_views
+
+
+FP32_STATE_FORMAT = ext.GDN_STATE_FP32
+FP16_STATE_FORMAT = ext.GDN_STATE_FP16
+
+RECURRENT_STATE_FORMATS = {"fp16": FP16_STATE_FORMAT, "fp32": FP32_STATE_FORMAT} | {
+    f"int{bits}": bits for bits in ext.GDN_SUPPORTED_STATE_BITS
+}
+
+DEFAULT_STATE_FORMAT_NAME = "int12"
+DEFAULT_STATE_FORMAT = RECURRENT_STATE_FORMATS[DEFAULT_STATE_FORMAT_NAME]
+
+
+def is_packed_state_format(state_format: int) -> bool:
+    return state_format in ext.GDN_SUPPORTED_STATE_BITS
+
+
+def state_format_dtype(state_format: int) -> torch.dtype:
+    if state_format == FP32_STATE_FORMAT:
+        return torch.float
+    if state_format == FP16_STATE_FORMAT:
+        return torch.half
+    if is_packed_state_format(state_format):
+        return torch.int8
+    raise ValueError(f"invalid recurrent state format: {state_format}")
+
+
+class RecurrentState(NamedTuple):
+    """State format, state pool and packed scales of a recurrent scan."""
+    state_format: int
+    state: torch.Tensor
+    scales: torch.Tensor | None
+
 
 class CacheLayer(ABC):
     """
@@ -164,7 +197,7 @@ class Cache:
         layer_type: Type[CacheLayer] | None = None,
         max_batch_size: int = 16,
         max_history: int = 0,
-        recurrent_dtype: torch.dtype = torch.half,
+        recurrent_state_format: int = DEFAULT_STATE_FORMAT,
         sysmem: bool | None = None,
         sysmem_num_layers: int | None = None,
         **kwargs
@@ -194,13 +227,11 @@ class Cache:
             recurrent models, this should be equal to the number of draft tokens. The recurrent state itself is
             two rows per batch item regardless of this value.
 
-        :param recurrent_dtype:
-            Storage dtype of the recurrent state of GatedDeltaNet and KDA layers: torch.half (default), or
-            torch.float for twice the state pool and checkpoint size. The scans compute in fp32 either way and
-            round once per pass on the store; on these layers fp16 storage moves next-token distributions no more
-            than regrouping a prefill does. Mamba2 layers keep fp32 regardless: their state spans a far wider
-            dynamic range (a quarter of it below fp16's normal range), and the per-step rounding accumulates over
-            a long generation. bf16 is not offered, its 8-bit mantissa is far worse than fp16 here
+        :param recurrent_state_format:
+            Integer state format ID (values of RECURRENT_STATE_FORMATS). Default is DEFAULT_STATE_FORMAT (int12).
+            Packed formats require scan geometry supported by the GDN/KDA layer.
+            Mamba2 layers always use fp32. Scans compute in fp32 and round once on store for fp16 and
+            packed formats.
         :param k_bits:
             If layer_type == CacheLayer_quant, bits per element of the quantized keys tensor
 
@@ -290,8 +321,8 @@ class Cache:
                     ls = layer.make_layer_state(self.layer_type, kwargs, max_batch_size, max_history, id(self))
                 else:
                     ls = layer.layer_state_cls(layer, max_batch_size, max_history, id(self))
-                if recurrent_dtype != torch.float and hasattr(ls, "set_state_dtype") and not getattr(layer, "mamba2", False):
-                    ls.set_state_dtype(recurrent_dtype)
+                if hasattr(ls, "set_state_format"):
+                    ls.set_state_format(recurrent_state_format)
                 self.recurrent_layers[instance] = ls
 
         # Attach

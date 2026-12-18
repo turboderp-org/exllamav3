@@ -4,6 +4,9 @@ teacher-forced logit runs the feature tests compare.
 
     with load_model(model_dir, device, "-mcs", "8") as lm:
         logits = prefill_decode_logits(lm, ids, decode_steps = 16)
+
+Recurrent-state variants: has_gdn_kda_state checks for a GDN or KDA layer, state_format_variants lists the explicit
+state formats with their model_init arguments and cache kwargs.
 """
 
 import argparse
@@ -107,6 +110,25 @@ def load_model(model_dir: str, device: torch.device | None, *args: str, cache_to
         del model, cache, draft_model, draft_cache
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def has_gdn_kda_state(model):
+    """True if the model has a GDN or KDA recurrent layer. Mamba2 layers are excluded."""
+    from exllamav3.modules.gated_delta_net import GDNLayerState
+    return any(
+        getattr(m, "layer_state_cls", None) is GDNLayerState and not getattr(m, "mamba2", False)
+        for m in model.get_recurrent_layers()
+    )
+
+
+def state_format_variants():
+    """Explicit state-format e2e variants keyed by name. Each entry has "cli" (model_init arguments) and "cache"
+    (Cache kwargs)."""
+    from exllamav3.cache.cache import FP16_STATE_FORMAT, FP32_STATE_FORMAT
+    return {
+        "fp16_state": {"cli": ["-rsf", "fp16"], "cache": {"recurrent_state_format": FP16_STATE_FORMAT}},
+        "fp32_state": {"cli": ["-rs32"], "cache": {"recurrent_state_format": FP32_STATE_FORMAT}},
+    }
 
 
 @torch.inference_mode()

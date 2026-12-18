@@ -10,7 +10,9 @@ from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from .gated_rmsnorm import GatedRMSNorm
-from ..cache import Cache
+from ..cache import (
+    Cache, FP32_STATE_FORMAT, RecurrentState, is_packed_state_format, state_format_dtype,
+)
 from ..util.tensor import g_tensor_cache
 from .multilinear import SlicedMultiLinear
 import os
@@ -51,11 +53,12 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
                    spec_row: int | None, spec_shape: tuple | None, base_row: int, scratch_row: int):
     """Roll one sequence's recurrent layer states back `num_tokens` tokens after a speculative
     pass that recorded `last_history` tokens of history, in a handful of launches per device.
-    With layer-split loading a single cache's GDN layers span multiple devices, so jobs are
-    grouped by the device each layer's state lives on (launching them all under one device index
-    dereferences foreign pointers). Only GDNLayerState instances (GDN and Mamba2 alike) are
-    batched; any other recurrent-state type sharing the same cache (e.g. SWA, short-conv) falls
-    back to its own .rewind() call, unchanged.
+    With layer-split loading a single cache's GDN, KDA and Mamba2 layers span multiple devices, so
+    jobs are grouped by the device each layer's state lives on (launching them all under one device
+    index dereferences foreign pointers).
+    Only GDNLayerState instances (GDN, KDA and Mamba2 alike) are batched. Any other recurrent-state
+    type sharing the same cache (e.g. SWA, short-conv) falls back to its own .rewind() call,
+    unchanged.
 
     Two halves. The conv ring is copied back (batched_conv_rewind). The recurrent state has no
     per-token snapshots: the pass advanced the scratch row from the untouched base row, so the
@@ -281,13 +284,13 @@ class GDNState:
 
 
 class GDNLayerState:
-    """One recurrent layer's state for every sequence slot of a cache (GDN and Mamba2 share it):
+    """One recurrent layer's state for every sequence slot of a cache (GDN, KDA and Mamba2 share it):
     the conv ring (conv_kernel_size + max_history columns, so a speculative pass of up to
     max_history + 1 tokens can be rolled back), the recurrent-state pool with two rows per slot
     (see GDNState), and the staged scan inputs of the last speculative pass, which a rewind
     replays. The staging buffers are sized for max_batch_size passes of max_history + 1 tokens
     and allocated with the rest of the state, so a long speculative pass never allocates at
-    run time"""
+    run time. Packed formats store an fp16 scale pool with the same two rows per slot."""
 
     def __init__(
         self,
@@ -295,22 +298,18 @@ class GDNLayerState:
         max_batch_size: int,
         max_history: int,
         cache_id: int,
-        state_dtype: torch.dtype = torch.float,
+        state_format: int = FP32_STATE_FORMAT,
     ):
         self.module = module
+        self.device = None
+        self.max_history = max_history
+        self.max_batch_size = max_batch_size
+        self.cache_id = cache_id
+        # Storage dtype follows the state format. Scan kernels compute in fp32.
+        self.set_state_format(state_format)
         self.conv_state = torch.empty(
             (max_batch_size, module.fdim_qkv, module.conv_kernel_size + max_history),
             dtype = torch.bfloat16,
-            device = "meta"
-        )
-        # The recurrent state is stored in fp16 (the cache's default for GDN and KDA layers) or in
-        # fp32 (Cache(recurrent_dtype = torch.float); Mamba2 layers always). The scan kernels
-        # compute in fp32 either way and round once per pass on the store; the chunked prefill
-        # kernels take and return fp32
-        assert state_dtype in (torch.float, torch.half), "recurrent state dtype must be float32 or float16"
-        self.recurrent_state = torch.empty(
-            (2 * max_batch_size, 1, module.num_v_heads, module.k_head_dim, module.v_head_dim),
-            dtype = state_dtype,
             device = "meta"
         )
         # Staged scan inputs, flat rows. A pass of (bsz, seqlen) stages row-major: the first
@@ -330,42 +329,79 @@ class GDNLayerState:
         # (bsz, tokens, token stride) of the pass the staging buffers currently hold
         self.spec_shape = None
         self._rewind_layer = None
-        self.device = None
-        self.max_history = max_history
-        self.max_batch_size = max_batch_size
-        self.cache_id = cache_id
 
 
-    def set_state_dtype(self, dtype: torch.dtype):
-        """Storage dtype of the recurrent-state pool, settable until the state is allocated"""
-        assert self.device is None, "recurrent state dtype must be set before the state is allocated"
-        assert dtype in (torch.float, torch.half), "recurrent state dtype must be float32 or float16"
-        self.recurrent_state = torch.empty_like(self.recurrent_state, dtype = dtype)
+    @property
+    def packed(self) -> bool:
+        return is_packed_state_format(self.state_format)
+
+
+    def set_state_format(self, state_format: int):
+        """Set the state format before alloc(): pins Mamba2 to fp32, validates packed scan geometry, and builds or
+        replaces the meta state and scale pools."""
+        assert self.device is None, "recurrent state format must be set before state allocation"
+        m = self.module
+        if getattr(m, "mamba2", False):
+            state_format = FP32_STATE_FORMAT
+        dtype = state_format_dtype(state_format)
+        if is_packed_state_format(state_format):
+            ext.check_gdn_scan_geometry(m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim)
+        self.state_format = state_format
+        rows = 2 * self.max_batch_size
+        if self.packed:
+            # Packed pool: int8 [rows, 1, nv, dk / 32, bits, dv, word_bytes] with fp16 scales [rows, 1, nv, dk / 32, dv]
+            slices = m.k_head_dim // ext.GDN_K_SLICE_SIZE
+            word_bytes = ext.GDN_PACKING_WORD_BYTES
+            bits = state_format
+            state_shape = (rows, 1, m.num_v_heads, slices, bits, m.v_head_dim, word_bytes)
+            scales_shape = (rows, 1, m.num_v_heads, slices, m.v_head_dim)
+            self.recurrent_scales = torch.empty(scales_shape, dtype = torch.half, device = "meta")
+        else:
+            state_shape = (rows, 1, m.num_v_heads, m.k_head_dim, m.v_head_dim)
+            self.recurrent_scales = None
+        self.recurrent_state = torch.empty(state_shape, dtype = dtype, device = "meta")
 
 
     def get_checkpoint_size(self):
-        return (
-            self.module.fdim_qkv * self.module.conv_kernel_size * 2 +
-            self.module.num_v_heads * self.module.k_head_dim * self.module.v_head_dim * self.recurrent_state.element_size()
+        size = (self.module.fdim_qkv * self.module.conv_kernel_size * 2 +
+                self.recurrent_state[0].numel() * self.recurrent_state.element_size())
+        if self.packed:
+            size += self.recurrent_scales[0].numel() * self.recurrent_scales.element_size()
+        return size
+
+
+    def scan_state(self):
+        return RecurrentState(
+            state_format = self.state_format,
+            state = self.recurrent_state,
+            scales = self.recurrent_scales,
         )
 
 
-    def _tensors(self):
-        return [self.conv_state, self.recurrent_state, self.spec_conv, self.spec_beta, self.spec_g]
+    def _storage_tensors(self):
+        tensors = list(self.get_state_tensors())
+        if self.packed:
+            tensors.append(self.recurrent_scales)
+        tensors += [self.spec_conv, self.spec_beta, self.spec_g]
+        return tensors
 
 
     def storage_size(self):
-        return sum(t.numel() * t.element_size() for t in self._tensors())
+        return sum(t.numel() * t.element_size() for t in self._storage_tensors())
 
 
     def alloc(self, device):
         self.conv_state = torch.empty_like(self.conv_state, device = device)
         self.recurrent_state = torch.empty_like(self.recurrent_state, device = device)
+        if self.packed:
+            self.recurrent_scales = torch.empty_like(self.recurrent_scales, device = device)
         self.spec_conv = torch.empty_like(self.spec_conv, device = device)
         self.spec_beta = torch.empty_like(self.spec_beta, device = device)
         self.spec_g = torch.empty_like(self.spec_g, device = device)
         self.conv_state.zero_()
         self.recurrent_state.zero_()
+        if self.packed:
+            self.recurrent_scales.zero_()
         self.spec_shape = None
         self._rewind_layer = None
         self.device = device
@@ -374,6 +410,8 @@ class GDNLayerState:
     def free(self):
         self.conv_state = torch.empty_like(self.conv_state, device = "meta")
         self.recurrent_state = torch.empty_like(self.recurrent_state, device = "meta")
+        if self.packed:
+            self.recurrent_scales = torch.empty_like(self.recurrent_scales, device = "meta")
         self.spec_conv = torch.empty_like(self.spec_conv, device = "meta")
         self.spec_beta = torch.empty_like(self.spec_beta, device = "meta")
         self.spec_g = torch.empty_like(self.spec_g, device = "meta")
@@ -386,13 +424,13 @@ class GDNLayerState:
         if self.device is not None:
             self.conv_state[idx].zero_()
             self.recurrent_state[2 * idx : 2 * idx + 2].zero_()
+            if self.packed:
+                self.recurrent_scales[2 * idx : 2 * idx + 2].zero_()
 
 
     def get_state_tensors(self):
-        return (
-            self.conv_state,
-            self.recurrent_state,
-        )
+        """Conv ring and recurrent state buffers used by other modules. Packed scales are exposed through scan_state()."""
+        return self.conv_state, self.recurrent_state
 
 
     def staged_views(self, bsz: int, seqlen: int):
@@ -455,7 +493,8 @@ class GDNLayerState:
                 num_v_heads = m.num_v_heads,
                 k_head_dim = m.k_head_dim,
                 v_head_dim = m.v_head_dim,
-                state_half = self.recurrent_state.dtype == torch.half,
+                state_format = self.state_format,
+                scales = self.recurrent_scales.data_ptr() if self.packed else 0,
                 step_qkv_dim = self.step_qkv_dim,
                 steps_per_token = self.num_householder,
             )
@@ -463,46 +502,49 @@ class GDNLayerState:
 
 
     def stash(self, slot, position: int = 0, parity: int = 0):
+        """(state, conv) for unpacked states, (state, scales, conv) for packed states."""
         cdim = self.module.conv_kernel_size
         row = 2 * slot + parity
-        return (
-            host_copy(self.recurrent_state[row : row + 1]),
-            host_copy(self.conv_state[slot, :, :cdim])
-        )
+        state = host_copy(self.recurrent_state[row : row + 1])
+        conv = host_copy(self.conv_state[slot, :, :cdim])
+        if not self.packed:
+            return state, conv
+        return state, host_copy(self.recurrent_scales[row : row + 1]), conv
 
 
     def unstash(self, slot, stashed, position: int = 0, parity: int = 0):
         cdim = self.module.conv_kernel_size
-        s, c = stashed
         row = 2 * slot + parity
-        self.recurrent_state[row : row + 1].copy_(s)
-        self.conv_state[slot, :, :cdim].copy_(c)
+        if not self.packed:
+            state, conv = stashed
+        else:
+            state, scales, conv = stashed
+            self.recurrent_scales[row : row + 1].copy_(scales)
+        self.recurrent_state[row : row + 1].copy_(state)
+        self.conv_state[slot, :, :cdim].copy_(conv)
 
 
     def tp_stash_pieces(self):
-        """
-        How this rank's stash maps into the layout-independent checkpoint the disk tier stores, one entry per
-        stashed tensor: the split dimension, its full size, and (local start, local end, canonical start)
-        pieces. The recurrent state is split by v head; the conv state's channels are the q, k and v
-        projections' rows in sequence, each split by its own head range. None for a tensor that is not split.
-        """
+        """Map this rank's stash into the checkpoint, one entry per tensor in stash() order.
+
+        Packed states stash (state, scales, conv), unpacked states (state, conv). None entries when the module is not split across ranks."""
         m = self.module
         first = getattr(m, "tp_kv_first", None)
         if first is None:
-            return [None, None]
+            return [None] * (3 if self.packed else 2)
         nk, nv, kd, vd = m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim
         gk = m.tp_k_heads_total
         G = nv // nk
         P = getattr(m, "num_householder", 1)
         assert m.fdim_qkv == (1 + P) * nk * kd + P * nv * vd, "conv channel layout differs from q|k|v, cannot map the stash"
-        return [
-            {"dim": 2, "total": gk * G, "pieces": [(0, nv, first * G)]},
-            {"dim": 0, "total": (1 + P) * gk * kd + P * gk * G * vd, "pieces": [
-                (0, nk * kd, first * kd),
-                (nk * kd, (1 + P) * nk * kd, (gk + first * P) * kd),
-                ((1 + P) * nk * kd, m.fdim_qkv, (1 + P) * gk * kd + first * G * P * vd),
-            ]},
-        ]
+
+        state_mapping = {"dim": 2, "total": gk * G, "pieces": [(0, nv, first * G)]}
+        conv_mapping = {"dim": 0, "total": (1 + P) * gk * kd + P * gk * G * vd, "pieces": [
+            (0, nk * kd, first * kd),
+            (nk * kd, (1 + P) * nk * kd, (gk + first * P) * kd),
+            ((1 + P) * nk * kd, m.fdim_qkv, (1 + P) * gk * kd + first * G * P * vd),
+        ]}
+        return [state_mapping, state_mapping, conv_mapping] if self.packed else [state_mapping, conv_mapping]
 
 
     def tp_export(self, plan):
@@ -512,7 +554,7 @@ class GDNLayerState:
                 "cache_id": self.cache_id,
                 "max_history": self.max_history,
                 "max_batch_size": self.max_batch_size,
-                "state_dtype": self.recurrent_state.dtype,
+                "state_format": self.state_format,
             }
         }
 
@@ -1496,12 +1538,14 @@ class GatedDeltaNet(Module):
                 rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
-            conv_state, recurrent_state = rsl.get_state_tensors()
+            scan_state = rsl.scan_state()
+            conv_state = rsl.conv_state
             save_state = True
         else:
             recurrent_slots = slots_scan = slots_scan_in = None
             rsl = None
-            conv_state, recurrent_state = None, None
+            conv_state = None
+            scan_state = None
             save_state = False
             save_history = False  # no SD without prior state, for simplicity
             scan_history = False
@@ -1559,7 +1603,9 @@ class GatedDeltaNet(Module):
             if save_history:
                 stage(bsz, seqlen)   # records the pass shape for the rewind (step 0 shares the one-token slot's rows)
             y = torch.empty_like(x, dtype = self.out_dtype or torch.half)
-            self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in, use_lora)
+            self.bc.run_bszN(x, y, conv_state, scan_state.state, recurrent_slots, slots_scan, save_history,
+                             slots_scan_in, use_lora, recurrent_scales = scan_state.scales,
+                             state_format = scan_state.state_format)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
@@ -1581,10 +1627,14 @@ class GatedDeltaNet(Module):
                     dtype = torch.bfloat16,
                     device = self.device,
                 )
-                recurrent_state = torch.zeros(
-                    (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
-                    dtype = torch.float,
-                    device = self.device,
+                scan_state = RecurrentState(
+                    state_format = FP32_STATE_FORMAT,
+                    state = torch.zeros(
+                        (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
+                        dtype = torch.float,
+                        device = self.device,
+                    ),
+                    scales = None,
                 )
                 recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
                 slots_scan = recurrent_slots
@@ -1596,7 +1646,7 @@ class GatedDeltaNet(Module):
                     xs = xs.contiguous()
                 osub = self._forward_chunk(
                     xs, params,
-                    conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    conv_state, scan_state, recurrent_slots, slots_scan, None,
                     True, False, False, None, stage,
                 )
                 if out is None:
@@ -1607,7 +1657,7 @@ class GatedDeltaNet(Module):
         else:
             x = self._forward_chunk(
                 x, params,
-                conv_state, recurrent_state, recurrent_slots, slots_scan, slots_scan_in,
+                conv_state, scan_state, recurrent_slots, slots_scan, slots_scan_in,
                 save_state, save_history, scan_history, spec_step, stage,
             )
 
@@ -1623,7 +1673,7 @@ class GatedDeltaNet(Module):
         x: torch.Tensor,
         params: dict,
         conv_state,
-        recurrent_state,
+        scan_state,
         recurrent_slots,
         slots_scan,
         slots_scan_in,
@@ -1818,7 +1868,7 @@ class GatedDeltaNet(Module):
             mixed_qkv = mixed_qkv,
             beta = beta,
             g = g,
-            recurrent_state = recurrent_state,
+            scan_state = scan_state,
             recurrent_slots = slots_scan,
             slots_in = slots_scan_in,
             history = scan_history,

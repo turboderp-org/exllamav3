@@ -11,12 +11,80 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <type_traits>
+#include <utility>
 
 using bfloat16 = __nv_bfloat16;
-#define MAX_K_HEADS 32
-#define MAX_V_HEADS 64
 
-#define SUBK 4
+template <std::size_t... I>
+constexpr auto gdn_state_bits_sequence(std::index_sequence<I...>)
+{
+    return std::integer_sequence<int, GDN_STATE_BITS[I]...>{};
+}
+
+// GDN_STATE_BITS as an integer_sequence passed to dispatch_gdn_tag
+using GdnStateBitSequence = decltype(gdn_state_bits_sequence(std::make_index_sequence<GDN_STATE_BIT_COUNT>{}));
+
+constexpr int GDN_MAX_HEAD_DIM = 256;
+// Narrow lanes are instantiated only for k_head_dim <= 128 (k_slices <= 4).
+constexpr int GDN_MAX_NARROW_SLICES = 4;
+
+template <std::size_t... I>
+constexpr auto gdn_k_slice_sequence(std::index_sequence<I...>)
+{
+    return std::integer_sequence<int, (static_cast<int>(I) + 1)...>{};
+}
+
+// k slice counts 1 .. GDN_MAX_HEAD_DIM / GDN_K_SLICE_SIZE as an integer_sequence passed to dispatch_gdn_tag
+using GdnKSliceSequence = decltype(gdn_k_slice_sequence(
+    std::make_index_sequence<GDN_MAX_HEAD_DIM / GDN_K_SLICE_SIZE>{}));
+
+// Launch bounds per SM for packed S=4 scans.
+// At full block sizes (128-thread narrow, 512-thread wide), 8 narrow or 2 wide blocks fill
+// 1024 resident threads/SM: 8 * 128 = 2 * 512.
+constexpr int GDN_MIN_BLOCKS_PER_SM_NARROW = 8;
+constexpr int GDN_MIN_BLOCKS_PER_SM_WIDE = 2;
+
+// Narrow split cap on a launch's v blocks (batch size * num_v_heads; forward has one batch row).
+constexpr int GDN_NARROW_SPLIT_MAX_V_BLOCKS = 64;
+
+// Narrow blocks use one 32-lane v group.
+constexpr int GDN_V_LANES_NARROW = GDN_K_SLICE_SIZE;
+constexpr int GDN_V_LANES_WIDE = 128;
+
+static __host__ __device__ inline size_t gdn_state_row_bytes(int num_v_heads, int k_head_dim, int v_head_dim, int state_format)
+{
+    const int bits = state_format == GDN_STATE_FP32 ? 32 : state_format == GDN_STATE_FP16 ? 16 : state_format;
+    return (size_t) num_v_heads * k_head_dim * v_head_dim * bits / 8;
+}
+static __host__ __device__ inline size_t gdn_scale_row_bytes(int num_v_heads, int k_head_dim, int v_head_dim, int state_format)
+{
+    const bool packed = state_format != GDN_STATE_FP32 && state_format != GDN_STATE_FP16;
+    return packed ? (size_t) num_v_heads * v_head_dim * (k_head_dim / GDN_K_SLICE_SIZE) * 2 : 0;
+}
+
+inline void check_gdn_state_format(int state_format)
+{
+    TORCH_CHECK(state_format == GDN_STATE_FP32 || state_format == GDN_STATE_FP16 || is_packed_state_format(state_format),
+                "state_format must be fp32 (", GDN_STATE_FP32, "), fp16 (", GDN_STATE_FP16, "), or a packed width");
+}
+
+void check_gdn_scan_geometry(int64_t num_k_heads, int64_t num_v_heads, int64_t k_head_dim, int64_t v_head_dim)
+{
+    TORCH_CHECK(num_k_heads > 0, "num_k_heads must be positive");
+    TORCH_CHECK(num_v_heads % num_k_heads == 0, "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(k_head_dim > 0 && k_head_dim % GDN_K_SLICE_SIZE == 0,
+                "k_head_dim must be a positive multiple of ", GDN_K_SLICE_SIZE);
+    TORCH_CHECK(k_head_dim <= GDN_MAX_HEAD_DIM && v_head_dim <= GDN_MAX_HEAD_DIM,
+                "head dims must be <= ", GDN_MAX_HEAD_DIM);
+}
+
+// Calls launch with the tag matching value, or does nothing if value is not in VALUES.
+template <int... VALUES, typename Launcher>
+void dispatch_gdn_tag(std::integer_sequence<int, VALUES...>, int value, Launcher&& launch)
+{
+    ((value == VALUES ? launch(std::integral_constant<int, VALUES>{}) : void()), ...);
+}
 
 #define FUSED_OP_2_THREADS 512
 #define FUSED_OP_3_THREADS 256
@@ -437,18 +505,7 @@ void mamba2_dt_op
 }
 
 
-// Scan modes. SCAN_INPLACE: every token reads and writes the row slots[bi] (or bi) of the state
-// pool. SCAN_SPEC (speculative pass): the first token reads its state from row slots_in[bi]
-// (the sequence's base state) and writes row slots[bi] (its scratch row), later tokens advance
-// the scratch row in place; the base row is untouched, so a rejected suffix is undone by
-// replaying the accepted prefix from it (SCAN_REPLAY, batched_scan_replay) instead of from a
-// per-token snapshot ring. SCAN_REPLAY: one job per block.x from a job table, all pointers
-// absolute, no attention output
-#define SCAN_INPLACE 0
-#define SCAN_SPEC 1
-#define SCAN_REPLAY 2
-
-// Recurrent-state storage element: fp32, or fp16 for a half-size pool. The scan computes in fp32
+// Unpacked recurrent-state storage element: fp32 or fp16. The scan computes in fp32
 // (each thread's slice lives in registers for the whole pass) and converts on the one load and the
 // one store per pass, so fp16 storage rounds once per pass, not once per token
 template <typename TS> __device__ __forceinline__ float state_ld(const TS* p) { return *p; }
@@ -459,172 +516,409 @@ template <> __device__ __forceinline__ void state_st<__half>(__half* p, float v)
 #define REPLAY_MAX_JOBS 48
 struct ScanReplayJobBatch { ScanReplayJob jobs[REPLAY_MAX_JOBS]; int num_jobs; };
 
-// Per-block operands of one scan: the batch row's inputs, the state rows and the output
-struct ScanOperands
+struct ScanStrides
 {
-    const bfloat16* qkv;
-    const float* g;
-    const bfloat16* beta;
-    void* read_state;       // state read by the first token (TS elements, see state_ld)
-    void* final_state;      // state written by every token and read by all but the first
-    bfloat16* out;          // nullptr: discard the attention output (replay)
-    const float* D;
-    int steps;
-    int tstride;            // staged token rows between consecutive tokens (replay); 1 otherwise
+    size_t qkv_row;
+    size_t g_row;
+    size_t beta_row;
+    size_t out_row;
 };
 
-template <int MODE, typename TS>
-__device__ __forceinline__ bool resolve_scan_operands
+template <GdnRecurrence RECURRENCE>
+__device__ __forceinline__ ScanStrides make_scan_strides
+(
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim
+)
+{
+    constexpr bool CHANNELWISE = RECURRENCE == REC_KDA;
+    return ScanStrides{
+        (size_t) 2 * k_head_dim * num_k_heads + v_head_dim * num_v_heads,
+        (size_t) num_v_heads * (CHANNELWISE ? k_head_dim : 1),
+        (size_t) num_v_heads,
+        (size_t) num_v_heads * v_head_dim
+    };
+}
+
+struct StatePool
+{
+    void* state;
+    size_t state_row_bytes;
+    __half* scales;
+    size_t scale_row_stride;  // fp16 elements
+};
+
+// Per-block operands: input/output rows alias for in-place scans and separate for history.
+// State and packed scales are loaded before the first token and stored once after the last.
+struct ScanOperands
+{
+    const bfloat16* __restrict__ qkv;
+    const float* __restrict__ g;
+    const bfloat16* __restrict__ beta;
+    void* read_state;                // TS elements, or a packed state row when BITS > 0
+    void* final_state;               // TS elements, or a packed state row when BITS > 0
+    const __half* read_scales;       // packed read_state slice scales
+    __half* final_scales;            // packed final_state slice scales
+    bfloat16* __restrict__ out;      // nullptr in replay
+    const float* __restrict__ D;
+    int steps;
+    int input_row_stride;            // input rows between consecutive tokens. Replay jobs may be token-major.
+};
+
+// Replay uses one job per block.x from a job table, all pointers absolute, no attention output.
+__device__ __forceinline__ bool resolve_replay_operands(ScanOperands& op, const ScanReplayJobBatch& batch)
+{
+    int bi = blockIdx.x;
+    if (bi >= batch.num_jobs) return false;
+    const ScanReplayJob& j = batch.jobs[bi];
+    op.qkv = (const bfloat16*) j.qkv;
+    op.g = (const float*) j.g;
+    op.beta = (const bfloat16*) j.beta;
+    op.read_state = (void*) j.base;
+    op.final_state = (void*) j.scratch;
+    op.read_scales = (const __half*) j.base_scales;
+    op.final_scales = (__half*) j.scratch_scales;
+    op.out = nullptr;
+    op.D = (const float*) j.D;
+    op.steps = j.prefix;
+    op.input_row_stride = j.tstride;
+    return true;
+}
+
+// In-place scans read and write the row slots[bi] (or bi). A history pass reads its first token's
+// state from row slots_in[bi] and writes row slots[bi]. The base row stays untouched, so a rejected
+// suffix is undone by replaying the accepted prefix from it with batched_scan_replay.
+__device__ __forceinline__ void resolve_scan_operands
 (
     ScanOperands& op,
     const bfloat16* __restrict__ mixed_qkv,
     const float* __restrict__ g,
     const bfloat16* __restrict__ beta,
-    void* __restrict__ recurrent_state,
     bfloat16* __restrict__ core_attn_out,
     const int seqlen,
-    const size_t qkv_row,       // elements per token
-    const size_t g_row,
-    const size_t beta_row,
-    const size_t out_row,
+    const ScanStrides strides,  // elements per token
     const int* __restrict__ slots,
     const int* __restrict__ slots_in,
-    const size_t slot_size,
     const float* __restrict__ D,
-    const ScanReplayJobBatch* __restrict__ jobs
+    const StatePool pool
 )
 {
     int bi = blockIdx.x;
-    if constexpr (MODE == SCAN_REPLAY)
-    {
-        if (bi >= jobs->num_jobs) return false;
-        const ScanReplayJob& j = jobs->jobs[bi];
-        op.qkv = (const bfloat16*) j.qkv;
-        op.g = (const float*) j.g;
-        op.beta = (const bfloat16*) j.beta;
-        op.read_state = (void*) j.base;
-        op.final_state = (void*) j.scratch;
-        op.out = nullptr;
-        op.D = (const float*) j.D;
-        op.steps = j.prefix;
-        op.tstride = j.tstride;
-        return true;
-    }
-    op.qkv = mixed_qkv + (size_t) bi * seqlen * qkv_row;
-    op.g = g + (size_t) bi * seqlen * g_row;
-    op.beta = beta + (size_t) bi * seqlen * beta_row;
+    op.qkv = mixed_qkv + (size_t) bi * seqlen * strides.qkv_row;
+    op.g = g + (size_t) bi * seqlen * strides.g_row;
+    op.beta = beta + (size_t) bi * seqlen * strides.beta_row;
     int state_slot = slots ? slots[bi] : bi;
-    op.final_state = (TS*) recurrent_state + (size_t) state_slot * slot_size;
-    op.read_state = (MODE == SCAN_SPEC) ? (TS*) recurrent_state + (size_t) slots_in[bi] * slot_size : op.final_state;
-    op.out = core_attn_out + (size_t) bi * seqlen * out_row;
+    op.final_state = (char*) pool.state + (size_t) state_slot * pool.state_row_bytes;
+    op.read_state = slots_in
+        ? (char*) pool.state + (size_t) slots_in[bi] * pool.state_row_bytes
+        : op.final_state;
+    op.final_scales = pool.scales ? pool.scales + (size_t) state_slot * pool.scale_row_stride : nullptr;
+    op.read_scales = (slots_in && pool.scales)
+        ? pool.scales + (size_t) slots_in[bi] * pool.scale_row_stride
+        : op.final_scales;
+    op.out = core_attn_out + (size_t) bi * seqlen * strides.out_row;
     op.D = D;
     op.steps = seqlen;
-    op.tstride = 1;
-    return true;
+    op.input_row_stride = 1;
 }
 
-// MAMBA2 mode computes the Mamba2 (SSD) recurrence, which is the gated delta rule minus the
-// delta-correction readback: no q/k L2 norm, v used raw (beta = dt scales it in the update),
-// output y = q.S + D*v with no 1/sqrt(dk) scale. Input layout is the conv channel order
-// [x (v_dim), B (k_dim), C (k_dim)] with x->v, B->k, C->q
-template <int MAX_HEAD_DIM, int V_SPLIT, bool MAMBA2, typename TS>
+// Applies sign (-1)^popcount(index) and 1/sqrt(32) scale so the butterfly produces normalized Sylvester H32 rows.
+constexpr float GDN_H32_SCALE = 0.17677669529663687f;
+__device__ __forceinline__ float had32_finish(float x, int index)
+{
+    if (__builtin_popcount(index) & 1) x = -x;
+    return x * GDN_H32_SCALE;
+}
+
+// Apply normalized Sylvester H32 to one slice. Each lane holds one input/output element.
+__device__ __forceinline__ void had32_warp(float& x, int lane)
+{
+    #pragma unroll
+    for (int d = 16; d >= 1; d /= 2)
+    {
+        // Partner shuffle. Bit-clear lanes take partner + own. Bit-set lanes take own - partner.
+        float partner = __shfl_xor_sync(0xffffffff, x, d);
+        x = (lane & d) ? x - partner : partner + x;
+    }
+    x = had32_finish(x, lane);
+}
+
+// Apply normalized Sylvester H32 to one slice. Each thread holds its 32 values in registers.
+__device__ __forceinline__ void had32_thread(float (&x)[GDN_K_SLICE_SIZE])
+{
+    #pragma unroll
+    for (int d = 16; d >= 1; d /= 2)
+    {
+        #pragma unroll
+        for (int i = 0; i < GDN_K_SLICE_SIZE; ++i)
+        {
+            if ((i & d) == 0)
+            {
+                // Pair indices differing in bit d: i has the bit clear, i + d has it set.
+                float a = x[i], b = x[i + d];
+                x[i] = a + b;
+                x[i + d] = b - a;
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < GDN_K_SLICE_SIZE; ++i)
+        x[i] = had32_finish(x[i], i);
+}
+
+__device__ __forceinline__ int decode_packed_code(uint32_t raw_code, int bits)
+{
+    const uint32_t sign_bit = 1u << (bits - 1);
+    return (raw_code & sign_bit) ? (int) raw_code - (1 << bits) : (int) raw_code;
+}
+
+__device__ __forceinline__ uint32_t* packed_state_words(void* state, int head_slice, int v,
+                                                        int v_head_dim, int bits)
+{
+    return (uint32_t*) state + (size_t) head_slice * v_head_dim * bits + v;
+}
+
+__device__ __forceinline__ const uint32_t* packed_state_words(const void* state, int head_slice, int v,
+                                                              int v_head_dim, int bits)
+{
+    return (const uint32_t*) state + (size_t) head_slice * v_head_dim * bits + v;
+}
+
+template <typename THalf>
+__device__ __forceinline__ THalf* packed_scale_slice(THalf* scales, int head_slice, int v, int v_head_dim)
+{
+    return scales + (size_t) head_slice * v_head_dim + v;
+}
+
+__device__ __forceinline__ uint32_t read_packed_field(const uint32_t* words, int word_stride, int bit_base, int bits)
+{
+    const int bit_offset = bit_base % GDN_PACKING_WORD_BITS;
+    const int word_index = bit_base / GDN_PACKING_WORD_BITS;
+    uint32_t code = words[word_index * word_stride] >> bit_offset;
+    if (bit_offset + bits > GDN_PACKING_WORD_BITS)
+        code |= words[(word_index + 1) * word_stride] << (GDN_PACKING_WORD_BITS - bit_offset);
+    return code & ((1u << bits) - 1u);
+}
+
+__device__ __forceinline__ void load_packed_slice(float* state_slice, const uint32_t* packed_words, int word_stride,
+                                                  const __half* slice_scale, int bits)
+{
+    const int bound = (1 << (bits - 1)) - 1;
+    const float dequantization_scale = __fdiv_rn(__half2float(slice_scale[0]), (float) bound);
+    #pragma unroll
+    for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+        state_slice[e] = (float) decode_packed_code(
+            read_packed_field(packed_words, word_stride, e * bits, bits), bits) * dequantization_scale;
+}
+
+__device__ __forceinline__ void store_packed_slice(float* state_slice, uint32_t* packed_words, int word_stride,
+                                                   __half* slice_scale, int bits)
+{
+    float absmax = 0.0f;
+    int peak_index = 0;
+    bool peak_negative = false;
+    #pragma unroll
+    for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+    {
+        const float magnitude = fabsf(state_slice[e]);
+        if (magnitude > absmax)
+        {
+            absmax = magnitude;
+            peak_index = e;
+            peak_negative = state_slice[e] < 0.0f;
+        }
+    }
+    // Round absmax to fp16 and pin the peak code so repacking with the rounded scale is exact.
+    const int bound = (1 << (bits - 1)) - 1;
+    const uint32_t code_mask = (1u << bits) - 1u;
+    const __half stored_absmax = __float2half_rn(absmax);
+    const float stored_absmax_float = __half2float(stored_absmax);
+    const bool valid_scale = stored_absmax_float > 0.0f;
+    slice_scale[0] = valid_scale ? stored_absmax : __float2half_rn(0.0f);
+    // Each slice's 32 fields, each bits wide, fill exactly bits whole words, so the zero-scale
+    // branch and the packing loop both write every word.
+    if (!valid_scale)
+    {
+        for (int i = 0; i < bits; ++i)
+            packed_words[i * word_stride] = 0;
+        return;
+    }
+    const float quantization_scale = __fdiv_rn((float) bound, stored_absmax_float);
+    uint32_t word = 0;
+    int pending_bits = 0;
+    int word_index = 0;
+    #pragma unroll
+    for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+    {
+        int code = __float2int_rn(state_slice[e] * quantization_scale);
+        code = min(max(code, -bound), bound);
+        if (e == peak_index) code = peak_negative ? -bound : bound;
+        const uint32_t field = (uint32_t) code & code_mask;
+        word |= field << pending_bits;
+        pending_bits += bits;
+        if (pending_bits >= GDN_PACKING_WORD_BITS)
+        {
+            packed_words[word_index++ * word_stride] = word;
+            pending_bits -= GDN_PACKING_WORD_BITS;
+            // The bits of this field past the word boundary carry into the next word.
+            word = pending_bits > 0 ? field >> (bits - pending_bits) : 0;
+        }
+    }
+}
+
+// One thread owns one (v head, k slice, v element) and keeps its 32 k-slice values for that v column in registers.
+template <bool ENCODE>
+__global__ void gdn_state_convert_kernel
+(
+    char* __restrict__ packed_state,
+    __half* __restrict__ scales,
+    float* __restrict__ float_state,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int bits,
+    bool rotate_h32
+)
+{
+    const int num_slices = k_head_dim / GDN_K_SLICE_SIZE;
+    const int linear = blockIdx.x * blockDim.x + threadIdx.x;
+    if (linear >= num_v_heads * num_slices * v_head_dim) return;
+    const int v = linear % v_head_dim;
+    const int head_slice = linear / v_head_dim;
+    uint32_t* packed_words = packed_state_words(packed_state, head_slice, v, v_head_dim, bits);
+    __half* scale = packed_scale_slice(scales, head_slice, v, v_head_dim);
+    float* state = float_state + (size_t) head_slice * GDN_K_SLICE_SIZE * v_head_dim + v;
+    float state_slice[GDN_K_SLICE_SIZE];
+    if constexpr (ENCODE)
+    {
+        #pragma unroll
+        for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+            state_slice[e] = state[e * v_head_dim];
+        if (rotate_h32) had32_thread(state_slice);
+        store_packed_slice(state_slice, packed_words, v_head_dim, scale, bits);
+    }
+    else
+    {
+        load_packed_slice(state_slice, packed_words, v_head_dim, scale, bits);
+        if (rotate_h32) had32_thread(state_slice);
+        #pragma unroll
+        for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+            state[e * v_head_dim] = state_slice[e];
+    }
+}
+
+// V_LANES is the upper bound on blockDim.x and the shared dot array width. Each 32-lane v group
+// covers one v subchunk, and threadIdx.y selects a complete k slice (S = dk / 32). MAMBA2 mode
+// skips the delta correction and q/k L2 norm: it uses raw v, outputs q.S + D*v and takes the conv
+// channel layout [x(v), B(k), C(q)]. BITS > 0 selects a packed state of that bit width.
+// BITS == 0 selects an unpacked state of element type TS.
+template <int S, int V_LANES, GdnRecurrence RECURRENCE, typename TS, int BITS, bool WRITE_OUTPUT>
 __device__ __forceinline__ void scan_body
 (
     ScanOperands op,
+    const ScanStrides strides,
     const int num_k_heads,
     const int num_v_heads,
-    const int k_head_dim,
     const int v_head_dim,
     const float scale
 )
 {
-    int group = num_v_heads / num_k_heads;
-    const bfloat16* mixed_qkv = op.qkv;
-    const float* g = op.g;
-    const bfloat16* beta = op.beta;
-    bfloat16* core_attn_out = op.out;
+    constexpr int K_HEAD_DIM = S * GDN_K_SLICE_SIZE;
+    constexpr bool PACKED = BITS > 0;
+    constexpr bool CHANNELWISE = RECURRENCE == REC_KDA;
+    constexpr bool MAMBA2 = RECURRENCE == REC_MAMBA2;
+    constexpr bool ROTATE = PACKED && RECURRENCE == REC_GDN;
+
+    const int group = num_v_heads / num_k_heads;
     const float* D = op.D;
 
-    // Indexing
-    int t = threadIdx.x;
-    int bt = threadIdx.y;
-    int bts = k_head_dim / SUBK;
-    int lane = t % 32;
-    int warp = t / 32;
-    int head = blockIdx.y;
-    int k_head = head / group;
-    int v_chunk = blockIdx.z;
-    int v_chunk_dim = v_head_dim / V_SPLIT;
-    int v_start = v_chunk * v_chunk_dim;
+    const int head = blockIdx.y;
+    const int k_head = head / group;
+    const int slice = threadIdx.y;
+    const int k_lane = threadIdx.x % GDN_K_SLICE_SIZE;
+    const int v_group = threadIdx.x / GDN_K_SLICE_SIZE;
+    const int v_index = blockIdx.z * blockDim.x + threadIdx.x;
+    const bool v_valid = v_index < v_head_dim;
 
-    // Shared buffers
-    __shared__ float sh_red[2][MAX_HEAD_DIM / 32];
-    __shared__ float sh_k[MAX_HEAD_DIM];
-    __shared__ float sh_q[MAX_HEAD_DIM];
-    // Per-k-slice partial dot products, reduced in a fixed order by the consumer (a shared
-    // atomicAdd across the SUBK slices summed in arrival order and made decode non-reproducible)
-    __shared__ float sh_dot1[SUBK][MAX_HEAD_DIM];
-    __shared__ float sh_dot2[SUBK][MAX_HEAD_DIM];
+    __shared__ float sh_q[S][GDN_K_SLICE_SIZE];
+    __shared__ float sh_k[S][GDN_K_SLICE_SIZE];
+    __shared__ float sh_g[S][GDN_K_SLICE_SIZE];
+    __shared__ float sh_red[2][S];
+    // Slices are reduced in a fixed order with no atomics. Scans and replays are bit-reproducible.
+    __shared__ float sh_dot1[S][V_LANES];
+    __shared__ float sh_dot2[S][V_LANES];
+    __shared__ char* parked_final_state;
 
-    // The thread's state slice (one v column, bts k rows) in registers across tokens, as in
-    // scan_body_128; static indexing up to MAX_HEAD_DIM / SUBK keeps it out of scratch
-    constexpr int MAX_BTS = MAX_HEAD_DIM / SUBK;
-    float st[MAX_BTS];
-    const size_t st_offset = head * (k_head_dim * v_head_dim) + v_start + t + bt * bts * v_head_dim;
-    if (t < v_chunk_dim)
+    // Wide unpacked KDA with S >= 5 spills the final-state pointer. Park it in shared memory
+    // because it is used once after the loop.
+    constexpr bool PARK_FINAL_STATE = !PACKED && CHANNELWISE && S >= 5;
+    if constexpr (PARK_FINAL_STATE)
     {
-        const TS* rs = (const TS*) op.read_state + st_offset;
-        #pragma unroll
-        for (int e = 0; e < MAX_BTS; ++e)
-            if (e < bts) st[e] = state_ld(rs + e * v_head_dim);
+        if (threadIdx.x == 0 && threadIdx.y == 0) parked_final_state = (char*) op.final_state;
+        __syncthreads();
     }
 
-    // Iterate over sequence dim
-    for (int s = 0; s < op.steps; ++s)
+    float state_slice[GDN_K_SLICE_SIZE];
+    if (v_valid)
     {
-        // Advance to q/k head
-        const bfloat16* gl_q;
-        const bfloat16* gl_k;
-        const bfloat16* gl_v;
-        if constexpr (MAMBA2)
+        if constexpr (PACKED)
         {
-            gl_v = mixed_qkv + head * v_head_dim + v_start;
-            gl_k = mixed_qkv + num_v_heads * v_head_dim + k_head * k_head_dim;
-            gl_q = mixed_qkv + num_v_heads * v_head_dim + num_k_heads * k_head_dim + k_head * k_head_dim;
+            load_packed_slice(state_slice,
+                packed_state_words((const void*) op.read_state, head * S + slice, v_index, v_head_dim, BITS), v_head_dim,
+                packed_scale_slice(op.read_scales, head * S + slice, v_index, v_head_dim), BITS);
         }
         else
         {
-            gl_q = mixed_qkv + k_head * k_head_dim;
-            gl_k = mixed_qkv + (num_k_heads + k_head) * k_head_dim;
-            gl_v = mixed_qkv + (2 * num_k_heads * k_head_dim) + head * v_head_dim + v_start;
+            const size_t st_offset = (size_t) head * K_HEAD_DIM * v_head_dim +
+                                     (size_t) (slice * GDN_K_SLICE_SIZE) * v_head_dim + v_index;
+            const TS* rs = (const TS*) op.read_state + st_offset;
+            #pragma unroll
+            for (int e = 0; e < GDN_K_SLICE_SIZE; ++e) state_slice[e] = state_ld(rs + e * v_head_dim);
         }
+    }
 
-        // Read q/k heads and apply L2 norm
-        float q, k;
-        if (t < k_head_dim && bt == 0)
+    for (int s = 0; s < op.steps; ++s)
+    {
+        const int token = s * op.input_row_stride;
+        float q = 0.0f;
+        float k = 0.0f;
+        if (v_group == 0)
         {
-            q = __bfloat162float(gl_q[t]);
-            k = __bfloat162float(gl_k[t]);
-
+            const int ki = slice * GDN_K_SLICE_SIZE + k_lane;
+            const bfloat16* qkv = op.qkv + token * strides.qkv_row;
             if constexpr (MAMBA2)
             {
-                sh_k[t] = k;
-                sh_q[t] = q;
+                q = __bfloat162float(qkv[num_v_heads * v_head_dim + (num_k_heads + k_head) * K_HEAD_DIM + ki]);
+                k = __bfloat162float(qkv[num_v_heads * v_head_dim + k_head * K_HEAD_DIM + ki]);
+            }
+            else
+            {
+                q = __bfloat162float(qkv[k_head * K_HEAD_DIM + ki]);
+                k = __bfloat162float(qkv[(num_k_heads + k_head) * K_HEAD_DIM + ki]);
+            }
+            if constexpr (CHANNELWISE)
+                sh_g[slice][k_lane] = __expf(op.g[token * strides.g_row + head * K_HEAD_DIM + ki]);
+            if constexpr (MAMBA2)
+            {
+                sh_q[slice][k_lane] = q;
+                sh_k[slice][k_lane] = k;
             }
             else
             {
                 float sumq = q * q;
                 float sumk = k * k;
                 #pragma unroll
-                for(int offset = 16; offset > 0; offset /= 2)
+                for (int offset = GDN_K_SLICE_SIZE / 2; offset > 0; offset /= 2)
                 {
                     sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
                     sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
                 }
-                if (lane == 0)
+                if (k_lane == 0)
                 {
-                    sh_red[0][warp] = sumq;
-                    sh_red[1][warp] = sumk;
+                    sh_red[0][slice] = sumq;
+                    sh_red[1][slice] = sumk;
                 }
             }
         }
@@ -632,423 +926,334 @@ __device__ __forceinline__ void scan_body
         if constexpr (!MAMBA2)
         {
             __syncthreads();
-
-            if (t < k_head_dim && bt == 0)
+            if (v_group == 0)
             {
-                float sumq = lane < k_head_dim / 32 ? sh_red[0][lane] : 0.0f;
-                float sumk = lane < k_head_dim / 32 ? sh_red[1][lane] : 0.0f;
+                float sumq = 0.0f;
+                float sumk = 0.0f;
                 #pragma unroll
-                for(int offset = 16; offset > 0; offset /= 2)
+                for (int i = 0; i < S; ++i)
                 {
-                    sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-                    sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+                    sumq += sh_red[0][i];
+                    sumk += sh_red[1][i];
                 }
-
                 q = q * rsqrtf(sumq + 1e-6f);
                 k = k * rsqrtf(sumk + 1e-6f);
-
-                // Write q, k to shmem
-                sh_k[t] = k;
-                sh_q[t] = q;
+                // Packed GDN state is stored H32-rotated. H32 is symmetric and orthogonal, so rotating q and k
+                // preserves q^T S and k^T S while the scan stays in the rotated basis.
+                if constexpr (ROTATE)
+                {
+                    had32_warp(q, k_lane);
+                    had32_warp(k, k_lane);
+                }
+                sh_q[slice][k_lane] = q;
+                sh_k[slice][k_lane] = k;
             }
         }
-
         __syncthreads();
 
         if constexpr (!MAMBA2)
         {
-            if (t < v_chunk_dim)
+            if (v_valid)
             {
-                // Dot products with last state, one partial per k-slice
                 float sum = 0.0f;
-                float* sh_k_rd = sh_k + bt * bts;
-
                 #pragma unroll
-                for (int e = 0; e < MAX_BTS; ++e)
-                    if (e < bts) sum = sum + sh_k_rd[e] * st[e];
-                sh_dot1[bt][t] = sum;
+                for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
+                {
+                    const float decay = CHANNELWISE ? sh_g[slice][e] : 1.0f;
+                    sum += sh_k[slice][e] * decay * state_slice[e];
+                }
+                sh_dot1[slice][threadIdx.x] = sum;
             }
             __syncthreads();
         }
 
-        if (t < v_chunk_dim)
+        float y_skip = 0.0f;
+        if (v_valid)
         {
-            float g_h = __expf(g[head]);
-            float beta_h = __bfloat162float(beta[head]);
-
-            // Read v head; delta rule subtracts the decayed state readback, Mamba2 injects raw v
-            float v = __bfloat162float(gl_v[t]);
+            int v_base = head * v_head_dim;
+            if constexpr (!MAMBA2) v_base += 2 * num_k_heads * K_HEAD_DIM;
+            float g_h = CHANNELWISE ? 1.0f : __expf(op.g[token * strides.g_row + head]);
+            float beta_h = __bfloat162float(op.beta[token * strides.beta_row + head]);
+            float v_in = __bfloat162float(op.qkv[token * strides.qkv_row + v_base + v_index]);
+            if constexpr (MAMBA2) y_skip = D[head] * v_in;
+            float v_update = v_in;
             if constexpr (!MAMBA2)
             {
                 float dot1 = 0.0f;
                 #pragma unroll
-                for (int s = 0; s < SUBK; ++s) dot1 += sh_dot1[s][t];
-                v -= dot1 * g_h;
+                for (int i = 0; i < S; ++i) dot1 += sh_dot1[i][threadIdx.x];
+                v_update -= dot1 * g_h;
             }
 
-            // Update step
             float v_out = 0.0f;
-            float* sh_k_rd = sh_k + bt * bts;
-            float* sh_q_rd = sh_q + bt * bts;
-
             #pragma unroll
-            for (int e = 0; e < MAX_BTS; ++e)
+            for (int e = 0; e < GDN_K_SLICE_SIZE; ++e)
             {
-                if (e < bts)
-                {
-                    // State update step, k x v
-                    float state = st[e];
-                    state = state * g_h + sh_k_rd[e] * v * beta_h;
-                    st[e] = state;
-
-                    // Accumulate attn output
-                    v_out = v_out + sh_q_rd[e] * state;
-                }
+                const float decay = CHANNELWISE ? sh_g[slice][e] : g_h;
+                float next_state = state_slice[e] * decay + sh_k[slice][e] * v_update * beta_h;
+                state_slice[e] = next_state;
+                v_out += sh_q[slice][e] * next_state;
             }
-            sh_dot2[bt][t] = v_out;
+            sh_dot2[slice][threadIdx.x] = v_out;
         }
         __syncthreads();
 
-        if (t < v_chunk_dim && bt == 0 && core_attn_out)
+        if constexpr (WRITE_OUTPUT)
         {
-            bfloat16* out = core_attn_out + head * v_head_dim + v_start;
-            float v_out = 0.0f;
-            #pragma unroll
-            for (int s = 0; s < SUBK; ++s) v_out += sh_dot2[s][t];
-
-            // Store attn output
-            if constexpr (MAMBA2)
-                out[t] = __float2bfloat16_rz(v_out + D[head] * __bfloat162float(gl_v[t]));
-            else
-                out[t] = __float2bfloat16_rz(v_out * scale);
+            if (v_valid && slice == 0)
+            {
+                bfloat16* out = op.out + s * strides.out_row + head * v_head_dim + v_index;
+                float y = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < S; ++i) y += sh_dot2[i][threadIdx.x];
+                // Keeping the skip out of sh_dot2 avoids spilling in the 128-lane Mamba2 scan.
+                if constexpr (MAMBA2) y += y_skip;
+                out[0] = __float2bfloat16_rz(y * scale);
+            }
         }
-
-        // Next seq index
-        mixed_qkv +=        (size_t) op.tstride * (2 * k_head_dim * num_k_heads + v_head_dim * num_v_heads);
-        g +=                (size_t) op.tstride * num_v_heads;
-        beta +=             (size_t) op.tstride * num_v_heads;
-        if (core_attn_out) core_attn_out += num_v_heads * v_head_dim;
     }
 
-    if (t < v_chunk_dim && op.steps > 0)
+    if (v_valid && op.steps > 0)
     {
-        TS* rs = (TS*) op.final_state + st_offset;
-        #pragma unroll
-        for (int e = 0; e < MAX_BTS; ++e)
-            if (e < bts) state_st(rs + e * v_head_dim, st[e]);
-    }
-}
-
-template <int V_SPLIT, bool CHANNELWISE, typename TS>
-__device__ __forceinline__ void scan_body_128
-(
-    ScanOperands op,
-    const int num_k_heads,
-    const int num_v_heads,
-    const float scale
-)
-{
-    constexpr int HEAD_DIM = 128;
-    constexpr int V_CHUNK_DIM = HEAD_DIM / V_SPLIT;
-    constexpr int BTS = HEAD_DIM / SUBK;
-    constexpr size_t HEAD_STATE_SIZE = HEAD_DIM * HEAD_DIM;
-
-    int group = num_v_heads / num_k_heads;
-    const bfloat16* mixed_qkv = op.qkv;
-    const float* g = op.g;
-    const bfloat16* beta = op.beta;
-    bfloat16* core_attn_out = op.out;
-
-    int t = threadIdx.x;
-    int bt = threadIdx.y;
-    int lane = t % 32;
-    int warp = t / 32;
-    int head = blockIdx.y;
-    int k_head = head / group;
-    int v_chunk = blockIdx.z;
-    int v_start = v_chunk * V_CHUNK_DIM;
-
-    __shared__ float sh_red[2][HEAD_DIM / 32];
-    __shared__ float sh_k[HEAD_DIM];
-    __shared__ float sh_q[HEAD_DIM];
-    // Per-k-slice partials, reduced in a fixed order by the consumer (see the generic kernel)
-    __shared__ float sh_dot1[SUBK][V_CHUNK_DIM];
-    __shared__ float sh_dot2[SUBK][V_CHUNK_DIM];
-    __shared__ float sh_g[CHANNELWISE ? HEAD_DIM : 1];
-
-    // Each thread owns one v column over BTS k rows of its head's state and nothing else reads them
-    // during the scan, so the slice stays in registers across tokens: read once from read_state,
-    // written once to final_state
-    float st[BTS];
-    const size_t st_offset = head * HEAD_STATE_SIZE + v_start + t + bt * BTS * HEAD_DIM;
-    if (t < V_CHUNK_DIM)
-    {
-        const TS* rs = (const TS*) op.read_state + st_offset;
-        #pragma unroll
-        for (int e = 0; e < BTS; ++e) st[e] = state_ld(rs + e * HEAD_DIM);
-    }
-
-    for (int s = 0; s < op.steps; ++s)
-    {
-        const bfloat16* gl_q = mixed_qkv + k_head * HEAD_DIM;
-        const bfloat16* gl_k = mixed_qkv + (num_k_heads + k_head) * HEAD_DIM;
-        const bfloat16* gl_v = mixed_qkv + (2 * num_k_heads * HEAD_DIM) + head * HEAD_DIM + v_start;
-
-        if constexpr (V_SPLIT == 4)
+        if constexpr (PACKED)
         {
-            // Block is (32, 4) = 128 threads = 4 warps (warp id = bt, lane = t).
-            // All 4 warps cooperate to load & L2-normalize the 128 Q/K elements with identical
-            // reduction order to the 512-thread path, eliminating 384 idle threads & 75% reg waste.
-            const int qk_idx = bt * V_CHUNK_DIM + t;
-            float q = __bfloat162float(gl_q[qk_idx]);
-            float k = __bfloat162float(gl_k[qk_idx]);
-
-            float sumq = q * q;
-            float sumk = k * k;
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2)
-            {
-                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-            }
-            if (t == 0)
-            {
-                sh_red[0][bt] = sumq;
-                sh_red[1][bt] = sumk;
-            }
-            __syncthreads();
-
-            sumq = t < HEAD_DIM / 32 ? sh_red[0][t] : 0.0f;
-            sumk = t < HEAD_DIM / 32 ? sh_red[1][t] : 0.0f;
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2)
-            {
-                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-            }
-
-            q = q * rsqrtf(sumq + 1e-6f);
-            k = k * rsqrtf(sumk + 1e-6f);
-            sh_k[qk_idx] = k;
-            sh_q[qk_idx] = q;
-            if constexpr (CHANNELWISE)
-                sh_g[qk_idx] = __expf(g[head * HEAD_DIM + qk_idx]);
+            store_packed_slice(state_slice,
+                packed_state_words(op.final_state, head * S + slice, v_index, v_head_dim, BITS), v_head_dim,
+                packed_scale_slice(op.final_scales, head * S + slice, v_index, v_head_dim), BITS);
         }
         else
         {
-            float q = __bfloat162float(gl_q[t]);
-            float k = __bfloat162float(gl_k[t]);
-
-            float sumq = q * q;
-            float sumk = k * k;
+            const size_t st_offset = (size_t) head * K_HEAD_DIM * v_head_dim +
+                                     (size_t) (slice * GDN_K_SLICE_SIZE) * v_head_dim + v_index;
+            void* final_state = op.final_state;
+            if constexpr (PARK_FINAL_STATE)
+                final_state = parked_final_state;
+            TS* rs = (TS*) final_state + st_offset;
             #pragma unroll
-            for(int offset = 16; offset > 0; offset /= 2)
-            {
-                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-            }
-            if (lane == 0)
-            {
-                sh_red[0][warp] = sumq;
-                sh_red[1][warp] = sumk;
-            }
-            __syncthreads();
-
-            sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
-            sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
-            #pragma unroll
-            for(int offset = 16; offset > 0; offset /= 2)
-            {
-                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
-                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
-            }
-
-            q = q * rsqrtf(sumq + 1e-6f);
-            k = k * rsqrtf(sumk + 1e-6f);
-            sh_k[t] = k;
-            sh_q[t] = q;
-            if constexpr (CHANNELWISE)
-                sh_g[t] = __expf(g[head * HEAD_DIM + t]);
+            for (int e = 0; e < GDN_K_SLICE_SIZE; ++e) state_st(rs + e * v_head_dim, state_slice[e]);
         }
-
-        __syncthreads();
-
-        if (t < V_CHUNK_DIM)
-        {
-            float sum = 0.0f;
-            float* sh_k_rd = sh_k + bt * BTS;
-            float* sh_g_rd = sh_g + bt * BTS;
-
-            #pragma unroll
-            for (int e = 0; e < BTS; ++e)
-            {
-                if constexpr (CHANNELWISE)
-                    // Decay folded per k-channel: kv_mem reads the decayed state
-                    sum = sum + sh_k_rd[e] * sh_g_rd[e] * st[e];
-                else
-                    sum = sum + sh_k_rd[e] * st[e];
-            }
-            sh_dot1[bt][t] = sum;
-        }
-        __syncthreads();
-
-        if (t < V_CHUNK_DIM)
-        {
-            float g_h = CHANNELWISE ? 1.0f : __expf(g[head]);
-            float beta_h = __bfloat162float(beta[head]);
-            // CHANNELWISE: sh_dot1 already read the decayed state, no head-wide factor
-            float dot1 = 0.0f;
-            #pragma unroll
-            for (int s = 0; s < SUBK; ++s) dot1 += sh_dot1[s][t];
-            float v = __bfloat162float(gl_v[t]) - dot1 * g_h;
-            float v_out = 0.0f;
-            float* sh_k_rd = sh_k + bt * BTS;
-            float* sh_g_rd = sh_g + bt * BTS;
-            float* sh_q_rd = sh_q + bt * BTS;
-
-            #pragma unroll
-            for (int e = 0; e < BTS; ++e)
-            {
-                float state = st[e];
-                state = state * (CHANNELWISE ? sh_g_rd[e] : g_h) + sh_k_rd[e] * v * beta_h;
-                st[e] = state;
-                v_out = v_out + sh_q_rd[e] * state;
-            }
-            sh_dot2[bt][t] = v_out;
-        }
-        __syncthreads();
-
-        if (t < V_CHUNK_DIM && bt == 0 && core_attn_out)
-        {
-            bfloat16* out = core_attn_out + head * HEAD_DIM + v_start;
-            float v_out = 0.0f;
-            #pragma unroll
-            for (int s = 0; s < SUBK; ++s) v_out += sh_dot2[s][t];
-            out[t] = __float2bfloat16_rz(v_out * scale);
-        }
-
-        mixed_qkv +=        (size_t) op.tstride * (2 * HEAD_DIM * num_k_heads + HEAD_DIM * num_v_heads);
-        g +=                (size_t) op.tstride * num_v_heads * (CHANNELWISE ? HEAD_DIM : 1);
-        beta +=             (size_t) op.tstride * num_v_heads;
-        if (core_attn_out) core_attn_out += num_v_heads * HEAD_DIM;
-    }
-
-    if (t < V_CHUNK_DIM && op.steps > 0)
-    {
-        TS* rs = (TS*) op.final_state + st_offset;
-        #pragma unroll
-        for (int e = 0; e < BTS; ++e) state_st(rs + e * HEAD_DIM, st[e]);
     }
 }
 
-// Kernel entry points. The pool is [num_rows, history_stride, (group * num_k_heads), dk, dv];
-// a sequence's state occupies one row (history_stride 1 in the production pool)
+template <int S, int V_LANES, int BITS>
+constexpr int gdn_min_blocks_per_sm()
+{
+    if constexpr (BITS == 0 || S != 4) return 0;
+    return V_LANES == GDN_V_LANES_NARROW ? GDN_MIN_BLOCKS_PER_SM_NARROW : GDN_MIN_BLOCKS_PER_SM_WIDE;
+}
 
-template <int MAX_HEAD_DIM, int MODE, int V_SPLIT, bool MAMBA2, typename TS>
-__global__ __launch_bounds__(MAX_HEAD_DIM * SUBK)
-void cuda_recurrent_gated_delta_rule_kernel
+template <int S, int V_LANES, GdnRecurrence RECURRENCE, typename TS, int BITS>
+__global__ __launch_bounds__(V_LANES * S,
+                             gdn_min_blocks_per_sm<S, V_LANES, BITS>())
+void cuda_recurrent_rule_kernel
 (
-                                                // k_dim = num_k_heads * k_head_dim
-                                                // v_dim = num_v_heads * v_head_dim
-    const bfloat16* __restrict__ mixed_qkv,     // [bsz, seqlen, (k_dim + k_dim + v_dim)]
-    const float* __restrict__ g,                // [bsz, seqlen, (group * num_k_heads)]
-    const bfloat16* __restrict__ beta,          // [bsz, seqlen, (group * num_k_heads)]
-    void* __restrict__ recurrent_state,         // [num_rows, history_stride, (group * num_k_heads), k_head_dim, v_head_dim], TS elements
-    bfloat16* __restrict__ core_attn_out,       // [bsz, seqlen, num_v_heads, v_head_dim]
-    const int bsz,
+    const bfloat16* __restrict__ mixed_qkv,
+    const float* __restrict__ g,
+    const bfloat16* __restrict__ beta,
+    void* __restrict__ recurrent_state,
+    bfloat16* __restrict__ core_attn_out,
     const int seqlen,
     const int num_k_heads,
     const int num_v_heads,
     const int k_head_dim,
     const int v_head_dim,
     const float scale,
-    const int* __restrict__ slots,              // [bsz], state row written (and read after the first token)
+    const int* __restrict__ slots,
     const int history_stride,
-    const float* __restrict__ D,                // [num_v_heads], MAMBA2 only, else nullptr
-    const int* __restrict__ slots_in            // [bsz], SCAN_SPEC: state row read by the first token
+    const float* __restrict__ D,
+    const int* __restrict__ slots_in,
+    __half* __restrict__ recurrent_scales
 )
 {
-    int group = num_v_heads / num_k_heads;
-    const size_t state_size = group * num_k_heads * k_head_dim * v_head_dim;
+    constexpr bool PACKED = BITS > 0;
+    constexpr int STATE_FORMAT = PACKED ? BITS : (std::is_same_v<TS, float> ? GDN_STATE_FP32 : GDN_STATE_FP16);
+    const size_t row_bytes = (size_t) history_stride * gdn_state_row_bytes(num_v_heads, k_head_dim, v_head_dim, STATE_FORMAT);
     ScanOperands op;
-    resolve_scan_operands<MODE, TS>(
-        op, mixed_qkv, g, beta, recurrent_state, core_attn_out, seqlen,
-        2 * k_head_dim * num_k_heads + v_head_dim * num_v_heads, num_v_heads, num_v_heads,
-        num_v_heads * v_head_dim, slots, slots_in, (size_t) history_stride * state_size, D, nullptr);
-    scan_body<MAX_HEAD_DIM, V_SPLIT, MAMBA2, TS>(op, num_k_heads, num_v_heads, k_head_dim, v_head_dim, scale);
+    StatePool pool = { recurrent_state, row_bytes, recurrent_scales,
+                       (size_t) history_stride * num_v_heads * v_head_dim * S };
+    const ScanStrides strides = make_scan_strides<RECURRENCE>(num_k_heads, num_v_heads, k_head_dim, v_head_dim);
+    resolve_scan_operands(
+        op, mixed_qkv, g, beta, core_attn_out, seqlen, strides, slots, slots_in, D, pool);
+    scan_body<S, V_LANES, RECURRENCE, TS, BITS, true>(
+        op, strides, num_k_heads, num_v_heads, v_head_dim, scale);
 }
 
-template <int MODE, int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
-void cuda_recurrent_gated_delta_rule_kernel_128
-(
-                                                // k_head_dim = v_head_dim = 128
-    const bfloat16* __restrict__ mixed_qkv,     // [bsz, seqlen, (k_dim + k_dim + v_dim)]
-    const float* __restrict__ g,                // [bsz, seqlen, (group * num_k_heads)], or
-                                                // [bsz, seqlen, heads, 128] log-decay per
-                                                // k-channel when CHANNELWISE (KDA)
-    const bfloat16* __restrict__ beta,          // [bsz, seqlen, (group * num_k_heads)]
-    void* __restrict__ recurrent_state,         // [num_rows, history_stride, (group * num_k_heads), 128, 128], TS elements
-    bfloat16* __restrict__ core_attn_out,       // [bsz, seqlen, num_v_heads, 128]
-    const int bsz,
-    const int seqlen,
-    const int num_k_heads,
-    const int num_v_heads,
-    const int k_head_dim,
-    const int v_head_dim,
-    const float scale,
-    const int* __restrict__ slots,              // [bsz]
-    const int history_stride,
-    const float* __restrict__ D,                // unused, matches the generic kernel signature
-    const int* __restrict__ slots_in            // [bsz], SCAN_SPEC only
-)
-{
-    constexpr int HEAD_DIM = 128;
-    int group = num_v_heads / num_k_heads;
-    const size_t state_size = (size_t) group * num_k_heads * HEAD_DIM * HEAD_DIM;
-    ScanOperands op;
-    resolve_scan_operands<MODE, TS>(
-        op, mixed_qkv, g, beta, recurrent_state, core_attn_out, seqlen,
-        3 * HEAD_DIM * num_k_heads + HEAD_DIM * (num_v_heads - num_k_heads),
-        (size_t) num_v_heads * (CHANNELWISE ? HEAD_DIM : 1), num_v_heads,
-        (size_t) num_v_heads * HEAD_DIM, slots, slots_in, (size_t) history_stride * state_size, D, nullptr);
-    scan_body_128<V_SPLIT, CHANNELWISE, TS>(op, num_k_heads, num_v_heads, scale);
-}
-
-// Replay entry points: block.x = job, job table by value
-
-template <int MAX_HEAD_DIM, int V_SPLIT, bool MAMBA2, typename TS>
-__global__ __launch_bounds__(MAX_HEAD_DIM * SUBK)
+template <int S, int V_LANES, GdnRecurrence RECURRENCE, typename TS, int BITS>
+__global__ __launch_bounds__(V_LANES * S,
+                             gdn_min_blocks_per_sm<S, V_LANES, BITS>())
 void scan_replay_kernel
 (
     const ScanReplayJobBatch batch,
     const int num_k_heads,
     const int num_v_heads,
-    const int k_head_dim,
-    const int v_head_dim,
-    const float scale
+    const int v_head_dim
 )
 {
     ScanOperands op;
-    if (!resolve_scan_operands<SCAN_REPLAY, TS>(op, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0,
-                                                nullptr, nullptr, 0, nullptr, &batch)) return;
-    scan_body<MAX_HEAD_DIM, V_SPLIT, MAMBA2, TS>(op, num_k_heads, num_v_heads, k_head_dim, v_head_dim, scale);
+    if (!resolve_replay_operands(op, batch)) return;
+    const ScanStrides strides = make_scan_strides<RECURRENCE>(
+        num_k_heads, num_v_heads, S * GDN_K_SLICE_SIZE, v_head_dim);
+    // Output scale is unused when WRITE_OUTPUT is false.
+    scan_body<S, V_LANES, RECURRENCE, TS, BITS, false>(
+        op, strides, num_k_heads, num_v_heads, v_head_dim, 0.0f);
 }
 
-template <int V_SPLIT, bool CHANNELWISE, typename TS>
-__global__ __launch_bounds__((128 / V_SPLIT) * SUBK)
-void scan_replay_kernel_128
+// Kernel parameter positions patched in captured graphs.
+enum GdnRuleParam : int { ARG_STATE = 3, ARG_SLOTS = 11, ARG_SLOTS_IN = 14, ARG_SCALES = 15 };
+
+// Arguments of cuda_recurrent_rule_kernel in parameter order.
+struct GdnRuleArgs
+{
+    const bfloat16* qkv;
+    const float* g;
+    const bfloat16* beta;       // beta for GDN/KDA, dt for Mamba2
+    void* state;
+    bfloat16* out;
+    int seqlen, num_k_heads, num_v_heads, k_head_dim, v_head_dim;
+    float scale;
+    const int* slots;
+    int history_stride;
+    const float* D;             // Mamba2 skip scales, else nullptr
+    const int* slots_in;
+    __half* scales;
+};
+
+struct GdnDispatchKey
+{
+    int k_slices;
+    int v_lanes;                // Compiled V_LANES (32 or 128). block.x can be smaller.
+    GdnRecurrence recurrence;
+    int state_format;
+};
+
+struct GdnLaunchPlan
+{
+    dim3 block;
+    int v_chunks;
+    GdnDispatchKey key;
+};
+
+inline GdnLaunchPlan gdn_launch_plan(int k_head_dim, int v_head_dim, GdnRecurrence recurrence,
+                                     int state_format, bool narrow_split)
+{
+    const int k_slices = k_head_dim / GDN_K_SLICE_SIZE;
+    const bool narrow_decode = recurrence != REC_MAMBA2 && narrow_split && v_head_dim == 128;
+    const bool narrow_lanes = (narrow_decode || v_head_dim <= GDN_V_LANES_NARROW) && k_slices <= GDN_MAX_NARROW_SLICES;
+    // Narrow configs (k_slices <= GDN_MAX_NARROW_SLICES with narrow_decode or v_head_dim <= 32) use
+    // V_LANES 32 and block.x 32, block.y = k_slices. Wide configs use V_LANES 128, block.x =
+    // min(128, ceil(v_head_dim / 32) * 32), and lanes past v_head_dim inactive.
+    const int v_lanes = narrow_lanes ? GDN_V_LANES_NARROW : GDN_V_LANES_WIDE;
+    const int v_chunk_width = narrow_lanes
+        ? GDN_V_LANES_NARROW
+        : MIN(GDN_V_LANES_WIDE, CEIL_DIVIDE(v_head_dim, GDN_K_SLICE_SIZE) * GDN_K_SLICE_SIZE);
+    const int v_chunks = CEIL_DIVIDE(v_head_dim, v_chunk_width);
+    return GdnLaunchPlan{
+        dim3(v_chunk_width, k_slices, 1),
+        v_chunks,
+        GdnDispatchKey{k_slices, v_lanes, recurrence, state_format},
+    };
+}
+
+template <int S_VALUE, int V_LANES_VALUE, GdnRecurrence RECURRENCE_VALUE, int STATE_FORMAT_VALUE>
+struct GdnConfig
+{
+    static constexpr int S = S_VALUE;
+    static constexpr int V_LANES = V_LANES_VALUE;
+    static constexpr GdnRecurrence RECURRENCE = RECURRENCE_VALUE;
+    static constexpr int BITS = is_packed_state_format(STATE_FORMAT_VALUE) ? STATE_FORMAT_VALUE : 0;
+    // Packed configs don't use TS.
+    using state_type = std::conditional_t<(BITS > 0), char,
+        std::conditional_t<STATE_FORMAT_VALUE == GDN_STATE_FP32, float, __half>>;
+};
+
+template <int S, int V_LANES, typename StateFormats, typename Recurrences, typename Launch>
+void dispatch_gdn_state_and_recurrence(const GdnDispatchKey& key, Launch&& launch)
+{
+    dispatch_gdn_tag(StateFormats{}, key.state_format, [&](auto state_format_tag) {
+        dispatch_gdn_tag(Recurrences{}, (int) key.recurrence, [&](auto recurrence_tag) {
+            constexpr GdnRecurrence RECURRENCE =
+                static_cast<GdnRecurrence>(decltype(recurrence_tag)::value);
+            launch(GdnConfig<S, V_LANES, RECURRENCE, decltype(state_format_tag)::value>{});
+        });
+    });
+}
+
+template <int S, int V_LANES, typename Launch>
+void dispatch_gdn_state_format_config(const GdnDispatchKey& key, Launch&& launch)
+{
+    if (is_packed_state_format(key.state_format))
+        dispatch_gdn_state_and_recurrence<S, V_LANES, GdnStateBitSequence,
+            std::integer_sequence<int, REC_GDN, REC_KDA>>(key, launch);
+    else
+        dispatch_gdn_state_and_recurrence<S, V_LANES, std::integer_sequence<int, GDN_STATE_FP32, GDN_STATE_FP16>,
+            std::integer_sequence<int, REC_GDN, REC_KDA, REC_MAMBA2>>(key, launch);
+}
+
+template <typename Launch>
+void dispatch_gdn_config(const GdnDispatchKey& key, Launch&& launch)
+{
+    dispatch_gdn_tag(GdnKSliceSequence{}, key.k_slices, [&](auto s_tag) {
+        constexpr int S = decltype(s_tag)::value;
+        if (key.v_lanes == GDN_V_LANES_WIDE)
+            dispatch_gdn_state_format_config<S, GDN_V_LANES_WIDE>(key, launch);
+        else if constexpr (S <= GDN_MAX_NARROW_SLICES)
+            dispatch_gdn_state_format_config<S, GDN_V_LANES_NARROW>(key, launch);
+    });
+}
+
+template <typename Config>
+void launch_gdn_rule(const GdnRuleArgs& rule_args, dim3 blocks, dim3 block, cudaStream_t stream,
+                     Graph* graph, Config config)
+{
+    auto rule_kernel = &cuda_recurrent_rule_kernel<
+        Config::S, Config::V_LANES, Config::RECURRENCE, typename Config::state_type, Config::BITS>;
+    rule_kernel<<<blocks, block, 0, stream>>>(
+        rule_args.qkv, rule_args.g, rule_args.beta, rule_args.state, rule_args.out,
+        rule_args.seqlen,
+        rule_args.num_k_heads, rule_args.num_v_heads, rule_args.k_head_dim, rule_args.v_head_dim,
+        rule_args.scale, rule_args.slots, rule_args.history_stride,
+        rule_args.D, rule_args.slots_in, rule_args.scales);
+    if (graph)
+    {
+        void* kernel_ptr = (void*) rule_kernel;
+        graph->record_param(kernel_ptr, GP_gdn_rule_state, ARG_STATE);
+        graph->record_param(kernel_ptr, GP_gdn_rule_slots, ARG_SLOTS);
+        if (rule_args.slots_in != nullptr)
+            graph->record_param(kernel_ptr, GP_gdn_rule_slots_in, ARG_SLOTS_IN);
+        if (Config::BITS > 0)
+            graph->record_param(kernel_ptr, GP_gdn_rule_scales, ARG_SCALES);
+        graph->record_param(kernel_ptr, GP_end, 0);
+    }
+}
+
+void launch_gdn_rule_dispatch
 (
-    const ScanReplayJobBatch batch,
-    const int num_k_heads,
-    const int num_v_heads,
-    const float scale
+    const GdnRuleArgs& rule_args,
+    int bsz,
+    GdnRecurrence recurrence,
+    int state_format,
+    cudaStream_t stream,
+    Graph* graph
 )
 {
-    ScanOperands op;
-    if (!resolve_scan_operands<SCAN_REPLAY, TS>(op, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0,
-                                                nullptr, nullptr, 0, nullptr, &batch)) return;
-    scan_body_128<V_SPLIT, CHANNELWISE, TS>(op, num_k_heads, num_v_heads, scale);
+    // narrow_split: single-row batch with at most GDN_NARROW_SPLIT_MAX_V_BLOCKS v heads.
+    const GdnLaunchPlan plan = gdn_launch_plan(
+        rule_args.k_head_dim, rule_args.v_head_dim, recurrence, state_format,
+        bsz == 1 && rule_args.num_v_heads <= GDN_NARROW_SPLIT_MAX_V_BLOCKS);
+    dim3 blocks(bsz, rule_args.num_v_heads, plan.v_chunks);
+    dispatch_gdn_config(plan.key, [&](auto config) {
+        launch_gdn_rule(rule_args, blocks, plan.block, stream, graph, config);
+    });
+    cuda_check(cudaPeekAtLastError());
+}
+
+template <typename Config>
+void launch_gdn_replay(const ScanReplayJobBatch& batch, dim3 blocks, dim3 block, cudaStream_t stream,
+                       int num_k_heads, int num_v_heads, int v_head_dim, Config config)
+{
+    auto kernel = &scan_replay_kernel<
+        Config::S, Config::V_LANES, Config::RECURRENCE, typename Config::state_type, Config::BITS>;
+    kernel<<<blocks, block, 0, stream>>>(batch, num_k_heads, num_v_heads, v_head_dim);
 }
 
 void cuda_recurrent_gated_delta_rule_gr
@@ -1065,14 +1270,22 @@ void cuda_recurrent_gated_delta_rule_gr
     const c10::optional<at::Tensor>& slots,
     bool history,
     const c10::optional<at::Tensor>& slots_in,
-    Graph* graph
+    Graph* graph,
+    const c10::optional<at::Tensor>& recurrent_scales,
+    int state_format
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(mixed_qkv.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+    check_gdn_state_format(state_format);
+    const bool packed = is_packed_state_format(state_format);
+    const at::ScalarType state_dtype = packed ? at::kChar
+        : (state_format == GDN_STATE_FP32 ? at::kFloat : at::kHalf);
+    TORCH_CHECK(recurrent_state.scalar_type() == state_dtype,
+                "recurrent_state dtype must match state_format ", state_format);
     TORCH_CHECK(!graph || slots.has_value(), "cuda_recurrent_gated_delta_rule: graph capture requires slots");
-    // history (a speculative pass): the first token reads each row's base state from slots_in and
-    // the pass advances the scratch row slots; see SCAN_SPEC
+    // history (speculative): the first token reads its initial state from slots_in, and the pass
+    // writes the final state to the slots rows.
     TORCH_CHECK(!history || (slots.has_value() && slots_in.has_value()),
                 "cuda_recurrent_gated_delta_rule: a speculative pass needs slots and slots_in");
 
@@ -1080,10 +1293,7 @@ void cuda_recurrent_gated_delta_rule_gr
     int seqlen = mixed_qkv.size(1);
     int qkv_dim = mixed_qkv.size(2);
 
-    TORCH_CHECK(num_k_heads > 0, "num_k_heads must be positive");
-    TORCH_CHECK(num_v_heads % num_k_heads == 0, "num_v_heads must be divisible by num_k_heads");
-    TORCH_CHECK(k_head_dim >= 32 && k_head_dim % (8 * SUBK) == 0, "k_head_dim must be a positive multiple of 32");
-    TORCH_CHECK(MAX(k_head_dim, v_head_dim) <= 256, "Max head dim exceeded");
+    check_gdn_scan_geometry(num_k_heads, num_v_heads, k_head_dim, v_head_dim);
 
     TORCH_CHECK(qkv_dim == 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim,
                 "mixed_qkv must be [bsz, seqlen, 2*num_k_heads*k_head_dim + num_v_heads*v_head_dim]");
@@ -1094,22 +1304,39 @@ void cuda_recurrent_gated_delta_rule_gr
         TORCH_CHECK(g.size(0) == bsz && g.size(1) == seqlen && g.size(2) == num_v_heads &&
                     g.size(3) == k_head_dim,
                     "channelwise g must be [bsz, seqlen, num_v_heads, k_head_dim]");
-        TORCH_CHECK(k_head_dim == 128 && v_head_dim == 128,
-                    "channelwise decay (KDA) requires 128x128 head dims");
         TORCH_CHECK(g.is_contiguous(), "channelwise g must be contiguous");
     }
     else
-    TORCH_CHECK(g.dim() == 3 && g.size(0) == bsz && g.size(1) == seqlen && g.size(2) == num_v_heads,
-                "g must be [bsz, seqlen, num_v_heads]");
+    {
+        TORCH_CHECK(g.dim() == 3 && g.size(0) == bsz && g.size(1) == seqlen && g.size(2) == num_v_heads,
+                    "g must be [bsz, seqlen, num_v_heads]");
+    }
     TORCH_CHECK(beta.dim() == 3 && beta.size(0) == bsz && beta.size(1) == seqlen && beta.size(2) == num_v_heads,
                 "beta must be [bsz, seqlen, num_v_heads]");
-    TORCH_CHECK(recurrent_state.dim() == 5 &&
-                recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
-                recurrent_state.size(1) >= 1 &&
-                recurrent_state.size(2) == num_v_heads &&
-                recurrent_state.size(3) == k_head_dim &&
-                recurrent_state.size(4) == v_head_dim,
-                "recurrent_state must be [num_rows, 1, num_v_heads, k_head_dim, v_head_dim]");
+    if (packed)
+    {
+        TORCH_CHECK(recurrent_state.dim() == 7 &&
+                    recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
+                    recurrent_state.size(1) >= 1 &&
+                    recurrent_state.size(2) == num_v_heads &&
+                    recurrent_state.size(3) == k_head_dim / GDN_K_SLICE_SIZE &&
+                    recurrent_state.size(4) == state_format &&
+                    recurrent_state.size(5) == v_head_dim &&
+                    recurrent_state.size(6) == GDN_PACKING_WORD_BYTES,
+                    "packed recurrent_state must be [num_rows, 1, num_v_heads, dk / 32, bits, v_head_dim, ",
+                    GDN_PACKING_WORD_BYTES, "]");
+        TORCH_CHECK(recurrent_scales.has_value(), "packed recurrent state requires recurrent_scales");
+    }
+    else
+    {
+        TORCH_CHECK(recurrent_state.dim() == 5 &&
+                    recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
+                    recurrent_state.size(1) >= 1 &&
+                    recurrent_state.size(2) == num_v_heads &&
+                    recurrent_state.size(3) == k_head_dim &&
+                    recurrent_state.size(4) == v_head_dim,
+                    "recurrent_state must be [num_rows, 1, num_v_heads, k_head_dim, v_head_dim]");
+    }
     TORCH_CHECK(core_attn_out.dim() == 4 &&
                 core_attn_out.size(0) == bsz &&
                 core_attn_out.size(1) == seqlen &&
@@ -1120,9 +1347,6 @@ void cuda_recurrent_gated_delta_rule_gr
     TORCH_CHECK_DTYPE(mixed_qkv, kBFloat16);
     TORCH_CHECK_DTYPE(g, kFloat);
     TORCH_CHECK_DTYPE(beta, kBFloat16);
-    TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat || recurrent_state.scalar_type() == at::kHalf,
-                "recurrent_state must be float32 or float16");
-    const bool state_half = recurrent_state.scalar_type() == at::kHalf;
     TORCH_CHECK_DTYPE(core_attn_out, kBFloat16);
     TORCH_CHECK_DTYPE_OPT(slots, kInt);
     TORCH_CHECK_DTYPE_OPT(slots_in, kInt);
@@ -1146,115 +1370,51 @@ void cuda_recurrent_gated_delta_rule_gr
         TORCH_CHECK(slots_in.value().dim() == 1 && slots_in.value().size(0) == bsz, "slots_in must be [bsz]");
         TORCH_CHECK(slots_in.value().device() == mixed_qkv.device(), "slots_in must be on the same device as mixed_qkv");
     }
-
-    int v_split = (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
-    TORCH_CHECK(v_head_dim % v_split == 0, "v_head_dim must be divisible by v_split");
+    __half* recurrent_scales_ptr = nullptr;
+    if (packed)
+    {
+        const at::Tensor& scales = recurrent_scales.value();
+        TORCH_CHECK_DTYPE(scales, kHalf);
+        TORCH_CHECK(scales.is_contiguous(), "recurrent_scales must be contiguous");
+        TORCH_CHECK(scales.device() == recurrent_state.device(),
+                    "recurrent_scales must be on the same device as recurrent_state");
+        TORCH_CHECK(scales.dim() == 5 &&
+                    scales.size(0) >= (slots.has_value() ? 1 : bsz) &&
+                    scales.size(1) >= 1 &&
+                    scales.size(2) == num_v_heads &&
+                    scales.size(3) == k_head_dim / GDN_K_SLICE_SIZE &&
+                    scales.size(4) == v_head_dim,
+                    "recurrent_scales must be [num_rows, 1, num_v_heads, dk / 32, v_head_dim]");
+        recurrent_scales_ptr = (__half*) scales.data_ptr();
+    }
 
     // Empty batch, sequence or v heads: no step to take, state untouched
     if (bsz == 0 || seqlen == 0 || num_v_heads == 0 || v_head_dim == 0) return;
 
-    dim3 blocks(bsz, num_v_heads, v_split);  // group * num_k_heads
-    dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
-    dim3 threads_128(128 / v_split, SUBK);
-    int history_stride = recurrent_state.size(1);
+    const int history_stride = recurrent_state.size(1);
+    const float scale = 1.0f / sqrtf(k_head_dim);
 
-    float scale = 1.0f / sqrtf(k_head_dim);
-
-    #define KERNEL_ARGS                         \
-        (const bfloat16*) mixed_qkv.data_ptr(), \
-        (const float*) g.data_ptr(),            \
-        (const bfloat16*) beta.data_ptr(),      \
-        (void*) recurrent_state.data_ptr(),     \
-        (bfloat16*) core_attn_out.data_ptr(),   \
-        bsz,                                    \
-        seqlen,                                 \
-        num_k_heads,                            \
-        num_v_heads,                            \
-        k_head_dim,                             \
-        v_head_dim,                             \
-        scale,                                  \
-        slots_ptr,                              \
-        history_stride,                         \
-        nullptr,                                \
-        slots_in_ptr
-
-    // recurrent_state is kernel param 3, slots is param 12 and slots_in is param 15, patched when
-    // running in a graph (slots_in only on speculative-pass slots, where it is recorded)
-    // LAUNCH_RULE(kernel, template args...): the state element type is appended from state_half
-    #define LAUNCH_RULE_T(TS, TH, K, ...)                                                 \
-    {                                                                                     \
-        K<__VA_ARGS__, TS><<<blocks, TH, 0, stream>>>(KERNEL_ARGS);                       \
-        if (graph)                                                                        \
-        {                                                                                 \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_state, 3);       \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_slots, 12);      \
-            if (history)                                                                  \
-                graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_slots_in, 15); \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_end, 0);                  \
-        }                                                                                 \
-    }
-    #define LAUNCH_RULE(K, ...)                                                           \
-    {                                                                                     \
-        if (state_half) LAUNCH_RULE_T(__half, threads, K, __VA_ARGS__)                    \
-        else            LAUNCH_RULE_T(float, threads, K, __VA_ARGS__)                     \
-    }
-    #define LAUNCH_RULE_128(K, ...)                                                       \
-    {                                                                                     \
-        if (state_half) LAUNCH_RULE_T(__half, threads_128, K, __VA_ARGS__)                \
-        else            LAUNCH_RULE_T(float, threads_128, K, __VA_ARGS__)                 \
-    }
-
-    if (channelwise)
-    {
-        if (!history)
-        {
-            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
-            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
-        }
-        else
-        {
-            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
-            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
-        }
-    }
-    else if (!history)
-    {
-        if (k_head_dim == 128 && v_head_dim == 128)
-        {
-            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
-            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
-        }
-        else if (threads.x <= 128)
-        {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_INPLACE, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_INPLACE, 1, false)
-        }
-        else if (threads.x <= 256)
-                              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_INPLACE, 1, false)
-        else TORCH_CHECK(false, "Max head dim exceeded");
-    }
-    else
-    {
-        if (k_head_dim == 128 && v_head_dim == 128)
-        {
-            if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
-            else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
-        }
-        else if (threads.x <= 128)
-        {
-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_SPEC, 4, false)
-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_SPEC, 1, false)
-        }
-        else if (threads.x <= 256)
-                              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_SPEC, 1, false)
-        else TORCH_CHECK(false, "Max head dim exceeded");
-    }
-    #undef LAUNCH_RULE_128
-    #undef LAUNCH_RULE
-    #undef LAUNCH_RULE_T
-    #undef KERNEL_ARGS
-
-    cuda_check(cudaPeekAtLastError());
+    GdnRuleArgs rule_args;
+    rule_args.qkv = (const bfloat16*) mixed_qkv.data_ptr();
+    rule_args.g = (const float*) g.data_ptr();
+    rule_args.beta = (const bfloat16*) beta.data_ptr();
+    rule_args.state = (void*) recurrent_state.data_ptr();
+    rule_args.out = (bfloat16*) core_attn_out.data_ptr();
+    rule_args.seqlen = seqlen;
+    rule_args.num_k_heads = num_k_heads;
+    rule_args.num_v_heads = num_v_heads;
+    rule_args.k_head_dim = k_head_dim;
+    rule_args.v_head_dim = v_head_dim;
+    rule_args.scale = scale;
+    rule_args.slots = slots_ptr;
+    rule_args.history_stride = history_stride;
+    rule_args.D = nullptr;
+    rule_args.slots_in = slots_in_ptr;
+    rule_args.scales = recurrent_scales_ptr;
+    launch_gdn_rule_dispatch(
+        rule_args, bsz,
+        channelwise ? REC_KDA : REC_GDN, state_format,
+        stream, graph);
 }
 
 void cuda_recurrent_gated_delta_rule
@@ -1270,12 +1430,59 @@ void cuda_recurrent_gated_delta_rule
     int v_head_dim,
     const c10::optional<at::Tensor>& slots,
     bool history,
-    const c10::optional<at::Tensor>& slots_in
+    const c10::optional<at::Tensor>& slots_in,
+    const c10::optional<at::Tensor>& recurrent_scales,
+    int state_format
 )
 {
     cuda_recurrent_gated_delta_rule_gr(
         mixed_qkv, g, beta, recurrent_state, core_attn_out,
-        num_k_heads, num_v_heads, k_head_dim, v_head_dim, slots, history, slots_in, nullptr);
+        num_k_heads, num_v_heads, k_head_dim, v_head_dim, slots, history, slots_in, nullptr,
+        recurrent_scales, state_format);
+}
+
+void gdn_state_convert
+(
+    at::Tensor& packed_state,
+    at::Tensor& scales,
+    at::Tensor& float_state,
+    int state_format,
+    bool rotate_h32,
+    bool encode
+)
+{
+    TORCH_CHECK(is_packed_state_format(state_format), "state_format must be a supported packed state width");
+    const at::cuda::OptionalCUDAGuard device_guard(float_state.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK_DTYPE(packed_state, kChar);
+    TORCH_CHECK_DTYPE(scales, kHalf);
+    TORCH_CHECK_DTYPE(float_state, kFloat);
+    TORCH_CHECK(float_state.dim() == 3, "float_state must be [num_v_heads, k_head_dim, v_head_dim]");
+    const int num_v_heads = float_state.size(0);
+    const int k_head_dim = float_state.size(1);
+    const int v_head_dim = float_state.size(2);
+    const int num_slices = k_head_dim / GDN_K_SLICE_SIZE;
+    TORCH_CHECK(packed_state.dim() == 5 &&
+                packed_state.size(0) == num_v_heads &&
+                packed_state.size(1) == num_slices &&
+                packed_state.size(2) == state_format &&
+                packed_state.size(3) == v_head_dim &&
+                packed_state.size(4) == GDN_PACKING_WORD_BYTES,
+                "packed_state must be [num_v_heads, dk / 32, bits, v_head_dim, ",
+                GDN_PACKING_WORD_BYTES, "]");
+    TORCH_CHECK(scales.dim() == 3 &&
+                scales.size(0) == num_v_heads &&
+                scales.size(1) == num_slices &&
+                scales.size(2) == v_head_dim,
+                "scales must be [num_v_heads, dk / 32, v_head_dim]");
+    const int total = num_v_heads * num_slices * v_head_dim;
+    const int block = 128;
+    const int blocks = CEIL_DIVIDE(total, block);
+    auto kernel = encode ? gdn_state_convert_kernel<true> : gdn_state_convert_kernel<false>;
+    kernel<<<blocks, block, 0, stream>>>(
+        (char*) packed_state.data_ptr(), (__half*) scales.data_ptr(),
+        (float*) float_state.data_ptr(), num_v_heads, k_head_dim, v_head_dim, state_format, rotate_h32);
+    cuda_check(cudaPeekAtLastError());
 }
 
 // Mamba2 decode helper for the BC graph: reads the in_proj output [z, xBC, dt] (float, row
@@ -1439,8 +1646,8 @@ void cuda_recurrent_mamba2_gr
 
     TORCH_CHECK(num_k_heads > 0, "num_k_heads must be positive");
     TORCH_CHECK(num_v_heads % num_k_heads == 0, "num_v_heads must be divisible by num_k_heads");
-    TORCH_CHECK(k_head_dim >= 32 && k_head_dim % (8 * SUBK) == 0, "k_head_dim must be a positive multiple of 32");
-    TORCH_CHECK(MAX(k_head_dim, v_head_dim) <= 256, "Max head dim exceeded");
+    TORCH_CHECK(k_head_dim >= 32 && k_head_dim % GDN_K_SLICE_SIZE == 0, "k_head_dim must be a positive multiple of 32");
+    TORCH_CHECK(MAX(k_head_dim, v_head_dim) <= GDN_MAX_HEAD_DIM, "Max head dim exceeded");
 
     TORCH_CHECK(xbc_dim == 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim,
                 "mixed_xbc must be [bsz, seqlen, num_v_heads*v_head_dim + 2*num_k_heads*k_head_dim]");
@@ -1469,7 +1676,6 @@ void cuda_recurrent_mamba2_gr
     TORCH_CHECK_DTYPE(D, kFloat);
     TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat || recurrent_state.scalar_type() == at::kHalf,
                 "recurrent_state must be float32 or float16");
-    const bool state_half = recurrent_state.scalar_type() == at::kHalf;
     TORCH_CHECK_DTYPE(core_attn_out, kBFloat16);
     TORCH_CHECK_DTYPE_OPT(slots, kInt);
     TORCH_CHECK_DTYPE_OPT(slots_in, kInt);
@@ -1496,67 +1702,29 @@ void cuda_recurrent_mamba2_gr
     // Empty batch, sequence or v heads: no step to take, state untouched
     if (bsz == 0 || seqlen == 0 || num_v_heads == 0 || v_head_dim == 0) return;
 
-    dim3 blocks(bsz, num_v_heads, 1);
-    dim3 threads(MAX(k_head_dim, v_head_dim), SUBK);
-    int history_stride = recurrent_state.size(1);
+    const int history_stride = recurrent_state.size(1);
 
-    float scale = 1.0f;  // unused in MAMBA2 mode
-
-    #define KERNEL_ARGS                         \
-        (const bfloat16*) mixed_xbc.data_ptr(), \
-        (const float*) g.data_ptr(),            \
-        (const bfloat16*) dt.data_ptr(),        \
-        (void*) recurrent_state.data_ptr(),     \
-        (bfloat16*) core_attn_out.data_ptr(),   \
-        bsz,                                    \
-        seqlen,                                 \
-        num_k_heads,                            \
-        num_v_heads,                            \
-        k_head_dim,                             \
-        v_head_dim,                             \
-        scale,                                  \
-        slots_ptr,                              \
-        history_stride,                         \
-        (const float*) D.data_ptr(),            \
-        slots_in_ptr
-
-    // recurrent_state is kernel param 3 and slots is param 12, patched when running in a graph
-    // LAUNCH_RULE(kernel, template args...): the state element type is appended from state_half
-    #define LAUNCH_RULE_T(TS, K, ...)                                                     \
-    {                                                                                     \
-        K<__VA_ARGS__, TS><<<blocks, threads, 0, stream>>>(KERNEL_ARGS);                  \
-        if (graph)                                                                        \
-        {                                                                                 \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_state, 3);       \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_slots, 12);      \
-            if (history)                                                                  \
-                graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_gdn_rule_slots_in, 15); \
-            graph->record_param((void*) &K<__VA_ARGS__, TS>, GP_end, 0);                  \
-        }                                                                                 \
-    }
-    #define LAUNCH_RULE(K, ...)                                                           \
-    {                                                                                     \
-        if (state_half) LAUNCH_RULE_T(__half, K, __VA_ARGS__)                             \
-        else            LAUNCH_RULE_T(float, K, __VA_ARGS__)                              \
-    }
-
-    if (!history)
-    {
-        if (threads.x <= 128)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_INPLACE, 1, true)
-        else if (threads.x <= 256) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_INPLACE, 1, true)
-        else TORCH_CHECK(false, "Max head dim exceeded");
-    }
-    else
-    {
-        if (threads.x <= 128)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_SPEC, 1, true)
-        else if (threads.x <= 256) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_SPEC, 1, true)
-        else TORCH_CHECK(false, "Max head dim exceeded");
-    }
-    #undef LAUNCH_RULE
-    #undef LAUNCH_RULE_T
-    #undef KERNEL_ARGS
-
-    cuda_check(cudaPeekAtLastError());
+    GdnRuleArgs rule_args;
+    rule_args.qkv = (const bfloat16*) mixed_xbc.data_ptr();
+    rule_args.g = (const float*) g.data_ptr();
+    rule_args.beta = (const bfloat16*) dt.data_ptr();
+    rule_args.state = (void*) recurrent_state.data_ptr();
+    rule_args.out = (bfloat16*) core_attn_out.data_ptr();
+    rule_args.seqlen = seqlen;
+    rule_args.num_k_heads = num_k_heads;
+    rule_args.num_v_heads = num_v_heads;
+    rule_args.k_head_dim = k_head_dim;
+    rule_args.v_head_dim = v_head_dim;
+    rule_args.scale = 1.0f;  // 1.0 leaves the MAMBA2 output unscaled
+    rule_args.slots = slots_ptr;
+    rule_args.history_stride = history_stride;
+    rule_args.D = (const float*) D.data_ptr();
+    rule_args.slots_in = slots_in_ptr;
+    rule_args.scales = nullptr;
+    launch_gdn_rule_dispatch(
+        rule_args, bsz,
+        REC_MAMBA2, recurrent_state.scalar_type() == at::kHalf ? GDN_STATE_FP16 : GDN_STATE_FP32,
+        stream, graph);
 }
 
 void cuda_recurrent_mamba2
@@ -3017,80 +3185,44 @@ void batched_scan_replay
     int num_v_heads,
     int k_head_dim,
     int v_head_dim,
-    bool state_half
+    int state_format
 )
 {
     if (jobs.empty()) return;
     c10::cuda::CUDAGuard device_guard((c10::DeviceIndex) device_index);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-
-    TORCH_CHECK(num_k_heads > 0 && num_v_heads % num_k_heads == 0, "batched_scan_replay: bad head counts");
-    TORCH_CHECK(k_head_dim >= 32 && k_head_dim % (8 * SUBK) == 0 && MAX(k_head_dim, v_head_dim) <= 256,
-                "batched_scan_replay: bad head dims");
-    TORCH_CHECK(kind != 2 || (k_head_dim == 128 && v_head_dim == 128),
-                "batched_scan_replay: channelwise decay (KDA) requires 128x128 head dims");
-    bool mamba2 = kind == 1;
-    bool channelwise = kind == 2;
-    float scale = 1.0f / sqrtf(k_head_dim);
-    bool can_v_split = !mamba2 && k_head_dim <= 128 && v_head_dim == 128;
+    check_gdn_state_format(state_format);
+    TORCH_CHECK(kind == REC_GDN || kind == REC_MAMBA2 || kind == REC_KDA,
+                "batched_scan_replay: unsupported recurrence kind ", kind);
+    const bool packed = is_packed_state_format(state_format);
+    const GdnRecurrence recurrence = static_cast<GdnRecurrence>(kind);
+    const bool mamba2 = recurrence == REC_MAMBA2;
+    check_gdn_scan_geometry(num_k_heads, num_v_heads, k_head_dim, v_head_dim);
+    if (packed)
+        TORCH_CHECK(!mamba2, "packed recurrent state requires a non-Mamba2 layer");
+    for (const ScanReplayJob& job : jobs)
+    {
+        TORCH_CHECK(job.prefix >= 1, "batched_scan_replay: prefix must be at least 1");
+        TORCH_CHECK(job.tstride >= 1, "batched_scan_replay: tstride must be at least 1");
+        TORCH_CHECK(job.base != job.scratch, "batched_scan_replay: base and scratch rows must differ");
+        TORCH_CHECK(!mamba2 || job.D, "batched_scan_replay: Mamba2 jobs need D");
+    }
 
     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
     {
         int n = (int) MIN(jobs.size() - base, (size_t) REPLAY_MAX_JOBS);
-        // One job per block.x. V-split only when this launch would otherwise have <= 64 blocks
-        // (matching the forward bsz == 1 threshold); saturated multi-layer launches run unsplit
-        // at a quarter of the blocks and Q/K traffic
-        int v_split = (can_v_split && (int64_t) n * num_v_heads <= 64) ? 4 : 1;
-        dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
-        dim3 threads_128(128 / v_split, SUBK);
-
         ScanReplayJobBatch batch;
         batch.num_jobs = n;
         for (int i = 0; i < n; ++i)
-        {
             batch.jobs[i] = jobs[base + i];
-            TORCH_CHECK(batch.jobs[i].prefix >= 1, "batched_scan_replay: prefix must be at least 1");
-            TORCH_CHECK(batch.jobs[i].tstride >= 1, "batched_scan_replay: tstride must be at least 1");
-            TORCH_CHECK(batch.jobs[i].base != batch.jobs[i].scratch, "batched_scan_replay: base and scratch rows must differ");
-            TORCH_CHECK(!mamba2 || batch.jobs[i].D, "batched_scan_replay: Mamba2 jobs need D");
-        }
-        dim3 blocks(n, num_v_heads, v_split);
-
-        #define LAUNCH_REPLAY(...)                                                                                          \
-        {                                                                                                                   \
-            if (state_half) scan_replay_kernel<__VA_ARGS__, __half><<<blocks, threads, 0, stream>>>(batch, num_k_heads, num_v_heads, k_head_dim, v_head_dim, scale); \
-            else            scan_replay_kernel<__VA_ARGS__, float><<<blocks, threads, 0, stream>>>(batch, num_k_heads, num_v_heads, k_head_dim, v_head_dim, scale);  \
-        }
-        #define LAUNCH_REPLAY_128(...)                                                                                      \
-        {                                                                                                                   \
-            if (state_half) scan_replay_kernel_128<__VA_ARGS__, __half><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale); \
-            else            scan_replay_kernel_128<__VA_ARGS__, float><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale);  \
-        }
-        if (channelwise)
-        {
-            if (v_split == 4) LAUNCH_REPLAY_128(4, true)
-            else              LAUNCH_REPLAY_128(1, true)
-        }
-        else if (mamba2)
-        {
-            if (threads.x <= 128)      LAUNCH_REPLAY(128, 1, true)
-            else if (threads.x <= 256) LAUNCH_REPLAY(256, 1, true)
-            else TORCH_CHECK(false, "Max head dim exceeded");
-        }
-        else if (k_head_dim == 128 && v_head_dim == 128)
-        {
-            if (v_split == 4) LAUNCH_REPLAY_128(4, false)
-            else              LAUNCH_REPLAY_128(1, false)
-        }
-        else if (threads.x <= 128)
-        {
-            if (v_split == 4) LAUNCH_REPLAY(128, 4, false)
-            else              LAUNCH_REPLAY(128, 1, false)
-        }
-        else if (threads.x <= 256)     LAUNCH_REPLAY(256, 1, false)
-        else TORCH_CHECK(false, "Max head dim exceeded");
-        #undef LAUNCH_REPLAY
-        #undef LAUNCH_REPLAY_128
+        // narrow_split: n * num_v_heads <= GDN_NARROW_SPLIT_MAX_V_BLOCKS for the n jobs in this replay batch.
+        const GdnLaunchPlan plan = gdn_launch_plan(
+            k_head_dim, v_head_dim, recurrence, state_format,
+            (int64_t) n * num_v_heads <= GDN_NARROW_SPLIT_MAX_V_BLOCKS);
+        dim3 blocks(n, num_v_heads, plan.v_chunks);
+        dispatch_gdn_config(plan.key, [&](auto config) {
+            launch_gdn_replay(batch, blocks, plan.block, stream, num_k_heads, num_v_heads, v_head_dim, config);
+        });
         cuda_check(cudaPeekAtLastError());
     }
 }
@@ -3118,6 +3250,7 @@ void rewind_recurrent_layers
     size_t row0 = tstride == 1 ? (size_t) spec_row * seqlen : spec_row;
 
     std::map<int, std::vector<ConvRewindJob>> conv;
+    // Replay key fields: device_index, kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_format.
     std::map<std::array<int, 7>, std::vector<ScanReplayJob>> replay;
     for (const RewindLayer& l : layers)
     {
@@ -3128,22 +3261,31 @@ void rewind_recurrent_layers
         conv[l.device_index].emplace_back(ring + window, ring, l.qkv_dim, l.conv_k, l.conv_cols);
         if (num_tokens == 0 || prefix == 0) continue;
 
-        size_t state_row = (size_t) l.num_v_heads * l.k_head_dim * l.v_head_dim * (l.state_half ? sizeof(__half) : sizeof(float));
+        const size_t state_row = gdn_state_row_bytes(l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_format);
+        const size_t scale_row = gdn_scale_row_bytes(l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_format);
         int P = l.steps_per_token > 0 ? l.steps_per_token : 1;
         int sq_dim = l.step_qkv_dim > 0 ? l.step_qkv_dim : l.qkv_dim;
         size_t r0 = row0 * P;
-        replay[{l.device_index, l.kind, l.num_k_heads, l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_half}].emplace_back(
+        std::array<int, 7> key{l.device_index, l.kind, l.num_k_heads, l.num_v_heads,
+                               l.k_head_dim, l.v_head_dim, l.state_format};
+        replay[key].emplace_back(
             l.qkv + r0 * sq_dim * sizeof(bfloat16),
             l.g + r0 * l.g_dim * sizeof(float),
             l.beta + r0 * l.num_v_heads * sizeof(bfloat16),
             l.state + base_row * state_row,
             l.state + scratch_row * state_row,
-            l.D, prefix * P, tstride);
+            l.D, prefix * P, tstride,
+            l.scales + base_row * scale_row,
+            l.scales + scratch_row * scale_row);
     }
     for (auto const& [device_index, jobs] : conv)
         batched_conv_rewind(jobs, device_index);
     for (auto const& [key, jobs] : replay)
-        batched_scan_replay(jobs, key[0], key[1], key[2], key[3], key[4], key[5], key[6] != 0);
+    {
+        const auto& [device_index, kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_format] = key;
+        batched_scan_replay(jobs, device_index, kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim,
+                            state_format);
+    }
 }
 
 // ---- Gated DeltaProduct (P >= 1 Householder steps per token) helpers ----------------------------

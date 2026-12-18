@@ -15,13 +15,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from exllamav3.cache.cache import DEFAULT_STATE_FORMAT, FP32_STATE_FORMAT, is_packed_state_format
 from exllamav3.constants import PAGE_SIZE
+from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.generator.cpu_cache import CPUPageCache
 from exllamav3.generator.disk_cache import DiskPageCache
 from exllamav3.model.model_tp_fn import (
     mp_cpu_cache_init, mp_cpu_cache_store, mp_cpu_cache_fetch,
 )
+from exllamav3.modules.gated_delta_net import GDNLayerState
 from testlib.cache import FakeCacheLayer, page, phash
+from testlib.gdn import WORD_BYTES, gdn_layer_module
 
 NUM_PAGES = 4
 HEADS, HEAD_DIM = 4, 8
@@ -181,82 +185,98 @@ def test_non_tp_page_restores_into_tp_ranks(device, tmp_path):
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Checkpoints: a layer state's tp_stash_pieces() maps a rank's stashed tensors into the canonical (full-width)
-# checkpoint image. A GDN-like layer here: a recurrent state split by head and a conv state whose channels are
-# three head-split projections in sequence, which is the hardest piece map in the tree.
+# Checkpoints: production GDNLayerState.tp_stash_pieces() maps a rank's stashed tensors into the canonical
+# (full-width) checkpoint image: a recurrent state split by head and a conv state whose channels are three
+# head-split projections in sequence.
 
 GK, KD, G, VD = 4, 2, 2, 2          # k heads, k head dim, v heads per k head, v head dim
-FDIM = 2 * GK * KD + GK * G * VD    # canonical conv channels: q | k | v
 
 
-class FakeRecurrentLayer:
-    """Rank-local state of a GDN-like layer for k heads [first, last)"""
-
-    def __init__(self, first, last):
-        self.nk = last - first
-        self.nv = self.nk * G
-        self.first = first
-        self.module = SimpleNamespace(key = "layer0")
-
-    def tp_stash_pieces(self):
-        nk, nv, first = self.nk, self.nv, self.first
-        return [
-            {"dim": 2, "total": GK * G, "pieces": [(0, nv, first * G)]},
-            {"dim": 0, "total": FDIM, "pieces": [
-                (0, nk * KD, first * KD),
-                (nk * KD, 2 * nk * KD, (GK + first) * KD),
-                (2 * nk * KD, 2 * nk * KD + nv * VD, 2 * GK * KD + first * G * VD),
-            ]},
-        ]
+def make_recurrent_layer(first, last, state_format, kd = KD, vd = VD):
+    """Production GDNLayerState for a rank holding k heads [first, last)."""
+    nk = last - first
+    nv = nk * G
+    module = gdn_layer_module(nk, nv, kd, vd, conv_kernel_size = 3, key = "layer0", tp_kv_first = first,
+                              tp_k_heads_total = GK)
+    return GDNLayerState(module, max_batch_size = 1, max_history = 0, cache_id = 0, state_format = state_format)
 
 
-def local_stash(full_rec, full_conv, first, last):
-    """What a rank with k heads [first, last) would stash: its slice of the canonical tensors"""
+def local_stash(full_rec, full_conv, first, last, full_scales = None, kd = KD, vd = VD):
+    """Slice of the canonical tensors that a rank with k heads [first, last) stashes. Packed states also stash their scales."""
     nk = last - first
     rec = full_rec[:, :, first * G : last * G].contiguous()
     conv = torch.cat([
-        full_conv[first * KD : last * KD],
-        full_conv[(GK + first) * KD : (GK + last) * KD],
-        full_conv[2 * GK * KD + first * G * VD : 2 * GK * KD + last * G * VD],
+        full_conv[first * kd : last * kd],
+        full_conv[(GK + first) * kd : (GK + last) * kd],
+        full_conv[2 * GK * kd + first * G * vd : 2 * GK * kd + last * G * vd],
     ]).contiguous()
-    assert conv.shape[0] == 2 * nk * KD + nk * G * VD
-    return (rec, conv)
+    assert conv.shape[0] == 2 * nk * kd + nk * G * vd
+    if full_scales is None:
+        return rec, conv
+    return rec, full_scales[:, :, first * G : last * G].contiguous(), conv
 
 
-def build_tp_states(full_k, full_v, split, root, handle = None, stash = None):
-    """TP page tier plus recurrent modules on the ranks; with handle/stash, every rank holds its slice of
-    `stash` (full canonical tensors) in its recurrent cache under handle"""
+def build_tp_states(full_k, full_v, split, root, handle = None, stash = None, full_scales = None,
+                    state_format = FP32_STATE_FORMAT, kd = KD, vd = VD):
+    """TP page tier and recurrent modules for the split ranks. With handle/stash, each rank holds its slice of the canonical tensors under handle. Packed scales are passed separately in full_scales."""
     ranks, tier, disk = build_tp(full_k, full_v, split, root)
     model = disk.cpu_tier.tp_groups[0][0]
     cache_id = disk.cpu_tier.tp_groups[0][1][0]
     for r, (first, last) in zip(ranks, split):
-        layer = FakeRecurrentLayer(first, last)
+        layer = make_recurrent_layer(first, last, state_format, kd = kd, vd = vd)
         r["recurrent_modules"] = [SimpleNamespace(key = "layer0", tp_recurrent_lookup = {cache_id: [layer]})]
         r["recurrent_cache"] = {}
         if stash is not None:
-            r["recurrent_cache"][handle] = [local_stash(*stash, first, last)]
+            rec, conv = stash
+            r["recurrent_cache"][handle] = [
+                local_stash(rec, conv, first, last, full_scales = full_scales, kd = kd, vd = vd)
+            ]
     main_cache = SimpleNamespace(get_all_recurrent_layers = lambda: {("layer0", 0): SimpleNamespace(module = SimpleNamespace(key = "layer0"))})
     # id(cache) the ranks key by must be the one the describe/read dispatches carry
     disk.recurrent_sides = {"target": (model, SimpleNamespace(_id = cache_id, get_all_recurrent_layers = main_cache.get_all_recurrent_layers))}
     return ranks, tier, disk
 
 
-def test_tp_checkpoint_round_trips_across_splits_and_configurations(device, tmp_path, monkeypatch):
+@pytest.mark.parametrize("state_format", [FP32_STATE_FORMAT, DEFAULT_STATE_FORMAT], ids = ["unpacked", "packed"])
+def test_tp_checkpoint_round_trips_across_splits_and_configurations(device, tmp_path, monkeypatch, state_format):
+    packed = is_packed_state_format(state_format)
+    kd, vd = (128, 128) if packed else (KD, VD)
+    slices = kd // ext.GDN_K_SLICE_SIZE if packed else 0
     g = torch.Generator(device = "cpu").manual_seed(2)
     full_k = torch.randn((NUM_PAGES, PAGE_SIZE, HEADS, HEAD_DIM), generator = g).half().to(device)
     full_v = torch.randn((NUM_PAGES, PAGE_SIZE, HEADS, HEAD_DIM), generator = g).half().to(device)
-    full_rec = torch.randn((1, 1, GK * G, 4, 4), generator = g)
-    full_conv = torch.randn((FDIM, 3), generator = g).bfloat16()
+    if packed:
+        full_rec = torch.randint(0, 256, (1, 1, GK * G, slices, state_format, vd, WORD_BYTES),
+                                 generator = g).to(torch.int8)
+        full_scales = torch.randn((1, 1, GK * G, slices, vd), generator = g).half()
+    else:
+        full_rec = torch.randn((1, 1, GK * G, KD, VD), generator = g)
+        full_scales = None
+    full_conv = torch.randn((2 * GK * kd + GK * G * vd, 3), generator = g).bfloat16()
+    full_stash = (full_rec, full_scales, full_conv) if packed else (full_rec, full_conv)
     key = phash(5)
-    stashed_ints = {"position": 512, "window_beg": 256, "checkpoint_size": full_rec.numel() * 4 + full_conv.numel() * 2}
+    checkpoint_size = full_rec.numel() * full_rec.element_size() + full_conv.numel() * full_conv.element_size()
+    if packed:
+        checkpoint_size += full_scales.numel() * full_scales.element_size()
+    stashed_ints = {"position": 512, "window_beg": 256, "checkpoint_size": checkpoint_size}
 
     # The disk tier dispatches with id(cache) of the side's cache object; the fake ranks are keyed by the page
     # tier's cache id, so make the side's cache object report that id
     import exllamav3.generator.disk_cache as dc
     monkeypatch.setattr(dc, "id", lambda o: o._id if hasattr(o, "_id") else id(o), raising = False)
 
+    def assert_slice(stash, first, last):
+        expected = local_stash(full_rec, full_conv, first, last,
+                               full_scales = full_scales, kd = kd, vd = vd)
+        assert len(stash) == len(expected)
+        for t, e in zip(stash, expected):
+            assert t.dtype == e.dtype and torch.equal(t, e)
+
     # Written by ranks under a 2 + 2 k-head split
-    ranks, tier, disk = build_tp_states(full_k, full_v, [(0, 2), (2, 4)], tmp_path, handle = 7, stash = (full_rec, full_conv))
+    ranks, tier, disk = build_tp_states(
+        full_k, full_v, [(0, 2), (2, 4)], tmp_path, handle = 7, stash = (full_rec, full_conv),
+        full_scales = full_scales, state_format = state_format, kd = kd, vd = vd,
+    )
     stashed = {**stashed_ints, "target": {**stashed_ints, "tp_handle": 7}}
     assert disk.write_state(key, stashed)
     disk.flush()
@@ -264,15 +284,14 @@ def test_tp_checkpoint_round_trips_across_splits_and_configurations(device, tmp_
     disk.close(); tier.close()
 
     # Read by ranks under a 1 + 3 split: each rank's stash must be its slice of the canonical tensors
-    ranks2, tier2, disk2 = build_tp_states(full_k, full_v, [(0, 1), (1, 4)], tmp_path)
+    ranks2, tier2, disk2 = build_tp_states(
+        full_k, full_v, [(0, 1), (1, 4)], tmp_path, state_format = state_format, kd = kd, vd = vd,
+    )
     back = disk2.read_state(key)
     assert back is not None and back["position"] == 512 and back["target"]["window_beg"] == 256
     h = back["target"]["tp_handle"]
     for r, (first, last) in zip(ranks2, [(0, 1), (1, 4)]):
-        rec, conv = r["recurrent_cache"][h][0]
-        e_rec, e_conv = local_stash(full_rec, full_conv, first, last)
-        assert rec.dtype == e_rec.dtype and torch.equal(rec, e_rec), f"recurrent state slice {first}:{last} differs"
-        assert conv.dtype == e_conv.dtype and torch.equal(conv, e_conv), f"conv state slice {first}:{last} differs"
+        assert_slice(r["recurrent_cache"][h][0], first, last)
     disk2.close(); tier2.close()
 
     # Read without TP: the side comes back as a stash dict with the full tensors under the cache's own key
@@ -285,20 +304,24 @@ def test_tp_checkpoint_round_trips_across_splits_and_configurations(device, tmp_
     local_cache = SimpleNamespace(get_all_recurrent_layers = lambda: {("layer0", 0): SimpleNamespace(module = SimpleNamespace(key = "layer0"))})
     disk3.recurrent_sides = {"target": (local_model, local_cache)}
     back3 = disk3.read_state(key)
-    rec, conv = back3["target"][("layer0", 0)]
-    assert torch.equal(rec, full_rec) and torch.equal(conv, full_conv) and "tp_handle" not in back3["target"]
+    read_stash = back3["target"][("layer0", 0)]
+    assert len(read_stash) == len(full_stash)
+    for t, e in zip(read_stash, full_stash):
+        assert t.dtype == e.dtype and torch.equal(t, e)
+    assert "tp_handle" not in back3["target"]
 
     # And the other direction: written without TP, read by ranks
     key2 = phash(6)
-    local_stashed = {**stashed_ints, "target": {**stashed_ints, ("layer0", 0): (full_rec.clone(), full_conv.clone())}}
+    local_stashed = {**stashed_ints, "target": {**stashed_ints,
+                     ("layer0", 0): tuple(t.clone() for t in full_stash)}}
     assert disk3.write_state(key2, local_stashed)
     disk3.flush()
     disk3.close(); tier3.close()
-    ranks4, tier4, disk4 = build_tp_states(full_k, full_v, [(0, 3), (3, 4)], tmp_path)
+    ranks4, tier4, disk4 = build_tp_states(
+        full_k, full_v, [(0, 3), (3, 4)], tmp_path, state_format = state_format, kd = kd, vd = vd,
+    )
     back4 = disk4.read_state(key2)
     h4 = back4["target"]["tp_handle"]
     for r, (first, last) in zip(ranks4, [(0, 3), (3, 4)]):
-        rec, conv = r["recurrent_cache"][h4][0]
-        e_rec, e_conv = local_stash(full_rec, full_conv, first, last)
-        assert torch.equal(rec, e_rec) and torch.equal(conv, e_conv)
+        assert_slice(r["recurrent_cache"][h4][0], first, last)
     disk4.close(); tier4.close()

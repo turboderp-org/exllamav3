@@ -1,10 +1,41 @@
 import os
 import torch
+from ...cache import FP32_STATE_FORMAT, RecurrentState, is_packed_state_format
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import get_for_device, buffered_arange
 
 # The vendored fla chunk kernels (exllamav3.vendor.fla) query the devices and Triton at import, so
 # they are imported on first use rather than with the library
+
+
+def _read_packed_row(
+    packed_row: torch.Tensor, scales_row: torch.Tensor, rotate_h32: bool, state_format: int
+) -> torch.Tensor:
+    """Decode one packed row [nv, dk / 32, state_format, dv, word_bytes] to fp32 [1, nv, dk, dv] with the CUDA
+    conversion kernel."""
+    num_v_heads, num_slices, _, v_head_dim = packed_row.shape[:4]
+    state = torch.empty(
+        (1, num_v_heads, num_slices * ext.GDN_K_SLICE_SIZE, v_head_dim),
+        dtype = torch.float,
+        device = packed_row.device,
+    )
+    ext.gdn_state_convert(
+        packed_row, scales_row, state[0], state_format = state_format, rotate_h32 = rotate_h32, encode = False
+    )
+    return state
+
+
+def _write_packed_row(
+    packed_row: torch.Tensor, scales_row: torch.Tensor, new_state: torch.Tensor, rotate_h32: bool,
+    state_format: int,
+) -> None:
+    """Encode fp32 state [1, nv, dk, dv] into one packed row [nv, dk / 32, state_format, dv, word_bytes] with the
+    CUDA conversion kernel."""
+    ext.gdn_state_convert(
+        packed_row, scales_row, new_state[0].contiguous(), state_format = state_format, rotate_h32 = rotate_h32,
+        encode = True,
+    )
+
 
 def torch_recurrent_gated_delta_rule(
     query, key, value, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel=False
@@ -134,7 +165,7 @@ def gated_delta_rule_fn(
     mixed_qkv: torch.Tensor | None,
     beta: torch.Tensor,
     g: torch.Tensor,
-    recurrent_state: torch.Tensor,
+    scan_state: RecurrentState | None,
     recurrent_slots: torch.Tensor,
     history: bool,
     save_state: bool,
@@ -152,6 +183,12 @@ def gated_delta_rule_fn(
     if params is None:
         params = {}
 
+    if scan_state is None:
+        recurrent_state, recurrent_scales, state_format = None, None, FP32_STATE_FORMAT
+    else:
+        recurrent_state, recurrent_scales, state_format = (
+            scan_state.state, scan_state.scales, scan_state.state_format
+        )
     if qkv_tuple is not None:
         bsz, seqlen = qkv_tuple[0].shape[:2]
         dev = qkv_tuple[0].device
@@ -172,62 +209,13 @@ def gated_delta_rule_fn(
         rows_in = rows_in.tolist() if rows_in is not None else rows_out
         return rows_out, rows_in
 
-    # KDA (per-k-channel decay, g shaped (b, s, h, dk)): fla chunk kernel for long passes, the
-    # channelwise CUDA recurrent kernel (in-kernel q/k l2norm) otherwise
-    if channelwise_g:
-        if seqlen >= num_v_heads:
-            from ...vendor.fla import chunk_kda
-            q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
-            q = q.view(bsz, seqlen, -1, k_head_dim)
-            k = k.view(bsz, seqlen, -1, k_head_dim)
-            v = v.view(bsz, seqlen, -1, v_head_dim)
-
-            rows_out, rows_in = chunked_rows()
-            core_attn_out = []
-            for i, (so, si) in enumerate(zip(rows_out, rows_in)):
-                # .float(): the chunk kernels take and return fp32; an fp16 pool is converted on the way in and
-                # by the copy_ on the way out
-                state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-                core_attn, new_state = _chunked_scan(
-                    chunk_kda, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                    state, save_state,
-                )
-                if save_state and state is not None:
-                    recurrent_state[so, 0].copy_(new_state.squeeze(0))
-                core_attn_out.append(core_attn)
-            out_cat = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
-            return out_cat if out_cat.dtype == torch.bfloat16 else out_cat.to(torch.bfloat16)
-
-        core_attn_out = torch.empty(
-            (bsz, seqlen, num_v_heads, v_head_dim),
-            dtype = torch.bfloat16,
-            device = mixed_qkv.device,
-        )
-        if recurrent_state is None:
-            recurrent_state = torch.zeros(
-                (bsz, 1, num_v_heads, k_head_dim, v_head_dim),
-                dtype = torch.float,
-                device = mixed_qkv.device
-            )
-        ext.cuda_recurrent_gated_delta_rule(
-            mixed_qkv.contiguous(),
-            g.contiguous(),
-            beta.contiguous(),
-            recurrent_state,
-            core_attn_out,
-            num_k_heads,
-            num_v_heads,
-            k_head_dim,
-            v_head_dim,
-            recurrent_slots,
-            history,
-            slots_in,
-        )
-        return core_attn_out
-
-    # Chunked rule
+    # Long passes use the fla chunk kernel. Short passes use the CUDA recurrent scan (in-kernel q/k l2norm).
     if seqlen >= num_v_heads:
-        from ...vendor.fla import chunk_gated_delta_rule
+        from ...vendor.fla import chunk_gated_delta_rule, chunk_kda
+
+        packed_state = is_packed_state_format(state_format)
+        # Packed GDN state is H32-rotated. Packed KDA state is raw.
+        rotate_h32 = not channelwise_g
 
         if qkv_tuple is not None:
             q, k, v = qkv_tuple
@@ -241,37 +229,47 @@ def gated_delta_rule_fn(
         rows_out, rows_in = chunked_rows()
         core_attn_out = []
         for i, (so, si) in enumerate(zip(rows_out, rows_in)):
-            state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
+            if recurrent_state is None:
+                state = None
+            elif packed_state:
+                state = _read_packed_row(
+                    recurrent_state[si, 0], recurrent_scales[si, 0], rotate_h32, state_format,
+                )
+            else:
+                # Chunk kernels work on fp32 state; copy_ converts back to the pool dtype.
+                state = recurrent_state[si, 0].float().unsqueeze(0)
             core_attn, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
+                chunk_kda if channelwise_g else chunk_gated_delta_rule,
+                q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
                 state, save_state,
             )
             if save_state and state is not None:
-                recurrent_state[so, 0].copy_(new_state.squeeze(0))
+                if packed_state:
+                    _write_packed_row(
+                        recurrent_state[so, 0], recurrent_scales[so, 0], new_state, rotate_h32, state_format,
+                    )
+                else:
+                    recurrent_state[so, 0].copy_(new_state.squeeze(0))
             core_attn_out.append(core_attn)
-
-        core_attn_out = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
-
-    # Fused recurrent rule
+        core_attn_out = (core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)).to(
+            torch.bfloat16
+        )
     else:
         core_attn_out = torch.empty(
             (bsz, seqlen, num_v_heads, v_head_dim),
             dtype = torch.bfloat16,
-            device = mixed_qkv.device,
+            device = dev,
         )
-
-        if recurrent_state is None:
-            recurrent_state = torch.zeros(
-                (bsz, 1, num_v_heads, k_head_dim, v_head_dim),
-                dtype = torch.float,
-                device = mixed_qkv.device
-            )
-
+        state = recurrent_state if recurrent_state is not None else torch.zeros(
+            (bsz, 1, num_v_heads, k_head_dim, v_head_dim),
+            dtype = torch.float,
+            device = dev
+        )
         ext.cuda_recurrent_gated_delta_rule(
-            mixed_qkv,
-            g,
-            beta,
-            recurrent_state,
+            mixed_qkv.contiguous(),
+            g.contiguous(),
+            beta.contiguous(),
+            state,
             core_attn_out,
             num_k_heads,
             num_v_heads,
@@ -280,6 +278,8 @@ def gated_delta_rule_fn(
             recurrent_slots,
             history,
             slots_in,
+            recurrent_scales = recurrent_scales,
+            state_format = state_format,
         )
 
     return core_attn_out

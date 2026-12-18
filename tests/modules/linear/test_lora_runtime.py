@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from exllamav3.cache.cache import FP32_STATE_FORMAT
 from exllamav3.model.lora import LoRA
 from exllamav3.modules import Linear
 from exllamav3.modules.linear import has_runtime_lora, runtime_lora_epoch, bump_runtime_lora_epoch
@@ -457,7 +458,7 @@ def test_mamba2_lora_bypasses_bc_mamba2_and_matches_stateless(tmp_path, device):
     assert module.bc is not None, "BC_Mamba2 did not initialize on EXL3 Mamba2"
 
     def run_cached_tokens(x_seq):
-        rsl = GDNLayerState(module, max_batch_size = 1, max_history = 0, cache_id = 0, state_dtype = torch.float)
+        rsl = GDNLayerState(module, max_batch_size = 1, max_history = 0, cache_id = 0, state_format = FP32_STATE_FORMAT)
         rsl.alloc(device)
         rsl.conv_state.zero_()
         rsl.recurrent_state.zero_()

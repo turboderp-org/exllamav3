@@ -351,7 +351,9 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     Slot& s,
     bool active_lora,
     Slot::SlotGraph& sg,
-    Graph* graph
+    Graph* graph,
+    const c10::optional<at::Tensor>& recurrent_scales,
+    int state_format
 )
 {
     int bsz = (int) x.size(0);
@@ -648,7 +650,9 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         slots_scan,
         history,
         slots_in,
-        graph
+        graph,
+        recurrent_scales,
+        state_format
     );
 
     if (gdp && R > 1)
@@ -675,7 +679,9 @@ void BC_GatedDeltaNetSplit::run_bszN
     const at::Tensor& slots_scan,
     bool history,
     const c10::optional<at::Tensor>& slots_in,
-    bool use_lora
+    bool use_lora,
+    const c10::optional<at::Tensor>& recurrent_scales,
+    int state_format
 )
 {
     py::gil_scoped_release release;
@@ -700,29 +706,32 @@ void BC_GatedDeltaNetSplit::run_bszN
 
     if (sg.graph->disabled || (!sg.graph->ready && !sg.graph->ready_to_record))
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, nullptr);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg,
+                    nullptr, recurrent_scales, state_format);
         sg.graph->ready_to_record = true;
         sg.state_size = (int) conv_state.size(2);
         sg.hist_stride = (int) recurrent_state.size(1);
-        sg.state_half = recurrent_state.scalar_type() == at::kHalf;
+        sg.state_format = state_format;
         return;
     }
 
     // The captured graph bakes in the state-buffer geometry (scalar kernel args can't be patched),
-    // so a cache with different dimensions or state element type falls back to the eager path. The snapshot is per slot:
+    // so a cache with different dimensions or state format falls back to the eager path. The snapshot is per slot:
     // another slot's eager run against a second cache must not re-arm this slot's replay
     if ((int) conv_state.size(2) != sg.state_size ||
         (int) recurrent_state.size(1) != sg.hist_stride ||
-        (recurrent_state.scalar_type() == at::kHalf) != sg.state_half)
+        state_format != sg.state_format)
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, nullptr);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg,
+                    nullptr, recurrent_scales, state_format);
         return;
     }
 
     if (!sg.graph->ready)
     {
         GraphCapture capture(*sg.graph);
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg, sg.graph.get());
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, active_lora, sg,
+                    sg.graph.get(), recurrent_scales, state_format);
         capture.finish();
     }
 
@@ -808,6 +817,8 @@ void BC_GatedDeltaNetSplit::run_bszN
     // slots param, so it patches in that order)
     if (history)
         args.emplace_back(GP_gdn_rule_slots_in, (void*) slots_in.value().data_ptr());
+    if (is_packed_state_format(state_format))
+        args.emplace_back(GP_gdn_rule_scales, (void*) recurrent_scales.value().data_ptr());
     args.emplace_back(GP_gemm_C, (void*) y.data_ptr());               // o_proj output
     // The o_proj bias add runs in place on y, which is a different tensor every call
     if (o_proj->bias)

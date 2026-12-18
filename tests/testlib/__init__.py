@@ -14,6 +14,7 @@ Infrastructure
 Synthetic weights and references, by subsystem
     exl3          random EXL3 linears/experts, dequantization, dense reference, MLP activations
     attention     fp32 attention reference, random paged / packed-quantized caches, quantized round trip
+    gdn           packed GDN/KDA recurrent-state quantization reference and module builder
     moe           expert pointer tables, routing layouts, swizzle, per-expert MLP reference
     moe_cpu       CPU expert-kernel ISA tiers (run_per_tier), swizzled layouts, thread/affinity fixture
     routing       router configs and tie-aware selection comparison
@@ -30,6 +31,7 @@ Synthetic weights and references, by subsystem
 Model level
     parity        HF/reference parity machinery (loading, streamed capture, gates, tolerance policies)
     e2e           load_model through model_init (configurations as CLI arguments), teacher-forced logits,
-                  greedy runs, near-tie-tolerant comparison, per-model noise floor
+                  greedy runs, near-tie-tolerant comparison, per-model noise floor, GDN/KDA state-format
+                  variants
     graph         lower-level loading with several caches per model, decode-vs-forward check for graph paths
 """

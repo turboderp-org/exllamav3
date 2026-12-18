@@ -14,6 +14,7 @@ import torch
 
 from exllamav3 import Config, Model
 from exllamav3.architecture.solospec import SoloSpecConfig, SoloSpecModel, is_solospec_dir
+from exllamav3.cache.cache import FP16_STATE_FORMAT
 from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.modules.gated_delta_net import GDNLayerState, GDNState
 
@@ -129,7 +130,9 @@ def test_gdn_state_discard_restores_conv_and_preserves_base_row(device, draft_wi
         kda = False,
         layer_idx = 0,
     )
-    layer_state = GDNLayerState(dummy_mod, max_batch_size = 1, max_history = max_history, cache_id = 1, state_dtype = torch.half)
+    layer_state = GDNLayerState(
+        dummy_mod, max_batch_size = 1, max_history = max_history, cache_id = 1, state_format = FP16_STATE_FORMAT
+    )
     layer_state.alloc(device)
 
     # Seed initial committed conv tail and base recurrent row

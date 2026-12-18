@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from exllamav3 import Config, Model, Cache, CacheLayer_quant
+from exllamav3.cache.cache import DEFAULT_STATE_FORMAT, FP32_STATE_FORMAT, state_format_dtype
 from exllamav3.architecture.nemochonk import parse_hybrid_layer_pattern, NemoChonkModel
 from exllamav3.modules.attention_fn.qsa_triton import qsa_sparse_attend_rows
 from exllamav3.modules.attention_fn.mla_triton import _mla_plane_update_kernel
@@ -367,41 +368,72 @@ def test_sparse_mqa_qsa_kernel_matches_sdpa(device):
         torch.testing.assert_close(out_paged[r], ref, rtol = 2e-2, atol = 2e-2)
 
 
+@pytest.mark.parametrize("state_format", [FP32_STATE_FORMAT, DEFAULT_STATE_FORMAT], ids = ["fp32", "int12"])
 @torch.inference_mode()
-def test_nemochonk_gdp_rewind_discard_and_stash(tmp_path, device):
-    """GDP speculative verification rewind (num_tokens=0,1,2), discard, and stash/unstash match clean forward."""
+def test_nemochonk_gdp_rewind_discard_and_stash(tmp_path, device, state_format):
+    """GDP speculative verification rewind, discard, and stash/unstash match a clean fp32 forward."""
     _build_synthetic_nemochonk(tmp_path, dsa_topk = 64, include_mtp = False, include_vision = False)
     cfg = Config.from_directory(str(tmp_path))
     model = Model.from_config(cfg)
-    cache = Cache(model, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_dtype = torch.float)
+    cache = Cache(model, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_state_format = state_format)
+    cache_ref = Cache(model, max_num_tokens = 512, max_batch_size = 2, max_history = 4,
+                      recurrent_state_format = FP32_STATE_FORMAT)
     model.load(device = device)
     try:
         ids = torch.randint(0, 256, (1, 14), generator = torch.Generator().manual_seed(0), dtype = torch.long)
         bt0 = torch.tensor([[0]], dtype = torch.int32)
         bt1 = torch.tensor([[1]], dtype = torch.int32)
 
-        # Clean reference: prefill 0..9, then decode 10, 11
-        rs_ref = cache.get_new_state()
+        # Clean fp32 reference: prefill 0..9, then decode 10, 11
+        rs_ref = cache_ref.get_new_state()
         model.forward(ids[:, :10], params = {
-            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache,
+            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache_ref,
             "cache_seqlens": torch.tensor([0], dtype = torch.int32), "recurrent_states": [rs_ref],
         })
-        stashed = rs_ref.stash()
         out_ref_10 = model.forward(ids[:, 10:11], params = {
-            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache,
+            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache_ref,
             "cache_seqlens": torch.tensor([10], dtype = torch.int32), "recurrent_states": [rs_ref],
         }).float()
         out_ref_11 = model.forward(ids[:, 11:12], params = {
-            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache,
+            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache_ref,
             "cache_seqlens": torch.tensor([11], dtype = torch.int32), "recurrent_states": [rs_ref],
         }).float()
 
-        # Unstash into slot 1, run a 4-token speculative pass (10..13), rewind 3 (keep token 10), then decode 11
+        # Parametrized cache: prefill its own state 0..9, then stash at position 10 for both branches
         rs_test = cache.get_new_state()
-        rs_test.position = stashed["position"]
-        rs_test.unstash(stashed)
-        # Copy slot 0 KV page to slot 1 so SparseMQA history also matches
-        cache.copy_page(cache, 0, 1, 10)
+        model.forward(ids[:, :10], params = {
+            "attn_mode": "flash_attn", "block_table": bt0, "cache": cache,
+            "cache_seqlens": torch.tensor([0], dtype = torch.int32), "recurrent_states": [rs_test],
+        })
+        stashed = rs_test.stash()
+
+        # Stash keeps the cache's state format
+        for s in stashed.values():
+            if not isinstance(s, tuple):
+                continue
+            assert s[0].dtype == state_format_dtype(state_format)
+            if len(s) == 3:
+                assert s[1].dtype == torch.float16
+
+        def restore():
+            rs_test.position = stashed["position"]
+            rs_test.unstash(stashed)
+            # Unstash restores the stashed tensors bit-exactly in the same format
+            row = rs_test.base_row()
+            for key, s in stashed.items():
+                if not isinstance(s, tuple):
+                    continue
+                layer = cache.get_all_recurrent_layers()[key]
+                assert torch.equal(layer.recurrent_state[row : row + 1].cpu(), s[0])
+                if len(s) == 3:
+                    assert torch.equal(layer.recurrent_scales[row : row + 1].cpu(), s[1])
+                cdim = layer.module.conv_kernel_size
+                assert torch.equal(layer.conv_state[rs_test.slot, :, :cdim].cpu(), s[-1])
+            # Copy slot 0 KV page to slot 1 so SparseMQA history also matches
+            cache.copy_page(cache, 0, 1, 10)
+
+        # Run a 4-token speculative pass (10..13), rewind 3 (keep token 10), then decode 11
+        restore()
         model.forward(ids[:, 10:14], params = {
             "attn_mode": "flash_attn", "block_table": bt1, "cache": cache,
             "cache_seqlens": torch.tensor([10], dtype = torch.int32),
@@ -416,9 +448,7 @@ def test_nemochonk_gdp_rewind_discard_and_stash(tmp_path, device):
         torch.testing.assert_close(out_after_rewind, out_ref_11, rtol = 1e-2, atol = 1e-2)
 
         # Test discard (roll back all tokens of a speculative pass)
-        rs_test.position = stashed["position"]
-        rs_test.unstash(stashed)
-        cache.copy_page(cache, 0, 1, 10)
+        restore()
         model.forward(ids[:, 10:13], params = {
             "attn_mode": "flash_attn", "block_table": bt1, "cache": cache,
             "cache_seqlens": torch.tensor([10], dtype = torch.int32),
@@ -443,7 +473,7 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     # 1. Packed MXFP4 vs unpacked parity (including kv_len > dsa_topk=8!)
     cfg_unp = Config.from_directory(str(tmp_path))
     m_unp = Model.from_config(cfg_unp)
-    cache_unp = Cache(m_unp, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_dtype = torch.float)
+    cache_unp = Cache(m_unp, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_state_format = FP32_STATE_FORMAT)
     m_unp.load(device = device)
 
     ids = torch.randint(0, 256, (1, 20), generator = torch.Generator().manual_seed(0), dtype = torch.long)
@@ -463,7 +493,7 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     # Quantized KV cache (CacheLayer_qsa_quant) parity in sparse DSA mode
     cache_q = Cache(
         m_unp, max_num_tokens = 512, max_batch_size = 2, max_history = 4,
-        layer_type = CacheLayer_quant, k_bits = 8, v_bits = 8, recurrent_dtype = torch.float,
+        layer_type = CacheLayer_quant, k_bits = 8, v_bits = 8, recurrent_state_format = FP32_STATE_FORMAT,
     )
     for cl in cache_q.layers.values():
         cl.alloc(device)

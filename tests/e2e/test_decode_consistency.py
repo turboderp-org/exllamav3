@@ -13,21 +13,21 @@ KL by orders of magnitude, far past either bound.
 
 import pytest
 
-from testlib.e2e import assert_logits_agree, forward_logits, load_model, noise_floor, prefill_decode_logits
+from testlib.e2e import (assert_logits_agree, forward_logits, has_gdn_kda_state, load_model, noise_floor,
+                         prefill_decode_logits, state_format_variants)
 
 pytestmark = [pytest.mark.models(), pytest.mark.slow]
 
 DECODE_STEPS = 32
 PROMPT_TOKENS = 256
+STATE_FORMAT_VARIANTS = state_format_variants()
 
-# The 8-bit cache adds its own (small) quantization error on top of the fp16-cache bound. The default fp16
-# recurrent state (recurrent models only) rounds the state once per decode step, which stays within that
-# bound; the fp32 state variant checks the other storage dtype
+# The 8-bit cache adds its own quantization error on top of the fp16-cache bound. The state variants cover the
+# default format (packed int12 / Mamba2 fp32) and explicit fp16 and fp32 storage.
 CACHE_VARIANTS = {
-    "fp16_cache": ([], 2e-3),
+    "default_state": ([], 2e-3),
     "q8_cache": (["-cq", "8"], 5e-3),
-    "fp32_state": (["-rs32"], 2e-3),
-}
+} | {name: (v["cli"], 2e-3) for name, v in STATE_FORMAT_VARIANTS.items()}
 
 # Roles allowed a wider absolute bound, as a factor on the variant's. Single-token decode on mul1 quants runs
 # the plain int8 kernel by default (EXL3_INT8_GEMV), whose deviation is relative to the size a projection's
@@ -44,8 +44,8 @@ ROLE_KL_FACTOR = {
 def test_decode_matches_forward(model_id, model_dir, variant, device):
     cache_args, abs_median_kl = CACHE_VARIANTS[variant]
     with load_model(model_dir, device, *cache_args) as lm:
-        if variant == "fp32_state" and not lm.model.caps.get("recurrent_states"):
-            pytest.skip("fp32 recurrent state: model has no recurrent layers")
+        if variant in STATE_FORMAT_VARIANTS and not has_gdn_kda_state(lm.model):
+            pytest.skip(f"{variant}: model has no GDN/KDA recurrent state")
         ids = lm.encode(max_tokens = PROMPT_TOKENS)
         full = forward_logits(lm, ids)[0]
         floor = noise_floor(lm, ids, DECODE_STEPS, full)
