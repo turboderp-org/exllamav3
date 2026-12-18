@@ -16,6 +16,7 @@ class Mistral3PatchMerger(Module):
         merge: int,
         out_dtype: torch.dtype | None = None,
         qmap: str | None = None,
+        key_linear: str | None = "merging_layer",
     ):
         super().__init__(config, key, None)
         self.module_name = "Mistral3PatchMerger"
@@ -27,7 +28,7 @@ class Mistral3PatchMerger(Module):
 
         self.merging_layer = Linear(
             config = config,
-            key = f"{key}.merging_layer",
+            key = f"{key}.{key_linear}" if key_linear else key,
             in_features = hidden_size * merge ** 2,
             out_features = hidden_size
         )
