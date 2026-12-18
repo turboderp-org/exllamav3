@@ -829,6 +829,14 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_MOE_SORTED_COUNT` (default: `1`)
+
+Counts the assignments per expert in the sorted MoE prefill path from the argsort the path already does, with a `searchsorted` over the sorted expert ids, instead of a `scatter_add_` histogram. Every pick outside a TP or CPU expert shard lands in one sentinel bucket, which is two thirds of all picks with three ranks. The histogram's int64 atomics on that bucket serialize: on Qwen3.8-Flash-Next at a 4096-token chunk under TP on three R9700, that is 1.4 to 1.9 ms per layer, against about 13 µs for the sorted count. The counts are the same, so the output is bit-identical. Set to `0` to restore the histogram.
+
+### `EXL3_MOE_DQ_ATOMIC` (default: `0`)
+
+In the per-expert dequant prefill tier of `BlockSparseMLP`, accumulate each expert's weighted rows with `dst[idx] = dst[idx] + src` instead of an atomic fp32 `index_add_`. A token picks each expert at most once, so the indices of one call are unique and every element gets the same single fp32 add: the output is bit-identical. On RDNA4 the atomics run at about 25 GB/s, so 600 rows x 2560 take 218 µs with `index_add_` against 41 µs with the copy. Set to `1` to restore `index_add_`.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
