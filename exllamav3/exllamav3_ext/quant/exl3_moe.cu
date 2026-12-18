@@ -775,11 +775,11 @@ void exl3_moe
 // slots (handled elsewhere), 1 = slots hold weighted outputs (fused kernel), 2 = slots hold
 // unweighted outputs (batched reconstruct tier), multiplied by the routing weight here. The slot
 // of assignment a = token * topk + k is slot_base[e] + (inv_order[a] - expert_start[e]).
-template <bool VEC>
+template <bool VEC, typename SCRATCH_T>
 __global__ void exl3_moe_gather_kernel
 (
     float* __restrict__ output_state,
-    const float* __restrict__ output_scratch,
+    const SCRATCH_T* __restrict__ output_scratch,
     const int64_t* __restrict__ flat_expert,
     const int64_t* __restrict__ inv_order,
     const int64_t* __restrict__ expert_start,
@@ -830,19 +830,37 @@ __global__ void exl3_moe_gather_kernel
     if constexpr (VEC)
     {
         const int dim4 = hidden_dim / 4;
-        const float4* scratch4 = (const float4*) output_scratch;
         float4* out4 = (float4*) (output_state + (int64_t) token * hidden_dim);
         for (int v = threadIdx.x; v < dim4; v += blockDim.x)
         {
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (int k = 0; k < n; ++k)
+            if constexpr (sizeof(SCRATCH_T) == 4)
             {
-                float4 x = scratch4[slots[k] * dim4 + v];
-                float w = wts[k];
-                s0 += x.x * w;
-                s1 += x.y * w;
-                s2 += x.z * w;
-                s3 += x.w * w;
+                const float4* scratch4 = (const float4*) output_scratch;
+                for (int k = 0; k < n; ++k)
+                {
+                    float4 x = scratch4[slots[k] * dim4 + v];
+                    float w = wts[k];
+                    s0 += x.x * w;
+                    s1 += x.y * w;
+                    s2 += x.z * w;
+                    s3 += x.w * w;
+                }
+            }
+            else
+            {
+                const uint2* scratch4 = (const uint2*) output_scratch;
+                for (int k = 0; k < n; ++k)
+                {
+                    uint2 x = scratch4[slots[k] * dim4 + v];
+                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&x.x));
+                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&x.y));
+                    float w = wts[k];
+                    s0 += f01.x * w;
+                    s1 += f01.y * w;
+                    s2 += f23.x * w;
+                    s3 += f23.y * w;
+                }
             }
             float4 cur = out4[v];
             cur.x += s0; cur.y += s1; cur.z += s2; cur.w += s3;
@@ -855,7 +873,14 @@ __global__ void exl3_moe_gather_kernel
         {
             float sum = 0.0f;
             for (int k = 0; k < n; ++k)
-                sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
+            {
+                float val;
+                if constexpr (sizeof(SCRATCH_T) == 4)
+                    val = output_scratch[slots[k] * hidden_dim + col];
+                else
+                    val = __half2float(output_scratch[slots[k] * hidden_dim + col]);
+                sum += val * wts[k];
+            }
             output_state[(int64_t) token * hidden_dim + col] += sum;
         }
     }
@@ -876,7 +901,9 @@ void exl3_moe_gather
     const at::cuda::OptionalCUDAGuard device_guard(output_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(output_state, kFloat);
-    TORCH_CHECK_DTYPE(output_scratch, kFloat);
+    const bool scratch_fp16 = output_scratch.dtype() == at::kHalf;
+    TORCH_CHECK(scratch_fp16 || output_scratch.dtype() == at::kFloat,
+                "exl3_moe_gather: output_scratch must be float32 or float16");
     TORCH_CHECK_DTYPE(flat_expert, kLong);
     TORCH_CHECK_DTYPE(inv_order, kLong);
     TORCH_CHECK_DTYPE(expert_start, kLong);
@@ -900,24 +927,47 @@ void exl3_moe_gather
     TORCH_CHECK(topk <= MOE_GATHER_MAX_TOPK, "exl3_moe_gather: top-k too large");
     const bool vec = (hidden_dim % 4 == 0)
         && ((uintptr_t) output_state.data_ptr() % 16 == 0)
-        && ((uintptr_t) output_scratch.data_ptr() % 16 == 0);
-    #define GATHER_ARGS \
-        (float*) output_state.data_ptr(), (const float*) output_scratch.data_ptr(), \
-        (const int64_t*) flat_expert.data_ptr(), (const int64_t*) inv_order.data_ptr(), \
-        (const int64_t*) expert_start.data_ptr(), (const int64_t*) slot_base.data_ptr(), \
-        (const int64_t*) slot_kind.data_ptr(), (const half*) weight_sorted.data_ptr(), \
-        hidden_dim, topk, num_experts
-    if (vec)
+        && ((uintptr_t) output_scratch.data_ptr() % (scratch_fp16 ? 8 : 16) == 0);
+    if (scratch_fp16)
     {
-        int threads = MAX(MIN(hidden_dim / 4, 512), MAX(32, topk));
-        exl3_moe_gather_kernel<true><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+        #define GATHER_ARGS_H \
+            (float*) output_state.data_ptr(), (const half*) output_scratch.data_ptr(), \
+            (const int64_t*) flat_expert.data_ptr(), (const int64_t*) inv_order.data_ptr(), \
+            (const int64_t*) expert_start.data_ptr(), (const int64_t*) slot_base.data_ptr(), \
+            (const int64_t*) slot_kind.data_ptr(), (const half*) weight_sorted.data_ptr(), \
+            hidden_dim, topk, num_experts
+        if (vec)
+        {
+            int threads = MAX(MIN(hidden_dim / 4, 512), MAX(32, topk));
+            exl3_moe_gather_kernel<true, half><<<tokens, threads, 0, stream>>>(GATHER_ARGS_H);
+        }
+        else
+        {
+            int threads = MAX(MIN(hidden_dim, 1024), MAX(32, topk));
+            exl3_moe_gather_kernel<false, half><<<tokens, threads, 0, stream>>>(GATHER_ARGS_H);
+        }
+        #undef GATHER_ARGS_H
     }
     else
     {
-        int threads = MAX(MIN(hidden_dim, 1024), MAX(32, topk));
-        exl3_moe_gather_kernel<false><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+        #define GATHER_ARGS_F \
+            (float*) output_state.data_ptr(), (const float*) output_scratch.data_ptr(), \
+            (const int64_t*) flat_expert.data_ptr(), (const int64_t*) inv_order.data_ptr(), \
+            (const int64_t*) expert_start.data_ptr(), (const int64_t*) slot_base.data_ptr(), \
+            (const int64_t*) slot_kind.data_ptr(), (const half*) weight_sorted.data_ptr(), \
+            hidden_dim, topk, num_experts
+        if (vec)
+        {
+            int threads = MAX(MIN(hidden_dim / 4, 512), MAX(32, topk));
+            exl3_moe_gather_kernel<true, float><<<tokens, threads, 0, stream>>>(GATHER_ARGS_F);
+        }
+        else
+        {
+            int threads = MAX(MIN(hidden_dim, 1024), MAX(32, topk));
+            exl3_moe_gather_kernel<false, float><<<tokens, threads, 0, stream>>>(GATHER_ARGS_F);
+        }
+        #undef GATHER_ARGS_F
     }
-    #undef GATHER_ARGS
     cuda_check(cudaPeekAtLastError());
 }
 
