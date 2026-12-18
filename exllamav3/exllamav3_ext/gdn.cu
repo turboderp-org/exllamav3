@@ -2470,29 +2470,33 @@ void gdn_ba_gemv_gr
     cuda_check(cudaPeekAtLastError());
 }
 
-// Fused b/a GEMV + gate op: rows 0..H-1 write beta = bf16(sigmoid(b) * beta_scale),
-// rows H..2*H-1 write g = -softplus(a + dt_bias) * exp(a_log). Param 0 is x (GP_gdn_ba_x).
+// Fused b/a GEMV + gate op: rows 0..H*P-1 write beta = bf16(sigmoid(b) * beta_scale),
+// rows H*P..(P+1)*H-1 write g = -softplus(a + dt_bias) * exp(a_log) (step 0, 0 for steps 1..P-1,
+// optionally clamped to lower_bound). Param 0 is x (GP_gdn_ba_x).
 
 template <typename a_log_T>
 __global__ __launch_bounds__(BA_GEMV_WARPS * 32)
 void gdn_ba_gate_gemv_kernel
 (
     const half* __restrict__ x,                 // [rows, k]
-    const half* __restrict__ w_t,               // [2*H, k]
-    const half* __restrict__ bias,              // [2*H] or null
+    const half* __restrict__ w_t,               // [(P+1)*H, k]
+    const half* __restrict__ bias,              // [(P+1)*H] or null
     const bfloat16* __restrict__ dt_bias,       // [H]
     const a_log_T* __restrict__ a_log,          // [H]
-    bfloat16* __restrict__ out_beta,            // [rows, H]
-    float* __restrict__ out_g,                  // [rows, H]
+    bfloat16* __restrict__ out_beta,            // [rows * P, H]
+    float* __restrict__ out_g,                  // [rows * P, H]
     const int k,
     const int H,
-    const float beta_scale
+    const int P,
+    const float beta_scale,
+    const bool has_lower_bound,
+    const float lower_bound
 )
 {
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
     int col = blockIdx.x * BA_GEMV_WARPS + warp;
-    if (col >= 2 * H) return;
+    if (col >= (P + 1) * H) return;
     int r = blockIdx.y;
 
     const half2* x2 = (const half2*) (x + (size_t) r * k);
@@ -2513,15 +2517,21 @@ void gdn_ba_gate_gemv_kernel
     if (lane == 0)
     {
         if (bias) sum += __half2float(bias[col]);
-        if (col < H)
+        if (col < H * P)
         {
-            out_beta[(size_t) r * H + col] = trunc_bf16(_sigmoid_fast_exp(sum) * beta_scale);
+            int h = (P == 1) ? col : (col / P);
+            int p = (P == 1) ? 0 : (col % P);
+            out_beta[((size_t) r * P + p) * H + h] = trunc_bf16(_sigmoid_fast_exp(sum) * beta_scale);
         }
         else
         {
-            int h = col - H;
+            int h = col - H * P;
             float dtb = as_float(dt_bias[h]);
-            out_g[(size_t) r * H + h] = -softplus(sum + dtb) * __expf(as_float(a_log[h]));
+            float gv = -softplus(sum + dtb) * __expf(as_float(a_log[h]));
+            if (has_lower_bound && gv < lower_bound) gv = lower_bound;
+            out_g[((size_t) r * P) * H + h] = gv;
+            for (int p = 1; p < P; ++p)
+                out_g[((size_t) r * P + p) * H + h] = 0.0f;
         }
     }
 }
@@ -2531,15 +2541,18 @@ __global__ __launch_bounds__(BA_GEMV_WARPS * 32)
 void gdn_ba_gate_gemv_rows_kernel
 (
     const half* __restrict__ x,                 // [rows, k]
-    const half* __restrict__ w_t,               // [2*H, k]
-    const half* __restrict__ bias,              // [2*H] or null
+    const half* __restrict__ w_t,               // [(P+1)*H, k]
+    const half* __restrict__ bias,              // [(P+1)*H] or null
     const bfloat16* __restrict__ dt_bias,       // [H]
     const a_log_T* __restrict__ a_log,          // [H]
-    bfloat16* __restrict__ out_beta,            // [rows, H]
-    float* __restrict__ out_g,                  // [rows, H]
+    bfloat16* __restrict__ out_beta,            // [rows * P, H]
+    float* __restrict__ out_g,                  // [rows * P, H]
     const int k,
     const int H,
-    const float beta_scale
+    const int P,
+    const float beta_scale,
+    const bool has_lower_bound,
+    const float lower_bound
 )
 {
     __shared__ float partial[BA_GEMV_WARPS][rows];
@@ -2578,15 +2591,21 @@ void gdn_ba_gate_gemv_rows_kernel
         #pragma unroll
         for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
         if (bias) v += __half2float(bias[col]);
-        if (col < H)
+        if (col < H * P)
         {
-            out_beta[(size_t) r * H + col] = trunc_bf16(_sigmoid_fast_exp(v) * beta_scale);
+            const int h = (P == 1) ? col : (col / P);
+            const int p = (P == 1) ? 0 : (col % P);
+            out_beta[((size_t) r * P + p) * H + h] = trunc_bf16(_sigmoid_fast_exp(v) * beta_scale);
         }
         else
         {
-            const int h = col - H;
+            const int h = col - H * P;
             const float dtb = as_float(dt_bias[h]);
-            out_g[(size_t) r * H + h] = -softplus(v + dtb) * __expf(as_float(a_log[h]));
+            float gv = -softplus(v + dtb) * __expf(as_float(a_log[h]));
+            if (has_lower_bound && gv < lower_bound) gv = lower_bound;
+            out_g[((size_t) r * P) * H + h] = gv;
+            for (int p = 1; p < P; ++p)
+                out_g[((size_t) r * P + p) * H + h] = 0.0f;
         }
     }
 }
@@ -2597,7 +2616,8 @@ static bool ba_gate_gemv_rows_try
     const half* x, const half* w_t, const half* bias,
     const bfloat16* dt_bias, const a_log_T* a_log,
     bfloat16* out_beta, float* out_g,
-    int rows, int k, int H, float beta_scale,
+    int rows, int k, int H, int P, float beta_scale,
+    bool has_lower_bound, float lower_bound,
     cudaStream_t stream, Graph* graph
 )
 {
@@ -2607,9 +2627,10 @@ static bool ba_gate_gemv_rows_try
     {
         if (rows != r)
             return ba_gate_gemv_rows_try<r + 1, a_log_T>(x, w_t, bias, dt_bias, a_log, out_beta, out_g,
-                                                         rows, k, H, beta_scale, stream, graph);
-        gdn_ba_gate_gemv_rows_kernel<r, a_log_T><<<2 * H, BA_GEMV_WARPS * 32, 0, stream>>>
-            (x, w_t, bias, dt_bias, a_log, out_beta, out_g, k, H, beta_scale);
+                                                         rows, k, H, P, beta_scale, has_lower_bound, lower_bound,
+                                                         stream, graph);
+        gdn_ba_gate_gemv_rows_kernel<r, a_log_T><<<(P + 1) * H, BA_GEMV_WARPS * 32, 0, stream>>>
+            (x, w_t, bias, dt_bias, a_log, out_beta, out_g, k, H, P, beta_scale, has_lower_bound, lower_bound);
         if (graph)
         {
             graph->record_param((void*) &gdn_ba_gate_gemv_rows_kernel<r, a_log_T>, GP_gdn_ba_x, 0);
@@ -2629,7 +2650,10 @@ void gdn_ba_gate_gemv_gr
     at::Tensor& beta,
     at::Tensor& g,
     const float beta_scale,
-    Graph* graph
+    Graph* graph,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -2642,20 +2666,24 @@ void gdn_ba_gate_gemv_gr
     TORCH_CHECK_DTYPE(beta, kBFloat16);
     TORCH_CHECK_DTYPE(g, kFloat);
 
+    int P = num_householder;
+    TORCH_CHECK(P >= 1, "gdn_ba_gate_gemv: num_householder must be >= 1");
     int k = (int) x.size(-1);
     int n = (int) w_t.size(0);
     int H = (int) beta.size(-1);
     int rows = 1;
     for (int i = 0; i < x.dim() - 1; ++i) rows *= (int) x.size(i);
-    TORCH_CHECK(w_t.dim() == 2 && w_t.size(1) == k && n == 2 * H, "gdn_ba_gate_gemv: w_t must be [2*H, k]");
-    TORCH_CHECK(beta.numel() == (int64_t) rows * H && g.numel() == (int64_t) rows * H, "gdn_ba_gate_gemv: beta/g shape");
+    TORCH_CHECK(w_t.dim() == 2 && w_t.size(1) == k && n == (P + 1) * H,
+                "gdn_ba_gate_gemv: w_t must be [(P+1)*H, k]");
+    TORCH_CHECK(beta.numel() == (int64_t) rows * P * H && g.numel() == (int64_t) rows * P * H,
+                "gdn_ba_gate_gemv: beta/g shape");
     TORCH_CHECK(dt_bias.numel() == H && a_log.numel() == H, "gdn_ba_gate_gemv: dt_bias/a_log must be [H]");
     TORCH_CHECK(k % 2 == 0, "gdn_ba_gate_gemv: k must be even");
     TORCH_CHECK(x.is_contiguous() && w_t.is_contiguous() && dt_bias.is_contiguous() && a_log.is_contiguous() &&
                 beta.is_contiguous() && g.is_contiguous(), "gdn_ba_gate_gemv: tensors must be contiguous");
     TORCH_CHECK((((uintptr_t) x.data_ptr() | (uintptr_t) w_t.data_ptr()) & 3) == 0,
                 "gdn_ba_gate_gemv: x and w_t must be 4-byte aligned (half2 loads)");
-    TORCH_CHECK(!bias.has_value() || bias.value().numel() == n, "gdn_ba_gate_gemv: bias must be [2*H]");
+    TORCH_CHECK(!bias.has_value() || bias.value().numel() == n, "gdn_ba_gate_gemv: bias must be [(P+1)*H]");
 
     if (rows == 0 || H == 0) return;
 
@@ -2675,9 +2703,11 @@ void gdn_ba_gate_gemv_gr
     {
         bool ok = a_log_fp32
             ? ba_gate_gemv_rows_try<1, float>(x_ptr, w_ptr, bias_ptr, dtb_ptr, (const float*) a_log.data_ptr(),
-                                              beta_ptr, g_ptr, rows, k, H, beta_scale, stream, graph)
+                                              beta_ptr, g_ptr, rows, k, H, P, beta_scale, has_lower_bound, lower_bound,
+                                              stream, graph)
             : ba_gate_gemv_rows_try<1, bfloat16>(x_ptr, w_ptr, bias_ptr, dtb_ptr, (const bfloat16*) a_log.data_ptr(),
-                                                 beta_ptr, g_ptr, rows, k, H, beta_scale, stream, graph);
+                                                 beta_ptr, g_ptr, rows, k, H, P, beta_scale, has_lower_bound, lower_bound,
+                                                 stream, graph);
         if (ok)
         {
             cuda_check(cudaPeekAtLastError());
@@ -2689,7 +2719,8 @@ void gdn_ba_gate_gemv_gr
     if (a_log_fp32)
     {
         gdn_ba_gate_gemv_kernel<float><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
-            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const float*) a_log.data_ptr(), beta_ptr, g_ptr, k, H, beta_scale);
+            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const float*) a_log.data_ptr(), beta_ptr, g_ptr,
+             k, H, P, beta_scale, has_lower_bound, lower_bound);
         if (graph)
         {
             graph->record_param((void*) &gdn_ba_gate_gemv_kernel<float>, GP_gdn_ba_x, 0);
@@ -2699,7 +2730,8 @@ void gdn_ba_gate_gemv_gr
     else
     {
         gdn_ba_gate_gemv_kernel<bfloat16><<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>
-            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const bfloat16*) a_log.data_ptr(), beta_ptr, g_ptr, k, H, beta_scale);
+            (x_ptr, w_ptr, bias_ptr, dtb_ptr, (const bfloat16*) a_log.data_ptr(), beta_ptr, g_ptr,
+             k, H, P, beta_scale, has_lower_bound, lower_bound);
         if (graph)
         {
             graph->record_param((void*) &gdn_ba_gate_gemv_kernel<bfloat16>, GP_gdn_ba_x, 0);
@@ -3094,16 +3126,564 @@ void rewind_recurrent_layers
         if (num_tokens == 0 || prefix == 0) continue;
 
         size_t state_row = (size_t) l.num_v_heads * l.k_head_dim * l.v_head_dim * (l.state_half ? sizeof(__half) : sizeof(float));
+        int P = l.steps_per_token > 0 ? l.steps_per_token : 1;
+        int sq_dim = l.step_qkv_dim > 0 ? l.step_qkv_dim : l.qkv_dim;
+        size_t r0 = row0 * P;
         replay[{l.device_index, l.kind, l.num_k_heads, l.num_v_heads, l.k_head_dim, l.v_head_dim, l.state_half}].emplace_back(
-            l.qkv + row0 * l.qkv_dim * sizeof(bfloat16),
-            l.g + row0 * l.g_dim * sizeof(float),
-            l.beta + row0 * l.num_v_heads * sizeof(bfloat16),
+            l.qkv + r0 * sq_dim * sizeof(bfloat16),
+            l.g + r0 * l.g_dim * sizeof(float),
+            l.beta + r0 * l.num_v_heads * sizeof(bfloat16),
             l.state + base_row * state_row,
             l.state + scratch_row * state_row,
-            l.D, prefix, tstride);
+            l.D, prefix * P, tstride);
     }
     for (auto const& [device_index, jobs] : conv)
         batched_conv_rewind(jobs, device_index);
     for (auto const& [key, jobs] : replay)
         batched_scan_replay(jobs, key[0], key[1], key[2], key[3], key[4], key[5], key[6] != 0);
+}
+
+// ---- Gated DeltaProduct (P >= 1 Householder steps per token) helpers ----------------------------
+
+template <typename dt_T, typename a_log_T>
+__global__ __launch_bounds__(256)
+void gdp_ba_gate_op_kernel
+(
+    const float* __restrict__ in_b,         // [rows, H*P] with row stride b_stride
+    const float* __restrict__ in_a,         // [rows, H] with row stride a_stride
+    const dt_T* __restrict__ dt_bias,       // [H]
+    const a_log_T* __restrict__ a_log,      // [H]
+    bfloat16* __restrict__ out_beta,        // [rows * P, H]
+    float* __restrict__ out_g,              // [rows * P, H]
+    const int rows,
+    const int H,
+    const int P,
+    const int b_stride,
+    const int a_stride,
+    const float beta_scale,
+    const bool has_lower_bound,
+    const float lower_bound
+)
+{
+    const int total = rows * P * H;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int h = idx % H;
+    const int rp = idx / H;
+    const int p = rp % P;
+    const int r = rp / P;
+
+    const float bv = in_b[(size_t) r * b_stride + h * P + p];
+    out_beta[idx] = trunc_bf16(_sigmoid_fast_exp(bv) * beta_scale);
+
+    if (p == 0)
+    {
+        const float av = in_a[(size_t) r * a_stride + h];
+        float gv = -softplus(av + as_float(dt_bias[h])) * __expf(as_float(a_log[h]));
+        if (has_lower_bound && gv < lower_bound) gv = lower_bound;
+        out_g[idx] = gv;
+    }
+    else
+    {
+        out_g[idx] = 0.0f;
+    }
+}
+
+void gdp_ba_gate_op_gr
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(b.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(b, kFloat);
+    TORCH_CHECK_DTYPE(a, kFloat);
+    TORCH_CHECK_DTYPE(beta, kBFloat16);
+    TORCH_CHECK_DTYPE(g, kFloat);
+
+    const int P = num_householder;
+    TORCH_CHECK(P >= 1, "gdp_ba_gate_op: num_householder must be >= 1");
+    TORCH_CHECK(b.dim() == 3 && a.dim() == 3, "gdp_ba_gate_op: b and a must be 3D [B, S, C]");
+    const int B = (int) b.size(0);
+    const int S = (int) b.size(1);
+    const int H = (int) a.size(2);
+    const int rows = B * S;
+    TORCH_CHECK(a.size(0) == B && a.size(1) == S && b.size(2) == H * P,
+                "gdp_ba_gate_op: shape mismatch between b and a");
+    TORCH_CHECK(b.stride(2) == 1 && a.stride(2) == 1 &&
+                (B <= 1 || b.stride(0) == S * b.stride(1)) &&
+                (B <= 1 || a.stride(0) == S * a.stride(1)),
+                "gdp_ba_gate_op: b and a must have uniform row stride");
+    TORCH_CHECK(beta.is_contiguous() && g.is_contiguous() && dt_bias.is_contiguous() && a_log.is_contiguous(),
+                "gdp_ba_gate_op: outputs and parameters must be contiguous");
+    TORCH_CHECK(beta.numel() == (int64_t) rows * P * H && g.numel() == (int64_t) rows * P * H,
+                "gdp_ba_gate_op: beta/g numel mismatch");
+    TORCH_CHECK(dt_bias.numel() == H && a_log.numel() == H, "gdp_ba_gate_op: dt_bias/a_log must be [H]");
+
+    if (rows == 0 || H == 0) return;
+
+    const int b_stride = (int) b.stride(1);
+    const int a_stride = (int) a.stride(1);
+    const int total = rows * P * H;
+    const int threads = 256;
+    const int blocks = CEIL_DIVIDE(total, threads);
+
+    const bool dt_f32 = dt_bias.dtype() == at::kFloat;
+    const bool dt_bf16 = dt_bias.dtype() == at::kBFloat16;
+    const bool al_f32 = a_log.dtype() == at::kFloat;
+    const bool al_bf16 = a_log.dtype() == at::kBFloat16;
+    TORCH_CHECK((dt_f32 || dt_bf16) && (al_f32 || al_bf16),
+                "gdp_ba_gate_op: dt_bias and a_log must be float32 or bfloat16");
+
+    #define LAUNCH_GDP_BA(DT_T, AL_T) \
+        gdp_ba_gate_op_kernel<DT_T, AL_T><<<blocks, threads, 0, stream>>> \
+            ((const float*) b.data_ptr(), (const float*) a.data_ptr(), \
+             (const DT_T*) dt_bias.data_ptr(), (const AL_T*) a_log.data_ptr(), \
+             (bfloat16*) beta.data_ptr(), (float*) g.data_ptr(), \
+             rows, H, P, b_stride, a_stride, beta_scale, has_lower_bound, lower_bound)
+
+    if (dt_f32 && al_f32)       LAUNCH_GDP_BA(float, float);
+    else if (dt_f32 && al_bf16) LAUNCH_GDP_BA(float, bfloat16);
+    else if (dt_bf16 && al_f32) LAUNCH_GDP_BA(bfloat16, float);
+    else                        LAUNCH_GDP_BA(bfloat16, bfloat16);
+
+    #undef LAUNCH_GDP_BA
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gdp_ba_gate_op
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound
+)
+{
+    gdp_ba_gate_op_gr(b, a, dt_bias, a_log, beta, g, num_householder, beta_scale, has_lower_bound, lower_bound, nullptr);
+}
+
+__global__ __launch_bounds__(256)
+void gdp_pack_qkv_kernel
+(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ qkv,
+    const int dq,
+    const int dk,
+    const int dv
+)
+{
+    const int r = blockIdx.x;
+    const int total = dq + dk + dv;
+    float* dst = qkv + (size_t) r * total;
+    const float* sq = q + (size_t) r * dq;
+    const float* sk = k + (size_t) r * dk;
+    const float* sv = v + (size_t) r * dv;
+
+    if (((dq | dk | dv) & 3) == 0)
+    {
+        const int dq4 = dq >> 2, dk4 = dk >> 2, total4 = total >> 2;
+        float4* dst4 = (float4*) dst;
+        const float4* sq4 = (const float4*) sq;
+        const float4* sk4 = (const float4*) sk;
+        const float4* sv4 = (const float4*) sv;
+        for (int j = threadIdx.x; j < total4; j += blockDim.x)
+        {
+            if (j < dq4)           dst4[j] = sq4[j];
+            else if (j < dq4 + dk4) dst4[j] = sk4[j - dq4];
+            else                   dst4[j] = sv4[j - dq4 - dk4];
+        }
+    }
+    else
+    {
+        for (int j = threadIdx.x; j < total; j += blockDim.x)
+        {
+            if (j < dq)           dst[j] = sq[j];
+            else if (j < dq + dk) dst[j] = sk[j - dq];
+            else                  dst[j] = sv[j - dq - dk];
+        }
+    }
+}
+
+void gdp_pack_qkv_gr
+(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& qkv,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(q, kFloat);
+    TORCH_CHECK_DTYPE(k, kFloat);
+    TORCH_CHECK_DTYPE(v, kFloat);
+    TORCH_CHECK_DTYPE(qkv, kFloat);
+    TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && qkv.is_contiguous(),
+                "gdp_pack_qkv: tensors must be contiguous");
+
+    const int dq = (int) q.size(-1);
+    const int dk = (int) k.size(-1);
+    const int dv = (int) v.size(-1);
+    const int rows = (int) (q.numel() / dq);
+    TORCH_CHECK(k.numel() == (int64_t) rows * dk && v.numel() == (int64_t) rows * dv &&
+                qkv.numel() == (int64_t) rows * (dq + dk + dv),
+                "gdp_pack_qkv: shape mismatch");
+    if (rows == 0) return;
+
+    gdp_pack_qkv_kernel<<<rows, 256, 0, stream>>>
+        ((const float*) q.data_ptr(), (const float*) k.data_ptr(), (const float*) v.data_ptr(),
+         (float*) qkv.data_ptr(), dq, dk, dv);
+    cuda_check(cudaPeekAtLastError());
+}
+
+// Vectorized (uint4 = 8 bf16) or scalar expansion of post-conv GDP tensor [rows, fdim_qkv]
+// into packed scan input [rows * P, 2*k_dim + v_dim].
+template <bool VEC8>
+__global__ __launch_bounds__(256)
+void gdp_expand_conv_kernel
+(
+    const bfloat16* __restrict__ conv_raw,  // [rows, k_dim*(1+P) + v_dim*P]
+    bfloat16* __restrict__ conv_out,        // [rows * P, 2*k_dim + v_dim]
+    const int Nk,
+    const int Nv,
+    const int Hk,
+    const int Hv,
+    const int P
+)
+{
+    const int row_p = blockIdx.x;
+    const int r = row_p / P;
+    const int p = row_p % P;
+
+    const int k_dim = Nk * Hk;
+    const int v_dim = Nv * Hv;
+    const int fdim_qkv = k_dim * (1 + P) + v_dim * P;
+    const int step_dim = 2 * k_dim + v_dim;
+
+    const bfloat16* src = conv_raw + (size_t) r * fdim_qkv;
+    bfloat16* dst = conv_out + (size_t) row_p * step_dim;
+
+    if constexpr (VEC8)
+    {
+        const uint4* src8 = (const uint4*) src;
+        uint4* dst8 = (uint4*) dst;
+        const int Hk8 = Hk >> 3;
+        const int Hv8 = Hv >> 3;
+        const int k8 = k_dim >> 3;
+        const int v8 = v_dim >> 3;
+        const int step8 = 2 * k8 + v8;
+        const uint4 zero8 = make_uint4(0, 0, 0, 0);
+
+        for (int j = threadIdx.x; j < step8; j += blockDim.x)
+        {
+            if (j < k8)
+            {
+                dst8[j] = (p == P - 1) ? src8[j] : zero8;
+            }
+            else if (j < 2 * k8)
+            {
+                const int jk = j - k8;
+                const int kh = jk / Hk8;
+                const int d = jk - kh * Hk8;
+                dst8[j] = src8[k8 + (kh * P + p) * Hk8 + d];
+            }
+            else
+            {
+                const int jv = j - 2 * k8;
+                const int vh = jv / Hv8;
+                const int d = jv - vh * Hv8;
+                dst8[j] = src8[k8 * (1 + P) + (vh * P + p) * Hv8 + d];
+            }
+        }
+    }
+    else
+    {
+        const bfloat16 zero = __float2bfloat16_rn(0.0f);
+        for (int j = threadIdx.x; j < step_dim; j += blockDim.x)
+        {
+            if (j < k_dim)
+            {
+                dst[j] = (p == P - 1) ? src[j] : zero;
+            }
+            else if (j < 2 * k_dim)
+            {
+                const int jk = j - k_dim;
+                const int kh = jk / Hk;
+                const int d = jk - kh * Hk;
+                dst[j] = src[k_dim + (kh * P + p) * Hk + d];
+            }
+            else
+            {
+                const int jv = j - 2 * k_dim;
+                const int vh = jv / Hv;
+                const int d = jv - vh * Hv;
+                dst[j] = src[k_dim * (1 + P) + (vh * P + p) * Hv + d];
+            }
+        }
+    }
+}
+
+void gdp_expand_conv_gr
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(conv_raw.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(conv_raw, kBFloat16);
+    TORCH_CHECK_DTYPE(conv_out, kBFloat16);
+    TORCH_CHECK(conv_raw.is_contiguous() && conv_out.is_contiguous(),
+                "gdp_expand_conv: tensors must be contiguous");
+
+    const int P = num_householder;
+    const int k_dim = num_k_heads * k_head_dim;
+    const int v_dim = num_v_heads * v_head_dim;
+    const int fdim_qkv = k_dim * (1 + P) + v_dim * P;
+    const int step_dim = 2 * k_dim + v_dim;
+    TORCH_CHECK(conv_raw.dim() == 3 && conv_raw.size(2) == fdim_qkv,
+                "gdp_expand_conv: conv_raw must be [B, S, fdim_qkv]");
+    const int rows = (int) (conv_raw.size(0) * conv_raw.size(1));
+    TORCH_CHECK(conv_out.numel() == (int64_t) rows * P * step_dim,
+                "gdp_expand_conv: conv_out numel mismatch");
+    if (rows == 0) return;
+
+    const bool vec8 = ((k_head_dim | v_head_dim) & 7) == 0 &&
+                      (((uintptr_t) conv_raw.data_ptr() | (uintptr_t) conv_out.data_ptr()) & 15) == 0;
+    if (vec8)
+        gdp_expand_conv_kernel<true><<<rows * P, 256, 0, stream>>>
+            ((const bfloat16*) conv_raw.data_ptr(), (bfloat16*) conv_out.data_ptr(),
+             num_k_heads, num_v_heads, k_head_dim, v_head_dim, P);
+    else
+        gdp_expand_conv_kernel<false><<<rows * P, 256, 0, stream>>>
+            ((const bfloat16*) conv_raw.data_ptr(), (bfloat16*) conv_out.data_ptr(),
+             num_k_heads, num_v_heads, k_head_dim, v_head_dim, P);
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gdp_expand_conv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+)
+{
+    gdp_expand_conv_gr(conv_raw, conv_out, num_k_heads, num_v_heads, k_head_dim, v_head_dim, num_householder, nullptr);
+}
+
+// Separate-output expansion for FLA chunked prefill: reads conv_raw once and writes contiguous
+// q_exp [B, S*P, Nk, Hk], k_exp [B, S*P, Nk, Hk], v_exp [B, S*P, Nv, Hv] directly.
+template <bool VEC8>
+__global__ __launch_bounds__(256)
+void gdp_expand_qkv_kernel
+(
+    const bfloat16* __restrict__ conv_raw,
+    bfloat16* __restrict__ q_exp,
+    bfloat16* __restrict__ k_exp,
+    bfloat16* __restrict__ v_exp,
+    const int Nk,
+    const int Nv,
+    const int Hk,
+    const int Hv,
+    const int P
+)
+{
+    const int row_p = blockIdx.x;
+    const int r = row_p / P;
+    const int p = row_p % P;
+
+    const int k_dim = Nk * Hk;
+    const int v_dim = Nv * Hv;
+    const int fdim_qkv = k_dim * (1 + P) + v_dim * P;
+
+    const bfloat16* src = conv_raw + (size_t) r * fdim_qkv;
+    bfloat16* dq = q_exp + (size_t) row_p * k_dim;
+    bfloat16* dk = k_exp + (size_t) row_p * k_dim;
+    bfloat16* dv = v_exp + (size_t) row_p * v_dim;
+
+    if constexpr (VEC8)
+    {
+        const uint4* src8 = (const uint4*) src;
+        uint4* dq8 = (uint4*) dq;
+        uint4* dk8 = (uint4*) dk;
+        uint4* dv8 = (uint4*) dv;
+        const int Hk8 = Hk >> 3;
+        const int Hv8 = Hv >> 3;
+        const int k8 = k_dim >> 3;
+        const int v8 = v_dim >> 3;
+        const uint4 zero8 = make_uint4(0, 0, 0, 0);
+
+        for (int j = threadIdx.x; j < k8; j += blockDim.x)
+        {
+            dq8[j] = (p == P - 1) ? src8[j] : zero8;
+            const int kh = j / Hk8;
+            const int d = j - kh * Hk8;
+            dk8[j] = src8[k8 + (kh * P + p) * Hk8 + d];
+        }
+        for (int j = threadIdx.x; j < v8; j += blockDim.x)
+        {
+            const int vh = j / Hv8;
+            const int d = j - vh * Hv8;
+            dv8[j] = src8[k8 * (1 + P) + (vh * P + p) * Hv8 + d];
+        }
+    }
+    else
+    {
+        const bfloat16 zero = __float2bfloat16_rn(0.0f);
+        for (int j = threadIdx.x; j < k_dim; j += blockDim.x)
+        {
+            dq[j] = (p == P - 1) ? src[j] : zero;
+            const int kh = j / Hk;
+            const int d = j - kh * Hk;
+            dk[j] = src[k_dim + (kh * P + p) * Hk + d];
+        }
+        for (int j = threadIdx.x; j < v_dim; j += blockDim.x)
+        {
+            const int vh = j / Hv;
+            const int d = j - vh * Hv;
+            dv[j] = src[k_dim * (1 + P) + (vh * P + p) * Hv + d];
+        }
+    }
+}
+
+void gdp_expand_qkv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& q_exp,
+    at::Tensor& k_exp,
+    at::Tensor& v_exp,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(conv_raw.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(conv_raw, kBFloat16);
+    TORCH_CHECK_DTYPE(q_exp, kBFloat16);
+    TORCH_CHECK_DTYPE(k_exp, kBFloat16);
+    TORCH_CHECK_DTYPE(v_exp, kBFloat16);
+    TORCH_CHECK(conv_raw.is_contiguous() && q_exp.is_contiguous() && k_exp.is_contiguous() && v_exp.is_contiguous(),
+                "gdp_expand_qkv: tensors must be contiguous");
+
+    const int P = num_householder;
+    const int k_dim = num_k_heads * k_head_dim;
+    const int v_dim = num_v_heads * v_head_dim;
+    const int fdim_qkv = k_dim * (1 + P) + v_dim * P;
+    TORCH_CHECK(conv_raw.dim() == 3 && conv_raw.size(2) == fdim_qkv,
+                "gdp_expand_qkv: conv_raw must be [B, S, fdim_qkv]");
+    const int rows = (int) (conv_raw.size(0) * conv_raw.size(1));
+    TORCH_CHECK(q_exp.numel() == (int64_t) rows * P * k_dim &&
+                k_exp.numel() == (int64_t) rows * P * k_dim &&
+                v_exp.numel() == (int64_t) rows * P * v_dim,
+                "gdp_expand_qkv: output numel mismatch");
+    if (rows == 0) return;
+
+    const bool vec8 = ((k_head_dim | v_head_dim) & 7) == 0 &&
+                      (((uintptr_t) conv_raw.data_ptr() | (uintptr_t) q_exp.data_ptr() |
+                        (uintptr_t) k_exp.data_ptr() | (uintptr_t) v_exp.data_ptr()) & 15) == 0;
+    if (vec8)
+        gdp_expand_qkv_kernel<true><<<rows * P, 256, 0, stream>>>
+            ((const bfloat16*) conv_raw.data_ptr(), (bfloat16*) q_exp.data_ptr(),
+             (bfloat16*) k_exp.data_ptr(), (bfloat16*) v_exp.data_ptr(),
+             num_k_heads, num_v_heads, k_head_dim, v_head_dim, P);
+    else
+        gdp_expand_qkv_kernel<false><<<rows * P, 256, 0, stream>>>
+            ((const bfloat16*) conv_raw.data_ptr(), (bfloat16*) q_exp.data_ptr(),
+             (bfloat16*) k_exp.data_ptr(), (bfloat16*) v_exp.data_ptr(),
+             num_k_heads, num_v_heads, k_head_dim, v_head_dim, P);
+    cuda_check(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void gdp_extract_last_step_kernel
+(
+    const bfloat16* __restrict__ src,   // [rows * P, row_elems]
+    bfloat16* __restrict__ dst,         // [rows, row_elems]
+    const int row_elems,
+    const int P
+)
+{
+    const int r = blockIdx.x;
+    const bfloat16* s = src + (size_t) (r * P + P - 1) * row_elems;
+    bfloat16* d = dst + (size_t) r * row_elems;
+    if ((row_elems & 7) == 0 && (((uintptr_t) s | (uintptr_t) d) & 15) == 0)
+    {
+        const uint4* s8 = (const uint4*) s;
+        uint4* d8 = (uint4*) d;
+        const int n8 = row_elems >> 3;
+        for (int j = threadIdx.x; j < n8; j += blockDim.x)
+            d8[j] = s8[j];
+    }
+    else
+    {
+        for (int j = threadIdx.x; j < row_elems; j += blockDim.x)
+            d[j] = s[j];
+    }
+}
+
+void gdp_extract_last_step_gr
+(
+    const at::Tensor& core_attn_out_exp,
+    at::Tensor& core_attn_out,
+    int num_householder,
+    Graph* graph
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(core_attn_out_exp.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(core_attn_out_exp, kBFloat16);
+    TORCH_CHECK_DTYPE(core_attn_out, kBFloat16);
+    TORCH_CHECK(core_attn_out_exp.is_contiguous() && core_attn_out.is_contiguous(),
+                "gdp_extract_last_step: tensors must be contiguous");
+
+    const int P = num_householder;
+    const int B = (int) core_attn_out.size(0);
+    const int S = (int) core_attn_out.size(1);
+    const int rows = B * S;
+    const int row_elems = (int) (core_attn_out.size(2) * core_attn_out.size(3));
+    TORCH_CHECK(core_attn_out_exp.numel() == (int64_t) rows * P * row_elems,
+                "gdp_extract_last_step: shape mismatch");
+    if (rows == 0) return;
+
+    gdp_extract_last_step_kernel<<<rows, 256, 0, stream>>>
+        ((const bfloat16*) core_attn_out_exp.data_ptr(), (bfloat16*) core_attn_out.data_ptr(), row_elems, P);
+    cuda_check(cudaPeekAtLastError());
 }

@@ -342,6 +342,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
+    m.def("gdp_ba_gate_op", &gdp_ba_gate_op, "gdp_ba_gate_op");
+    m.def("gdp_expand_conv", &gdp_expand_conv, "gdp_expand_conv");
+    m.def("gdp_expand_qkv", &gdp_expand_qkv, "gdp_expand_qkv");
     m.def("cuda_recurrent_gated_delta_rule", &cuda_recurrent_gated_delta_rule, "cuda_recurrent_gated_delta_rule",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
           py::arg("slots"), py::arg("history"), py::arg("slots_in") = py::none());
@@ -374,13 +377,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     py::class_<RewindLayer>(m, "RewindLayer")
         .def(py::init([](int device_index, uintptr_t conv, int conv_cols, int conv_k, uintptr_t qkv, uintptr_t g, uintptr_t beta,
                          int qkv_dim, int g_dim, uintptr_t state, uintptr_t D, int kind, int num_k_heads, int num_v_heads,
-                         int k_head_dim, int v_head_dim, bool state_half)
+                         int k_head_dim, int v_head_dim, bool state_half, int step_qkv_dim, int steps_per_token)
             { return RewindLayer{device_index, conv, conv_cols, conv_k, qkv, g, beta, qkv_dim, g_dim, state, D, kind,
-                                 num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half}; }),
+                                 num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half,
+                                 step_qkv_dim, steps_per_token}; }),
             py::kw_only(), py::arg("device_index"), py::arg("conv"), py::arg("conv_cols"), py::arg("conv_k"), py::arg("qkv"),
             py::arg("g"), py::arg("beta"), py::arg("qkv_dim"), py::arg("g_dim"), py::arg("state"), py::arg("D"),
             py::arg("kind"), py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"),
-            py::arg("v_head_dim"), py::arg("state_half"));
+            py::arg("v_head_dim"), py::arg("state_half"),
+            py::arg("step_qkv_dim") = 0, py::arg("steps_per_token") = 1);
     m.def("rewind_recurrent_layers", &rewind_recurrent_layers, "rewind_recurrent_layers");
     m.def("batched_scan_replay", &batched_scan_replay, py::arg("jobs"), py::arg("device_index"), py::arg("kind"),
           py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"), py::arg("v_head_dim"),

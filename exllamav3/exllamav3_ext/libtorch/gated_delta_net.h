@@ -112,9 +112,12 @@ struct BC_GatedDeltaNetSplit
     static constexpr int MAX_R = 128;   // rows of a slot: bsz * seqlen
 
     std::shared_ptr<BC_LinearEXL3> qkv_proj;
+    std::shared_ptr<BC_LinearEXL3> q_proj;
+    std::shared_ptr<BC_LinearEXL3> k_proj;
+    std::shared_ptr<BC_LinearEXL3> v_proj;
     std::shared_ptr<BC_LinearEXL3> z_proj;
     std::shared_ptr<BC_LinearEXL3> o_proj;
-    at::Tensor ba_weight_t;       // (2*Nv, hidden) half
+    at::Tensor ba_weight_t;       // ((P+1)*Nv, hidden) half
     c10::optional<at::Tensor> ba_bias;
     // The unquantized b/a projections behind ba_weight_t, for their runtime LoRA only: the merged
     // GEMV reads the buffer, the deltas land on the b / a halves of the ba static. Not in KDA mode
@@ -127,19 +130,21 @@ struct BC_GatedDeltaNetSplit
     int num_v_heads;
     int k_head_dim;
     int v_head_dim;
+    int num_householder = 1;
     at::Tensor conv1d_weight;     // (F, K) bfloat16
     c10::optional<at::Tensor> conv1d_bias;
     std::shared_ptr<BC_GatedRMSNorm> norm;
     const float beta_scale;
 
-    // Sliced qkv+z bundle (exl3_mgemm sliced mode, see attention.h): both projections read x,
-    // cut into equal-width column slices and run as ONE launch when R <= 32. Meta (CPU int32,
-    // 5 x slices): target (0 qkv, 1 z), column offset, width, row stride, source. Outputs are
-    // fp32 (the projections' out dtype), so the carrier is fp32
+    // Sliced qkv+z (or q+k+v+z in GDP mode) bundle (exl3_mgemm sliced mode, see attention.h):
+    // all input projections read x, cut into equal-width column slices and run as ONE launch when
+    // R <= 32. Meta (CPU int32, 5 x slices): target (0 qkv, 1 z; or 0 q, 1 k, 2 v, 3 z), column
+    // offset, width, row stride, source. Outputs are fp32, so the carrier is fp32
     c10::optional<at::Tensor> qkvz_ptrs_trellis, qkvz_ptrs_suh, qkvz_ptrs_svh, qkvz_meta;
     float qkvz_K = 0;
     bool qkvz_mcg = false;
     bool qkvz_mul1 = false;
+    int qkvz_num_src = 2;
     at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_conv_off, qkvz_carrier;
     void set_qkvz_bundle
     (
@@ -155,6 +160,9 @@ struct BC_GatedDeltaNetSplit
     // KDA mode (GLM5.3): b/f_a/g_a fp16 GEMVs off x, low-rank f_b/g_b second stages, per-
     // k-channel decay ("safe gate" when lower_bound != 0), sigmoid-gated norm (z = g_b out)
     bool kda = false;
+    // GDP mode (NemoChonk / Mistral 5): separate q/k/v/z projections + P Householder steps per token
+    bool gdp = false;
+    bool has_lower_bound = false;
     float lower_bound = 0.0f;
     at::Tensor b_weight_t;        // (Nv, hidden) half
     at::Tensor f_a_weight_t;      // (Hk, hidden) half
@@ -184,10 +192,14 @@ struct BC_GatedDeltaNetSplit
         at::Tensor fb_out;            // (bsz, seqlen, Nv*Hk) float
         at::Tensor ga_out;            // (bsz, seqlen, Hv) float
 
-        // Hadamard scratch for the bypassed exl3_gemm_gr calls (qkv_proj/z_proj/o_proj), shaped
-        // like each projection's own input
-        at::Tensor qkv_xh, z_xh, o_xh;
-        at::Tensor qkvz_c_ptrs, qkvz_xh;   // sliced qkv+z bundle: per-slice output pointers, (2, R, hidden) scratch
+        // GDP intermediates
+        at::Tensor q_tmp, k_tmp, v_tmp;  // separate fp32 projection outputs when !conv_fused
+        at::Tensor conv_raw;             // (bsz, seqlen, fdim_qkv) bf16 post-conv before P-step expand
+        at::Tensor core_attn_out_exp;    // (bsz, seqlen*P, Nv, Hv) bf16 scan output
+
+        // Hadamard scratch for the bypassed exl3_gemm_gr calls, shaped like each projection's input
+        at::Tensor qkv_xh, q_xh, k_xh, v_xh, z_xh, o_xh;
+        at::Tensor qkvz_c_ptrs, qkvz_xh;   // sliced qkv+z / q+k+v+z bundle: per-slice output pointers, (num_src, R, hidden) scratch
 
         // Per-graph state: [0] = LoRA off (or none attached), [1] = LoRA on (lazy).
         // State-buffer geometry and conv_fused are baked into each captured graph independently,
@@ -213,6 +225,9 @@ struct BC_GatedDeltaNetSplit
     {
         return !kda && (
             (qkv_proj && qkv_proj->has_lora()) ||
+            (q_proj && q_proj->has_lora()) ||
+            (k_proj && k_proj->has_lora()) ||
+            (v_proj && v_proj->has_lora()) ||
             (z_proj && z_proj->has_lora()) ||
             (b_proj && b_proj->has_lora()) ||
             (a_proj && a_proj->has_lora()) ||
@@ -316,8 +331,88 @@ struct BC_GatedDeltaNetSplit
         slots_hist.resize(MAX_BSZ * MAX_QLEN);
     }
 
+    // GDP-mode constructor (separate q/k/v/z projections + P Householder steps per token)
+    BC_GatedDeltaNetSplit
+    (
+        std::shared_ptr<BC_LinearEXL3> _q_proj,
+        std::shared_ptr<BC_LinearEXL3> _k_proj,
+        std::shared_ptr<BC_LinearEXL3> _v_proj,
+        std::shared_ptr<BC_LinearEXL3> _z_proj,
+        std::shared_ptr<BC_LinearEXL3> _o_proj,
+        at::Tensor _ba_weight_t,
+        c10::optional<at::Tensor> _ba_bias,
+        std::shared_ptr<BC_LinearFP16> _b_proj,
+        std::shared_ptr<BC_LinearFP16> _a_proj,
+        at::Tensor _dt_bias,
+        at::Tensor _a_log,
+        int _num_k_heads,
+        int _num_v_heads,
+        int _k_head_dim,
+        int _v_head_dim,
+        int _num_householder,
+        bool _has_lower_bound,
+        float _lower_bound,
+        at::Tensor _conv1d_weight,
+        c10::optional<at::Tensor> _conv1d_bias,
+        std::shared_ptr<BC_GatedRMSNorm> _norm,
+        const float _beta_scale
+    ) :
+        qkv_proj        (nullptr),
+        q_proj          (_q_proj),
+        k_proj          (_k_proj),
+        v_proj          (_v_proj),
+        z_proj          (_z_proj),
+        o_proj          (_o_proj),
+        ba_weight_t     (std::move(_ba_weight_t)),
+        ba_bias         (std::move(_ba_bias)),
+        b_proj          (std::move(_b_proj)),
+        a_proj          (std::move(_a_proj)),
+        dt_bias         (std::move(_dt_bias)),
+        a_log           (std::move(_a_log)),
+        num_k_heads     (_num_k_heads),
+        num_v_heads     (_num_v_heads),
+        k_head_dim      (_k_head_dim),
+        v_head_dim      (_v_head_dim),
+        num_householder (_num_householder),
+        conv1d_weight   (std::move(_conv1d_weight)),
+        conv1d_bias     (std::move(_conv1d_bias)),
+        norm            (_norm),
+        beta_scale      (_beta_scale),
+        gdp             (true),
+        has_lower_bound (_has_lower_bound),
+        lower_bound     (_lower_bound)
+    {
+        slots.resize(MAX_BSZ * MAX_QLEN);
+        slots_hist.resize(MAX_BSZ * MAX_QLEN);
+    }
+
     bool needs_configure(int bsz, int seqlen, bool history, int64_t stage_key = 0);
     void set_stage_key(int bsz, int seqlen, bool history, int64_t stage_key) { slot(bsz, seqlen, history).stage_key = stage_key; }
+
+    void configure_slot_gdp
+    (
+        int bsz,
+        int seqlen,
+        bool history,
+        at::Tensor q_tmp,
+        at::Tensor k_tmp,
+        at::Tensor v_tmp,
+        at::Tensor qkv,
+        at::Tensor z,
+        at::Tensor ba,
+        at::Tensor beta,
+        at::Tensor g,
+        at::Tensor conv_raw,
+        at::Tensor conv_out,
+        at::Tensor core_attn_out_exp,
+        at::Tensor core_attn_out,
+        at::Tensor core_attn_out_f,
+        at::Tensor q_xh,
+        at::Tensor k_xh,
+        at::Tensor v_xh,
+        at::Tensor z_xh,
+        at::Tensor o_xh
+    );
 
     void configure_slot_kda
     (

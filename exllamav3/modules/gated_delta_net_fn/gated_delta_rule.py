@@ -131,7 +131,7 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
 
 
 def gated_delta_rule_fn(
-    mixed_qkv: torch.Tensor,
+    mixed_qkv: torch.Tensor | None,
     beta: torch.Tensor,
     g: torch.Tensor,
     recurrent_state: torch.Tensor,
@@ -147,11 +147,17 @@ def gated_delta_rule_fn(
     params: dict = None,
     channelwise_g: bool = False,
     slots_in: torch.Tensor | None = None,
+    qkv_tuple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ):
     if params is None:
         params = {}
 
-    bsz, seqlen, _ = mixed_qkv.shape
+    if qkv_tuple is not None:
+        bsz, seqlen = qkv_tuple[0].shape[:2]
+        dev = qkv_tuple[0].device
+    else:
+        bsz, seqlen, _ = mixed_qkv.shape
+        dev = mixed_qkv.device
 
     # recurrent_state rows: recurrent_slots are the rows the pass writes (and reads, except that
     # a speculative pass -- history -- reads each row's initial state from slots_in and leaves it
@@ -160,7 +166,7 @@ def gated_delta_rule_fn(
     def chunked_rows():
         rows_out = get_for_device(params, "recurrent_slots_scan", "cpu", None)
         if rows_out is None:
-            rows_out = buffered_arange(bsz, mixed_qkv.device)
+            rows_out = buffered_arange(bsz, dev)
         rows_in = get_for_device(params, "recurrent_slots_scan_in", "cpu", None) if history else None
         rows_out = rows_out.tolist()
         rows_in = rows_in.tolist() if rows_in is not None else rows_out
@@ -223,10 +229,13 @@ def gated_delta_rule_fn(
     if seqlen >= num_v_heads:
         from ...vendor.fla import chunk_gated_delta_rule
 
-        q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
-        q = q.view(bsz, seqlen, -1, k_head_dim)
-        k = k.view(bsz, seqlen, -1, k_head_dim)
-        v = v.view(bsz, seqlen, -1, v_head_dim)
+        if qkv_tuple is not None:
+            q, k, v = qkv_tuple
+        else:
+            q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
+            q = q.view(bsz, seqlen, -1, k_head_dim)
+            k = k.view(bsz, seqlen, -1, k_head_dim)
+            v = v.view(bsz, seqlen, -1, v_head_dim)
 
         # (Grouped attn supported in fla-core now)
         rows_out, rows_in = chunked_rows()

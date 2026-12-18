@@ -215,18 +215,113 @@ void gdn_ba_gemv_gr
 );
 
 // Fused fp16 b/a GEMV + gate op: computes beta = bf16(sigmoid(b) * beta_scale) and
-// g = -softplus(a + dt_bias) * exp(a_log) directly from x and the packed [2*H, k] ba weight,
+// g = -softplus(a + dt_bias) * exp(a_log) directly from x and the packed [(P+1)*H, k] ba weight,
 // eliminating the intermediate ba buffer and gated_delta_net_fused_op_3 launch.
+// For num_householder = P > 1 (Gated DeltaProduct), beta/g are expanded to [.., seqlen * P, H]
+// with g placed in step 0 (0.0 for steps 1..P-1) and optionally clamped at lower_bound.
 void gdn_ba_gate_gemv_gr
 (
     const at::Tensor& x,                    // [.., k] half
-    const at::Tensor& w_t,                  // [2*H, k] half
-    const c10::optional<at::Tensor>& bias,  // [2*H] half
+    const at::Tensor& w_t,                  // [(P+1)*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [(P+1)*H] half
     const at::Tensor& dt_bias,              // [H] bfloat16
     const at::Tensor& a_log,                // [H] float or bfloat16
-    at::Tensor& beta,                       // out [.., H] bfloat16
-    at::Tensor& g,                          // out [.., H] float
+    at::Tensor& beta,                       // out [.., H] or [B, S*P, H] bfloat16
+    at::Tensor& g,                          // out [.., H] or [B, S*P, H] float
     const float beta_scale,
+    Graph* graph,
+    int num_householder = 1,
+    bool has_lower_bound = false,
+    float lower_bound = 0.0f
+);
+
+// Gated DeltaProduct (P >= 1) gate op from raw fp32 b [B, S, H*P] and a [B, S, H] (contiguous
+// or column slices of a packed ba tensor) into expanded beta [B, S*P, H] bf16 and g [B, S*P, H] fp32.
+void gdp_ba_gate_op_gr
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound,
+    Graph* graph
+);
+
+void gdp_ba_gate_op
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound
+);
+
+// Pack separate fp32 q [B, S, k_dim], k [B, S, k_dim*P], v [B, S, v_dim*P] into qkv [B, S, fdim_qkv]
+void gdp_pack_qkv_gr
+(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& qkv,
+    Graph* graph
+);
+
+// Expand post-conv GDP tensor [B, S, k_dim*(1+P) + v_dim*P] bf16 into packed scan input
+// [B, S*P, 2*k_dim + v_dim] bf16 (q in step P-1, 0 elsewhere; k/v head-interleaved across P steps).
+void gdp_expand_conv_gr
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder,
+    Graph* graph
+);
+
+void gdp_expand_conv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+);
+
+// Expand post-conv GDP tensor [B, S, k_dim*(1+P) + v_dim*P] bf16 directly into separate contiguous
+// q_exp [B, S*P, Nk, Hk], k_exp [B, S*P, Nk, Hk], v_exp [B, S*P, Nv, Hv] for chunked FLA prefill.
+void gdp_expand_qkv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& q_exp,
+    at::Tensor& k_exp,
+    at::Tensor& v_exp,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+);
+
+// Extract every P-th (last Householder) step from [B, S*P, Nv, Hv] into [B, S, Nv, Hv] bf16.
+void gdp_extract_last_step_gr
+(
+    const at::Tensor& core_attn_out_exp,
+    at::Tensor& core_attn_out,
+    int num_householder,
     Graph* graph
 );
 
@@ -321,6 +416,8 @@ struct RewindLayer
     int k_head_dim;
     int v_head_dim;
     bool state_half;
+    int step_qkv_dim;       // staged scan row width (== qkv_dim for P=1, 2*nk*kd + nv*vd for P>1)
+    int steps_per_token;    // Householder steps P per token (1 for standard GDN/KDA/Mamba2)
 };
 
 // Rewind one sequence in every given layer after a speculative pass of last_history + 1 tokens, keeping

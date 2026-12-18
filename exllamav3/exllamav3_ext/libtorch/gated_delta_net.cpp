@@ -137,7 +137,7 @@ void BC_GatedDeltaNetSplit::configure_slot
             ptrs[j] = (int64_t) (base + t[1][j]);
         }
         s.qkvz_c_ptrs = at::tensor(ptrs, at::TensorOptions().dtype(at::kLong)).to(s.qkv.device());
-        s.qkvz_xh = at::empty({2, R, s.qkv_xh.size(-1)}, s.qkv_xh.options());
+        s.qkvz_xh = at::empty({qkvz_num_src, R, s.qkv_xh.size(-1)}, s.qkv_xh.options());
     }
 
     TORCH_CHECK(s.qkv.is_contiguous() && s.z.is_contiguous() && s.ba.is_contiguous() &&
@@ -204,6 +204,85 @@ void BC_GatedDeltaNetSplit::configure_slot_kda
     s.configured = true;
 }
 
+void BC_GatedDeltaNetSplit::configure_slot_gdp
+(
+    int bsz,
+    int seqlen,
+    bool history,
+    at::Tensor q_tmp,
+    at::Tensor k_tmp,
+    at::Tensor v_tmp,
+    at::Tensor qkv,
+    at::Tensor z,
+    at::Tensor ba,
+    at::Tensor beta,
+    at::Tensor g,
+    at::Tensor conv_raw,
+    at::Tensor conv_out,
+    at::Tensor core_attn_out_exp,
+    at::Tensor core_attn_out,
+    at::Tensor core_attn_out_f,
+    at::Tensor q_xh,
+    at::Tensor k_xh,
+    at::Tensor v_xh,
+    at::Tensor z_xh,
+    at::Tensor o_xh
+)
+{
+    Slot& s = slot(bsz, seqlen, history);
+
+    s.q_tmp             = std::move(q_tmp);
+    s.k_tmp             = std::move(k_tmp);
+    s.v_tmp             = std::move(v_tmp);
+    s.qkv               = std::move(qkv);
+    s.z                 = std::move(z);
+    s.ba                = std::move(ba);
+    s.beta              = std::move(beta);
+    s.g                 = std::move(g);
+    s.conv_raw          = std::move(conv_raw);
+    s.conv_out          = std::move(conv_out);
+    s.core_attn_out_exp = std::move(core_attn_out_exp);
+    s.core_attn_out     = (bsz == 1 && seqlen == 1)
+                              ? s.core_attn_out_exp.narrow(1, num_householder - 1, 1)
+                              : std::move(core_attn_out);
+    s.core_attn_out_f   = std::move(core_attn_out_f);
+    s.q_xh              = std::move(q_xh);
+    s.k_xh              = std::move(k_xh);
+    s.v_xh              = std::move(v_xh);
+    s.z_xh              = std::move(z_xh);
+    s.o_xh              = std::move(o_xh);
+    s.z_flat = s.z.view({bsz, seqlen, -1});
+
+    if (qkvz_ptrs_trellis)
+    {
+        int R = bsz * seqlen;
+        const at::Tensor& meta = qkvz_meta.value();
+        int slices = (int) meta.size(1);
+        auto t = meta.accessor<int, 2>();
+        void* bases[4] = { s.q_tmp.data_ptr(), s.k_tmp.data_ptr(), s.v_tmp.data_ptr(), s.z_flat.data_ptr() };
+        std::vector<int64_t> ptrs(slices);
+        for (int j = 0; j < slices; ++j)
+        {
+            float* base = (float*) bases[t[0][j]];
+            ptrs[j] = (int64_t) (base + t[1][j]);
+        }
+        s.qkvz_c_ptrs = at::tensor(ptrs, at::TensorOptions().dtype(at::kLong)).to(s.q_tmp.device());
+        s.qkvz_xh = at::empty({qkvz_num_src, R, s.q_xh.size(-1)}, s.q_xh.options());
+    }
+
+    TORCH_CHECK(s.q_tmp.is_contiguous() && s.k_tmp.is_contiguous() && s.v_tmp.is_contiguous() &&
+                s.qkv.is_contiguous() && s.z.is_contiguous() && s.ba.is_contiguous() &&
+                s.beta.is_contiguous() && s.g.is_contiguous() && s.conv_raw.is_contiguous() &&
+                s.conv_out.is_contiguous() && s.core_attn_out_exp.is_contiguous() &&
+                s.core_attn_out.is_contiguous() && s.core_attn_out_f.is_contiguous(),
+                "BC_GatedDeltaNetSplit (GDP): statics must be contiguous");
+
+    s.graphs[0] = Slot::SlotGraph{std::make_unique<Graph>()};
+    s.graphs[1] = Slot::SlotGraph{};
+    s.stage_key = 0;
+    s.configured = true;
+}
+
 void BC_GatedDeltaNetSplit::set_qkvz_bundle
 (
     at::Tensor ptrs_trellis,
@@ -219,17 +298,33 @@ void BC_GatedDeltaNetSplit::set_qkvz_bundle
     TORCH_CHECK(meta.device().is_cpu() && meta.dtype() == at::kInt && meta.dim() == 2 && meta.size(0) == 5,
                 "BC_GatedDeltaNetSplit: qkvz_meta must be a CPU int32 (5, slices) tensor");
     int slices = (int) meta.size(1);
-    TORCH_CHECK(ptrs_trellis.size(0) == slices && ptrs_svh.size(0) == slices && ptrs_suh.size(0) == 2,
-                "BC_GatedDeltaNetSplit: qkvz pointer tables must cover every slice / both sources");
+    int expected_src = gdp ? 4 : 2;
+    TORCH_CHECK(ptrs_trellis.size(0) == slices && ptrs_svh.size(0) == slices && ptrs_suh.size(0) == expected_src,
+                "BC_GatedDeltaNetSplit: qkvz pointer tables must cover every slice / source");
     auto dev = ptrs_trellis.device();
+    qkvz_num_src = expected_src;
     qkvz_size_n = meta.select(0, 2).contiguous().to(dev);
     qkvz_n_stride = meta.select(0, 3).contiguous().to(dev);
     qkvz_had_src = meta.select(0, 4).contiguous().to(dev);
     {
         auto t = meta.accessor<int, 2>();
+        const int k_dim = num_k_heads * k_head_dim;
         std::vector<int> conv_off(slices);
         for (int j = 0; j < slices; ++j)
-            conv_off[j] = (t[0][j] == 0) ? t[1][j] : -1;
+        {
+            if (!gdp)
+            {
+                conv_off[j] = (t[0][j] == 0) ? t[1][j] : -1;
+            }
+            else
+            {
+                int tgt = t[0][j];
+                if (tgt == 0)      conv_off[j] = t[1][j];
+                else if (tgt == 1) conv_off[j] = k_dim + t[1][j];
+                else if (tgt == 2) conv_off[j] = k_dim * (1 + num_householder) + t[1][j];
+                else               conv_off[j] = -1;
+            }
+        }
         qkvz_conv_off = at::tensor(conv_off, at::TensorOptions().dtype(at::kInt)).to(dev);
     }
     int width = meta[2][0].item<int>();
@@ -270,18 +365,23 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     // BC_GatedMLP::run_bszN_gr does for shared-expert projections
     if (use_qkvz)
     {
-        // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
+        // All input projections as one sliced mgemm into the statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
-        // A runtime LoRA on qkv adds its delta to s.qkv before the conv1d reads it, which the
-        // fused mgemm + conv1d epilogue cannot do: when active, take the separate launches
-        if (!(active_lora && qkv_proj->has_lora()) &&
+        at::Tensor& conv_dst = gdp ? s.conv_raw : s.conv_out;
+        const bool any_qkv_lora = active_lora && (
+            gdp ? ((q_proj && q_proj->has_lora()) || (k_proj && k_proj->has_lora()) || (v_proj && v_proj->has_lora()))
+                : (qkv_proj && qkv_proj->has_lora())
+        );
+        // A runtime LoRA on q/k/v adds its delta before the conv1d reads it, which the fused
+        // mgemm + conv1d epilogue cannot do: when active, take the separate launches
+        if (!any_qkv_lora &&
             gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
             x.scalar_type() == at::kHalf &&
             conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
-            conv_state.size(1) == s.qkv.size(2) &&
+            conv_state.size(1) == conv_dst.size(2) &&
             conv1d_weight.scalar_type() == at::kBFloat16 && conv1d_weight.is_contiguous() &&
             (!conv1d_bias || (conv1d_bias->scalar_type() == at::kBFloat16 && conv1d_bias->is_contiguous())) &&
-            s.conv_out.scalar_type() == at::kBFloat16 && s.conv_out.is_contiguous() &&
+            conv_dst.scalar_type() == at::kBFloat16 && conv_dst.is_contiguous() &&
             slots.scalar_type() == at::kInt && slots.is_contiguous())
         {
             const BitsK bk = bits_from_K(qkvz_K);
@@ -302,14 +402,14 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                     (void**) s.qkvz_c_ptrs.data_ptr(),
                     (const int*) qkvz_n_stride.data_ptr(),
                     (const int*) qkvz_had_src.data_ptr(),
-                    2,
+                    qkvz_num_src,
                     (const int*) qkvz_conv_off.data_ptr(),
                     (void*) conv_state.data_ptr(),
                     (const int*) slots.data_ptr(),
                     (const void*) conv1d_weight.data_ptr(),
                     conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
-                    (void*) s.conv_out.data_ptr(),
-                    (int) s.qkv.size(2),
+                    (void*) conv_dst.data_ptr(),
+                    (int) conv_dst.size(2),
                     (int) conv_state.size(2),
                     (int) conv1d_weight.size(1),
                     bsz,
@@ -343,8 +443,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 (const int*) slots.data_ptr(),
                 (const void*) conv1d_weight.data_ptr(),
                 conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
-                (void*) s.conv_out.data_ptr(),
-                (int) s.qkv.size(2),
+                (void*) conv_dst.data_ptr(),
+                (int) conv_dst.size(2),
                 (int) conv_state.size(2),
                 (int) conv1d_weight.size(1),
                 bsz,
@@ -371,11 +471,40 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             at::Tensor carrier = qkvz_carrier.narrow(1, 0, R);
             exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
                           c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
-                          1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
-            if (active_lora) qkv_proj->lora_gr(x, s.qkv, graph);
+                          1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, qkvz_num_src);
+            if (gdp)
+            {
+                if (active_lora)
+                {
+                    q_proj->lora_gr(x, s.q_tmp, graph);
+                    k_proj->lora_gr(x, s.k_tmp, graph);
+                    v_proj->lora_gr(x, s.v_tmp, graph);
+                }
+                gdp_pack_qkv_gr(s.q_tmp, s.k_tmp, s.v_tmp, s.qkv, graph);
+            }
+            else if (active_lora)
+            {
+                qkv_proj->lora_gr(x, s.qkv, graph);
+            }
         }
         // z is not a conv input, so its delta follows either form (no-op without an adapter)
         if (active_lora) z_proj->lora_gr(x, s.z_flat, graph);
+    }
+    else if (gdp)
+    {
+        exl3_gemm_gr(x, q_proj->trellis, s.q_tmp, q_proj->suh, s.q_xh, q_proj->svh, -1, q_proj->mcg, q_proj->mul1, 0, graph);
+        if (q_proj->bias) add_gr(s.q_tmp, q_proj->bias.value(), s.q_tmp, graph);
+        if (active_lora) q_proj->lora_gr(x, s.q_tmp, graph);
+
+        exl3_gemm_gr(x, k_proj->trellis, s.k_tmp, k_proj->suh, s.k_xh, k_proj->svh, -1, k_proj->mcg, k_proj->mul1, 0, graph);
+        if (k_proj->bias) add_gr(s.k_tmp, k_proj->bias.value(), s.k_tmp, graph);
+        if (active_lora) k_proj->lora_gr(x, s.k_tmp, graph);
+
+        exl3_gemm_gr(x, v_proj->trellis, s.v_tmp, v_proj->suh, s.v_xh, v_proj->svh, -1, v_proj->mcg, v_proj->mul1, 0, graph);
+        if (v_proj->bias) add_gr(s.v_tmp, v_proj->bias.value(), s.v_tmp, graph);
+        if (active_lora) v_proj->lora_gr(x, s.v_tmp, graph);
+
+        gdp_pack_qkv_gr(s.q_tmp, s.k_tmp, s.v_tmp, s.qkv, graph);
     }
     else
     {
@@ -435,24 +564,39 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             // lora_b takes the row stride), then the gate op. Its mixed_qkv output is unused:
             // the conv1d reads s.qkv directly below, as in the fused form
             gdn_ba_gemv_gr(x, ba_weight_t, ba_bias, s.ba, graph);
-            at::Tensor ba_b = s.ba.narrow(-1, 0, num_v_heads);
-            at::Tensor ba_a = s.ba.narrow(-1, num_v_heads, num_v_heads);
+            at::Tensor ba_b = s.ba.narrow(-1, 0, num_v_heads * num_householder);
+            at::Tensor ba_a = s.ba.narrow(-1, num_v_heads * num_householder, num_v_heads);
             if (b_proj) b_proj->lora_gr(x, ba_b, graph);
             if (a_proj) a_proj->lora_gr(x, ba_a, graph);
-            gated_delta_net_fused_op_3_gr
-            (
-                s.qkv, s.ba,
-                dt_bias, a_log,
-                s.mixed_qkv, s.beta, s.g,
-                beta_scale,
-                graph
-            );
+            if (gdp)
+            {
+                gdp_ba_gate_op_gr
+                (
+                    ba_b, ba_a,
+                    dt_bias, a_log,
+                    s.beta, s.g,
+                    num_householder, beta_scale, has_lower_bound, lower_bound,
+                    graph
+                );
+            }
+            else
+            {
+                gated_delta_net_fused_op_3_gr
+                (
+                    s.qkv, s.ba,
+                    dt_bias, a_log,
+                    s.mixed_qkv, s.beta, s.g,
+                    beta_scale,
+                    graph
+                );
+            }
         }
         else
         {
             // Fused b/a GEMV + gate op produces s.beta and s.g directly, and conv1d either ran inside
             // the qkvz mgemm epilogue above (conv_fused) or reads s.qkv directly (token-major fp32)
-            gdn_ba_gate_gemv_gr(x, ba_weight_t, ba_bias, dt_bias, a_log, s.beta, s.g, beta_scale, graph);
+            gdn_ba_gate_gemv_gr(x, ba_weight_t, ba_bias, dt_bias, a_log, s.beta, s.g, beta_scale, graph,
+                                num_householder, has_lower_bound, lower_bound);
         }
 
         if (!conv_fused)
@@ -464,7 +608,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 slots,
                 conv1d_weight,
                 conv1d_bias,
-                s.conv_out,
+                gdp ? s.conv_raw : s.conv_out,
                 true,
                 history,
                 graph,
@@ -475,13 +619,28 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         }
     }
 
+    if (gdp)
+    {
+        gdp_expand_conv_gr
+        (
+            s.conv_raw,
+            s.conv_out,
+            num_k_heads,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            num_householder,
+            graph
+        );
+    }
+
     cuda_recurrent_gated_delta_rule_gr
     (
         s.conv_out,
         s.g,
         s.beta,
         recurrent_state,
-        s.core_attn_out,
+        gdp ? s.core_attn_out_exp : s.core_attn_out,
         num_k_heads,
         num_v_heads,
         k_head_dim,
@@ -491,6 +650,11 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         slots_in,
         graph
     );
+
+    if (gdp && R > 1)
+    {
+        gdp_extract_last_step_gr(s.core_attn_out_exp, s.core_attn_out, num_householder, graph);
+    }
 
     norm->run_gr(s.core_attn_out, s.core_attn_out_f, s.z, graph);
 
@@ -579,9 +743,15 @@ void BC_GatedDeltaNetSplit::run_bszN
         args.emplace_back(GP_mgemm_A, xptr);                          // sliced qkv+z(+conv1d) bundle input
         if (sg.conv_fused)
         {
-            // conv1d ran in the mgemm epilogue (never with an active qkv adapter): its params follow here
+            // conv1d ran in the mgemm epilogue (never with an active q/k/v adapter): its params follow here
             args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
             args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
+        }
+        else if (gdp)
+        {
+            if (active_lora && q_proj->has_lora()) q_proj->lora_args(args, xptr, s.q_tmp.data_ptr());
+            if (active_lora && k_proj->has_lora()) k_proj->lora_args(args, xptr, s.k_tmp.data_ptr());
+            if (active_lora && v_proj->has_lora()) v_proj->lora_args(args, xptr, s.v_tmp.data_ptr());
         }
         else if (active_lora && qkv_proj->has_lora())
             qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
@@ -592,15 +762,28 @@ void BC_GatedDeltaNetSplit::run_bszN
             b_proj->lora_args(args, xptr, s.ba.data_ptr());
         if (active_lora && a_proj && a_proj->has_lora())
         {
-            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() +
+                                      (size_t) num_v_heads * num_householder * s.ba.stride(-1) * s.ba.element_size());
             a_proj->lora_args(args, xptr, ba_a_ptr);
         }
     }
     else
     {
-        args.emplace_back(GP_gemm_A, xptr);                           // qkv_proj input
-        if (active_lora && qkv_proj->has_lora())
-            qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
+        if (gdp)
+        {
+            args.emplace_back(GP_gemm_A, xptr);                       // q_proj input
+            if (active_lora && q_proj->has_lora()) q_proj->lora_args(args, xptr, s.q_tmp.data_ptr());
+            args.emplace_back(GP_gemm_A, xptr);                       // k_proj input
+            if (active_lora && k_proj->has_lora()) k_proj->lora_args(args, xptr, s.k_tmp.data_ptr());
+            args.emplace_back(GP_gemm_A, xptr);                       // v_proj input
+            if (active_lora && v_proj->has_lora()) v_proj->lora_args(args, xptr, s.v_tmp.data_ptr());
+        }
+        else
+        {
+            args.emplace_back(GP_gemm_A, xptr);                       // qkv_proj input
+            if (active_lora && qkv_proj->has_lora())
+                qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
+        }
         args.emplace_back(GP_gemm_A, xptr);                           // z_proj input
         if (active_lora && z_proj->has_lora())
             z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
@@ -609,7 +792,8 @@ void BC_GatedDeltaNetSplit::run_bszN
             b_proj->lora_args(args, xptr, s.ba.data_ptr());
         if (active_lora && a_proj && a_proj->has_lora())
         {
-            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() +
+                                      (size_t) num_v_heads * num_householder * s.ba.stride(-1) * s.ba.element_size());
             a_proj->lora_args(args, xptr, ba_a_ptr);
         }
     }
