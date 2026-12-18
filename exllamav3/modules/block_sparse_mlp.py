@@ -9,7 +9,10 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
+from ..util.backend import (
+    MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ,
+    moe_fused_rows, moe_batch_recon,
+)
 from dataclasses import dataclass, replace
 from .mlp import MLP, GatedMLP, capture_out_sensitivity, capture_out_sensitivity_batched, MAX_BSZN
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
@@ -862,7 +865,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # N = 256 instance for the <= 16-row launch only (it is the faster 16-row tiling)
             if self.support_fused:
                 self.mtile_ok = MTILE and bool(self.multi_up.mul1)
-                self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else moe_fused_rows(device)
                 R = self.fused_rows
                 C = ext.exl3_moe_max_concurrency(torch.device(device).index)
                 self.fused_mode_buffers = FusedBuffers(
@@ -1011,7 +1014,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             return None
         if self.batch_recon is None:
             ok = (
-                BATCH_RECON and self.bc is not None and self.support_quant_paths and
+                moe_batch_recon(self.device) and self.bc is not None and self.support_quant_paths and
                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
                 self.multi_up.in_features == y.shape[1] and
                 self.multi_down.out_features == y.shape[1] and
@@ -2300,12 +2303,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             a, interm = -(-tokens * top_k * s // channels), self.intermediate_size_padded
         # Whether the batched reconstruct tier will be available is assumed from the tensors
         # being EXL3 rather than checked (_batch_recon_layer needs the loaded layer)
-        batched = BATCH_RECON and self.config.stc.has_tensor(f"{self.ups[0].key}.trellis")
+        batched = moe_batch_recon() and self.config.stc.has_tensor(f"{self.ups[0].key}.trellis")
         recon_dims = (
             (h, interm) if self.gated else None, (h, interm), (interm, h),
             self.interm_dtype == torch.float
         ) if batched else None
-        f_rows = max(TEMP_ROWS_FUSED, FUSED_ROWS_WIDE) if MOE_MTILE else TEMP_ROWS_FUSED
+        base_rows = moe_fused_rows()
+        f_rows = max(base_rows, FUSED_ROWS_WIDE) if MOE_MTILE else base_rows
         return sum(self._prefill_bound(tokens, a, interm, recon_dims, fused_rows = f_rows))
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
