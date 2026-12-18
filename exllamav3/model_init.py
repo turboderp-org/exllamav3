@@ -410,6 +410,10 @@ def init(
         printp(not quiet, f" -- Loading {draft_model_dir} with the target model")
     elif draft_model_dir:
         printp(not quiet, f" -- Loading {draft_model_dir}")
+        before_res = (
+            [torch.cuda.memory_reserved(i) for i in range(torch.cuda.device_count())]
+            if split is not None else None
+        )
         draft_model.load(
             use_per_device = split,
             progressbar = progress,
@@ -419,6 +423,16 @@ def init(
             max_chunk_size = args.chunk_size,
             **kwargs
         )
+        if split is not None:
+            # Subtract what the draft model already holds on each device so -gs budgets the
+            # combined draft + target footprint (set_memory_fraction_use adds current reserved
+            # memory on top of each load's budget)
+            torch.cuda.empty_cache()
+            split = [
+                max(0.0, s - max(0, torch.cuda.memory_reserved(i) - before_res[i]) / (1024 ** 3))
+                if s > 0 and i < len(before_res) else s
+                for i, s in enumerate(split)
+            ]
 
     # Load model
     printp(not quiet, f" -- Loading {args.model_dir}")
