@@ -202,6 +202,8 @@ void BC_MLP::run_bsz1_gr
         gelu_mul_gr(u, ones, u, act_limit, graph);
     else if (act_relu2)
         relu2_mul_gr(u, ones, u, act_limit, graph);
+    else if (act_clamped_relu2)
+        clamped_relu2_mul_gr(u, ones, u, act_limit, graph);
 
     // Padded down N: the GEMM writes the padded static, the exact width copies out to d
     if (yp)

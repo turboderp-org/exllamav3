@@ -139,6 +139,15 @@ __device__ __forceinline__ float _softcap_swiglu(float g, float u, const float l
 }
 
 
+// NemoChonk clamped ReLU^2: relu(c * tanh(x / c))^2, computed in fp32 (c > 0)
+__device__ __forceinline__ float _clamped_relu2(float x, const float c)
+{
+    if (x <= 0.0f) return 0.0f;
+    float r = c * tanhf(x / c);
+    return r * r;
+}
+
+
 __device__ __forceinline__ half2 _sigmoid(half2 x)
 {
     half2 one = __float2half2_rn(1.0f);
@@ -172,6 +181,15 @@ void act_mul_kernel_h
         float2 yf = __half22float2(y2);
         xf.x = _oai_swiglu(xf.x, yf.x, act_limit);
         xf.y = _oai_swiglu(xf.y, yf.y, act_limit);
+        ((half2*) z)[idx] = __float22half2_rn(xf);
+        return;
+    }
+
+    if constexpr (activation_type == ACT_CLAMPED_RELU2)
+    {
+        float2 xf = __half22float2(x2);
+        xf.x = _clamped_relu2(xf.x, act_limit);
+        xf.y = _clamped_relu2(xf.y, act_limit);
         ((half2*) z)[idx] = __float22half2_rn(xf);
         return;
     }
@@ -217,6 +235,16 @@ void act_mul_kernel_f
     {
         x2.x = _oai_swiglu(x2.x, y2.x, act_limit);
         x2.y = _oai_swiglu(x2.y, y2.y, act_limit);
+        half2 r = __float22half2_rn(x2);
+        r = clamp_half2_to_finite(r);
+        ((half2*) z)[idx] = r;
+        return;
+    }
+
+    if constexpr (activation_type == ACT_CLAMPED_RELU2)
+    {
+        x2.x = _clamped_relu2(x2.x, act_limit);
+        x2.y = _clamped_relu2(x2.y, act_limit);
         half2 r = __float22half2_rn(x2);
         r = clamp_half2_to_finite(r);
         ((half2*) z)[idx] = r;

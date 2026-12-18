@@ -14,6 +14,7 @@
 #define MOE_COOP_ACT_RELU2 2
 #define MOE_COOP_ACT_SILU_OAI 3
 #define MOE_COOP_ACT_SOFTCAP 4    // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+#define MOE_COOP_ACT_CLAMPED_RELU2 5  // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
 
 #define MOE_COOP_THREADS 512
 #define MOE_COOP_WNT 2                  // adjacent 16-column tiles per warp (32-column groups per block)

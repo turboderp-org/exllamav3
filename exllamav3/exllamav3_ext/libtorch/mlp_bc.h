@@ -54,7 +54,8 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
         std::shared_ptr<BC_LinearEXL3>,
         float,
         int,
-        int
+        int,
+        bool
     >(),
     py::arg("xp"),
     py::arg("u"),
@@ -67,7 +68,8 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
     py::arg("down"),
     py::arg("act_limit"),
     py::arg("hidden_size"),
-    py::arg("out_size")
+    py::arg("out_size"),
+    py::arg("act_clamped_relu2") = false
 )
 .def("run_bsz1", &BC_MLP::run_bsz1,
     py::arg("x"), py::arg("d"), py::arg("use_lora") = true);

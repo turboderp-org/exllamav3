@@ -90,6 +90,24 @@ void relu2_mul
     const float act_limit
 );
 
+// NemoChonk clamped ReLU^2: relu(c * tanh(x / c))^2 -> z (y unused; same buffer contract as relu2_mul)
+void clamped_relu2_mul_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float act_limit,
+    Graph* graph
+);
+
+void clamped_relu2_mul
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float act_limit
+);
+
 // relu(x) * y -> z; with x == y this is relu^2(y) (non-gated MoE activation)
 void relu_mul_gr
 (

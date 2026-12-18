@@ -289,7 +289,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
 
         // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
         // below); the activation synthesizes the gate lane from u
-        const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
+        const bool gated = act_function != MOE_ACT_RELU2_NOGATE && act_function != MOE_ACT_CLAMPED_RELU2_NOGATE;
         auto had_gather_gu_in = [&]()
         {
             const int warps_per_token = hidden_dim / 128;

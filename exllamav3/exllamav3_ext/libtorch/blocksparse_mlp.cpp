@@ -436,7 +436,8 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     bool _act_relu2,
     bool _sh_coop,
     bool _act_softcap,
-    float _act_limit2
+    float _act_limit2,
+    bool _act_clamped_relu2
 ) :
         yh2                 (std::move(_yh2)),
         yh                  (std::move(_yh)),
@@ -477,6 +478,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         act_silu_oai        (_act_silu_oai),
         act_relu2           (_act_relu2),
         act_softcap         (_act_softcap),
+        act_clamped_relu2   (_act_clamped_relu2),
         act_limit2          (_act_limit2),
         shared_experts      (_shared_experts),
         shared_gate         (_shared_gate),
@@ -495,7 +497,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     // Non-gated experts (NemotronH): python passes an empty gates vector (the gate pointer
     // tables are unused placeholders) and act_relu2; the gate GEMMs are skipped throughout
     gated = !gates.empty();
-    TORCH_CHECK(gated || act_relu2, "BC_BlockSparseMLP: gateless experts require act_relu2");
+    TORCH_CHECK(gated || act_relu2 || act_clamped_relu2, "BC_BlockSparseMLP: gateless experts require act_relu2 or act_clamped_relu2");
     // The fused decode kernels decode all three projections with one codebook instantiation
     TORCH_CHECK(gate_mcg == up_mcg && up_mcg == down_mcg && gate_mul1 == up_mul1 && up_mul1 == down_mul1,
                 "BC_BlockSparseMLP: gate/up/down must share a codebook");
@@ -520,6 +522,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     // Static part of the fused decode kernels' parameters, validated once
     {
         int act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
+                  act_clamped_relu2 ? MOE_COOP_ACT_CLAMPED_RELU2 :
                   act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
                   act_gelu ? MOE_COOP_ACT_GELU :
                   act_relu2 ? MOE_COOP_ACT_RELU2 :
@@ -558,6 +561,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         rdna_K_d = kcode(down_K);
         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
         rdna_act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
+                   act_clamped_relu2 ? MOE_COOP_ACT_CLAMPED_RELU2 :
                    act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
                    act_gelu ? MOE_COOP_ACT_GELU :
                    act_relu2 ? MOE_COOP_ACT_RELU2 :
@@ -713,7 +717,12 @@ void BC_BlockSparseMLP::run_single_expert_gr
         );
 
         if (!gated)
-            relu_mul_gr(ui, ui, ai, act_limit, graph);
+        {
+            if (act_clamped_relu2)
+                clamped_relu2_mul_gr(ui, ui, ai, act_limit, graph);
+            else
+                relu_mul_gr(ui, ui, ai, act_limit, graph);
+        }
         else if (act_silu)
             silu_mul_gr(gi, ui, ai, act_limit, graph);
         else if (act_gelu)
@@ -908,7 +917,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
         else
         {
             if (!gated)
-                relu_mul(interm2, interm2, interm_a, act_limit);
+            {
+                if (act_clamped_relu2)
+                    clamped_relu2_mul(interm2, interm2, interm_a, act_limit);
+                else
+                    relu_mul(interm2, interm2, interm_a, act_limit);
+            }
             else if (act_silu)
                 silu_mul(interm1, interm2, interm_a, act_limit);
             else if (act_gelu)
@@ -955,7 +969,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
     }
 
     if (!gated)
-        relu_mul(interm2, interm2, interm_a, act_limit);
+    {
+        if (act_clamped_relu2)
+            clamped_relu2_mul(interm2, interm2, interm_a, act_limit);
+        else
+            relu_mul(interm2, interm2, interm_a, act_limit);
+    }
     else if (act_silu)
         silu_mul(interm1, interm2, interm_a, act_limit);
     else if (act_gelu)
@@ -1050,6 +1069,7 @@ void moe_capture_experts
             case 2: relu2_mul(g, u, a, act_limit); break;
             case 3: silu_oai_mul(g, u, a, act_limit); break;
             case 4: softcap_swiglu_mul(g, u, a, act_limit, act_limit2); break;
+            case 6: clamped_relu2_mul(u, u, a, act_limit); break;
             default: TORCH_CHECK(false, "moe_capture_experts: unsupported act_id");
         }
 

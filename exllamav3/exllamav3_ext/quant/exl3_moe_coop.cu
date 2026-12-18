@@ -273,7 +273,7 @@ MoeCoopParams exl3_moe_coop_prepare
     TORCH_CHECK(!(mcg && mul1), "exl3_moe_coop: specified both mcg and mul1");
     TORCH_CHECK(Kg >= 1 && Kg <= 8 && Ku >= 1 && Ku <= 8 && Kd >= 1 && Kd <= 8, "exl3_moe_coop: K out of range");
     TORCH_CHECK(!gated || Kg == Ku, "exl3_moe_coop: gate and up must share a bit width");
-    TORCH_CHECK(act >= 0 && act <= 4, "exl3_moe_coop: unknown activation");
+    TORCH_CHECK(act >= 0 && act <= 5, "exl3_moe_coop: unknown activation");
 
     MoeCoopParams p = {};
     p.Hi = Hi;

@@ -9,6 +9,8 @@
 // Inkling2 softcapped swiglu: softcap(g, act_limit) * sigmoid(g) * softcap(u, act_limit2) with
 // softcap(x, c) = c * tanh(x / c); the limits are the softcaps, not clamps
 #define ACT_SOFTCAP 5
+// NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
+#define ACT_CLAMPED_RELU2_NOGATE 6
 
 // Hadamard transform 128-element vector across one warp, with optional pre and post scales
 
@@ -437,7 +439,7 @@ void had_hf_r_128_guad_inner
     vu.x = __hmul2(vu.x, scales_u.x);
     vu.y = __hmul2(vu.y, scales_u.y);
 
-    if (act_function != ACT_RELU2_NOGATE)
+    if (act_function != ACT_RELU2_NOGATE && act_function != ACT_CLAMPED_RELU2_NOGATE)
     {
         vg = ((half4*) input_ptr_g)[t];
         vg = had(vg);
@@ -463,6 +465,20 @@ void had_hf_r_128_guad_inner
             vg.x = __hmax2(vu.x, __float2half2_rn(0.0f));
             vg.y = __hmax2(vu.y, __float2half2_rn(0.0f));
             break;
+
+        case ACT_CLAMPED_RELU2_NOGATE:
+        {
+            auto cr = [&](const half2& x)
+            {
+                float2 f = __half22float2(x);
+                f.x = f.x > 0.0f ? act_limit * tanhf(f.x / act_limit) : 0.0f;
+                f.y = f.y > 0.0f ? act_limit * tanhf(f.y / act_limit) : 0.0f;
+                return __float22half2_rn(f);
+            };
+            vg.x = vu.x = cr(vu.x);
+            vg.y = vu.y = cr(vu.y);
+            break;
+        }
 
         case ACT_SOFTCAP:
         {
@@ -493,7 +509,7 @@ void had_hf_r_128_guad_inner
     }
 
     // Optional activation limits
-    if (act_limit != 0.0f && act_function != ACT_SOFTCAP)
+    if (act_limit != 0.0f && act_function != ACT_SOFTCAP && act_function != ACT_CLAMPED_RELU2_NOGATE)
     {
         vu.x = __hmax2(vu.x, __float2half2_rn(-act_limit));
         vu.y = __hmax2(vu.y, __float2half2_rn(-act_limit));

@@ -1592,6 +1592,12 @@ __device__ __forceinline__ float exl3_moe_act_gate(int act, bool gated, float g,
         float uc = limit2 * tanhf(u / limit2);
         return gc * (1.0f / (1.0f + __expf(-g))) * uc;
     }
+    if (act == MOE_COOP_ACT_CLAMPED_RELU2)
+    {
+        if (u <= 0.0f) return 0.0f;
+        float r = limit * tanhf(u / limit);
+        return r * r;
+    }
     float x;
     if (!gated) x = fmaxf(0.0f, u);
     else if (act == MOE_COOP_ACT_SILU) x = exl3_moe_act_silu(g);

@@ -62,6 +62,7 @@ struct BC_BlockSparseMLP
     bool act_silu_oai;
     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
     bool act_softcap;   // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+    bool act_clamped_relu2; // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
     float act_limit2;
     bool gated;         // derived: false when the gates vector is empty
     std::shared_ptr<BC_GatedMLP> shared_experts;
@@ -189,7 +190,8 @@ struct BC_BlockSparseMLP
         bool _act_relu2 = false,
         bool _sh_coop = false,
         bool _act_softcap = false,
-        float _act_limit2 = 0.0f
+        float _act_limit2 = 0.0f,
+        bool _act_clamped_relu2 = false
     );
 
     cudaEvent_t launch_shared_expert

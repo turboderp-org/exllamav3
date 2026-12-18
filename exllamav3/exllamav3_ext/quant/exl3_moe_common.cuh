@@ -8,6 +8,7 @@
 #define MOE_ACT_GELU 1
 #define MOE_ACT_RELU2_NOGATE 2  // non-gated relu2 (NemotronH): gate GEMM and staging skipped
 #define MOE_ACT_SOFTCAP 5       // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+#define MOE_ACT_CLAMPED_RELU2_NOGATE 6  // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
 
 #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
 #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active

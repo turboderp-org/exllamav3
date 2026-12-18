@@ -230,6 +230,7 @@ class MLP(Module):
         qmap: str | None = None,
         out_dtype: torch.dtype = None,
         activation_fn: str = "silu",
+        act_limit: float = 0.0,
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         pad_to = 128,
@@ -246,6 +247,7 @@ class MLP(Module):
         self.out_dtype = out_dtype
         self.interm_dtype = interm_dtype
         self.activation_fn = activation_fn
+        self.act_limit = act_limit
         self.intermediate_size = intermediate_size
         self.intermediate_split_size = intermediate_split_size
         self.out_size = out_size or hidden_size
@@ -346,6 +348,9 @@ class MLP(Module):
             case "gelu_exact": self.activation_fn_call = F.gelu
             case "quick_gelu": self.activation_fn_call = lambda x: x * torch.sigmoid(1.702 * x)
             case "relu2": self.activation_fn_call = lambda x: torch.square(F.relu(x))
+            case "clamped_relu2":
+                c = float(act_limit) if act_limit else 16.0
+                self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
             case "xielu": self.activation_fn_call = self.act_xielu
 
         self.tp_reduce = False
@@ -391,7 +396,7 @@ class MLP(Module):
         if (
             device != torch.device("cpu") and
             self.num_slices == 1 and
-            self.activation_fn in ("silu", "gelu", "relu2") and
+            self.activation_fn in ("silu", "gelu", "relu2", "clamped_relu2") and
             self.interm_dtype in (None, torch.half) and
             self.ups[0].quant_type == "exl3" and self.ups[0].inner.bc is not None and
             self.downs[0].quant_type == "exl3" and self.downs[0].inner.bc is not None
@@ -413,6 +418,7 @@ class MLP(Module):
             if down0.out_features != self.out_size:
                 yp = g_tensor_cache.get(device, (1, down0.out_features), self.out_dtype or torch.half, "mlp_yp")
 
+            bc_act_limit = (float(self.act_limit) if self.act_limit else 16.0) if self.activation_fn == "clamped_relu2" else 0.0
             self.bc = ext.BC_MLP(
                 xp = xp,
                 u = u,
@@ -423,9 +429,10 @@ class MLP(Module):
                 act_relu2 = self.activation_fn == "relu2",
                 up = up0.inner.bc,
                 down = down0.inner.bc,
-                act_limit = 0.0,
+                act_limit = bc_act_limit,
                 hidden_size = self.hidden_size,
                 out_size = self.out_size,
+                act_clamped_relu2 = self.activation_fn == "clamped_relu2",
             )
 
 
@@ -596,6 +603,7 @@ class MLP(Module):
                 "hidden_size": self.hidden_size,
                 "intermediate_size": self.intermediate_size,
                 "activation_fn": self.activation_fn,
+                "act_limit": self.act_limit,
                 "out_dtype": self.out_dtype,
                 "interm_dtype": self.interm_dtype,
                 "intermediate_split_size": self.intermediate_split_size,

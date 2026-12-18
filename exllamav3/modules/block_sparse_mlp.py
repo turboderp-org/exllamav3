@@ -523,13 +523,26 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         else:
             # Gateless relu2 rides the gated fast paths via relu(u) * u = relu2(u): the act call
             # sites pass (u, u, a) and the fused MoE kernel's MOE_ACT_RELU2_NOGATE synthesizes
-            # the gate lane from u
-            self.activation_fn_call = ext.relu_mul if activation_fn == "relu2" else None
-            self.activation_fn_idx = 2 if activation_fn == "relu2" else -1
+            # the gate lane from u. Gateless clamped_relu2 uses ext.clamped_relu2_mul (unary on
+            # first arg) and MOE_ACT_CLAMPED_RELU2_NOGATE (6).
+            if activation_fn == "relu2":
+                self.activation_fn_call = ext.relu_mul
+                self.activation_fn_idx = 2
+            elif activation_fn == "clamped_relu2":
+                if not self.act_limit:
+                    self.act_limit = 16.0
+                self.activation_fn_call = ext.clamped_relu2_mul
+                self.activation_fn_idx = 6
+            else:
+                self.activation_fn_call = None
+                self.activation_fn_idx = -1
             match activation_fn:
                 case "silu": self.gateless_act = F.silu
                 case "gelu": self.gateless_act = lambda x: F.gelu(x, approximate = "tanh")
                 case "relu2": self.gateless_act = lambda x: torch.square(F.relu(x))
+                case "clamped_relu2":
+                    c = float(act_limit) if act_limit else 16.0
+                    self.gateless_act = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
                 case _:
                     raise ValueError(f"Unknown gateless activation function {activation_fn}")
 
@@ -638,12 +651,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
 
         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
-        # activations other than silu/gelu (or gateless relu2), or trimmed (padded) down
+        # activations other than silu/gelu (or gateless relu2/clamped_relu2), or trimmed (padded) down
         # projections; configurations with any of those run every batch size through the dense
         # per-expert path, which handles all of them (gpt-oss)
         self.support_quant_paths = (
             uniform_k and
-            (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated else self.activation_fn == "relu2") and
+            (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated
+             else self.activation_fn in ("relu2", "clamped_relu2")) and
             all(l.inner.bias is None for l in self.gates + self.ups + self.downs) and
             all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs)
         )
@@ -658,7 +672,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.support_bc_bszn = (
             uniform_k and
             (self.activation_fn in ("silu", "gelu", "swiglu_oai", "swiglu_softcap") if self.gated
-             else self.activation_fn == "relu2") and
+             else self.activation_fn in ("relu2", "clamped_relu2")) and
             _uniform_bias(self.gates) and _uniform_bias(self.ups) and _uniform_bias(self.downs) and
             not self.config.infer_params.no_reconstruct
         )
@@ -854,6 +868,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 sh_coop = self.shared_coop_ok(),
                 act_softcap = self.activation_fn == "swiglu_softcap",
                 act_limit2 = self.act_limit2,
+                act_clamped_relu2 = self.activation_fn == "clamped_relu2",
             )
 
             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate

@@ -62,9 +62,9 @@ _ACT_CALLS_GATED = {
     "swiglu_oai": ext.silu_oai_mul,
     "relu2": ext.relu2_mul,
 }
-_ACT_CALLS_GATELESS = {"relu2": ext.relu_mul}
+_ACT_CALLS_GATELESS = {"relu2": ext.relu_mul, "clamped_relu2": ext.clamped_relu2_mul}
 # MoeCpuHost spec["activation"] indices
-_ACT_IDX = {0: "silu", 1: "gelu", 2: "relu2", 3: "swiglu_oai", 5: "swiglu_softcap"}
+_ACT_IDX = {0: "silu", 1: "gelu", 2: "relu2", 3: "swiglu_oai", 5: "swiglu_softcap", 6: "clamped_relu2"}
 
 
 def plan_groups(experts, count_of, batch_max = None, ragged = False):

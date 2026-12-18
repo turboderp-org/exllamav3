@@ -329,6 +329,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("log_floor") = 0.0f);
     m.def("gelu_mul", &gelu_mul, "gelu_mul");
     m.def("relu2_mul", &relu2_mul, "relu2_mul");
+    m.def("clamped_relu2_mul", &clamped_relu2_mul, "clamped_relu2_mul");
     m.def("relu_mul", &relu_mul, "relu_mul");
     m.def("xielu", &xielu, "xielu");
     m.def("add_sigmoid_gate", &add_sigmoid_gate, "add_sigmoid_gate");

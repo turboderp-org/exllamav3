@@ -137,6 +137,7 @@ struct BC_MLP
     bool act_silu;
     bool act_gelu;
     bool act_relu2;
+    bool act_clamped_relu2;
     std::shared_ptr<BC_LinearEXL3> up;
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
@@ -164,7 +165,8 @@ struct BC_MLP
         std::shared_ptr<BC_LinearEXL3> _down,
         float _act_limit,
         int _hidden_size,
-        int _out_size
+        int _out_size,
+        bool _act_clamped_relu2 = false
     ) :
         xp          (std::move(_xp)),
         u           (std::move(_u)),
@@ -173,6 +175,7 @@ struct BC_MLP
         act_silu    (_act_silu),
         act_gelu    (_act_gelu),
         act_relu2   (_act_relu2),
+        act_clamped_relu2 (_act_clamped_relu2),
         up          (_up),
         down        (_down),
         act_limit   (_act_limit),

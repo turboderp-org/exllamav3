@@ -150,6 +150,12 @@ __device__ __forceinline__ float act_gate(int act, bool gated, float g, float u,
 {
     if (act == MOE_COOP_ACT_SILU_OAI) return act_oai_swiglu(g, u, limit);
     if (act == MOE_COOP_ACT_SOFTCAP) return act_softcap_swiglu(g, u, limit, limit2);
+    if (act == MOE_COOP_ACT_CLAMPED_RELU2)
+    {
+        if (u <= 0.0f) return 0.0f;
+        float r = limit * tanhf(u / limit);
+        return r * r;
+    }
     float x;
     if (!gated) x = fmaxf(0.0f, u);
     else if (act == MOE_COOP_ACT_SILU) x = act_silu(g);

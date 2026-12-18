@@ -54,7 +54,8 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
         bool,
         bool,
         bool,
-        float
+        float,
+        bool
     >(),
     py::arg("yh2"),
     py::arg("yh"),
@@ -109,7 +110,8 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("act_relu2") = false,
     py::arg("sh_coop") = false,
     py::arg("act_softcap") = false,
-    py::arg("act_limit2") = 0.0f
+    py::arg("act_limit2") = 0.0f,
+    py::arg("act_clamped_relu2") = false
 )
 .def_readonly("sh_coop", &BC_BlockSparseMLP::sh_coop)
 .def("run_bszN", &BC_BlockSparseMLP::run_bszN,

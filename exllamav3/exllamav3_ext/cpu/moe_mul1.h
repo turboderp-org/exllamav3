@@ -46,7 +46,7 @@ struct MoeCpuLayer
     int num_experts;
     int hidden_size;      // k of gate/up, n of down (unpadded handling is the caller's problem)
     int interm_size;      // n of gate/up, k of down
-    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai, 5 = swiglu_softcap
+    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai, 5 = swiglu_softcap, 6 = clamped_relu2 (gateless)
     float act_limit;      // silu/gelu/swiglu_oai clamp; swiglu_softcap: cap of the gate's linear factor
     float act_limit2;     // swiglu_softcap: cap of the up projection
 };

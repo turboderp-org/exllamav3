@@ -426,6 +426,15 @@ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size
             }
             break;
         }
+        case 6: {
+            const float c = L.act_limit;
+            const float rc = 1.0f / c;
+            for (size_t i = 0; i < count; ++i) {
+                const float uv = u[i] > 0.0f ? c * std::tanh(u[i] * rc) : 0.0f;
+                u[i] = uv * uv;
+            }
+            break;
+        }
         default:
             for (size_t i = 0; i < count; ++i) {
                 const float uv = u[i] > 0.0f ? u[i] : 0.0f;
@@ -1055,9 +1064,11 @@ int64_t exl3_moe_cpu_make_layer
     const bool gated = !gate_trellis.empty();
     TORCH_CHECK(E > 0, "exl3_moe_cpu_make_layer: no experts");
     TORCH_CHECK(down_trellis.size() == E && (!gated || gate_trellis.size() == E), "expert count mismatch");
-    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3 || activation == 5) : activation == 2,
-                "gated experts take silu/gelu/swiglu_oai/swiglu_softcap, gateless take relu2");
+    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3 || activation == 5)
+                      : (activation == 2 || activation == 6),
+                "gated experts take silu/gelu/swiglu_oai/swiglu_softcap, gateless take relu2/clamped_relu2");
     TORCH_CHECK(activation != 5 || (act_limit > 0.0 && act_limit2 > 0.0), "swiglu_softcap: both limits must be positive");
+    TORCH_CHECK(activation != 6 || act_limit > 0.0, "clamped_relu2: act_limit must be positive");
     TORCH_CHECK(gate_bias.empty() || gate_bias.size() == E, "gate bias count mismatch");
     TORCH_CHECK(up_bias.empty() || up_bias.size() == E, "up bias count mismatch");
     TORCH_CHECK(down_bias.empty() || down_bias.size() == E, "down bias count mismatch");

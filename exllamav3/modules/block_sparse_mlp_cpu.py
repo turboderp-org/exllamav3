@@ -508,7 +508,7 @@ class BlockSparseMLP_CPU:
         sliced = self.num_local_experts is not None and self.num_local_experts != self.num_experts
         if sliced or (split and self.routing_first is not None):
             return "the layer holds a slice of its experts"
-        if not (self.activation_fn in _CPU_GATED_ACTS if self.gated else self.activation_fn == "relu2"):
+        if not (self.activation_fn in _CPU_GATED_ACTS if self.gated else self.activation_fn in ("relu2", "clamped_relu2")):
             return f"the {self.activation_fn} activation of {'gated' if self.gated else 'gateless'} experts " \
                    f"is not implemented on the CPU"
         return None
