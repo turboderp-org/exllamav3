@@ -34,6 +34,7 @@ bool hgemm_f16acc_try(const at::Tensor& a, const at::Tensor& b, at::Tensor& c);
 void hgemm_f16acc(at::Tensor a, at::Tensor b, at::Tensor c);
 int hgemm_f16acc_status(int device);
 void hgemm_recon(at::Tensor a, at::Tensor b, at::Tensor c);
+void hgemm_recon_nt(at::Tensor a, at::Tensor b_t, at::Tensor c);
 
 // Ragged batch: entry e multiplies its counts[e] rows of a (rows, k), the entries back to back, by b[e]
 // (entries, k, n) into the same rows of c (rows, n), fp16 or fp32. One launch of the fp16-accumulator kernel

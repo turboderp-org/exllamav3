@@ -138,6 +138,64 @@ void hgemm_recon(at::Tensor a, at::Tensor b, at::Tensor c)
 }
 #endif
 
+// Row-major matmul a [M, K] @ b_t [N, K]^T -> c [M, N] (fp16 or fp32), fp32 accumulation.
+// Matches PyTorch F.linear's TN col-major layout, avoiding rocBLAS Tensile NN fallbacks on RDNA4.
+void hgemm_recon_nt(at::Tensor a, at::Tensor b_t, at::Tensor c)
+{
+    TORCH_CHECK(a.is_cuda() && b_t.is_cuda() && c.is_cuda() &&
+                a.device() == b_t.device() && a.device() == c.device(),
+                "hgemm_recon_nt: all tensors must be on the same CUDA device");
+    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    bool output_fp32 = c.dtype() == at::kFloat;
+    bool output_fp16 = c.dtype() == at::kHalf;
+    TORCH_CHECK(output_fp32 || output_fp16, "hgemm_recon_nt: c must be float32 or float16");
+    TORCH_CHECK_DTYPE(a, kHalf);
+    TORCH_CHECK_DTYPE(b_t, kHalf);
+    TORCH_CHECK_DIM(b_t, 2);
+    TORCH_CHECK(c.dim() >= 2, "hgemm_recon_nt: c must have at least 2 dimensions");
+    TORCH_CHECK(a.is_contiguous() && b_t.is_contiguous(), "hgemm_recon_nt: a and b_t must be contiguous");
+    TORCH_CHECK_SHAPES(a, -1, b_t, 1, 1);
+    TORCH_CHECK_SHAPES(b_t, 0, c, -1, 1);
+    TORCH_CHECK(c.stride(-1) == 1, "hgemm_recon_nt: c must have contiguous columns");
+
+    int size_k = a.size(-1);
+    int64_t size_m_ = 1;
+    for (int d = 0; d < a.dim() - 1; ++d) size_m_ *= a.size(d);
+    int size_m = (int) size_m_;
+    int size_n = b_t.size(0);
+    int64_t c_stride_m = c.stride(-2);
+    TORCH_CHECK(c_stride_m >= size_n && c_stride_m <= std::numeric_limits<int>::max(),
+                "hgemm_recon_nt: invalid c row stride");
+
+    if (!size_m || !size_n) return;
+    if (!size_k)
+    {
+        const size_t es = c.element_size();
+        cuda_check(cudaMemset2DAsync(c.data_ptr(), c_stride_m * es, 0, size_n * es, size_m, stream));
+        return;
+    }
+
+    cublasHandle_t cublas_handle = exl3_cublas_handle(stream);
+    float alpha_ = 1.0f;
+    float beta_ = 0.0f;
+    cudaDataType_t c_type = output_fp32 ? CUDA_R_32F : CUDA_R_16F;
+    auto r = cublasGemmEx
+    (
+        cublas_handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        size_n, size_m, size_k,
+        &alpha_, b_t.data_ptr(), CUDA_R_16F, size_k,
+                 a.data_ptr(), CUDA_R_16F, size_k,
+        &beta_,  c.data_ptr(), c_type, (int) c_stride_m,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+    cublas_check(r);
+    cuda_check(cudaPeekAtLastError());
+}
+
 /*
 Strided-batched row-major matmul, a[b] @ w[b] -> c[b] for b in [0, B), fp16 inputs with fp32
 accumulation (same cuBLAS setup as hgemm). a: [B, m, k], w: [B, k, n], c: [B, m, n], all

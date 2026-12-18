@@ -235,6 +235,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pack_signs", &pack_signs, "pack_signs");
     m.def("reconstruct", &reconstruct, "reconstruct");
     m.def("reconstruct_had_slice", &reconstruct_had_slice, "reconstruct_had_slice");
+#if defined(USE_ROCM)
+    m.def("reconstruct_had_slice_t", &reconstruct_had_slice_t, "reconstruct_had_slice_t");
+#endif
     m.def("reconstruct_had_batch", &reconstruct_had_batch, "reconstruct_had_batch");
     m.def("reconstruct_batch", &reconstruct_batch, "reconstruct_batch");
     m.def("reconstruct_slice", &reconstruct_slice, "reconstruct_slice");
@@ -291,6 +294,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm", &hgemm, "hgemm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
+    m.def("hgemm_recon_nt", &hgemm_recon_nt, "hgemm_recon_nt");
     m.def("igemm_recon", &igemm_recon, "igemm_recon");
     m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
     m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
