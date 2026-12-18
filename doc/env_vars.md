@@ -1364,6 +1364,17 @@ folds its slice, and the all-reduce completes the sum. Calls outside its bounds 
 on its usual path (`EXL3_MOE_SHARED_STREAM`). Different summation order from the unfolded path, so
 output is deterministic and matches reference PPL/KLD rather than being bit-identical.
 
+### `EXL3_ROCM_GEMV_BATCH_SEG` (default: `1`)
+
+ROCm: batch the segment-arrival `__threadfence()` and `atomicAdd(seg_counter, ...)` across all `tpb`
+adjacent 16-column tiles computed by one workgroup in the multi-tile RDNA split-K GEMV and MoE decode
+kernels (`exl3_gemv_mr_dot_{single,multi,conv1d}`, `exl3_gemv_mr_fused_single`, `exl3_mgemv_dot_kernel_splitk`,
+`exl3_moe_dec_dot`, `exl3_moe_dec_dot_grouped`, and `exl3_moe_dec_dot_fold`). Because `size_n % 128 == 0`,
+`tile_n = blockIdx.x * tpb`, and `tpb` divides `8`, all `tpb` tiles of a block belong to the same 128-column
+output Hadamard segment, so storing all `tpb` tiles before executing one fence and one `atomicAdd(seg_counter, tpb)`
+is bit-identical to per-tile arrival while cutting epilogue fences and atomics by `tpb`× (`2`×–`4`×). Set to `0`
+to restore per-tile arrival.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

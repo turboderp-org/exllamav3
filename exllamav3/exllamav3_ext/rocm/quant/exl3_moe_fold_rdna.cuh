@@ -128,10 +128,11 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr
 // 8 tiles rotates each valid row's segment in place with the shared helper --
 // per row the arithmetic of the m == 1 epilogue exactly.
 
-template <bool c_fp32, int M>
-__device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
+template <bool c_fp32, int M, int STRIDE = M>
+__device__ __forceinline__ void exl3_gemv_fused_epilogue_mr_batch
 (
     const float* acc,
+    const int tpb,
     void* Cb,
     const int64_t row_off,       // slab base within Cb (j * m * n, or 0 for list outputs)
     const int ldc,               // row stride of C
@@ -144,23 +145,26 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
 {
     if (lane < 16)
     {
-        #pragma unroll
-        for (int r = 0; r < M; ++r)
+        for (int t = 0; t < tpb; ++t)
         {
-            if (r >= rows_valid) break;
-            const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
-            if constexpr (c_fp32)
-                ((float*) Cb)[out_idx] = acc[r];
-            else
-                ((half*) Cb)[out_idx] = __float2half(acc[r]);
+            #pragma unroll
+            for (int r = 0; r < M; ++r)
+            {
+                if (r >= rows_valid) break;
+                const int64_t out_idx = row_off + (int64_t) r * ldc + (tile_n + t) * 16 + lane;
+                if constexpr (c_fp32)
+                    ((float*) Cb)[out_idx] = acc[t * STRIDE + r];
+                else
+                    ((half*) Cb)[out_idx] = __float2half(acc[t * STRIDE + r]);
+            }
         }
     }
 
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = __shfl(old, 0, 32);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
     __threadfence();
     if (lane == 0) *seg_counter = 0;
@@ -176,6 +180,26 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
         else
             exl3_gemv_had_out_128_h(((half*) Cb) + seg_off, svh + seg * 128, r_scale, lane);
     }
+}
+
+template <bool c_fp32, int M>
+__device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
+(
+    const float* acc,
+    void* Cb,
+    const int64_t row_off,       // slab base within Cb (j * m * n, or 0 for list outputs)
+    const int ldc,               // row stride of C
+    const int rows_valid,        // m (<= M)
+    const int tile_n,
+    const int lane,
+    const half* __restrict__ svh,
+    int* seg_counter
+)
+{
+    exl3_gemv_fused_epilogue_mr_batch<c_fp32, M, M>
+    (
+        acc, 1, Cb, row_off, ldc, rows_valid, tile_n, lane, svh, seg_counter
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -269,21 +293,24 @@ __device__ __forceinline__ void exl3_moe_fold_reduce
     }
 }
 
-// exl3_gemv_fused_epilogue<true> (store, segment arrival, rotation, reduction arrival) with the fold reduce
-__device__ __forceinline__ void exl3_moe_fold_epilogue
+// exl3_gemv_fused_epilogue_batch<true> (store tpb tiles, single segment arrival, rotation, reduction arrival) with the fold reduce
+template <int STRIDE = 1>
+__device__ __forceinline__ void exl3_moe_fold_epilogue_batch
 (
-    const float accum, float* C, const int64_t row_off, const int size_n, const int tile_n, const int lane,
+    const float* acc, const int tpb, float* C, const int64_t row_off, const int size_n, const int tile_n, const int lane,
     const half* __restrict__ svh, const float scale, int* seg_counter, int* red_counter,
     const int red_target, const int num_tokens, const int S, const Exl3MoeFoldSkip skip,
     float* out_dst = nullptr, const int out_ld = 0
 )
 {
-    if (lane < 16) C[row_off + tile_n * 16 + lane] = accum;
+    if (lane < 16)
+        for (int t = 0; t < tpb; ++t)
+            C[row_off + (tile_n + t) * 16 + lane] = acc[t * STRIDE];
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = __shfl(old, 0, 32);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
     __threadfence();
     if (lane == 0) *seg_counter = 0;
     const int seg = tile_n / 8;
@@ -295,6 +322,22 @@ __device__ __forceinline__ void exl3_moe_fold_epilogue
     __threadfence();
     if (lane == 0) *red_counter = 0;
     exl3_moe_fold_reduce(C, size_n, seg, lane, S, num_tokens, skip, out_dst, out_ld);
+}
+
+// exl3_gemv_fused_epilogue<true> (store, segment arrival, rotation, reduction arrival) with the fold reduce
+__device__ __forceinline__ void exl3_moe_fold_epilogue
+(
+    const float accum, float* C, const int64_t row_off, const int size_n, const int tile_n, const int lane,
+    const half* __restrict__ svh, const float scale, int* seg_counter, int* red_counter,
+    const int red_target, const int num_tokens, const int S, const Exl3MoeFoldSkip skip,
+    float* out_dst = nullptr, const int out_ld = 0
+)
+{
+    exl3_moe_fold_epilogue_batch<1>
+    (
+        &accum, 1, C, row_off, size_n, tile_n, lane, svh, scale, seg_counter, red_counter,
+        red_target, num_tokens, S, skip, out_dst, out_ld
+    );
 }
 
 // exl3_gemv_mr_zero_epilogue<true> with the fold reduce (a routed pick on another rank)
@@ -391,6 +434,7 @@ __device__ __forceinline__ void exl3_gemv_mr_body
     const int lane,
     const int core,
     const int tpb,
+    const bool batch_seg = true,
     const float w_scale = 0.0f,        // weighted form (M == 1): 1/sqrt(128) * weights[orig_pos]
     int* red_counters = nullptr,       // weighted form: per-segment rotated-slot counters
     const int red_target = 0,          // weighted form: packed slot count
@@ -432,34 +476,59 @@ __device__ __forceinline__ void exl3_gemv_mr_body
         if (red_counters && fold)
         {
             if constexpr (c_fp32)
-                for (int t = 0; t < tpb; ++t)
-                    exl3_moe_fold_epilogue
+            {
+                if (batch_seg && tpb > 1)
+                    exl3_moe_fold_epilogue_batch<1>
                     (
-                        acc[t], (float*) Cb, row_off, size_n, tile_n + t, lane, svh, w_scale,
-                        seg_counters + (tile_n + t) / 8, red_counters + (tile_n + t) / 8,
+                        acc, tpb, (float*) Cb, row_off, size_n, tile_n, lane, svh, w_scale,
+                        seg_counters + tile_n / 8, red_counters + tile_n / 8,
                         red_target, num_tokens, fold_S, fold_skip, out_dst, out_ld
                     );
+                else
+                    for (int t = 0; t < tpb; ++t)
+                        exl3_moe_fold_epilogue
+                        (
+                            acc[t], (float*) Cb, row_off, size_n, tile_n + t, lane, svh, w_scale,
+                            seg_counters + (tile_n + t) / 8, red_counters + (tile_n + t) / 8,
+                            red_target, num_tokens, fold_S, fold_skip, out_dst, out_ld
+                        );
+            }
             return;
         }
         if (red_counters)
         {
             // Weighted reduce: exactly exl3_mgemv_store_or_fuse's fused call
-            for (int t = 0; t < tpb; ++t)
-                exl3_gemv_fused_epilogue<c_fp32>
+            if (batch_seg && tpb > 1)
+                exl3_gemv_fused_epilogue_batch<c_fp32>
                 (
-                    acc[t], Cb, row_off, size_n, tile_n + t, lane, svh, w_scale,
-                    seg_counters + (tile_n + t) / 8, red_counters + (tile_n + t) / 8,
+                    acc, tpb, Cb, row_off, size_n, tile_n, lane, svh, w_scale,
+                    seg_counters + tile_n / 8, red_counters + tile_n / 8,
                     red_target, num_tokens, out_dst, out_ld
                 );
+            else
+                for (int t = 0; t < tpb; ++t)
+                    exl3_gemv_fused_epilogue<c_fp32>
+                    (
+                        acc[t], Cb, row_off, size_n, tile_n + t, lane, svh, w_scale,
+                        seg_counters + (tile_n + t) / 8, red_counters + (tile_n + t) / 8,
+                        red_target, num_tokens, out_dst, out_ld
+                    );
             return;
         }
     }
-    for (int t = 0; t < tpb; ++t)
-        exl3_gemv_fused_epilogue_mr<c_fp32, M>
+    if (batch_seg && tpb > 1)
+        exl3_gemv_fused_epilogue_mr_batch<c_fp32, M, M>
         (
-            acc + t * M, Cb, row_off, ldc, rows_valid, tile_n + t, lane, svh,
-            seg_counters + (tile_n + t) / 8
+            acc, tpb, Cb, row_off, ldc, rows_valid, tile_n, lane, svh,
+            seg_counters + tile_n / 8
         );
+    else
+        for (int t = 0; t < tpb; ++t)
+            exl3_gemv_fused_epilogue_mr<c_fp32, M>
+            (
+                acc + t * M, Cb, row_off, ldc, rows_valid, tile_n + t, lane, svh,
+                seg_counters + (tile_n + t) / 8
+            );
 }
 
 // -----------------------------------------------------------------------------
@@ -597,7 +666,8 @@ __device__ __forceinline__ void exl3_moe_fold_group_dot
     const int red_target,
     const int B_tok,
     const int S,
-    const Exl3MoeFoldSkip skip
+    const Exl3MoeFoldSkip skip,
+    const bool batch_seg
 )
 {
     extern __shared__ char shared_mem[];
@@ -629,22 +699,42 @@ __device__ __forceinline__ void exl3_moe_fold_group_dot
         if (r >= cnt) break;
         const int jr = row_base + gs[r];
         const int64_t row_off = (int64_t) jr * size_n;
-        for (int t = 0; t < tpb; ++t)
+        if (batch_seg && tpb > 1)
         {
             if constexpr (FUSE == 2)
-                exl3_moe_fold_epilogue
+                exl3_moe_fold_epilogue_batch<M>
                 (
-                    acc[t * M + r], (float*) C, row_off, size_n, tile_n + t, lane, svh,
+                    acc + r, tpb, (float*) C, row_off, size_n, tile_n, lane, svh,
                     0.088388347648f * __half2float(weights[jr]),
-                    pb->seg_counters + jr * n_segs + (tile_n + t) / 8, pb->red_counters + (tile_n + t) / 8,
+                    pb->seg_counters + jr * n_segs + tile_n / 8, pb->red_counters + tile_n / 8,
                     red_target, B_tok, S, skip, out_dst, out_ld
                 );
             else
-                exl3_gemv_fused_epilogue_mr<c_fp32, 1>
+                exl3_gemv_fused_epilogue_mr_batch<c_fp32, 1, M>
                 (
-                    acc + t * M + r, C, row_off, size_n, 1, tile_n + t, lane, svh,
-                    pb->seg_counters + jr * n_segs + (tile_n + t) / 8
+                    acc + r, tpb, C, row_off, size_n, 1, tile_n, lane, svh,
+                    pb->seg_counters + jr * n_segs + tile_n / 8
                 );
+        }
+        else
+        {
+            for (int t = 0; t < tpb; ++t)
+            {
+                if constexpr (FUSE == 2)
+                    exl3_moe_fold_epilogue
+                    (
+                        acc[t * M + r], (float*) C, row_off, size_n, tile_n + t, lane, svh,
+                        0.088388347648f * __half2float(weights[jr]),
+                        pb->seg_counters + jr * n_segs + (tile_n + t) / 8, pb->red_counters + (tile_n + t) / 8,
+                        red_target, B_tok, S, skip, out_dst, out_ld
+                    );
+                else
+                    exl3_gemv_fused_epilogue_mr<c_fp32, 1>
+                    (
+                        acc + t * M + r, C, row_off, size_n, 1, tile_n + t, lane, svh,
+                        pb->seg_counters + jr * n_segs + (tile_n + t) / 8
+                    );
+            }
         }
     }
 }
@@ -686,7 +776,8 @@ void exl3_moe_dec_dot_fold
     const half* __restrict__ gate_w,       // (Hi) or nullptr
     const int Hi,
     const int bits_sh,                     // shared expert width of this launch's matrices, 2..8
-    const bool fast_dn                     // fast down-launch path (both launches of a call agree)
+    const bool fast_dn,                    // fast down-launch path (both launches of a call agree)
+    const bool batch_seg
 )
 {
     static_assert(FUSE == 1 || FUSE == 2, "fold: fused-rotation forms only");
@@ -823,7 +914,7 @@ void exl3_moe_dec_dot_fold
                 const half* svh = (const half*) svh_list[mat];
                 exl3_moe_fold_group_dot<bits, c_fp32, cb, WARPS_PER_BLOCK, FUSE, MR, FOLD_TMAX>
                     (pb, sh_a, Bm, svh, weights, C, out_dst, out_ld, gs, cnt, row_base, size_k, size_n, tile_n,
-                     core, tpb, warp_id, lane, red_target, B, S, skip);
+                     core, tpb, warp_id, lane, red_target, B, S, skip, batch_seg);
                 return;
             }
         }
@@ -845,7 +936,7 @@ void exl3_moe_dec_dot_fold
             (
                 sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
                 C, row_off, size_n, 1, (const half*) svh_list[mat],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg,
                 w_scale, pb->red_counters, red_target, size_n, B, out_dst, out_ld, true, S, skip
             );
         }
@@ -855,7 +946,7 @@ void exl3_moe_dec_dot_fold
             (
                 sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
                 C, row_off, size_n, 1, (const half*) svh_list[mat],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg
             );
         }
         return;
@@ -879,7 +970,7 @@ void exl3_moe_dec_dot_fold
             (
                 sh_a, size_k, (const uint16_t*) sh_B[w], size_k, n_tiles_sh, tile_n,
                 sh_gu, (int64_t) js2 * I_sh, I_sh, 1, (const half*) sh_svh[w],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg
             );
         });
     }
@@ -902,7 +993,7 @@ void exl3_moe_dec_dot_fold
             (
                 sh_a, I_sh, (const uint16_t*) sh_B[0], I_sh, n_tiles, tile_n,
                 C, (int64_t) j * size_n, size_n, 1, (const half*) sh_svh[0],
-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg,
                 0.088388347648f * g, pb->red_counters, red_target, size_n, B, out_dst, out_ld, true, S, skip
             );
         });
@@ -919,7 +1010,7 @@ void exl3_moe_fold_dispatch
     const half* weights, const half* A_src, void* C, float* out_dst, int out_ld, int size_k, int size_n, int S, int E, int B,
     int core, int tpb, int min_e, int max_e, const uintptr_t* suh_list, int top_k, float act_limit,
     const uintptr_t* sh_B, const uintptr_t* sh_svh, const uintptr_t* sh_suh, half* sh_gu,
-    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi, int K_sh, bool fast_dn
+    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi, int K_sh, bool fast_dn, bool batch_seg
 );
 
 #define EXL3_MOE_FOLD_LAUNCH_ONE(bits_val, codebook, warps_val, fuse_val, mr_val, tmax_val) \
@@ -927,7 +1018,7 @@ void exl3_moe_fold_dispatch
         (exl3_moe_dec_dot_fold<bits_val, (fuse_val == 2), codebook, warps_val, fuse_val, mr_val, tmax_val>), \
         grid, block, smem, stream, \
         pb, B_list, svh_list, sel, weights, A_src, C, out_dst, out_ld, size_k, size_n, S, E, B, core, tpb, min_e, max_e, \
-        suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, I_sh, sh_act_limit, y, gate_w, Hi, K_sh, fast_dn)
+        suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, I_sh, sh_act_limit, y, gate_w, Hi, K_sh, fast_dn, batch_seg)
 
 #define EXL3_MOE_FOLD_DEFINE_DISPATCH(FUSE_V, MR_V, TMAX_V) \
 namespace exl3_moe_fx { \
@@ -940,7 +1031,7 @@ void exl3_moe_fold_dispatch<FUSE_V, MR_V, TMAX_V> \
     const half* weights, const half* A_src, void* C, float* out_dst, int out_ld, int size_k, int size_n, int S, int E, int B, \
     int core, int tpb, int min_e, int max_e, const uintptr_t* suh_list, int top_k, float act_limit, \
     const uintptr_t* sh_B, const uintptr_t* sh_svh, const uintptr_t* sh_suh, half* sh_gu, \
-    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi, int K_sh, bool fast_dn \
+    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi, int K_sh, bool fast_dn, bool batch_seg \
 ) \
 { \
     auto launch_w = [&](auto kb, auto kcb) { \

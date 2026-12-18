@@ -314,6 +314,13 @@ int exl3_gemv_core_mode();
 // TILES; EXL3_GEMV_TILES_T=1|2 overrides. Per-arch table in the definition.
 int exl3_gemv_tiles_tpb(int core, int device, int n_tiles, int bszm, int warps);
 
+// Batch segment-arrival fences and atomics across all tpb adjacent tiles of a
+// block (EXL3_ROCM_GEMV_BATCH_SEG, default 1; re-read per call). Every block's
+// tpb tiles (tpb in {1, 2, 4}, tile_n = blockIdx.x * tpb, size_n % 128 == 0)
+// belong to the same 128-col output segment, so storing all tpb tiles before
+// one __threadfence() + atomicAdd(seg_counter, tpb) is bit-identical.
+bool exl3_rocm_gemv_batch_seg_enabled();
+
 // One tile's dot product for lanes 0-15 (the core contract), by core mode.
 // SINGLE picks the single-warp U. A_LDS: A lives in LDS (fused prologues).
 template <int bits, int cb, bool A_LDS, bool SINGLE>
@@ -794,9 +801,10 @@ __device__ __forceinline__ void exl3_gemv_had_out_128_f
 // wave-uniform (outside every lane predicate) so they cover all lanes' stores.
 
 template <bool c_fp32>
-__device__ __forceinline__ void exl3_gemv_fused_epilogue
+__device__ __forceinline__ void exl3_gemv_fused_epilogue_batch
 (
-    const float accum,
+    const float* acc,
+    const int tpb,
     void* Cb,                    // output base for this matrix (C, or c_list[mat])
     const int64_t row_off,       // j * size_n, or 0 for list outputs
     const int size_n,            // row stride of C (reduction only)
@@ -812,22 +820,25 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
     const int out_ld = 0
 )
 {
-    // 1. Store this tile, exactly as the unfused form does
+    // 1. Store all tpb adjacent tiles in this 128-col segment
     if (lane < 16)
     {
-        const int64_t out_idx = row_off + tile_n * 16 + lane;
-        if constexpr (c_fp32)
-            ((float*) Cb)[out_idx] = accum;
-        else
-            ((half*) Cb)[out_idx] = __float2half(accum);
+        for (int t = 0; t < tpb; ++t)
+        {
+            const int64_t out_idx = row_off + (tile_n + t) * 16 + lane;
+            if constexpr (c_fp32)
+                ((float*) Cb)[out_idx] = acc[t];
+            else
+                ((half*) Cb)[out_idx] = __float2half(acc[t]);
+        }
     }
 
-    // 2. Arrive at the segment
+    // 2. Arrive once at the segment for all tpb tiles
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = __shfl(old, 0, 32);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
     // 3. Last of the 8 tiles: acquire, reset, rotate in place
     __threadfence();
@@ -900,6 +911,32 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue
                 ((half*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
         }
     }
+}
+
+template <bool c_fp32>
+__device__ __forceinline__ void exl3_gemv_fused_epilogue
+(
+    const float accum,
+    void* Cb,                    // output base for this matrix (C, or c_list[mat])
+    const int64_t row_off,       // j * size_n, or 0 for list outputs
+    const int size_n,            // row stride of C (reduction only)
+    const int tile_n,
+    const int lane,
+    const half* __restrict__ svh,
+    const float scale,           // 1/sqrt(128) * routing weight
+    int* seg_counter,            // this (slot, segment)'s arrival counter
+    int* red_counter,            // this segment's rotated-slot counter, or nullptr
+    const int red_target,        // packed slot count (read only with red_counter)
+    const int num_tokens,
+    float* out_dst = nullptr,    // optional trimmed fp32 destination (num_tokens, out_ld)
+    const int out_ld = 0
+)
+{
+    exl3_gemv_fused_epilogue_batch<c_fp32>
+    (
+        &accum, 1, Cb, row_off, size_n, tile_n, lane, svh, scale,
+        seg_counter, red_counter, red_target, num_tokens, out_dst, out_ld
+    );
 }
 
 // Above this many N-tiles the single-warp form is kept; below it, split-K
