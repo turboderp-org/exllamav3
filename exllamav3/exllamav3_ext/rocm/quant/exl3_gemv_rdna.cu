@@ -132,6 +132,12 @@ int exl3_gemv_tiles_tpb(int core, int device, int n_tiles, int bszm, int warps)
     return waves_t2 >= 1024L * sms / 20 ? 2 : 1;
 }
 
+bool exl3_rocm_gemv_batch_seg_enabled()
+{
+    const char* env = std::getenv("EXL3_ROCM_GEMV_BATCH_SEG");
+    return !env || atoi(env) != 0;
+}
+
 // -----------------------------------------------------------------------------
 // Eligibility
 // -----------------------------------------------------------------------------
