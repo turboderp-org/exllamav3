@@ -261,6 +261,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         shared_experts_post_norm: RMSNorm | LayerNorm | None = None,
         router_pre_norm: RMSNorm | LayerNorm | None = None,
         routed_pre_norm: RMSNorm | LayerNorm | None = None,
+        routed_latent_norm: RMSNorm | LayerNorm | None = None,
         routed_post_norm: RMSNorm | LayerNorm | None = None,
         gates: list[Linear | Module] = None,
         ups: list[Linear | Module] = None,
@@ -588,10 +589,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.shared_experts_post_norm = shared_experts_post_norm
         self.router_pre_norm = router_pre_norm
         self.routed_pre_norm = routed_pre_norm
+        self.routed_latent_norm = routed_latent_norm
         self.routed_post_norm = routed_post_norm
         self.register_submodule(self.shared_experts_post_norm)
         self.register_submodule(self.router_pre_norm)
         self.register_submodule(self.routed_pre_norm)
+        self.register_submodule(self.routed_latent_norm)
         self.register_submodule(self.routed_post_norm)
 
         self.bc = None
@@ -2006,6 +2009,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 final_hidden_states, cpu_partial, cpu_pending, eshape
             )
 
+        # Latent MoE: optional RMSNorm on the routed latent sum before projecting back to residual width
+        latent_reduced = False
+        routed_latent_norm = getattr(self, "routed_latent_norm", None)
+        if routed_latent_norm is not None:
+            if self.tp_reduce:
+                self.tp_collect(
+                    params["backend"],
+                    final_hidden_states,
+                    self.intermediate_size > 0 and self.num_local_experts > 0,
+                )
+                latent_reduced = True
+            final_hidden_states = routed_latent_norm.forward(final_hidden_states, params, out_dtype = torch.half)
+
         # Latent MoE: project the routed sum back to the residual width (linear, so under TP
         # each rank's partial sum projects on its own ahead of the reduction)
         if self.latent_out is not None:
@@ -2016,10 +2032,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # norms (Gemma4 MoE), after which every rank holds identical complete tensors and the
         # final reduction is skipped
         pre_norm_reduce = self.tp_reduce and (
+            latent_reduced or
             self.routed_post_norm is not None or
             (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
         )
-        if pre_norm_reduce:
+        if pre_norm_reduce and not latent_reduced:
             self.tp_collect(
                 params["backend"],
                 final_hidden_states,
@@ -2416,6 +2433,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             "shared_experts_post_norm": _export(self.shared_experts_post_norm),
             "router_pre_norm": _export(self.router_pre_norm),
             "routed_pre_norm": _export(self.routed_pre_norm),
+            "routed_latent_norm": _export(self.routed_latent_norm),
             "routed_post_norm": _export(self.routed_post_norm),
             "device": self.device,
         }
@@ -2509,6 +2527,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             shared_experts_post_norm = _import("shared_experts_post_norm"),
             router_pre_norm = _import("router_pre_norm"),
             routed_pre_norm = _import("routed_pre_norm"),
+            routed_latent_norm = _import("routed_latent_norm"),
             routed_post_norm = _import("routed_post_norm"),
         )
 

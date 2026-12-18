@@ -16,7 +16,7 @@ from .short_conv import ShortConv, ShortConvState, ShortConvLayerState, CausalCo
 from .rel_bias import HeadClip, RelativeBias
 from .attn_residual import AttnResidual, ExpandBlockStates, MessageGate
 from .gated_rmsnorm import GatedRMSNorm
-from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual
+from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual, WideResidual
 from .transformer import TransformerBlock, ParallelDecoderBlock
 from .conv import Conv
 from .pos_embedding import PosEmbedding

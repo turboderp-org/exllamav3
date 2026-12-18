@@ -1184,3 +1184,164 @@ class HyperHead(Module):
         mixes = F.linear(flat, self.fn)
         pre = torch.sigmoid(mixes * self.scale + self.base) + self.hc_eps
         return (pre.unsqueeze(-1) * x).sum(dim = 2)
+
+
+class WideResidual(Module):
+    """Static-weight multi-stream residual (NemoChonk / Mistral 5 Wide Residual):
+      - Read (mix_norm / forward): alpha = sigmoid(read_logit); y = sum_s alpha[s] * streams[:, :, s]
+      - Write (apply_):            w = 2 * sigmoid(write_logit)
+                                   gamma = 1 - max_forget * sigmoid(-retention_logit)
+                                   streams[:, :, s] = gamma[s] * streams[:, :, s] + w[s] * y
+
+    Implements the same TransformerBlock attn_hc/mlp_hc site interface as HyperConnection and
+    GatedResidual. With use_write=False it acts as the final stream readout module (forward()).
+    Supports split read/write tensor keys (e.g. shortcut_moe_reader.read_logit +
+    ffn_connection.writer.*) so compilation preserves all tensors.
+    """
+
+    def __init__(
+        self,
+        config: Config | None,
+        key: str,
+        hc_mult: int,
+        max_forget: float = 0.1,
+        key_read: str | None = None,
+        key_write: str | None = None,
+        key_retention: str | None = None,
+        use_write: bool = True,
+        out_dtype: torch.dtype | None = None,
+    ):
+        super().__init__(config = config, key = key, qmap = None)
+        self.hc_mult = hc_mult
+        self.max_forget = max_forget
+        self.use_write = use_write
+        self.key_read = key_read if key_read is not None else (
+            f"{key}.reader.read_logit" if use_write else f"{key}.read_logit"
+        )
+        self.key_write = (key_write if key_write is not None else f"{key}.writer.write_logit") if use_write else None
+        self.key_retention = (
+            key_retention if key_retention is not None else f"{key}.writer.retention_logit"
+        ) if use_write else None
+        self.out_dtype = out_dtype
+        self.read_logit = None
+        self.write_logit = None
+        self.retention_logit = None
+        self._alpha = None
+        self._w = None
+        self._gamma = None
+
+    def _tensor_names(self):
+        return [k for k in (self.key_read, self.key_write, self.key_retention) if k is not None]
+
+    def _precompute(self):
+        self._alpha = torch.sigmoid(self.read_logit.float()).view(1, 1, self.hc_mult, 1).contiguous()
+        if self.use_write:
+            self._w = (2.0 * torch.sigmoid(self.write_logit.float())).view(1, 1, self.hc_mult, 1).contiguous()
+            self._gamma = (
+                1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.float())
+            ).view(1, 1, self.hc_mult, 1).contiguous()
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        stc = self.config.stc
+        self.read_logit = stc.get_tensor(self.key_read, device, allow_bf16 = True, no_defer = True)
+        if self.use_write:
+            self.write_logit = stc.get_tensor(self.key_write, device, allow_bf16 = True, no_defer = True)
+            self.retention_logit = stc.get_tensor(self.key_retention, device, allow_bf16 = True, no_defer = True)
+        self._precompute()
+
+    @override
+    def unload(self):
+        super().unload()
+        self.read_logit = self.write_logit = self.retention_logit = None
+        self._alpha = self._w = self._gamma = None
+
+    @override
+    def get_tensors(self):
+        t = {}
+        if self.read_logit is not None:
+            t[self.key_read] = self.read_logit.contiguous()
+        if self.write_logit is not None and self.key_write is not None:
+            t[self.key_write] = self.write_logit.contiguous()
+        if self.retention_logit is not None and self.key_retention is not None:
+            t[self.key_retention] = self.retention_logit.contiguous()
+        return t
+
+    @override
+    def weights_numel(self):
+        return self.hc_mult * (3 if self.use_write else 1)
+
+    @override
+    def get_compile_sizes(self, stc):
+        return [stc.get_tensor_size(k) for k in self._tensor_names()]
+
+    @override
+    def get_compile_tensors(self, stc):
+        return {k: stc.get_tensor(k, allow_bf16 = True) for k in self._tensor_names()}
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    def mix_norm(self, streams: torch.Tensor, params: dict, norm):
+        if "hc_pending" in params:
+            hc_flush(params)
+        y = (streams * self._alpha).sum(dim = 2)
+        return self._w, self._gamma, y, False
+
+    def apply_(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor | None,
+        params: dict,
+    ):
+        if "hc_pending" in params:
+            hc_flush(params)
+        delta = post * y.float().unsqueeze(2)
+        if "quant_preserve" in params or "capture" in params:
+            return x * comb + delta
+        x.mul_(comb).add_(delta)
+        return x
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        assert not self.use_write, "site-form WideResidual is consumed via mix_norm()/apply_()"
+        if "hc_pending" in params:
+            hc_flush(params)
+        out = (x * self._alpha).sum(dim = 2)
+        dt = out_dtype or self.out_dtype
+        return out if dt is None else out.to(dt)
+
+    def tp_export(self, plan, producer):
+        return {
+            "cls": WideResidual,
+            "kwargs": {
+                "key": self.key,
+                "hc_mult": self.hc_mult,
+                "max_forget": self.max_forget,
+                "key_read": self.key_read,
+                "key_write": self.key_write,
+                "key_retention": self.key_retention,
+                "use_write": self.use_write,
+                "out_dtype": self.out_dtype,
+            },
+            "read_logit": producer.send(self.read_logit),
+            "write_logit": producer.send(self.write_logit) if self.use_write else None,
+            "retention_logit": producer.send(self.retention_logit) if self.use_write else None,
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        consumer = local_context["consumer"]
+        module = WideResidual(config = None, **exported["kwargs"])
+        module.read_logit = consumer.recv(exported["read_logit"], cuda = True)
+        if module.use_write:
+            module.write_logit = consumer.recv(exported["write_logit"], cuda = True)
+            module.retention_logit = consumer.recv(exported["retention_logit"], cuda = True)
+        module._precompute()
+        module.device = local_context["device"]
+        return module

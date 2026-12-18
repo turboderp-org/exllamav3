@@ -23,6 +23,8 @@ class TransformerBlock(Module):
         mlp_post_norm: RMSNorm | LayerNorm | None = None,
         attn_hc: HyperConnection | None = None,
         mlp_hc: HyperConnection | None = None,
+        alt_mlp_hc: Module | None = None,
+        alt_mlp_norm: RMSNorm | LayerNorm | None = None,
         hc_enter: bool = False,
         hc_leave: bool = False,
         key_layer_scalar: str | None = None,
@@ -43,6 +45,8 @@ class TransformerBlock(Module):
         self.mlp_post_norm = mlp_post_norm
         self.attn_hc = attn_hc
         self.mlp_hc = mlp_hc
+        self.alt_mlp_hc = alt_mlp_hc
+        self.alt_mlp_norm = alt_mlp_norm
         self.hc_enter = hc_enter
         self.hc_leave = hc_leave
         self.qbits_key = qbits_key
@@ -59,8 +63,8 @@ class TransformerBlock(Module):
         # Hyperconnection sites (mHC): the block's residual is (bsz, seq, hc_mult, hidden)
         # fp32 streams, mixed at each sublayer site instead of the plain residual add
         if attn_hc is not None or mlp_hc is not None:
-            assert attn_hc is not None and mlp_hc is not None, \
-                "hyperconnections require both attn_hc and mlp_hc"
+            assert (attn is None or attn_hc is not None) and (mlp is None or mlp_hc is not None), \
+                "hyperconnections require attn_hc for attn and mlp_hc for mlp"
             assert all(v is None for v in (
                 key_layer_scalar, key_attn_resid_scalar, key_mlp_resid_scalar,
             )), \
@@ -70,6 +74,8 @@ class TransformerBlock(Module):
         self.register_submodule(self.attn_norm)
         self.register_submodule(self.attn)
         self.register_submodule(self.attn_post_norm)
+        self.register_submodule(self.alt_mlp_hc)
+        self.register_submodule(self.alt_mlp_norm)
         self.register_submodule(self.mlp_hc)
         self.register_submodule(self.mlp_norm)
         self.register_submodule(self.mlp)
@@ -243,6 +249,15 @@ class TransformerBlock(Module):
                 y = self.attn.forward(y, params)
             if params.get("prefill") and not export_state:
                 return x
+            # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
+            # pre-attention state via params["residual"] while shared experts read post-attention x)
+            alt_resid = None
+            if self.alt_mlp_hc is not None or self.alt_mlp_norm is not None:
+                r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
+                alt_resid = (
+                    self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+                    if self.alt_mlp_norm is not None else r.half()
+                )
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
                     y *= self.attn_resid_scalar
@@ -267,8 +282,10 @@ class TransformerBlock(Module):
                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
                 else:
                     y = y.half()
+                if self.attn is not None and alt_resid is not None:
+                    params["residual"] = alt_resid
             else:
-                params["residual"] = x
+                params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
                 if y_resid_ar is not None:
                     y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
                 elif y_resid is not None:
@@ -403,6 +420,8 @@ class TransformerBlock(Module):
                 "attn_norm",
                 "attn",
                 "attn_post_norm",
+                "alt_mlp_hc",
+                "alt_mlp_norm",
                 "mlp_hc",
                 "mlp_norm",
                 "mlp",
@@ -433,6 +452,8 @@ class TransformerBlock(Module):
             attn_norm = _import("attn_norm"),
             attn = _import("attn"),
             attn_post_norm = _import("attn_post_norm"),
+            alt_mlp_hc = _import("alt_mlp_hc"),
+            alt_mlp_norm = _import("alt_mlp_norm"),
             mlp_hc = _import("mlp_hc"),
             mlp_norm = _import("mlp_norm"),
             mlp = _import("mlp"),
