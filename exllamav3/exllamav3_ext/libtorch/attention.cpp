@@ -214,6 +214,7 @@ void BC_Attention::set_qsa
 {
     TORCH_CHECK(_qk_proj, "BC_Attention: QSA requires a quantized index_qk projection");
     qsa = true;
+    qsa_dsa = false;
     qsa_qk_proj = std::move(_qk_proj);
     qsa_q_norm_w = std::move(_q_norm_w);
     qsa_k_norm_w = std::move(_k_norm_w);
@@ -223,6 +224,47 @@ void BC_Attention::set_qsa
     qsa_topk = _topk;
     qsa_cr = _compress_ratio;
     qsa_raw_plane = std::move(_raw_plane);
+    qsa_pool_plane = std::move(_pool_plane);
+}
+
+void BC_Attention::set_dsa
+(
+    at::Tensor _q_in_norm_w,
+    c10::optional<at::Tensor> _q_in_norm_b,
+    at::Tensor _wq_b_w,
+    at::Tensor _wk_w,
+    at::Tensor _k_norm_w,
+    c10::optional<at::Tensor> _k_norm_b,
+    at::Tensor _weights_w,
+    float _norm_eps,
+    int _n_heads,
+    int _head_dim,
+    int _topk,
+    at::Tensor _pool_plane
+)
+{
+    TORCH_CHECK(_q_in_norm_w.is_contiguous() && _wq_b_w.is_contiguous() && _wk_w.is_contiguous() &&
+                _k_norm_w.is_contiguous() && _weights_w.is_contiguous() && _pool_plane.is_contiguous(),
+                "BC_Attention: DSA indexer tensors must be contiguous");
+    TORCH_CHECK(!_q_in_norm_b || _q_in_norm_b.value().is_contiguous(),
+                "BC_Attention: DSA q_in_norm_b must be contiguous");
+    TORCH_CHECK(!_k_norm_b || _k_norm_b.value().is_contiguous(),
+                "BC_Attention: DSA k_norm_b must be contiguous");
+    qsa = true;
+    qsa_dsa = true;
+    dsa_q_in_norm_w = std::move(_q_in_norm_w);
+    dsa_q_in_norm_b = std::move(_q_in_norm_b);
+    dsa_wq_w = std::move(_wq_b_w);
+    dsa_wk_w = std::move(_wk_w);
+    qsa_k_norm_w = std::move(_k_norm_w);
+    dsa_k_norm_b = std::move(_k_norm_b);
+    dsa_weights_w = std::move(_weights_w);
+    qsa_norm_eps = _norm_eps;
+    qsa_n_heads = _n_heads;
+    qsa_head_dim = _head_dim;
+    qsa_topk = _topk;
+    qsa_cr = 1;
+    qsa_raw_plane = _pool_plane;
     qsa_pool_plane = std::move(_pool_plane);
 }
 
@@ -380,12 +422,12 @@ void BC_Attention::configure_slot
     s.block_n = block_n;
     s.splits_cap = splits_cap;
 
-    if (hidden_size_padded != hidden_size || g_weight)
+    if (hidden_size_padded != hidden_size || g_weight || qsa_dsa)
     {
-        // Zero-padded staging for the projection input (also required for an fp16 gate: the
-        // captured cublas node reads a static input). The pad columns of xp are zeroed
-        // python-side at configure and never written after
-        TORCH_CHECK(xp, "BC_Attention: padded hidden size or fp16 gate requires the xp static");
+        // Zero-padded staging for the projection input (also required for an fp16 gate or
+        // DSAIndexer: captured cublas nodes read a static input). The pad columns of xp are
+        // zeroed python-side at configure and never written after
+        TORCH_CHECK(xp, "BC_Attention: padded hidden size, fp16 gate, or DSAIndexer requires the xp static");
         s.xp = xp.value();
         TORCH_CHECK(s.xp.is_contiguous(), "BC_Attention: statics must be contiguous");
         TORCH_CHECK(s.xp.size(0) >= R && s.xp.size(1) == hidden_size_padded, "BC_Attention: bad xp shape");
@@ -502,25 +544,49 @@ void BC_Attention::configure_slot_qsa
     int qsa_splits,
     int qsa_split_len,
     int qsa_programs,
-    c10::optional<at::Tensor> dsa_arr
+    c10::optional<at::Tensor> dsa_arr,
+    c10::optional<at::Tensor> dsa_qin,
+    c10::optional<at::Tensor> dsa_knorm,
+    std::shared_ptr<TritonKernel> k_dsa_q_norm,
+    std::shared_ptr<TritonKernel> k_dsa_k_norm
 )
 {
-    TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa");
+    TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa/set_dsa");
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_qsa");
-    TORCH_CHECK(k_stage && ((k_raw_append && k_pool_update) || (!k_raw_append && !k_pool_update)),
-                "BC_Attention: QSA plane kernels missing");
+    if (qsa_dsa)
+    {
+        TORCH_CHECK(k_dsa_k_norm && k_raw_append && dsa_knorm.has_value(),
+                    "BC_Attention: DSA plane kernels/statics missing");
+        if (regime == 1)
+            TORCH_CHECK(k_dsa_q_norm && dsa_qin.has_value(),
+                        "BC_Attention: DSA sparse q_norm kernel/static missing");
+        s.qsa_q = std::move(q);
+        s.qsa_kraw = std::move(kraw);
+        s.dsa_knorm = dsa_knorm.value();
+        if (dsa_qin.has_value())
+            s.dsa_qin = dsa_qin.value();
+        s.k_qsa_raw_append = k_raw_append;
+        s.k_dsa_k_norm = k_dsa_k_norm;
+        s.k_dsa_q_norm = k_dsa_q_norm;
+        s.qsa_fused_prep = false;
+    }
+    else
+    {
+        TORCH_CHECK(k_stage && ((k_raw_append && k_pool_update) || (!k_raw_append && !k_pool_update)),
+                    "BC_Attention: QSA plane kernels missing");
 
-    s.qsa_qk = std::move(qk);
-    s.qsa_q = std::move(q);
-    s.qsa_kraw = std::move(kraw);
-    s.qsa_q4 = s.qsa_q.view({bsz, q_len, qsa_n_heads, qsa_head_dim})
-        .narrow(3, 0, rotate_dims);
-    s.k_qsa_stage = k_stage;
-    s.k_qsa_raw_append = k_raw_append;
-    s.k_qsa_pool_update = k_pool_update;
-    s.qsa_fused_prep = (!k_raw_append && !k_pool_update);
-    s.qsa_prep_gy = (regime == 1 ? q_len * qsa_n_heads : 0) + q_len + (q_len / qsa_cr + 1);
+        s.qsa_qk = std::move(qk);
+        s.qsa_q = std::move(q);
+        s.qsa_kraw = std::move(kraw);
+        s.qsa_q4 = s.qsa_q.view({bsz, q_len, qsa_n_heads, qsa_head_dim})
+            .narrow(3, 0, rotate_dims);
+        s.k_qsa_stage = k_stage;
+        s.k_qsa_raw_append = k_raw_append;
+        s.k_qsa_pool_update = k_pool_update;
+        s.qsa_fused_prep = (!k_raw_append && !k_pool_update);
+        s.qsa_prep_gy = (regime == 1 ? q_len * qsa_n_heads : 0) + q_len + (q_len / qsa_cr + 1);
+    }
 
     if (qkv_has_qsa && s.qkv_c_ptrs.defined())
     {
@@ -538,8 +604,9 @@ void BC_Attention::configure_slot_qsa
     {
         TORCH_CHECK(bsz >= 1 && bsz <= MAX_BSZ && q_len >= 1 && q_len <= MAX_QLEN,
                     "BC_Attention: QSA sparse slot shape out of range");
-        TORCH_CHECK(wts && scores && pool_idx && indices && k_fewq && k_expand &&
-                    k_split && k_combine, "BC_Attention: QSA sparse statics/kernels missing");
+        TORCH_CHECK(wts && scores && pool_idx && k_fewq && k_split && k_combine &&
+                    (qsa_dsa || (indices && k_expand)),
+                    "BC_Attention: QSA sparse statics/kernels missing");
         if (bsz > 1)
         {
             TORCH_CHECK(dsa_arr.has_value(), "BC_Attention: batched QSA sparse slot requires dsa_arr");
@@ -548,7 +615,7 @@ void BC_Attention::configure_slot_qsa
         s.qsa_wts = wts.value();
         s.qsa_scores = scores.value();
         s.qsa_pool_idx = pool_idx.value();
-        s.qsa_indices = indices.value();
+        s.qsa_indices = indices ? indices.value() : s.qsa_pool_idx;
         s.k_qsa_fewq = k_fewq;
         s.k_qsa_expand = k_expand;
         s.k_qsa_split = k_split;
@@ -774,9 +841,9 @@ void BC_Attention::run_gr
     // works at the padded width (the projections' actual K). An fp16 gate also stages: the
     // gate gemm is a captured cublas node with no patchable sites, so its input must be static
     const int hs = hidden_size_padded;
-    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && k_proj && v_proj),
+    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && !qsa_dsa && k_proj && v_proj),
                 "BC_Attention: separate inputs need unpadded, unstaged inputs and separate k/v projections");
-    if (hs != hidden_size || g_weight)
+    if (hs != hidden_size || g_weight || qsa_dsa)
     {
         at::Tensor xp2 = s.xp.narrow(0, 0, R);
         copy2d_gr(x2, xp2, graph);
@@ -1061,11 +1128,45 @@ void BC_Attention::run_gr
         }
     }
 
-    // QSA indexer planes (both regimes, so the selection has complete history once it
-    // activates): fused q/raw-key projection (bundled into use_qkv when qkv_has_qsa),
-    // then either the consolidated _qsa_prep_kernel (stage + q-norm + q-rope + direct
-    // raw-plane scatter + pool update in 1 launch) or the legacy 3-kernel sequence
-    if (qsa)
+    // QSA/DSA indexer planes (both regimes, so the selection has complete history once it
+    // activates): DSAIndexer projects + LayerNorms k_idx directly into the paged plane;
+    // QSAIndexer runs fused q/raw-key projection then _qsa_prep_kernel or the legacy 3-kernel path
+    if (qsa && qsa_dsa)
+    {
+        hgemm_gr(x2, dsa_wk_w, s.qsa_kraw, graph);
+        {
+            void* kb = dsa_k_norm_b ? dsa_k_norm_b.value().data_ptr() : qsa_k_norm_w.data_ptr();
+            std::vector<void*> args =
+            {
+                (void*) s.qsa_kraw.data_ptr(),
+                (void*) qsa_k_norm_w.data_ptr(),
+                kb,
+                (void*) s.dsa_knorm.data_ptr(),
+                (void*) (intptr_t) R,
+            };
+            s.k_dsa_k_norm->launch(R, 1, 1, args, stream);
+        }
+        {
+            std::vector<void*> args =
+            {
+                (void*) s.dsa_knorm.data_ptr(),
+                (void*) qsa_pool_plane.data_ptr(),
+                (void*) block_table.data_ptr(),
+                (void*) cache_seqlens.data_ptr(),
+                (void*) (intptr_t) (int) block_table.size(1),
+                (void*) (intptr_t) q_len,
+            };
+            s.k_qsa_raw_append->launch(R, 1, 1, args, stream);
+            if (graph)
+            {
+                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_block_table, 2);
+                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_seqlens, 3);
+                graph->record_param(s.k_qsa_raw_append->handle(), GP_attn_num_pages, 4, 4);
+                graph->record_param(s.k_qsa_raw_append->handle(), GP_end, 0);
+            }
+        }
+    }
+    else if (qsa)
     {
         if (!(use_qkv && qkv_has_qsa))
         {
@@ -1175,7 +1276,22 @@ void BC_Attention::run_gr
             arr_bound = arr_pos + (int) s.qsa_arr.size(1);
             arr_bound_t = s.qsa_arr.select(0, 1).narrow(0, 0, bsz);
         }
-        if (!s.qsa_fused_prep)
+        if (qsa_dsa)
+        {
+            void* qb = dsa_q_in_norm_b ? dsa_q_in_norm_b.value().data_ptr() : dsa_q_in_norm_w.data_ptr();
+            std::vector<void*> args =
+            {
+                (void*) x2.data_ptr(),
+                (void*) dsa_q_in_norm_w.data_ptr(),
+                qb,
+                (void*) s.dsa_qin.data_ptr(),
+                (void*) (intptr_t) R,
+            };
+            s.k_dsa_q_norm->launch(R, 1, 1, args, stream);
+            hgemm_gr(s.dsa_qin, dsa_wq_w, s.qsa_q.view({R, qsa_n_heads * qsa_head_dim}), graph);
+            hgemm_gr(x2, dsa_weights_w, s.qsa_wts, graph);
+        }
+        if (!s.qsa_fused_prep && inv_freq)
         {
             c10::optional<at::Tensor> no_k = {};
             c10::optional<at::Tensor> no_ko = {};
@@ -1234,6 +1350,7 @@ void BC_Attention::run_gr
             dsa_topk_gr(s.qsa_scores, s.qsa_pool_idx, qsa_topk, graph, arr_bound_t, q_len);
         else
             dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+        if (s.k_qsa_expand)
         {
             std::vector<void*> args =
             {
@@ -1489,7 +1606,7 @@ void BC_Attention::run
     // Padded hidden dim or fp16 gate: x feeds the staging copy at the head of the graph and the
     // projections read the (static) buffer; otherwise the projections read x directly
     bool padded = hidden_size_padded != hidden_size;
-    bool staged = padded || g_weight.has_value();
+    bool staged = padded || g_weight.has_value() || qsa_dsa;
     void* xptr = staged ? s.xp.data_ptr() : (void*) x.data_ptr();
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
@@ -1651,8 +1768,14 @@ void BC_Attention::run
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
 
-    // QSA plane stages: qk projection (unless bundled into use_qkv), then prep kernel(s)
-    if (qsa)
+    // QSA/DSA plane stages
+    if (qsa && qsa_dsa)
+    {
+        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+        params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+        params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+    }
+    else if (qsa)
     {
         if (!(use_qkv && qkv_has_qsa))
             params.emplace_back(GP_gemm_A, xptr);
@@ -1735,7 +1858,8 @@ void BC_Attention::run
             params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
-            params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
+            if (s.k_qsa_expand)
+                params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
             if (hot)
                 push_hot();
             else

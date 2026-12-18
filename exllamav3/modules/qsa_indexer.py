@@ -1029,6 +1029,7 @@ class DSAIndexer(Module):
         self.block_topk = token_budget
         self.norm_eps = norm_eps
         self.weight_scale = (head_dim * n_heads) ** -0.5
+        self.scale = self.weight_scale
 
         def _sub(name, factory):
             m = submodules[name] if submodules is not None else factory()

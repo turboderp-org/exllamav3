@@ -1048,3 +1048,60 @@ def qsa_sparse_attend_union(
             *attn_args, BLOCK_BLKS = block_blks, num_warps = nw, num_stages = ns, **attn_kw,
         )
     return o
+
+
+@triton.jit(do_not_specialize = ["R"])
+def _dsa_layernorm_kernel(
+    x_ptr,               # (R, D) fp16
+    w_ptr,               # (D,) fp16
+    b_ptr,               # (D,) fp16 (dead when HAS_BIAS == 0)
+    y_ptr,               # (R, D) fp16
+    R,
+    eps: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """FP32 LayerNorm for DSAIndexer (q_input_norm and k_norm) inside BC_Attention graphs.
+    One program per row; loops over D in BLOCK_D chunks when D > BLOCK_D so arbitrary hidden
+    sizes (including non-power-of-two widths like 3072) are supported."""
+    row = tl.program_id(0)
+    base = row.to(tl.int64) * D
+    if D <= BLOCK_D:
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+        mean = tl.sum(x, axis = 0) / D
+        xc = tl.where(mask, x - mean, 0.0)
+        var = tl.sum(xc * xc, axis = 0) / D
+        xn = xc * tl.rsqrt(var + eps)
+        w = tl.load(w_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+        y = xn * w
+        if HAS_BIAS:
+            y = y + tl.load(b_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+        tl.store(y_ptr + base + offs, y.to(tl.float16), mask = mask)
+    else:
+        acc_sum = 0.0
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            acc_sum += tl.sum(x, axis = 0)
+        mean = acc_sum / D
+        acc_var = 0.0
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            xc = tl.where(mask, x - mean, 0.0)
+            acc_var += tl.sum(xc * xc, axis = 0)
+        inv_std = tl.rsqrt(acc_var / D + eps)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            w = tl.load(w_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+            y = (x - mean) * inv_std * w
+            if HAS_BIAS:
+                y = y + tl.load(b_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+            tl.store(y_ptr + base + offs, y.to(tl.float16), mask = mask)

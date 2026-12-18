@@ -148,12 +148,19 @@ struct BC_Attention
     at::Tensor xh;
     at::Tensor h32;
 
-    // QSA indexer (set_qsa): fused q/raw-key projection, per-head norm weights, the paged raw
-    // and pooled key planes (flat views of the CacheLayer_qsa side planes)
+    // QSA indexer (set_qsa) / NoPE DSA Lightning Indexer (set_dsa): paged raw and pooled key
+    // planes (flat views of CacheLayer_qsa side planes; aliased when compress_ratio == 1)
     bool qsa = false;
+    bool qsa_dsa = false;
     std::shared_ptr<BC_LinearEXL3> qsa_qk_proj;
     at::Tensor qsa_q_norm_w;
     at::Tensor qsa_k_norm_w;
+    at::Tensor dsa_q_in_norm_w;
+    c10::optional<at::Tensor> dsa_q_in_norm_b;
+    at::Tensor dsa_wq_w;
+    at::Tensor dsa_wk_w;
+    c10::optional<at::Tensor> dsa_k_norm_b;
+    at::Tensor dsa_weights_w;
     float qsa_norm_eps = 0.0f;
     int qsa_n_heads = 0;
     int qsa_head_dim = 0;
@@ -243,10 +250,13 @@ struct BC_Attention
         at::Tensor qsa_wts;      // (R, H_i) fp16, filled with 1.0 (uniform head weights)
         at::Tensor qsa_scores;   // (R, S_max) fp32 (fp16 accepted), -inf filled once
         at::Tensor qsa_pool_idx; // (R, KP_pool) i32 selected block ids
-        at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices
+        at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices (aliases qsa_pool_idx when cr == 1)
         at::Tensor qsa_arr;      // batched (bsz > 1): (2, MAX_BSZ) i32 per-job [q_pos0, T_pool]
+        at::Tensor dsa_qin;      // DSAIndexer: (R, hidden) fp16 q_input_norm output (regime 1)
+        at::Tensor dsa_knorm;    // DSAIndexer: (R, D_i) fp16 k_norm output (both regimes)
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
-            k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
+            k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine,
+            k_dsa_q_norm, k_dsa_k_norm;
         bool qsa_fused_prep = false;
         int qsa_prep_gy = 0;
         int qsa_fewq_gy = 0;
@@ -360,6 +370,22 @@ struct BC_Attention
         at::Tensor pool_plane
     );
 
+    void set_dsa
+    (
+        at::Tensor q_in_norm_w,
+        c10::optional<at::Tensor> q_in_norm_b,
+        at::Tensor wq_b_w,
+        at::Tensor wk_w,
+        at::Tensor k_norm_w,
+        c10::optional<at::Tensor> k_norm_b,
+        at::Tensor weights_w,
+        float norm_eps,
+        int n_heads,
+        int head_dim,
+        int topk,
+        at::Tensor pool_plane
+    );
+
     void set_hot
     (
         at::Tensor hot_k,
@@ -460,7 +486,11 @@ struct BC_Attention
         int qsa_splits,
         int qsa_split_len,
         int qsa_programs,
-        c10::optional<at::Tensor> dsa_arr = c10::nullopt
+        c10::optional<at::Tensor> dsa_arr = c10::nullopt,
+        c10::optional<at::Tensor> dsa_qin = c10::nullopt,
+        c10::optional<at::Tensor> dsa_knorm = c10::nullopt,
+        std::shared_ptr<TritonKernel> k_dsa_q_norm = nullptr,
+        std::shared_ptr<TritonKernel> k_dsa_k_norm = nullptr
     );
 
     void configure_slot_hot

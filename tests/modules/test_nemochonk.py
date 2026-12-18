@@ -515,3 +515,140 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     })
     assert v_out.shape == (1, 4, 256) and torch.isfinite(v_out).all()
     vis.unload()
+
+
+@pytest.mark.parametrize("quant,sysmem", [(False, False), (False, True), (True, True)])
+@torch.inference_mode()
+def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
+    """BC_Attention + DSAIndexer (NoPE) + QSAHotCache parity against eager path across dense,
+    threshold-crossing, sparse, multi-query (MTP verify), and mixed-length batched decode."""
+    from exllamav3.modules import Attention, Linear, LayerNorm
+    from exllamav3.modules.qsa_indexer import DSAIndexer
+    from exllamav3.modules.quant.exl3 import LinearEXL3
+    from exllamav3.modules.quant.fp16 import LinearFP16
+    from exllamav3.modules.attention_fn import bc_attn as bc_mod
+    from exllamav3.cache import CacheLayer_fp16, CacheLayer_quant
+    from testlib.exl3 import rand_scale, rand_trellis
+
+    # Non-power-of-two hidden_size (384 = 3 * 128) exercises masked _dsa_layernorm_kernel
+    H, qh, kvh, hd = 384, 16, 1, 128
+    idx_h, idx_d, topk = 4, 64, 64
+    max_tok = 1024
+    gen = torch.Generator().manual_seed(17)
+
+    def make_exl3(key, in_f, out_f, out_dtype = torch.half):
+        lin = Linear(None, key, in_f, out_f, qmap = None, out_dtype = out_dtype)
+        lin.inner = LinearEXL3(
+            config = None, in_features = in_f, out_features = out_f,
+            suh = rand_scale(in_f, gen).to(device), svh = rand_scale(out_f, gen).to(device),
+            trellis = rand_trellis(in_f, out_f, 4, gen).to(device),
+            mcg = None, mul1 = torch.zeros(1, dtype = torch.uint32, device = device),
+            out_dtype = out_dtype, key = key,
+        )
+        lin.quant_type = "exl3"
+        lin.device = device
+        return lin
+
+    def make_fp16(key, in_f, out_f):
+        lin = Linear(None, key, in_f, out_f, qmap = None, out_dtype = torch.half, pad_to = 1)
+        w = (torch.randn((in_f, out_f), generator = gen) * 0.05).half().to(device).contiguous()
+        lin.inner = LinearFP16(in_f, out_f, w, None, in_f, out_f, 0, 0, out_dtype = torch.half, key = key)
+        lin.quant_type = "fp16"
+        lin.device = device
+        return lin
+
+    def make_ln(key, dim):
+        ln = LayerNorm(None, key, 1e-6, out_dtype = torch.half)
+        ln.weight = (torch.ones(dim) + 0.05 * torch.randn(dim, generator = gen)).half().to(device)
+        ln.bias = (0.02 * torch.randn(dim, generator = gen)).half().to(device)
+        ln.device = device
+        return ln
+
+    dsa = DSAIndexer(
+        config = None, key = "m", hidden_size = H, n_heads = idx_h, head_dim = idx_d,
+        token_budget = topk, norm_eps = 1e-6,
+        submodules = {
+            "q_input_norm": make_ln("m.qn", H),
+            "wq_b": make_fp16("m.wqb", H, idx_h * idx_d),
+            "wk": make_fp16("m.wk", H, idx_d),
+            "k_norm": make_ln("m.kn", idx_d),
+            "weights_proj": make_fp16("m.wp", H, idx_h),
+        },
+    )
+    dsa.device = device
+    attn = Attention(
+        config = None, key = "m", layer_idx = 0, hidden_size = H, head_dim = hd,
+        num_q_heads = qh, num_kv_heads = kvh, rope_settings = None, sm_scale = None,
+        q_proj = make_exl3("m.q", H, qh * hd),
+        k_proj = make_exl3("m.k", H, kvh * hd),
+        v_proj = make_exl3("m.v", H, kvh * hd),
+        o_proj = make_exl3("m.o", qh * hd, H, out_dtype = torch.float),
+        out_dtype = torch.float,
+        qsa_indexer = dsa,
+    )
+    attn.device = device
+    attn.bc_attn = {}
+
+    if quant:
+        cls, kw = attn.cache_layer_type(CacheLayer_quant, {"k_bits": 4, "v_bits": 4})
+    else:
+        cls, kw = attn.cache_layer_type(CacheLayer_fp16, {})
+    bc_kw = dict(kw)
+    if sysmem:
+        bc_kw["sysmem"] = True
+        bc_kw["hot_tokens"] = 512
+
+    layer_bc = cls(None, attn, 0, max_tok, **bc_kw)
+    layer_ref = cls(None, attn, 0, max_tok, **kw)
+    layer_bc.alloc(device)
+    layer_ref.alloc(device)
+    try:
+        bca = bc_mod.build_bc_attn(attn, layer_bc)
+        assert bca is not None and bca.qsa and bca.qsa_dsa
+        assert (bca.hot is not None) == sysmem
+
+        # (bsz, q_len, init_lens, n_steps): covers dense, crossing topk=64, sparse, MTP verify, mixed batch
+        cases = [
+            (1, 1, [62], 6),        # dense -> crosses topk=64 -> sparse (graph warmup, capture, replay)
+            (1, 2, [100], 4),       # sparse MTP verify (q_len=2)
+            (2, 1, [30, 100], 4),   # mixed-length batch (one < topk, one > topk)
+        ]
+        for bsz, q_len, init_lens, n_steps in cases:
+            pages_per_seq = (max_tok // 256) // bsz
+            bt = torch.arange(bsz * pages_per_seq, dtype = torch.int32, device = device).view(bsz, pages_per_seq)
+            for b, L in enumerate(init_lens):
+                x0 = (torch.randn((1, L, H), generator = gen) * 0.2).half().to(device)
+                cs0 = torch.tensor([0], dtype = torch.int32)
+                for lyr in (layer_bc, layer_ref):
+                    attn.forward(x0, {
+                        "cache": lyr, "block_table": bt[b:b+1].contiguous(),
+                        "cache_seqlens": cs0, "attn_mode": "flash_attn", "position": 0,
+                    })
+            if layer_bc.hot is not None:
+                layer_bc.hot.reset()
+
+            seqlens = torch.tensor(init_lens, dtype = torch.int32)
+            for _ in range(n_steps):
+                x = (torch.randn((bsz, q_len, H), generator = gen) * 0.2).half().to(device)
+                attn.bc_attn[id(layer_bc)] = bca
+                y_bc = attn.forward(x, {
+                    "cache": layer_bc, "block_table": bt,
+                    "cache_seqlens": seqlens.clone(), "attn_mode": "flash_attn", "position": int(seqlens[0]),
+                })
+                attn.bc_attn[id(layer_ref)] = False
+                y_ref = attn.forward(x, {
+                    "cache": layer_ref, "block_table": bt,
+                    "cache_seqlens": seqlens.clone(), "attn_mode": "flash_attn", "position": int(seqlens[0]),
+                })
+                torch.testing.assert_close(y_bc.float(), y_ref.float(), rtol = 1e-2, atol = 1e-2)
+                seqlens += q_len
+
+        if layer_bc.hot is not None:
+            st = layer_bc.hot.state.cpu().tolist()
+            assert st[4] > 0, "QSAHotCache recorded 0 lookups"
+            assert st[3] < st[4], "QSAHotCache had 0% hit rate"
+            assert st[5] == 0, f"QSAHotCache had {st[5]} fill failures"
+    finally:
+        attn.bc_attn.clear()
+        layer_bc.free()
+        layer_ref.free()

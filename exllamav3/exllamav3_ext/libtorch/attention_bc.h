@@ -143,6 +143,20 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("raw_plane"),
     py::arg("pool_plane")
 )
+.def("set_dsa", &BC_Attention::set_dsa,
+    py::arg("q_in_norm_w"),
+    py::arg("q_in_norm_b"),
+    py::arg("wq_b_w"),
+    py::arg("wk_w"),
+    py::arg("k_norm_w"),
+    py::arg("k_norm_b"),
+    py::arg("weights_w"),
+    py::arg("norm_eps"),
+    py::arg("n_heads"),
+    py::arg("head_dim"),
+    py::arg("topk"),
+    py::arg("pool_plane")
+)
 .def("set_hot", &BC_Attention::set_hot,
     py::arg("hot_k"),
     py::arg("hot_v"),
@@ -199,7 +213,11 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("qsa_splits") = 0,
     py::arg("qsa_split_len") = 0,
     py::arg("qsa_programs") = 0,
-    py::arg("dsa_arr") = c10::nullopt
+    py::arg("dsa_arr") = c10::nullopt,
+    py::arg("dsa_qin") = c10::nullopt,
+    py::arg("dsa_knorm") = c10::nullopt,
+    py::arg("k_dsa_q_norm") = nullptr,
+    py::arg("k_dsa_k_norm") = nullptr
 )
 .def("configure_slot_hot", &BC_Attention::configure_slot_hot,
     py::arg("bsz"),
