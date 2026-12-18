@@ -45,6 +45,7 @@ float routing_act(float xf)
 }
 
 
+template <bool HAS_PAYLOAD = true>
 __device__ __forceinline__
 void warp_reduce_best_f32(float& key, float& payload, int& idx)
 {
@@ -56,37 +57,59 @@ void warp_reduce_best_f32(float& key, float& payload, int& idx)
         unsigned int m = __reduce_max_sync(0xffffffffu, ku);
         int src = __ffs(__ballot_sync(0xffffffffu, ku == m)) - 1;
         key = __shfl_sync(0xffffffffu, key, src);
-        payload = __shfl_sync(0xffffffffu, payload, src);
+        if constexpr (HAS_PAYLOAD)
+            payload = __shfl_sync(0xffffffffu, payload, src);
+        else
+            payload = key;
+        idx = __shfl_sync(0xffffffffu, idx, src);
+    #elif defined(USE_ROCM)
+        // Float max butterfly (5 shuffles) + ballot/ffs to pick the lowest tied lane (6-7 shuffles
+        // total instead of 18, bit-identical tie-breaking to the down-reduction tree)
+        float m = key;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+        unsigned int holders = __ballot_sync(0xffffffffu, key == m);
+        int src = holders ? (__ffs(holders) - 1) : 0;
+        key = m;
+        if constexpr (HAS_PAYLOAD)
+            payload = __shfl_sync(0xffffffffu, payload, src);
+        else
+            payload = m;
         idx = __shfl_sync(0xffffffffu, idx, src);
     #else
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
         {
             float other_key = __shfl_down_sync(0xffffffffu, key, offset);
-            float other_payload = __shfl_down_sync(0xffffffffu, payload, offset);
+            float other_payload = HAS_PAYLOAD ? __shfl_down_sync(0xffffffffu, payload, offset) : other_key;
             int other_idx = __shfl_down_sync(0xffffffffu, idx, offset);
             if (other_key > key)
             {
                 key = other_key;
-                payload = other_payload;
+                if constexpr (HAS_PAYLOAD) payload = other_payload;
                 idx = other_idx;
             }
         }
 
         key = __shfl_sync(0xffffffffu, key, 0);
-        payload = __shfl_sync(0xffffffffu, payload, 0);
+        if constexpr (HAS_PAYLOAD)
+            payload = __shfl_sync(0xffffffffu, payload, 0);
+        else
+            payload = key;
         idx = __shfl_sync(0xffffffffu, idx, 0);
     #endif
 }
 
 
-// Top-K selection by one warp over num_candidates (<= MAX_NUM_EXPERTS) keys in shared memory.
-// Each lane keeps its strided share of the keys in registers (at most MAX_NUM_EXPERTS / 32),
+// Top-K selection by one warp over num_candidates (<= MAXC * 32) keys in shared memory.
+// Each lane keeps its strided share of the keys in registers (at most MAXC),
 // every round picks the lane-local best, the warp reduces the round's winner and the owning
 // lane retires it. Lane k ends up holding the round-k winner (payload, position). Ties: lowest
 // position within a lane, lowest lane across the warp. One pass of K rounds replaces the
 // per-warp pre-selection plus multi-warp merge stages: each stage cost K block-wide rounds, and
 // for K > 16 a stage that keeps K of every 32 candidates could not shrink the field at all
+template <int MAXC = MAX_NUM_EXPERTS / 32, bool HAS_PAYLOAD = true>
 __device__ __forceinline__
 void warp_topk_shared
 (
@@ -98,7 +121,6 @@ void warp_topk_shared
     int& out_idx
 )
 {
-    constexpr int MAXC = MAX_NUM_EXPERTS / 32;
     int lane_id = threadIdx.x % 32;
     float ck[MAXC];
     #pragma unroll
@@ -117,9 +139,9 @@ void warp_topk_shared
         for (int j = 0; j < MAXC; ++j)
             if (ck[j] > best_key) { best_key = ck[j]; best_j = j; }
         int my_pos = best_j >= 0 ? lane_id + 32 * best_j : -1;
-        float best_payload = my_pos >= 0 ? (sh_payload ? sh_payload[my_pos] : best_key) : 0.0f;
+        float best_payload = (HAS_PAYLOAD && my_pos >= 0 && sh_payload) ? sh_payload[my_pos] : best_key;
         int best_idx = my_pos;
-        warp_reduce_best_f32(best_key, best_payload, best_idx);
+        warp_reduce_best_f32<HAS_PAYLOAD>(best_key, best_payload, best_idx);
         if (my_pos >= 0 && my_pos == best_idx)
         {
             // Retire the winner (unrolled select: no dynamic register indexing)
@@ -696,7 +718,12 @@ __global__ void routing_std_topk_kernel
     {
         float e;
         int out_idx;
-        warp_topk_shared(sh_key, nullptr, num_experts, K, e, out_idx);
+        if (num_experts <= 128)
+            warp_topk_shared<4, false>(sh_key, nullptr, num_experts, K, e, out_idx);
+        else if (num_experts <= 256)
+            warp_topk_shared<8, false>(sh_key, nullptr, num_experts, K, e, out_idx);
+        else
+            warp_topk_shared<MAX_NUM_EXPERTS / 32, false>(sh_key, nullptr, num_experts, K, e, out_idx);
         e = lane_id < K ? exp_det(e - max_logit) : 0.0f;
         float sum = warp_reduce_sum_first_k(e, K) + 1e-20f;
         e /= sum;
@@ -1060,9 +1087,10 @@ void routing_gemm_f32_kernel
 // tree, bit-identical to routing_gemv_f32_kernel and routing_gemm_f32_kernel. routing_gemm_f32_kernel's
 // 16-expert warps leave a 256-expert router at 16 blocks; this one launches E / RGEMV_WARPS
 #define RGEMV_ROWS_MAX 8
+#define RGEMV_ROWS_RDNA_WARPS 4
 
-template <int RT>
-__global__ __launch_bounds__(RGEMV_WARPS * 32)
+template <int RT, int WARPS, bool UNROLL4>
+__global__ __launch_bounds__(WARPS * 32)
 void routing_gemv_rows_f32_kernel
 (
     const half* __restrict__ x,         // (RT, k)
@@ -1074,7 +1102,7 @@ void routing_gemv_rows_f32_kernel
 {
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
-    int row = blockIdx.x * RGEMV_WARPS + warp;
+    int row = blockIdx.x * WARPS + warp;
     if (row >= E) return;
 
     const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
@@ -1085,13 +1113,43 @@ void routing_gemv_rows_f32_kernel
     #pragma unroll
     for (int i = 0; i < RT; ++i) sum[i] = 0.0f;
 
-    for (int j = lane; j < k2; j += 32)
+    int j = lane;
+    if constexpr (UNROLL4)
+    {
+        for (; j + 32 * 3 < k2; j += 32 * 4)
+        {
+            half2 w0 = w2[j];
+            half2 w1 = w2[j + 32];
+            half2 w2v = w2[j + 64];
+            half2 w3 = w2[j + 96];
+            float2 wf0 = __half22float2(w0);
+            float2 wf1 = __half22float2(w1);
+            float2 wf2 = __half22float2(w2v);
+            float2 wf3 = __half22float2(w3);
+            #pragma unroll
+            for (int i = 0; i < RT; ++i)
+            {
+                const half2* xr = x2 + (size_t) i * k2 + j;
+                float2 xf0 = __half22float2(xr[0]);
+                float2 xf1 = __half22float2(xr[32]);
+                float2 xf2 = __half22float2(xr[64]);
+                float2 xf3 = __half22float2(xr[96]);
+                float s = sum[i];
+                s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
+                s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
+                s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
+                s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
+                sum[i] = s;
+            }
+        }
+    }
+    for (; j < k2; j += 32)
     {
         float2 wf = __half22float2(w2[j]);
         #pragma unroll
         for (int i = 0; i < RT; ++i)
         {
-            float2 xf = __half22float2(x2[i * k2 + j]);
+            float2 xf = __half22float2(x2[(size_t) i * k2 + j]);
             sum[i] = fmaf(xf.x, wf.x, sum[i]);
             sum[i] = fmaf(xf.y, wf.y, sum[i]);
         }
@@ -1144,6 +1202,16 @@ static void routing_proj_f32
     cuda_check(cudaPeekAtLastError());
     return;
 #else
+    static const bool rdna_f32 = []()
+    {
+        const char* e = std::getenv("EXL3_ROCM_ROUTING_F32");
+        return !e || e[0] != '0';
+    }();
+    if (rdna_f32 && R == 1 && routing_gemv_rdna_try(hidden, gate_t, scores, stream))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
     if (R == 1)
     {
         routing_gemv_f32_kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
@@ -1157,18 +1225,22 @@ static void routing_proj_f32
     else if (R <= RGEMV_ROWS_MAX)
     {
         #define RGR_ARGS (const half*) hidden.data_ptr(), (const half*) gate_t.data_ptr(), (float*) scores.data_ptr(), k, E
-        dim3 grid(CEIL_DIVIDE(E, RGEMV_WARPS));
-        dim3 block(RGEMV_WARPS * 32);
-        switch (R)
-        {
-            case 2: routing_gemv_rows_f32_kernel<2><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            case 3: routing_gemv_rows_f32_kernel<3><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            case 4: routing_gemv_rows_f32_kernel<4><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            case 5: routing_gemv_rows_f32_kernel<5><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            case 6: routing_gemv_rows_f32_kernel<6><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            case 7: routing_gemv_rows_f32_kernel<7><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-            default: routing_gemv_rows_f32_kernel<8><<<grid, block, 0, stream>>>(RGR_ARGS); break;
-        }
+        #define LAUNCH_RGR(W_, U4_) do { \
+            dim3 grid(CEIL_DIVIDE(E, W_)); \
+            dim3 block((W_) * 32); \
+            switch (R) { \
+                case 2: routing_gemv_rows_f32_kernel<2, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                case 3: routing_gemv_rows_f32_kernel<3, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                case 4: routing_gemv_rows_f32_kernel<4, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                case 5: routing_gemv_rows_f32_kernel<5, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                case 6: routing_gemv_rows_f32_kernel<6, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                case 7: routing_gemv_rows_f32_kernel<7, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+                default: routing_gemv_rows_f32_kernel<8, W_, U4_><<<grid, block, 0, stream>>>(RGR_ARGS); break; \
+            } \
+        } while (0)
+        if (rdna_f32) LAUNCH_RGR(RGEMV_ROWS_RDNA_WARPS, true);
+        else          LAUNCH_RGR(RGEMV_WARPS, false);
+        #undef LAUNCH_RGR
         #undef RGR_ARGS
     }
     else
