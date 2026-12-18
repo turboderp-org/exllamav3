@@ -694,11 +694,18 @@ class SafetensorsCollection:
     ARENA_MAX_OPEN = 8             # open (partially filled) blocks kept per device
     ARENA_PRUNE = 4096             # remaining bytes below which a block counts as full
 
-    def release_arena(self):
-        """Drop the open-block list. Blocks stay alive exactly as long as tensors sliced from
-        them do; the list itself would otherwise keep partially filled blocks resident after
-        their tensors are gone (model unload)"""
-        self.arena = {}
+    def release_arena(self, device: int | None = None):
+        """Drop the open-block list (for one CUDA device, or all). Blocks stay alive exactly as
+        long as tensors sliced from them do; the list itself would otherwise keep partially filled
+        blocks resident after their tensors are gone (model unload or autosplit rollback)"""
+        if device is None:
+            self.arena = {}
+            self.arena_snapshot = None
+        else:
+            self.arena.pop(device, None)
+            snap = getattr(self, "arena_snapshot", None)
+            if snap is not None:
+                snap.pop(device, None)
 
 
     def _arena_alloc(self, shape, dtype: torch.dtype, device: torch.device, zeros: bool, enabled: bool = True):
@@ -974,6 +981,7 @@ class SafetensorsCollection:
         for h in self.disk_handles:
             h.close()
         self.disk_handles = []
+        self.arena_snapshot = None
 
 
     @cached_property
@@ -1004,9 +1012,10 @@ class SafetensorsCollection:
         self.arena_snapshot = {d: [(e[0], e[1]) for e in blocks] for d, blocks in self.arena.items()}
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         assert self.deferred_mode
-        self.arena_snapshot = None
+        if not keep_snapshot:
+            self.arena_snapshot = None
 
         with (Timer() as timer):
 
@@ -1067,6 +1076,10 @@ class SafetensorsCollection:
             yield
         finally:
             self.deferred_mode = prev
+
+
+    def commit_deferred_load(self):
+        self.arena_snapshot = None
 
 
     def abort_deferred_load(self):
@@ -1277,9 +1290,14 @@ class VariantSafetensorsCollection(SafetensorsCollection):
             stc.begin_deferred_load(arena)
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
-            stc.end_deferred_load()
+            stc.end_deferred_load(keep_snapshot = keep_snapshot)
+
+
+    def commit_deferred_load(self):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.commit_deferred_load()
 
 
     @contextmanager
@@ -1295,6 +1313,6 @@ class VariantSafetensorsCollection(SafetensorsCollection):
             stc.abort_deferred_load()
 
 
-    def release_arena(self):
+    def release_arena(self, device: int | None = None):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
-            stc.release_arena()
+            stc.release_arena(device)

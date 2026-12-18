@@ -375,7 +375,10 @@ class Model_LSMixin(ABC):
                                 config.stc.begin_deferred_load(arena = not pin)
                             module.load(load_device, max_chunk_size = max_chunk_size)
                             if defer:
-                                config.stc.end_deferred_load()
+                                # Keep the arena snapshot until the measuring forward and headroom
+                                # checks pass, so a post-load OOM rollback returns newly opened
+                                # 128 MiB slab blocks instead of pinning them on the spilled device
+                                config.stc.end_deferred_load(keep_snapshot = True)
                         if pin:
                             # Before the measuring forward, so the VRAM accounting reflects the
                             # pinned (host-resident) weights
