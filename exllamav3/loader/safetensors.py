@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 import torch
 import os, glob
@@ -471,6 +472,64 @@ class SafetensorsCollection:
                 self.tensor_file_map[key] = st_file
         if overrides:
             print(f" !! Replaced {overrides} tensors from {directory}")
+        if new_tensor_files:
+            self.invalidate_caches()
+
+
+    def invalidate_caches(self):
+        self.__dict__.pop("_get_tensor_file_map_trie", None)
+        self.__dict__.pop("_max_key_len", None)
+
+
+    def add_filtered_tensor_files(
+        self,
+        source: str | os.PathLike,
+        allowed_keys: Iterable[str],
+        overwrite: bool = False,
+    ) -> list[str]:
+        """
+        Scan a directory or single .safetensors file and register only keys in allowed_keys.
+        Files containing none of the newly registered keys are excluded from the collection.
+        """
+        allowed = frozenset(allowed_keys)
+        if not allowed:
+            return []
+
+        src = os.fspath(source)
+        if src.endswith(".safetensors"):
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"Safetensors file not found: {src}")
+            candidate_files = [src]
+        else:
+            if not os.path.isdir(src):
+                raise FileNotFoundError(f"Safetensors directory not found: {src}")
+            candidate_files = sorted(glob.glob(os.path.join(src, "*.safetensors")))
+
+        registered: list[str] = []
+        for st_file in candidate_files:
+            header = read_header(st_file, self.tensor_name_fixes)
+            file_keys: list[str] = []
+            for key in sorted(allowed):
+                if key not in header:
+                    continue
+                if key in self.tensor_file_map and not overwrite:
+                    continue
+                file_keys.append(key)
+
+            if not file_keys:
+                continue
+
+            self.handles.setdefault(st_file, None)
+            self.file_headers[st_file] = header
+            if st_file not in self.tensor_files:
+                self.tensor_files.append(st_file)
+            for key in file_keys:
+                self.tensor_file_map[key] = st_file
+                registered.append(key)
+
+        if registered:
+            self.invalidate_caches()
+        return registered
 
 
     def has_tensor(
