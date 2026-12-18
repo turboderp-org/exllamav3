@@ -290,25 +290,29 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr_conv1d
     const int conv_state_size,
     const int conv_K,
     const int conv_bsz,
-    const int conv_history
+    const int conv_history,
+    const int tpb = 1
 )
 {
     if (lane < 16)
     {
-        #pragma unroll
-        for (int r = 0; r < M; ++r)
+        for (int t = 0; t < tpb; ++t)
         {
-            if (r >= rows_valid) break;
-            const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
-            ((float*) Cb)[out_idx] = acc[r];
+            #pragma unroll
+            for (int r = 0; r < M; ++r)
+            {
+                if (r >= rows_valid) break;
+                const int64_t out_idx = row_off + (int64_t) r * ldc + (tile_n + t) * 16 + lane;
+                ((float*) Cb)[out_idx] = acc[t * M + r];
+            }
         }
     }
 
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = __shfl(old, 0, 32);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
     __threadfence();
     if (lane == 0) *seg_counter = 0;
@@ -741,7 +745,8 @@ void exl3_gemv_mr_dot_single
     const int size_n,
     const int size_m,
     const int core,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -752,7 +757,7 @@ void exl3_gemv_mr_dot_single
     (
         pb->A_had, size_k, pb->B, size_k, n_tiles, tile_n,
         pb->C, 0, size_n, size_m, pb->svh,
-        pb->seg_counters, warp_id, lane, core, tpb
+        pb->seg_counters, warp_id, lane, core, tpb, batch_seg
     );
 }
 
@@ -788,7 +793,8 @@ void exl3_gemv_mr_fused_single
     const int size_n,
     const int size_m,
     const int core,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -823,7 +829,7 @@ void exl3_gemv_mr_fused_single
     (
         sh_a, size_k, B, size_k, n_tiles, tile_n,
         C, 0, size_n, size_m, svh,
-        pb->seg_counters, warp_id, lane, core, tpb
+        pb->seg_counters, warp_id, lane, core, tpb, batch_seg
     );
 }
 
@@ -850,7 +856,8 @@ void exl3_gemv_mr_dot_multi
     const int core,
     const int tpb,
     const int num_tokens,                 // weighted form: reduction groups (0: unweighted)
-    const int weighted
+    const int weighted,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -900,7 +907,7 @@ void exl3_gemv_mr_dot_multi
             A_had + (int64_t) had_slot * size_m * size_k, size_k,
             (const uint16_t*) B_list[mat_index], size_k, b_n_tiles, tile_n,
             Cb, row_off, ldc, size_m, (const half*) svh_list[mat_index],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg,
             w_scale, pb->red_counters, red_target, size_n, num_tokens
         );
         return;
@@ -910,7 +917,7 @@ void exl3_gemv_mr_dot_multi
         A_had + (int64_t) had_slot * size_m * size_k, size_k,
         (const uint16_t*) B_list[mat_index], size_k, b_n_tiles, tile_n,
         Cb, row_off, ldc, size_m, (const half*) svh_list[mat_index],
-        pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+        pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg
     );
 }
 
@@ -942,7 +949,8 @@ void exl3_gemv_mr_dot_conv1d
     const int conv_bsz,
     const int conv_history,
     const int core,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -984,14 +992,23 @@ void exl3_gemv_mr_dot_conv1d
     void* conv_state = pb->conv_state;
     const int* conv_slots = pb->conv_slots;
 
-    for (int t = 0; t < tpb; ++t)
+    if (batch_seg && tpb > 1)
         exl3_gemv_fused_epilogue_mr_conv1d<M>
         (
-            acc + t * M, Cb, 0, n_stride, size_m, tile_n + t, lane, svh,
-            seg_counters + (tile_n + t) / 8, conv_off,
+            acc, Cb, 0, n_stride, size_m, tile_n, lane, svh,
+            seg_counters + tile_n / 8, conv_off,
             conv_state, conv_slots, conv_weight, conv_bias, conv_out,
-            conv_dim, conv_state_size, conv_K, conv_bsz, conv_history
+            conv_dim, conv_state_size, conv_K, conv_bsz, conv_history, tpb
         );
+    else
+        for (int t = 0; t < tpb; ++t)
+            exl3_gemv_fused_epilogue_mr_conv1d<M>
+            (
+                acc + t * M, Cb, 0, n_stride, size_m, tile_n + t, lane, svh,
+                seg_counters + (tile_n + t) / 8, conv_off,
+                conv_state, conv_slots, conv_weight, conv_bias, conv_out,
+                conv_dim, conv_state_size, conv_K, conv_bsz, conv_history, 1
+            );
 }
 
 // =============================================================================
@@ -1133,11 +1150,12 @@ bool exl3_gemv_multirow_try_launch
         {
             const int core = exl3_gemv_core_mode();
             const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
+            const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
             dim3 grid(n_tiles / tpb, 1);
             dim3 block(warps * 32);
             Graph* mr_rec = graph;
             LAUNCH_MR(exl3_gemv_mr_fused_single, A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
-                      pb, size_k, size_n, size_m, core, tpb)
+                      pb, size_k, size_n, size_m, core, tpb, batch_seg)
             return true;
         }
     }
@@ -1171,11 +1189,12 @@ bool exl3_gemv_multirow_try_launch
         const int m_tile = exl3_gemv_mr_row_tile(size_m);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
+        const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
         dim3 grid(n_tiles / tpb, 1);
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
         Graph* mr_rec = nullptr;
-        LAUNCH_MR(exl3_gemv_mr_dot_single, pb, size_k, size_n, size_m, core, tpb)
+        LAUNCH_MR(exl3_gemv_mr_dot_single, pb, size_k, size_n, size_m, core, tpb, batch_seg)
     }
     return true;
 }
@@ -1271,6 +1290,7 @@ bool exl3_mgemv_multirow_try_launch
         const int m_tile = exl3_gemv_mr_row_tile(size_m);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm, warps);
+        const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
         dim3 grid(n_tiles / tpb, bszm);
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
@@ -1278,7 +1298,7 @@ bool exl3_mgemv_multirow_try_launch
         LAUNCH_MR(exl3_gemv_mr_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
                   size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list,
                   n_stride_list, had_src_list, core, tpb,
-                  num_tokens, weighted ? 1 : 0)
+                  num_tokens, weighted ? 1 : 0, batch_seg)
     }
     return true;
 }
@@ -1360,6 +1380,7 @@ bool exl3_mgemv_multirow_conv1d_try_launch
         const int m_tile = exl3_gemv_mr_row_tile(size_m);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm_out, warps);
+        const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
         const int conv_hist_i = conv_history ? 1 : 0;
         dim3 grid(n_tiles / tpb, bszm_out);
         dim3 block(warps * 32);
@@ -1371,7 +1392,7 @@ bool exl3_mgemv_multirow_conv1d_try_launch
                 pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr, size_k, size_n, size_m, \
                 size_n_list_ptr, c_list_ptr, n_stride_list_ptr, had_src_list_ptr, \
                 conv_col_off_list_ptr, conv_weight_ptr, conv_bias_ptr, conv_out_ptr, \
-                conv_dim, conv_state_size, conv_K, conv_bsz, conv_hist_i, core, tpb);
+                conv_dim, conv_state_size, conv_K, conv_bsz, conv_hist_i, core, tpb, batch_seg);
         #define LAUNCH_CONV_W(bits_val, warps_val) \
             switch (m_tile) { \
                 case 1: LAUNCH_CONV_M(bits_val, warps_val, 1) break; \
@@ -1864,7 +1885,8 @@ void exl3_moe_dec_dot
     const int E,
     const int num_tokens,
     const int core,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -1884,7 +1906,7 @@ void exl3_moe_dec_dot
         (
             A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
             C, row_off, size_n, 1, (const half*) svh_list[mat],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg,
             w_scale, pb->red_counters, S, size_n, num_tokens, out_dst, out_ld
         );
     }
@@ -1894,7 +1916,7 @@ void exl3_moe_dec_dot
         (
             A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
             C, row_off, size_n, 1, (const half*) svh_list[mat],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg
         );
     }
 }
@@ -1911,15 +1933,16 @@ static void exl3_moe_dec_launch_dot
     const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
     const int core = exl3_gemv_core_mode();
     const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, slots, warps);
+    const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     size_t smem = exl3_gemv_mr_smem_bytes(warps, 1);
 
     #define MOE_DEC_L3(bits_val, codebook, warps_val) \
         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb); \
+            pb, B_list, svh_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb, batch_seg); \
         else hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, false, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb);
+            pb, B_list, svh_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb, batch_seg);
     #define MOE_DEC_L2(bits_val, codebook) \
         switch (warps) { \
             case 4:  MOE_DEC_L3(bits_val, codebook, 4)  break; \
@@ -2128,7 +2151,8 @@ __device__ __forceinline__ void exl3_moe_dec_dot_grouped_body
     const int num_tokens,
     const int warp_id,
     const int lane,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     extern __shared__ char shared_mem[];
@@ -2143,29 +2167,33 @@ __device__ __forceinline__ void exl3_moe_dec_dot_grouped_body
     );
     if (warp_id != 0) return;
 
-    for (int ti = 0; ti < tpb; ++ti)
+    const int step = batch_seg ? tpb : 1;
+    for (int ti0 = 0; ti0 < tpb; ti0 += step)
     {
-        const int tn = tile_n + ti;
         if (lane < 16)
         {
-            #pragma unroll
-            for (int r = 0; r < M; ++r)
+            for (int ti = ti0; ti < ti0 + step; ++ti)
             {
-                if (r >= cnt) break;
-                const int64_t out_idx = (int64_t) slots[r] * size_n + tn * 16 + lane;
-                if constexpr (c_fp32)
-                    ((float*) C_base)[out_idx] = acc[ti * M + r];
-                else
-                    ((half*) C_base)[out_idx] = __float2half(acc[ti * M + r]);
+                const int tn = tile_n + ti;
+                #pragma unroll
+                for (int r = 0; r < M; ++r)
+                {
+                    if (r >= cnt) break;
+                    const int64_t out_idx = (int64_t) slots[r] * size_n + tn * 16 + lane;
+                    if constexpr (c_fp32)
+                        ((float*) C_base)[out_idx] = acc[ti * M + r];
+                    else
+                        ((half*) C_base)[out_idx] = __float2half(acc[ti * M + r]);
+                }
             }
         }
 
         __threadfence();
         int old = 0;
-        const int seg = tn / 8;
-        if (lane == 0) old = atomicAdd(seg_counters + seg, 1);
+        const int seg = (tile_n + ti0) / 8;
+        if (lane == 0) old = atomicAdd(seg_counters + seg, step);
         old = __shfl(old, 0, 32);
-        if (old != 7) continue;
+        if (old != 8 - step) continue;
 
         __threadfence();
         if (lane == 0) seg_counters[seg] = 0;
@@ -2272,7 +2300,8 @@ void exl3_moe_dec_dot_grouped
     const int n_proj,
     const int top_k,
     const int num_tokens,
-    const int tpb
+    const int tpb,
+    const bool batch_seg
 )
 {
     const int warp_id = threadIdx.x / 32;
@@ -2326,28 +2355,28 @@ void exl3_moe_dec_dot_grouped
         exl3_moe_dec_dot_grouped_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1>(
             A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, 1,
             size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters,
-            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb);
+            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb, batch_seg);
     }
     else if (cnt == 2)
     {
         exl3_moe_dec_dot_grouped_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 2>(
             A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, 2,
             size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters,
-            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb);
+            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb, batch_seg);
     }
     else if (cnt <= 4)
     {
         exl3_moe_dec_dot_grouped_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 4>(
             A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, cnt,
             size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters,
-            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb);
+            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb, batch_seg);
     }
     else
     {
         exl3_moe_dec_dot_grouped_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 8>(
             A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, cnt,
             size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters,
-            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb);
+            active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb, batch_seg);
     }
 }
 
@@ -2363,15 +2392,16 @@ static void exl3_moe_dec_launch_dot_grouped
     const int n_tiles = size_n / 16;
     const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
     const int tpb = exl3_gemv_tiles_tpb(EXL3_GEMV_CORE_TILES, device, n_tiles, slots, warps);
+    const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     size_t smem = exl3_gemv_mr_smem_bytes(warps, max_run);
 
     #define MOE_DEC_G3(bits_val, codebook, warps_val) \
         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot_grouped<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb); \
+            pb, B_list, svh_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb, batch_seg); \
         else hipLaunchKernelGGL((exl3_moe_dec_dot_grouped<bits_val, false, codebook, warps_val>), grid, block, smem, stream, \
-            pb, B_list, svh_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb);
+            pb, B_list, svh_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb, batch_seg);
     #define MOE_DEC_G2(bits_val, codebook) \
         switch (warps) { \
             case 4:  MOE_DEC_G3(bits_val, codebook, 4)  break; \
@@ -2601,7 +2631,8 @@ void exl3_moe_dec_dot
     const int max_e,
     const uintptr_t* __restrict__ suh_list,             // input rotation scales
     const int top_k,                                    // FUSE 1: slot -> token
-    const float act_limit                               // FUSE 2
+    const float act_limit,                              // FUSE 2
+    const bool batch_seg
 )
 {
     static_assert(FUSE == 1 || FUSE == 2, "exl3_moe_fx: fused-rotation forms only");
@@ -2665,7 +2696,7 @@ void exl3_moe_dec_dot
         (
             sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
             C, row_off, size_n, 1, (const half*) svh_list[mat],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg,
             w_scale, pb->red_counters, S, size_n, num_tokens, out_dst, out_ld
         );
     }
@@ -2675,7 +2706,7 @@ void exl3_moe_dec_dot
         (
             sh_a, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
             C, row_off, size_n, 1, (const half*) svh_list[mat],
-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, batch_seg
         );
     }
 }
@@ -2697,6 +2728,7 @@ static void exl3_moe_dec_launch_dot
     const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
     const int core = exl3_gemv_core_mode();
     const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, slots, warps);
+    const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     size_t smem = exl3_gemv_mr_smem_bytes(warps, 1) + (size_t) size_k * sizeof(half);
@@ -2704,10 +2736,10 @@ static void exl3_moe_dec_launch_dot
     #define MOE_DEC_L3(bits_val, codebook, warps_val) \
         if (fuse == 1) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, false, codebook, warps_val, 1>), grid, block, smem, stream, \
             pb, B_list, svh_list, sel, weights, A_src, C, nullptr, 0, size_k, size_n, S, E, num_tokens, core, tpb, min_e, max_e, \
-            suh_list, top_k, act_limit); \
+            suh_list, top_k, act_limit, batch_seg); \
         else hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val, 2>), grid, block, smem, stream, \
             pb, B_list, svh_list, sel, weights, A_src, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb, min_e, max_e, \
-            suh_list, top_k, act_limit);
+            suh_list, top_k, act_limit, batch_seg);
     #define MOE_DEC_L2(bits_val, codebook) \
         switch (warps) { \
             case 4:  MOE_DEC_L3(bits_val, codebook, 4)  break; \
@@ -2789,6 +2821,7 @@ static void exl3_moe_dec_launch_fold
     const int core = exl3_gemv_core_mode();
     const int slots = routed_slots + (fuse == 1 ? 2 * B : B);
     const int tpb = exl3_moe_fold_tpb(core, device, n_tiles, slots, routed_slots, warps);
+    const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     // Colliding routed slots computed in pairs (MR = 2) on tiles core when B > 1 and LDS permits;
@@ -2804,7 +2837,7 @@ static void exl3_moe_dec_launch_fold
             grid, block, smem, stream, K, cb, warps,
             pb, B_list, svh_list, sel, weights, A_src, C, out_dst, out_ld, size_k, size_n, S, E, B,
             core, tpb, min_e, max_e, suh_list, top_k, act_limit,
-            sh_B, sh_svh, sh_suh, sh_gu, I_sh, sh_act_limit, y, gate_w, Hi, K_sh, fast_dn);
+            sh_B, sh_svh, sh_suh, sh_gu, I_sh, sh_act_limit, y, gate_w, Hi, K_sh, fast_dn, batch_seg);
     };
     auto dispatch_t = [&](auto kfuse, auto kmr) {
         if (tpb == 4) dispatch(kfuse, kmr, std::integral_constant<int, 4>{});
