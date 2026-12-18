@@ -164,6 +164,11 @@ class MoeCpuTuning:
         assert self.arena_huge in ("", "2m", "1g"), "EXL3_MOE_ARENA_HUGE must be 2m or 1g"
         if self.arena_huge and os.name == "nt":
             raise RuntimeError("EXL3_MOE_ARENA_HUGE is Linux-only (hugetlbfs memfd); unset it on Windows")
+        # Windows counterpart, opt-in while it has seen little hardware: with EXL3_MOE_PINNED_ARENA=1
+        # (and EXL3_MOE_ARENA_HUGEPAGE left on), create the named sections with SEC_LARGE_PAGES so
+        # the worker's CPU kernels read the arena on 2 MiB pages. Any chunk that cannot be served on
+        # large pages is a regular section as before
+        self.arena_shared_large = os.environ.get("EXL3_MOE_ARENA_SHARED_LARGE", "0") != "0"
         # Batched reconstruct tier for the streamed heavy experts (see moe_batch_recon.py):
         # experts too hot for the fused kernel are dequantized in groups with one launch per
         # projection and run through padded bmm. EXL3_MOE_STREAM_BATCH_RECON=0 restores the
@@ -415,6 +420,40 @@ def _win32_enable_lock_memory_privilege() -> bool:
         kernel32.CloseHandle(token)
 
 
+def _win32_large_pages_available() -> bool:
+    """Whether this process can allocate large pages: GetLargePageMinimum is nonzero and
+    SeLockMemoryPrivilege could be enabled on the process token. Decided once per process;
+    the allocators rely on the privilege being enabled as a side effect."""
+    import ctypes
+
+    global _WIN32_LARGE_PAGE_SUPPORT
+    if _WIN32_LARGE_PAGE_SUPPORT is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+        kernel32.GetLargePageMinimum.restype = ctypes.c_size_t
+        large_page_min = kernel32.GetLargePageMinimum()
+        _WIN32_LARGE_PAGE_SUPPORT = bool(large_page_min) and _win32_enable_lock_memory_privilege()
+        if not _WIN32_LARGE_PAGE_SUPPORT and os.environ.get("EXL3_MOE_ARENA_DEBUG"):
+            print(" -- arena: MEM_LARGE_PAGES unavailable "
+                  f"(GetLargePageMinimum={large_page_min}, SeLockMemoryPrivilege "
+                  "not enabled); arena chunks will use regular pages", flush = True)
+    return _WIN32_LARGE_PAGE_SUPPORT
+
+
+def _win32_large_page_sizes(size: int, min_size: int, granularity: int):
+    """Request sizes for a large-page allocation: `size` rounded up to the large-page
+    granularity, then halved -- kept granularity-aligned, since a large-page request that is
+    not a multiple of GetLargePageMinimum() fails with ERROR_INVALID_PARAMETER -- down to
+    `min_size`, which gets one attempt of its own even when it is not a halving step. Shared
+    by the private (VirtualAlloc) and the shared-section allocators."""
+    want = (size + granularity - 1) // granularity * granularity
+    floor = (min_size + granularity - 1) // granularity * granularity
+    while True:
+        yield want
+        if want <= floor:
+            return
+        want = max(((want >> 1) // granularity) * granularity, floor)
+
+
 def _win32_large_page_alloc(size: int, min_size: int):
     """Allocate MEM_LARGE_PAGES memory of up to `size` bytes, halving the request on each
     failure down to `min_size`, and return the largest buffer obtained (a ctypes byte array
@@ -428,20 +467,11 @@ def _win32_large_page_alloc(size: int, min_size: int):
     import ctypes
     import weakref
 
-    global _WIN32_LARGE_PAGE_SUPPORT
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
-    kernel32.GetLargePageMinimum.restype = ctypes.c_size_t
-
-    if _WIN32_LARGE_PAGE_SUPPORT is None:
-        large_page_min = kernel32.GetLargePageMinimum()
-        _WIN32_LARGE_PAGE_SUPPORT = bool(large_page_min) and _win32_enable_lock_memory_privilege()
-        if not _WIN32_LARGE_PAGE_SUPPORT and os.environ.get("EXL3_MOE_ARENA_DEBUG"):
-            print(" -- arena: MEM_LARGE_PAGES unavailable "
-                  f"(GetLargePageMinimum={large_page_min}, SeLockMemoryPrivilege "
-                  "not enabled); arena chunks will use regular pages", flush = True)
-    if not _WIN32_LARGE_PAGE_SUPPORT:
+    if not _win32_large_pages_available():
         return None
 
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    kernel32.GetLargePageMinimum.restype = ctypes.c_size_t
     granularity = kernel32.GetLargePageMinimum()
     MEM_RESERVE = 0x2000
     MEM_COMMIT = 0x1000
@@ -452,15 +482,12 @@ def _win32_large_page_alloc(size: int, min_size: int):
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
     kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
 
-    want = (size + granularity - 1) // granularity * granularity
-    floor = (min_size + granularity - 1) // granularity * granularity
     addr = None
-    while True:
+    for want in _win32_large_page_sizes(size, min_size, granularity):
         addr = kernel32.VirtualAlloc(
             None, want, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)
-        if addr or want <= floor:
+        if addr:
             break
-        want = max(((want >> 1) // granularity) * granularity, floor)
     if not addr:
         return None
     buf = (ctypes.c_uint8 * want).from_address(addr)
@@ -469,6 +496,123 @@ def _win32_large_page_alloc(size: int, min_size: int):
         print(f" -- arena: MEM_LARGE_PAGES negotiated down to {want >> 20} MiB "
               f"(asked {size >> 20} MiB)", flush = True)
     return buf
+
+
+# Pinned arena on large pages (Windows, EXL3_MOE_ARENA_SHARED_LARGE=1): the parent has to open
+# the worker's chunks by name, which a MEM_LARGE_PAGES VirtualAlloc cannot offer, so these chunks
+# are named pagefile-backed sections created with SEC_LARGE_PAGES instead. Both sides get the
+# view as a plain ctypes byte array, the same object type _win32_large_page_alloc returns: it
+# supports the buffer protocol on every Python version (memoryview / torch.frombuffer), and a
+# weakref.finalize on it unmaps the view and closes the section handle only once the last
+# reference is gone -- torch.frombuffer keeps the array alive, so no tensor can outlive the
+# mapping it points into.
+
+_FILE_MAP_ALL_ACCESS = 0xF001F
+_FILE_MAP_LARGE_PAGES = 0x20000000
+
+
+def _win32_section_api():
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    kernel32.GetLargePageMinimum.restype = ctypes.c_size_t
+    kernel32.CreateFileMappingW.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR]
+    kernel32.CreateFileMappingW.restype = wintypes.HANDLE
+    kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+    kernel32.MapViewOfFile.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
+    kernel32.MapViewOfFile.restype = ctypes.c_void_p
+    kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel32
+
+
+def _win32_section_array(kernel32, handle, addr: int, size: int):
+    """ctypes byte array over a mapped view; unmaps the view and closes the handle when the
+    array is garbage-collected"""
+    import ctypes
+    import weakref
+    buf = (ctypes.c_uint8 * size).from_address(addr)
+    def release(addr = addr, handle = handle):
+        kernel32.UnmapViewOfFile(addr)
+        kernel32.CloseHandle(handle)
+    weakref.finalize(buf, release)
+    return buf
+
+
+def _win32_large_section_alloc(size: int, min_size: int, name: str):
+    """Worker side: create the named section `name` with SEC_LARGE_PAGES, of up to `size`
+    bytes, on the same halving ladder as _win32_large_page_alloc, and map it with large pages.
+    Returns the ctypes byte array over the view, or None when large pages are unavailable or
+    no size down to `min_size` can be supplied (the caller falls back to a regular section)."""
+    import ctypes
+
+    if not _win32_large_pages_available():
+        return None
+    kernel32 = _win32_section_api()
+    granularity = kernel32.GetLargePageMinimum()
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    PAGE_READWRITE = 0x04
+    SEC_COMMIT = 0x08000000
+    SEC_LARGE_PAGES = 0x80000000
+    for want in _win32_large_page_sizes(size, min_size, granularity):
+        # Large pages are allocated (physically contiguous 2 MiB runs) when the section is created
+        handle = kernel32.CreateFileMappingW(
+            INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+            want >> 32, want & 0xFFFFFFFF, name)
+        if not handle:
+            continue
+        addr = kernel32.MapViewOfFile(handle, _FILE_MAP_ALL_ACCESS | _FILE_MAP_LARGE_PAGES, 0, 0, want)
+        if not addr:
+            # The section exists but cannot be mapped on large pages here (pre-1703 Windows has no
+            # FILE_MAP_LARGE_PAGES): a smaller size would not help, use a regular section
+            kernel32.CloseHandle(handle)
+            return None
+        if want < size and os.environ.get("EXL3_MOE_ARENA_DEBUG"):
+            print(f" -- arena: SEC_LARGE_PAGES section negotiated down to {want >> 20} MiB "
+                  f"(asked {size >> 20} MiB)", flush = True)
+        return _win32_section_array(kernel32, handle, addr, want)
+    return None
+
+
+class _Win32SectionView:
+    """Parent side of a SEC_LARGE_PAGES chunk, with the part of the SharedMemory surface that
+    _attach_chunk / _pin_pending_chunk / shutdown use (.buf, .close()). close() only drops this
+    object's reference to the array: the mapping goes away when the last tensor built over it
+    does, never under one."""
+
+    def __init__(self, buf):
+        self.buf = buf
+
+    def close(self):
+        self.buf = None
+
+
+def _win32_open_large_section(name: str, size: int) -> _Win32SectionView:
+    """Parent side: open the worker's SEC_LARGE_PAGES section `name` and map `size` bytes of it.
+    Raises OSError when the section cannot be opened or mapped."""
+    import ctypes
+    # Windows 11 25H2 maps a FILE_MAP_LARGE_PAGES view of another process's SEC_LARGE_PAGES
+    # section without SeLockMemoryPrivilege enabled here; enable it anyway (best effort, no
+    # cost) in case other builds check the mapping process too
+    _win32_large_pages_available()
+    kernel32 = _win32_section_api()
+    handle = kernel32.OpenFileMappingW(_FILE_MAP_ALL_ACCESS, False, name)
+    if not handle:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"OpenFileMappingW({name}) failed: {ctypes.FormatError(err)}")
+    addr = kernel32.MapViewOfFile(handle, _FILE_MAP_ALL_ACCESS | _FILE_MAP_LARGE_PAGES, 0, 0, size)
+    if not addr:
+        # The parent maps the chunk only to page-lock it for DMA and never runs the CPU kernels
+        # over it, so a regular-page view of the same physical pages serves just as well
+        addr = kernel32.MapViewOfFile(handle, _FILE_MAP_ALL_ACCESS, 0, 0, size)
+    if not addr:
+        err = ctypes.get_last_error()
+        kernel32.CloseHandle(handle)
+        raise OSError(err, f"MapViewOfFile({name}, {size >> 20} MiB) failed: {ctypes.FormatError(err)}")
+    return _Win32SectionView(_win32_section_array(kernel32, handle, addr, size))
 
 
 def _fractional_native_subset(native, q, p, e):
@@ -561,7 +705,9 @@ class _HugeArena:
         """shared: back each chunk with shared memory and publish it over `conn` as
         ("chunk", index, size, name) so the parent can map the same pages and page-lock them
         for DMA: Linux sends a memfd descriptor after the message (SCM_RIGHTS, name = None),
-        Windows a named pagefile section. huge: "2m"/"1g" requests hugetlbfs memfds (Linux)."""
+        Windows a named pagefile section, with a trailing True when the section was created on
+        large pages (EXL3_MOE_ARENA_SHARED_LARGE). huge: "2m"/"1g" requests hugetlbfs memfds
+        (Linux)."""
         self.shared = shared
         self.huge = huge
         self.conn = conn
@@ -575,10 +721,26 @@ class _HugeArena:
         self.lazy = not shared and os.name != "nt"
         self.written = 0
         self.checked = 0
-        self.win32_large_bytes = 0   # bytes of chunks backed by MEM_LARGE_PAGES (Windows)
+        self.win32_large_bytes = 0   # bytes of chunks on large pages (Windows, MEM_ or SEC_LARGE_PAGES)
         # Largest MEM_LARGE_PAGES request still worth making (Windows), None until the first
         # attempt: the size the last chunk was served at, or below the smallest size that failed
         self.win32_large_ceiling = None
+
+    def _large_chunk(self, size, min_bytes, alloc):
+        """Windows large-page chunk of up to `size` bytes through `alloc(size, floor)` (private
+        MEM_LARGE_PAGES or a SEC_LARGE_PAGES section), or None. The request starts at the size
+        the previous chunk was served at and is skipped once the smallest size has failed, or when
+        the placement needs more than any size that still works (without touching what is
+        remembered for the chunks after it)"""
+        floor = max(self.WIN32_LARGE_FLOOR, min_bytes)
+        ceiling = self.win32_large_ceiling
+        if ceiling is not None and ceiling < floor:
+            return None
+        m = alloc(size if ceiling is None else min(size, ceiling), floor)
+        self.win32_large_ceiling = len(m) if m is not None else floor // 2
+        if m is not None:
+            self.win32_large_bytes += len(m)
+        return m
 
     def _new_chunk(self, min_bytes):
         import mmap, os
@@ -598,14 +760,25 @@ class _HugeArena:
                     f"{avail_phys >> 20} MiB of physical RAM and {avail_commit >> 20} MiB of commit "
                     f"are available. Free RAM, offload fewer experts, or unset EXL3_MOE_PINNED_ARENA.")
             name = f"exl3_moe_arena_{os.getpid()}_{index}"
-            try:
-                m = mmap.mmap(-1, size, tagname = name)
-            except OSError as e:
-                raise RuntimeError(
-                    f"CPU MoE pinned arena: cannot create the {size >> 20} MiB section for chunk "
-                    f"{index} ({e.strerror}). Free RAM or commit, or unset EXL3_MOE_PINNED_ARENA.") from e
+            m = None
+            if TUNING.arena_shared_large and TUNING.arena_hugepage:
+                m = self._large_chunk(size, min_bytes,
+                                      lambda s, f: _win32_large_section_alloc(s, f, name))
+            if m is not None:
+                # Only large-page chunks carry the flag, so the parent opens them with
+                # _win32_open_large_section and everything else keeps the SharedMemory path
+                size = len(m)
+                msg = ("chunk", index, size, name, True)
+            else:
+                try:
+                    m = mmap.mmap(-1, size, tagname = name)
+                except OSError as e:
+                    raise RuntimeError(
+                        f"CPU MoE pinned arena: cannot create the {size >> 20} MiB section for chunk "
+                        f"{index} ({e.strerror}). Free RAM or commit, or unset EXL3_MOE_PINNED_ARENA.") from e
+                msg = ("chunk", index, size, name)
             if self.conn is not None:
-                self.conn.send(("chunk", index, size, name))
+                self.conn.send(msg)
         elif self.shared:
             flags = 0
             if self.huge == "1g":
@@ -655,14 +828,8 @@ class _HugeArena:
             # ladder from the top again, and stop asking once the smallest size has failed
             m = None
             if TUNING.arena_hugepage:
-                floor = max(self.WIN32_LARGE_FLOOR, min_bytes)
-                ceiling = self.win32_large_ceiling
-                if ceiling is None or ceiling >= floor:
-                    m = _win32_large_page_alloc(size if ceiling is None else min(size, ceiling), floor)
-                    self.win32_large_ceiling = len(m) if m is not None else floor // 2
-            if m is not None:
-                self.win32_large_bytes += len(m)
-            else:
+                m = self._large_chunk(size, min_bytes, _win32_large_page_alloc)
+            if m is None:
                 m = mmap.mmap(-1, size)
         else:
             m = mmap.mmap(-1, size, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_WRITE)
@@ -1278,7 +1445,7 @@ class MoeCpuHost:
                 self.layer_auxloc.append(msg[2] if len(msg) > 2 else None)
                 self.acked += 1
             elif msg[0] == "chunk":
-                self._attach_chunk(msg[1], msg[2], msg[3])
+                self._attach_chunk(*msg[1:])
             return True
         if not self.proc.is_alive():
             raise RuntimeError("CPU MoE worker process died")
@@ -1307,20 +1474,33 @@ class MoeCpuHost:
                       f"segment; experts in it and the remaining chunks use the staged path", flush = True)
 
 
-    def _attach_chunk(self, index, size, name):
+    def _attach_chunk(self, index, size, name, large = False):
         """Pinned arena: map arena chunk `index` (Linux: descriptor sent right after the
-        ("chunk", ...) message; Windows: section `name`) and page-lock the chunk before it. The
-        worker fills its chunks strictly in order, so a chunk is complete once its successor is
-        published; the last one is page-locked when loading is done (ensure_started). A chunk is
-        never page-locked while the worker writes it: on Windows the driver's per-page probe
-        rewrites each page's first byte, and a concurrent write there is lost. Registration still
-        overlaps the rest of the load. Any failure closes the mapping before the error leaves
-        this frame."""
+        ("chunk", ...) message; Windows: section `name`, created on large pages when `large`) and
+        page-lock the chunk before it. The worker fills its chunks strictly in order, so a chunk
+        is complete once its successor is published; the last one is page-locked when loading is
+        done (ensure_started). A chunk is never page-locked while the worker writes it: on Windows
+        the driver's per-page probe rewrites each page's first byte, and a concurrent write there
+        is lost. Registration still overlaps the rest of the load. Any failure closes the mapping
+        before the error leaves this frame."""
         import mmap
         import socket
         self._pin_pending_chunk()
         assert index == len(self.arena_maps), "arena chunk published out of order"
-        if name is not None:
+        if large:
+            if self.arena_registered is not None:
+                m = None   # nothing past the first unpinned chunk is mapped (see below)
+            else:
+                try:
+                    m = _win32_open_large_section(name, size)
+                except OSError as e:
+                    # The worker made the chunk and keeps using it; only the DMA shortcut is
+                    # lost, so stage this chunk and the rest instead of failing the load
+                    self._stage_from(index, f"large-page chunk {index} could not be mapped ({e}); "
+                                            f"experts in it and the remaining chunks use the staged path. "
+                                            f"Unset EXL3_MOE_ARENA_SHARED_LARGE to page-lock regular sections")
+                    return
+        elif name is not None:
             # Opening by name fails loudly if the worker already dropped the section
             m = shared_memory.SharedMemory(name = name)
         else:
@@ -1335,11 +1515,20 @@ class MoeCpuHost:
         if self.arena_registered is not None:
             # Page-locked memory ran out at an earlier chunk: nothing past it is pinned, and the
             # mapping is not needed either (the staged path reads the arena in the worker)
-            m.close()
+            if m is not None:
+                m.close()
             self.arena_maps.append(None)
             self.arena_views.append(None)
             return
         self._arena_pending = (index, size, name, m)
+
+    def _stage_from(self, index, message):
+        """Stop page-locking at chunk `index`: it and every later chunk stay unmapped here, and
+        the experts in them use the staged path"""
+        self.arena_registered = index
+        self.arena_maps.append(None)
+        self.arena_views.append(None)
+        print(f" !! CPU MoE pinned arena: {message}", flush = True)
 
     def _pin_pending_chunk(self):
         """Page-lock the chunk published last (see _attach_chunk), once the worker has finished it"""
@@ -1347,6 +1536,7 @@ class MoeCpuHost:
             return
         index, size, name, m = self._arena_pending
         self._arena_pending = None
+        large = isinstance(m, _Win32SectionView)
         view = None
         try:
             # count = size // 2: a section opened by name reports its page-rounded size, and
@@ -1361,12 +1551,16 @@ class MoeCpuHost:
                 # The driver has no page-locked memory left for this process (WDDM and WSL2 cap
                 # it at about half of RAM; the KV tiers and other processes share the budget).
                 # Not a fault: keep what is pinned, stage the rest
-                self.arena_registered = index
-                self.arena_maps.append(None)
-                self.arena_views.append(None)
-                print(f" !! CPU MoE pinned arena: no page-locked memory left for chunk {index} "
-                      f"({index * (size >> 20)} MiB registered); experts in the remaining chunks "
-                      f"use the staged path", flush = True)
+                self._stage_from(index, f"no page-locked memory left for chunk {index} "
+                                        f"({index * (size >> 20)} MiB registered); experts in the "
+                                        f"remaining chunks use the staged path")
+                return
+            if large:
+                # A driver that refuses to page-lock large-page memory refuses every chunk: same
+                # outcome, staged from here on, with the switch that avoids it next time
+                self._stage_from(index, f"large-page chunk {index} could not be page-locked ({e}); "
+                                        f"experts in it and the remaining chunks use the staged path. "
+                                        f"Unset EXL3_MOE_ARENA_SHARED_LARGE to page-lock regular sections")
                 return
             raise RuntimeError(
                 f"CPU MoE pinned arena: chunk {index} ({size >> 20} MiB) could not be attached "
