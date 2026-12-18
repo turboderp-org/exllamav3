@@ -264,6 +264,13 @@ def _gr_gate_4stream_kernel(
 # order, so the output is bit-identical
 _rocm_gate_bd = int(os.environ.get("EXL3_ROCM_GR_GATE_BD", "64"))
 assert _rocm_gate_bd in (32, 64), "EXL3_ROCM_GR_GATE_BD must be 32 or 64"
+# EXL3_ROCM_GR_DOTS_BK: K tile width of _gr_dots_split_h_kernel on ROCm (unset/0 = auto: 64 on gfx12+,
+# 32 elsewhere; 32 or 64 forces the tile). Wider BK=64 with 8 warps / 2 stages halves K iterations and
+# cuts _gr_dots_split_h_kernel latency by 20-56% across R=128..4096 on RDNA4 (different reduction tree
+# -> deterministic, not bit-identical to BK=32).
+_rocm_dots_bk_env = os.environ.get("EXL3_ROCM_GR_DOTS_BK", "").strip()
+_rocm_dots_bk = int(_rocm_dots_bk_env) if _rocm_dots_bk_env else 0
+assert _rocm_dots_bk in (0, 32, 64), "EXL3_ROCM_GR_DOTS_BK must be unset, 0, 32, or 64"
 
 
 def _ws(dev, shape, dtype):
@@ -346,7 +353,11 @@ def gr_mix_triton(
         r_bucket = 0 if sub <= 1024 else 1
         gb10 = not ROCM and device_capability(dev) == (12, 1)
         if ROCM:
-            dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
+            use_bk64 = (_rocm_dots_bk == 64) or (_rocm_dots_bk == 0 and device_capability(dev)[0] >= 12)
+            if use_bk64 and D % 64 == 0:
+                dots_cands = [(32, 64, 8, 2), (32, 32, 4, 1)]
+            else:
+                dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
         elif gb10 and r_bucket == 0:
             # GB10 (few SMs, unified memory): wider row tiles win despite the smaller grid, most of all on
             # short chunks

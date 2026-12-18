@@ -833,6 +833,10 @@ kernel at every row count.
 
 Column tile width (32 or 64) of the gated-residual gate kernel (`_gr_gate_4stream_kernel`) in the prefill fast path on ROCm. Every program reloads its slice of the up-projection for all four streams, so the 32-wide tile reads it about twice as often. With 64 the kernel takes 475 µs instead of 815 µs at 4096 rows on an R9700 (Qwen3.8-Flash-Next, hidden 2560), and 25 to 45 % less at 128 to 8192 rows and hidden 2048. The tile width only decides which columns a program covers, so the output is bit-identical. Falls back to 32 when the hidden size is not a multiple of 64.
 
+### `EXL3_ROCM_GR_DOTS_BK` (default: auto, `64` on `gfx12+`, `32` elsewhere)
+
+K-dimension tile width (`32` or `64`) of `_gr_dots_split_h_kernel` in the gated-residual prefill fast path on ROCm. On RDNA4 (`gfx12+`), `(BK=64, 8 warps, 2 stages)` cuts kernel latency by 20–56 % across hidden sizes 2048–4096 and prefill lengths 1024–8192 (+1.9 % on 1x R9700 A3B 8k prefill, +2.7 % on 3x R9700 TP3). Falls back to `32` when the hidden size is not a multiple of 64. Deterministic, not bit-identical on prefill (different K-reduction width; decode is unaffected and bit-identical). Set to `32` to restore the original tile.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
