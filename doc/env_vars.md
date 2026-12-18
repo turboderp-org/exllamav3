@@ -918,6 +918,27 @@ Debug: after every landed transfer, read the expert back and compare it with the
 promotion's GPU slot tensors; a demotion's packed arena bytes and aux copies). Synchronizes and
 reads the checkpoint per transfer, so it is for short runs.
 
+### `EXL3_MOE_CPU_SPLIT_AUTO` (default: unset), `EXL3_MOE_CPU_SPLIT_MAP` (default: unset), `EXL3_MOE_CPU_SPLIT_MIN` / `EXL3_MOE_CPU_SPLIT_MAX`
+
+Optional per-layer non-uniform CPU split counts for `--moe_cpu_split` (main `text` component
+only; leaves draft components and uniform split untouched when unset). Preserves the exact total
+CPU expert count (`N_layers * moe_cpu_split`) while shifting CPU slots away from high-entropy
+early MoE layers onto heavily skewed middle/deep layers.
+
+- `EXL3_MOE_CPU_SPLIT_AUTO=freq`: global top-frequency allocation using `EXL3_MOE_CPU_SPLIT_STATS`
+  (accepts both flat `{layer_key: counts}` and `{"layers": ...}` files) or, when unset, the saved
+  session profile in `~/.cache/exllamav3/expert_stats/`.
+- `EXL3_MOE_CPU_SPLIT_AUTO=equal` or `equal:<batch>` (default batch `8`): discrete minimax
+  water-filling that equalizes expected unique CPU experts per pass across layers.
+- `EXL3_MOE_CPU_SPLIT_MAP=/path/to/map.json`: explicit `{layer_key: split_k}` override (clamped to
+  `[0, num_experts - 1]`; unlisted layers keep `moe_cpu_split`).
+- `EXL3_MOE_CPU_SPLIT_MIN` / `EXL3_MOE_CPU_SPLIT_MAX`: optional per-layer bounds for auto mode.
+
+Because per-layer VRAM and CPU arena slices are allocated at model load, auto mode requires an
+existing stats profile: if none is present yet on the first run, the model loads with uniform
+split while saving routing stats, and the next load picks up the per-layer allocation (logged as
+`CPU split auto-allocation (...)`).
+
 ### `EXL3_HOST_MEM_RESERVE_MB` (default: `2048`)
 
 Host-memory guard for the large CPU allocations (CPU MoE expert arena chunks, the n-gram table

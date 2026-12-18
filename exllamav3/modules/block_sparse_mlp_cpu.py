@@ -469,6 +469,104 @@ def _split_promote_verify(m, t):
                 f"demote verify failed: {key}.{an} (arena)"
 
 
+def _resolve_layer_split_k(ip, config, comp: str, layer_key: str, default_k: int, num_experts: int, topk: int) -> int:
+    """Optional per-layer non-uniform CPU split count, preserving total budget (N_layers * default_k).
+
+    Controlled by:
+      - EXL3_MOE_CPU_SPLIT_MAP=/path/to/map.json  (explicit {layer_key: split_k})
+      - EXL3_MOE_CPU_SPLIT_AUTO=freq | equal | equal:<batch>  (auto-derived from routing stats)
+      - EXL3_MOE_CPU_SPLIT_MIN / EXL3_MOE_CPU_SPLIT_MAX  (optional per-layer bounds)
+    Returns default_k unchanged when neither env var is set or for non-main components."""
+    if default_k <= 0 or comp != "text":
+        return default_k
+    map_path = os.environ.get("EXL3_MOE_CPU_SPLIT_MAP", "").strip()
+    auto_mode = os.environ.get("EXL3_MOE_CPU_SPLIT_AUTO", "").strip().lower()
+    if not map_path and auto_mode in ("", "0", "false", "off", "uniform"):
+        return default_k
+
+    min_k = max(0, int(os.environ.get("EXL3_MOE_CPU_SPLIT_MIN", 0)))
+    max_k = min(num_experts - 1, int(os.environ.get("EXL3_MOE_CPU_SPLIT_MAX", num_experts - 1)))
+    stats_path = os.environ.get("EXL3_MOE_CPU_SPLIT_STATS", "").strip()
+    cache_key = (comp, default_k, num_experts, map_path, auto_mode, min_k, max_k, stats_path)
+    cached = getattr(ip, "_moe_cpu_split_per_layer", None)
+    if cached is None or cached[0] != cache_key:
+        import json
+        per_layer = {}
+        if map_path:
+            raw = json.load(open(map_path))
+            per_layer = {k: max(0, min(num_experts - 1, int(v))) for k, v in raw.items()}
+            print(f" -- CPU split per-layer map loaded ({len(per_layer)} layers): {map_path}")
+        else:
+            if stats_path and os.path.exists(stats_path):
+                raw = json.load(open(stats_path))
+                stats = raw["layers"] if isinstance(raw, dict) and isinstance(raw.get("layers"), dict) else raw
+            else:
+                stats = _expert_stats_load(config, num_experts)
+            valid = {
+                k: c for k, c in stats.items()
+                if isinstance(c, list) and len(c) == num_experts and sum(c) > 0
+            }
+            if valid:
+                n_layers = len(valid)
+                total_cpu = n_layers * min(default_k, num_experts - 1)
+                eff_min = min(min_k, max_k)
+                p_map = {}
+                for k, counts in valid.items():
+                    tot = float(sum(counts))
+                    p_map[k] = sorted((c / tot for c in counts), reverse = True)
+
+                if auto_mode == "freq":
+                    # Global top-frequency allocation: keep the (N * E - total_cpu) hottest (layer, expert) pairs on GPU
+                    per_layer = {k: eff_min for k in valid}
+                    rem = total_cpu - n_layers * eff_min
+                    if rem > 0:
+                        cold_cands = []
+                        for k, p in p_map.items():
+                            for c_idx in range(eff_min, max_k):
+                                cold_cands.append((p[num_experts - 1 - c_idx], k))
+                        cold_cands.sort(key = lambda x: x[0])
+                        for _, k in cold_cands[:rem]:
+                            per_layer[k] += 1
+                elif auto_mode.startswith("equal"):
+                    # Discrete minimax water-filling: equalize expected unique CPU experts per pass across layers
+                    import heapq
+                    parts = auto_mode.split(":")
+                    batch = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8
+                    sels = max(1, batch * max(1, topk))
+                    per_layer = {k: eff_min for k in valid}
+                    cur = {
+                        k: sum(1.0 - (1.0 - pe) ** sels for pe in p_map[k][num_experts - eff_min:])
+                        for k in valid
+                    }
+                    rem = total_cpu - n_layers * eff_min
+                    heap = []
+                    for k in valid:
+                        if per_layer[k] < max_k:
+                            pe = p_map[k][num_experts - 1 - per_layer[k]]
+                            heapq.heappush(heap, (cur[k] + (1.0 - (1.0 - pe) ** sels), k))
+                    for _ in range(max(0, rem)):
+                        if not heap:
+                            break
+                        new_val, k = heapq.heappop(heap)
+                        cur[k] = new_val
+                        per_layer[k] += 1
+                        if per_layer[k] < max_k:
+                            pe = p_map[k][num_experts - 1 - per_layer[k]]
+                            heapq.heappush(heap, (cur[k] + (1.0 - (1.0 - pe) ** sels), k))
+                else:
+                    print(f" !! Unknown EXL3_MOE_CPU_SPLIT_AUTO={auto_mode!r}; using uniform split={default_k}")
+
+                if per_layer:
+                    vals = sorted(per_layer.values())
+                    print(
+                        f" -- CPU split auto-allocation ({auto_mode}, budget={sum(vals)} across {len(vals)} layers): "
+                        f"min={vals[0]}, median={vals[len(vals)//2]}, max={vals[-1]}"
+                    )
+        ip._moe_cpu_split_per_layer = (cache_key, per_layer)
+        cached = ip._moe_cpu_split_per_layer
+    return int(cached[1].get(layer_key, default_k))
+
+
 def cpu_budget(infer_params) -> tuple[int, int]:
     """CPU expert budget of the component being loaded (infer_params.moe_cpu_component), as (whole layers, tail
     experts per layer): the main model's own settings, or the draft ones for any other component sharing the config
@@ -564,6 +662,7 @@ class BlockSparseMLP_CPU:
         comp = getattr(ip, "moe_cpu_component", "text")
         budget, split_k = cpu_budget(ip)
         assert not (budget and split_k), _EXCLUSIVE
+        split_k = _resolve_layer_split_k(ip, self.config, comp, self.key, split_k, self.num_experts, self.num_experts_per_tok)
         split_layers = int(os.environ.get("EXL3_MOE_CPU_SPLIT_LAYERS", 0))
         if split_layers and getattr(ip, "moe_cpu_split_assigned", 0) >= split_layers:
             split_k = 0
