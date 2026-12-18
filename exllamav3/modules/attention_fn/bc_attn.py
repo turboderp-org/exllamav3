@@ -943,7 +943,7 @@ def _qsa_module_eligible(m):
     idx = getattr(m, "qsa_indexer", None)
     if idx is None:
         return True
-    p = idx.index_qk_proj
+    p = getattr(idx, "index_qk_proj", None)
     # The rotary width is the sin/cos table width, 2 * len(inv_freq) (rope_settings.rotate_dims
     # is the rotation-section count, not a width)
     rd = 2 * m.rope.inv_freq.numel() if (m.rope is not None and m.rope.inv_freq is not None) else 0

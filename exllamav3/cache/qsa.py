@@ -169,20 +169,30 @@ class QSAPlanes:
         self.free()
         try:
             if self.sysmem:
-                specs = self._kv_sysmem_specs() + [(self.raw_k_shape, torch.half)]
+                specs = self._kv_sysmem_specs()
+                if self.compress_ratio > 1:
+                    specs = specs + [(self.raw_k_shape, torch.half)]
                 self._arena, self._host_slices, views = alloc_sysmem_views(
                     specs, device, what = f"QSA sysmem KV cache (layer {getattr(self.attention, 'layer_idx', '?')})",
                 )
                 self.device = device
-                kv_views = views[:-1]
+                if self.compress_ratio > 1:
+                    kv_views = views[:-1]
+                    self.raw_k = views[-1]
+                else:
+                    kv_views = views
                 self._set_kv_sysmem_views(kv_views)
-                self.raw_k = views[-1]
                 if self.hot_tokens > 0 and kv_views:
                     self.hot = QSAHotCache(kv_views, self.hot_tokens // self.compress_ratio, self.compress_ratio)
+                self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                if self.compress_ratio == 1:
+                    self.raw_k = self.pooled
             else:
                 super().alloc(device)
-                self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.half, device = device)
-            self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                self.raw_k = self.pooled if self.compress_ratio == 1 else torch.zeros(
+                    self.raw_k_shape, dtype = torch.half, device = device
+                )
         except BaseException:
             self.free()
             raise
@@ -213,7 +223,8 @@ class QSAPlanes:
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
         super().copy_page(source, from_page, to_page, num_tokens)
-        self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
+        if self.raw_k is not self.pooled:
+            self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
         nb = (num_tokens + self.compress_ratio - 1) // self.compress_ratio
         self.pooled[to_page, :nb].copy_(source.pooled[from_page, :nb], non_blocking = True)
         if self.hot is not None:
@@ -234,7 +245,8 @@ class QSAPlanes:
 
     @override
     def get_tensors(self):
-        return super().get_tensors() + [self.raw_k, self.pooled]
+        planes = [self.pooled] if self.raw_k is self.pooled else [self.raw_k, self.pooled]
+        return super().get_tensors() + planes
 
     @override
     def get_archive_tensors(self):
@@ -255,8 +267,8 @@ class QSAPlanes:
                 ) if self.hot_tokens > 0 and self._kv_sysmem_specs() else 0
             )
             return pooled + hot_vram
-        return super().storage_size() + \
-            int(np.prod(self.raw_k_shape) * torch.half.itemsize) + pooled
+        raw = 0 if self.compress_ratio == 1 else int(np.prod(self.raw_k_shape) * torch.half.itemsize)
+        return super().storage_size() + raw + pooled
 
 
 class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
