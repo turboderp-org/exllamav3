@@ -340,19 +340,20 @@ class Model_LSMixin(ABC):
                         x_device = torch.device("cpu") if module.caps.get("prefer_cpu") or module.caps.get("x_cpu") else \
                             torch.device(active_devices[current_device_i])
 
-                        # Set VRAM limit if new device
+                        # Set VRAM limit if new device (skip devices already budgeted, e.g. attn_dev,
+                        # because set_memory_fraction_use adds current memory_reserved on top of use)
                         if load_device != torch.device("cpu") and load_device != prev_load_device:
                             prev_load_device = load_device
                             i = active_devices[current_device_i]
-                            if i not in touched_devices:
-                                touched_devices.append(i)
-                            i = active_devices[current_device_i]
-                            if reserve_per_device is not None:
-                                device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
-                            elif use_per_device is not None:
-                                device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
-                            else:
-                                raise RuntimeError("Logic error")
+                            if i not in device_budget:
+                                if i not in touched_devices:
+                                    touched_devices.append(i)
+                                if reserve_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
+                                elif use_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
+                                else:
+                                    raise RuntimeError("Logic error")
 
                         # (Re)create or backup hidden state (metadata)
                         if dummy_state is None:
