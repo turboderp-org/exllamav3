@@ -1,6 +1,7 @@
 from __future__ import annotations
 import torch
 from . import Linear
+from ..util.device_copy import host_to_device
 
 class MultiLinear:
     def __init__(
@@ -120,19 +121,28 @@ class SlicedMultiLinear:
         self.had_src_list = torch.tensor(srcs, dtype = torch.int32, device = device)
         # CPU descriptor for the C++ graph builders: target, column offset, width, row stride, source
         self.meta = torch.tensor([targets, offsets, slice_widths, strides, srcs], dtype = torch.int32)
+        self._out_features = tuple(l.out_features for l in linears)
+        self._c_ptrs_cache = {}
 
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""
         assert len(outputs) == self.num_src
-        ptrs = []
-        for t, n0 in zip(self.slice_targets, self.slice_offsets):
-            o = outputs[t]
-            assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
-            ptrs.append(o.data_ptr() + n0 * o.element_size())
-        return torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        for i, o in enumerate(outputs):
+            assert o.is_contiguous() and o.shape[-1] == self._out_features[i]
+        key = tuple((o.data_ptr(), o.element_size()) for o in outputs)
+        cached = self._c_ptrs_cache.get(key)
+        if cached is not None:
+            return cached
+        ptrs = [outputs[t].data_ptr() + n0 * outputs[t].element_size()
+                for t, n0 in zip(self.slice_targets, self.slice_offsets)]
+        t_ptrs = host_to_device(torch.tensor(ptrs, dtype = torch.long), self.device)
+        if len(self._c_ptrs_cache) >= 64:
+            self._c_ptrs_cache.clear()
+        self._c_ptrs_cache[key] = t_ptrs
+        return t_ptrs
 
     def q_cb(self):
         return self.mcg, self.mul1
 
     def unload(self):
-        pass
+        self._c_ptrs_cache.clear()

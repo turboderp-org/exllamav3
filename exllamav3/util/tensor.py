@@ -228,19 +228,31 @@ class GTensorCache:
 
     def __init__(self):
         self.cache = {}
+        self._fast = {}
         self.gen = 0
 
     def make_key(self, device, shape, dtype, x):
-        device = torch.device(device)
-        return f"{device}/{str(shape)}/{str(dtype)}/{x}"
+        if not isinstance(device, torch.device):
+            device = torch.device(device)
+        return f"{device}/{shape}/{dtype}/{x}"
 
     def get(self, device, shape, dtype, x = ""):
-        key = self.make_key(device, shape, dtype, x)
-        if key not in self.cache:
-            refc, v = (0, torch.empty(shape, dtype = dtype, device = device))
+        tshape = shape if type(shape) is tuple else tuple(shape)
+        fkey = (device, tshape, dtype, x)
+        v = self._fast.get(fkey)
+        if v is not None:
+            if self.cache:
+                return v
+            self._fast.clear()
+        key = self.make_key(device, tshape, dtype, x)
+        entry = self.cache.get(key)
+        if entry is None:
+            v = torch.empty(tshape, dtype = dtype, device = device)
+            self.cache[key] = (1, v)
         else:
-            refc, v = self.cache[key]
-        self.cache[key] = (refc + 1, v)
+            refc, v = entry
+            self.cache[key] = (refc + 1, v)
+        self._fast[fkey] = v
         return v
 
     def get_bucketed(self, device, numel, dtype, x = ""):
@@ -248,8 +260,16 @@ class GTensorCache:
         whose size is parameterized by a runtime shape (batch size, query length, split
         count): nearby sizes share one kept entry instead of ratcheting a new allocation per
         distinct size, and the total kept per tag is bounded by 2x the largest use."""
-        nb = 1 << max(numel - 1, 0).bit_length()
-        return self.get(device, (nb,), dtype, x)[:numel]
+        nb = 1 << (numel - 1).bit_length() if numel > 1 else 1
+        fkey = (device, nb, dtype, x)
+        v = self._fast.get(fkey)
+        if v is not None:
+            if self.cache:
+                return v[:numel]
+            self._fast.clear()
+        v = self.get(device, (nb,), dtype, x)
+        self._fast[fkey] = v
+        return v[:numel]
 
     def get_scratch(self, device, numel, dtype, x, rows: int, static_rows: int | None = None):
         """Flat workspace of numel elements for one call processing `rows` rows. Decode-class calls (rows up to
@@ -259,7 +279,7 @@ class GTensorCache:
         captures (those have to stay static at any size)"""
         if rows <= (self.SCRATCH_STATIC_ROWS if static_rows is None else static_rows):
             return self.get_bucketed(device, numel, dtype, x)
-        nb = 1 << max(numel - 1, 0).bit_length()
+        nb = 1 << (numel - 1).bit_length() if numel > 1 else 1
         return torch.empty((nb,), dtype = dtype, device = device)[:numel]
 
     # def drop(self, device, shape, dtype, x = ""):
@@ -272,6 +292,7 @@ class GTensorCache:
 
     def drop_all(self):
         self.cache.clear()
+        self._fast.clear()
         self.gen += 1
 
 g_tensor_cache = GTensorCache()
