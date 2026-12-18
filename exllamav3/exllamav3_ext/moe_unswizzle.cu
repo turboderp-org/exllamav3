@@ -20,7 +20,8 @@
 
 #define NUM_THREADS 128
 
-// Q = 0 keeps the runtime layout; Q = 3/5/7 specializes fractional planar group 2.
+// Q = 0 keeps the runtime layout; odd Q = 3/5/7 specializes fractional planar group 2,
+// and even Q = 2*bits (2..16) specializes integer planar group 2.
 template <int Q = 0>
 __global__ __launch_bounds__(NUM_THREADS)
 void moe_unswizzle_kernel
@@ -54,6 +55,29 @@ void moe_unswizzle_kernel
         return;
     }
     const size_t sub_b = (size_t) group * tile_b;
+    if constexpr (Q > 0 && (Q % 2 == 0))
+    {
+        constexpr int bits = Q / 2;
+        constexpr int wd = 8 * bits;
+        constexpr int n_dw = 2 * wd;
+        static_assert(n_dw <= NUM_THREADS);
+        const int i = threadIdx.x;
+        if (i < n_dw)
+        {
+            const int w = i >= wd ? i - wd : i;
+            const int src_idx = (i - w) + 8 * (w % bits) + w / bits;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const size_t sub_src = base + ((size_t) (r * 4 + s) * tiles_k + kt) * sub_b;
+                const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
+                uint32_t* dd = reinterpret_cast<uint32_t*>(d + (size_t) s * (sub_b / 16));
+                dd[i] = ss[src_idx];
+            }
+        }
+        return;
+    }
+    else
     for (int s = 0; s < 8 / group; ++s)
     {
         const size_t sub_src = base + ((size_t) (r * (8 / group) + s) * tiles_k + kt) * sub_b;
@@ -147,6 +171,20 @@ void moe_unswizzle_trellis
         if      (bk.bits == 1) kernel = moe_unswizzle_kernel<3>;
         else if (bk.bits == 2) kernel = moe_unswizzle_kernel<5>;
         else if (bk.bits == 3) kernel = moe_unswizzle_kernel<7>;
+    }
+    else if (planar && !bk.half && group == 2)
+    {
+        switch (bk.bits)
+        {
+            case 1: kernel = moe_unswizzle_kernel<2>;  break;
+            case 2: kernel = moe_unswizzle_kernel<4>;  break;
+            case 3: kernel = moe_unswizzle_kernel<6>;  break;
+            case 4: kernel = moe_unswizzle_kernel<8>;  break;
+            case 5: kernel = moe_unswizzle_kernel<10>; break;
+            case 6: kernel = moe_unswizzle_kernel<12>; break;
+            case 7: kernel = moe_unswizzle_kernel<14>; break;
+            case 8: kernel = moe_unswizzle_kernel<16>; break;
+        }
     }
     kernel<<<grid, NUM_THREADS, 0, stream>>>(
         (const uint8_t*) src.data_ptr(), (uint8_t*) dst.data_ptr(),
