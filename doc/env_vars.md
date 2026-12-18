@@ -829,6 +829,10 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_ROCM_GR_GATE_BD` (default: `64`)
+
+Column tile width (32 or 64) of the gated-residual gate kernel (`_gr_gate_4stream_kernel`) in the prefill fast path on ROCm. Every program reloads its slice of the up-projection for all four streams, so the 32-wide tile reads it about twice as often. With 64 the kernel takes 475 µs instead of 815 µs at 4096 rows on an R9700 (Qwen3.8-Flash-Next, hidden 2560), and 25 to 45 % less at 128 to 8192 rows and hidden 2048. The tile width only decides which columns a program covers, so the output is bit-identical. Falls back to 32 when the hidden size is not a multiple of 64.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
