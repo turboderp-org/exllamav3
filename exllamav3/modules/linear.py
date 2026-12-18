@@ -401,17 +401,22 @@ class Linear(Module):
             self.quant_type = "fp16"
             return True
 
-        # NVFP4 / MXFP8 batch tensor (Inkling2): experts on the first dim of {fkey}, with a block scale grid
-        # {fkey}_scale along the input dim. NVFP4 (uint8 e2m1 nibble pairs, an fp8 scale per 16 values) also
-        # carries a per-expert factor {fkey}_amax / {fkey}_outer_scale_denominator; MXFP8 (fp8 values) has an
-        # E8M0 scale per 32 values. Rows of a fused gate/up tensor alternate (finterleaved)
-        elif self.fkey and self.fidx is not None and self.config.stc.has_tensor(self.fkey + "_scale"):
+        # NVFP4 / MXFP8 / MXFP4 batch tensor (Inkling2 / NemoChonk): experts on the first dim of {fkey},
+        # with a block scale grid ({fkey}_scale, or {fkey[:-7]}_scale when fkey ends with "_weight") along
+        # the input dim. NVFP4 (uint8 e2m1 nibble pairs, an fp8 scale per 16 values) also carries a
+        # per-expert factor {fkey}_amax / {fkey}_outer_scale_denominator; MXFP4/MXFP8 have an E8M0 scale
+        # per 32 values. Rows of a fused gate/up tensor alternate (finterleaved)
+        elif self.fkey and self.fidx is not None and (
+            self.config.stc.has_tensor(self.fkey + "_scale") or
+            (self.fkey.endswith("_weight") and self.config.stc.has_tensor(self.fkey[:-7] + "_scale"))
+        ):
 
             assert self.ftranspose_after_load, \
                 f"Block-scaled batch tensor for {self.key} requires ftranspose_after_load"
             stc = self.config.stc
+            scale_key = self.fkey + "_scale" if stc.has_tensor(self.fkey + "_scale") else self.fkey[:-7] + "_scale"
             w = stc.get_tensor(self.fkey, self.device, no_defer = True, fidx = self.fidx)
-            scale = stc.get_tensor(self.fkey + "_scale", self.device, no_defer = True, fidx = self.fidx)
+            scale = stc.get_tensor(scale_key, self.device, no_defer = True, fidx = self.fidx)
             if self.frange is not None:
                 n = self.frange[1] - self.frange[0]
                 if self.finterleaved:
