@@ -829,6 +829,16 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_ROCM_ROUTING_F32` (ROCm; default: `1`)
+
+Fast RDNA fp32-logit router GEMV for decode and speculative-verify row counts (`R = 1..8`) in
+`routing_proj_f32` (`routing.cu`). At `R = 1` it uses the 16-byte-load LDS-staged
+`routing_gemv_rdna_w16_kernel` (`rocm/routing_gemv_rdna.cuh`); at `R = 2..8` it runs the
+4-warp/block, 4x-unrolled `routing_gemv_rows_f32_kernel` to saturate all CUs and hide memory
+latency. Both paths preserve the exact per-lane FMA order and warp reduction tree of the scalar
+baseline, so logits, expert selection, and weights are bit-identical. Set to `0` to fall back to
+the un-unrolled scalar `routing_gemv_f32_kernel` / `routing_gemv_rows_f32_kernel` path.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
