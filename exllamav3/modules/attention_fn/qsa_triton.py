@@ -557,8 +557,9 @@ def qsa_sparse_attend_rows(
 # Exact union-grouped QSA sparse prefill (fp16 and 2..8-bit quantized K/V, R >= 256)
 #
 # Consecutive query tokens select heavily overlapping sets of compressed blocks (~60-75%
-# overlap for G=5 tokens on Qwen3.8). Packing G * group_size query heads into BM=64 and
-# iterating the sorted union of their selected blocks loads each shared K/V block once instead
+# overlap for G=5 tokens on Qwen3.8). Packing G * group_size query heads into a BM-row tile
+# (BM = 64 on CUDA; on ROCm 32 when group_size <= 8 or quantized split-D, see _qsa_union_bm) and iterating
+# the sorted union of their selected blocks loads each shared K/V block once instead
 # of G times while keeping exact per-(query, block) selection + causal masking.
 # ----------------------------------------------------------------------------------------------
 
@@ -895,6 +896,36 @@ def qsa_union_eligible(
     return True
 
 
+def _qsa_union_bm(group_size: int, split_d: bool, is_quant: bool = False) -> int:
+    """Union-kernel rows per CTA (BM = G * group_size). CUDA always keeps the stock 64.
+
+    On ROCm/RDNA, auto mode picks BM = 32 whenever:
+      - group_size <= 8 (gives G >= 4 at BM = 32; for group_size <= 4 it keeps the exact
+        same G = 8 while cutting 50%+ dead tile padding in half, and for group_size 5..8
+        compact 2-warp tiles halve register pressure and double CTA parallelism), or
+      - is_quant and split_d and 32 // group_size >= 2 (online Q2..Q8 dequant at
+        head_dim >= 256 spills heavily at BM = 64).
+    For FP16 with group_size > 8 (e.g. group_size = 12 or 16), auto keeps BM = 64 so each
+    CTA still amortizes K/V loads over G = 4..5 queries (avoiding cold/high-overlap
+    regressions) while gaining from waves_per_eu = 2 in the ROCm candidate set.
+
+    EXL3_ROCM_QSA_UNION_BM forces 32 or 64 for in-process A/B benchmarking (read per call);
+    a forced 32 falls back to 64 when it would leave G < 2.
+    """
+    if not ROCM:
+        return 64
+    gs = max(1, group_size)
+    small = 32 if 32 // gs >= 2 else 64
+    forced = os.environ.get("EXL3_ROCM_QSA_UNION_BM", "").strip()
+    if forced == "32":
+        return small
+    if forced == "64":
+        return 64
+    if gs <= 8 or (is_quant and split_d):
+        return small
+    return 64
+
+
 def qsa_sparse_attend_union(
     q: torch.Tensor,               # (R, n_q_heads, head_dim) fp16 contiguous
     k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
@@ -929,7 +960,9 @@ def qsa_sparse_attend_union(
         kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
-    BM = 64
+    is_quant = k_bits > 0 or v_bits > 0
+    split_d = hd >= 256
+    BM = _qsa_union_bm(group_size, split_d, is_quant)
     G = min(8, BM // group_size)
     n_groups = triton.cdiv(R, G)
     nb = triton.cdiv(pos0 + R, cr)
@@ -947,14 +980,42 @@ def qsa_sparse_attend_union(
     union_masks = union_masks_i32.view(torch.uint8)
     union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
-    is_quant = k_bits > 0 or v_bits > 0
-    split_d = hd >= 256
-    # Unified candidate set across all CUDA and ROCm architectures; pick_fastest_config()
-    # filters by shared memory and times the fitting configs once per (device, shape, quant).
-    bn_cands = [(16, 4, 1), (32, 4, 1), (32, 8, 1), (64, 4, 1), (64, 8, 1), (128, 8, 1)]
-    if not split_d:
-        bn_cands.append((64, 4, 2))
-    cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
+    # Candidate set per backend as (BLOCK_N, num_warps, num_stages, waves_per_eu);
+    # pick_fastest_config() filters by shared memory and times the fitting configs once per
+    # (device, shape, quant). waves_per_eu == 0 omits the ROCm-only launch hint.
+    if ROCM:
+        # RDNA3/4: keep num_stages = 1 (num_stages = 2 bloats LDS and regresses 1.7x-3.5x
+        # while multiplying cold compile time). Probe compact num_warps = 2 for BM = 32
+        # (matching [2, 1] WMMA warp layout without cross-warp softmax LDS reductions) and
+        # waves_per_eu = 2 for FP16 split-D to tighten register scheduling / cut scratch spills.
+        if BM == 32:
+            bn_cands = [
+                (16, 2, 1, 0),
+                (32, 2, 1, 0),
+                (32, 4, 1, 0),
+                (64, 4, 1, 0),
+            ]
+            if split_d and not is_quant:
+                bn_cands.extend([(16, 2, 1, 2), (32, 2, 1, 2)])
+        else:
+            bn_cands = [
+                (16, 4, 1, 0),
+                (32, 4, 1, 0),
+                (64, 4, 1, 0),
+                (64, 8, 1, 0),
+            ]
+            if split_d and not is_quant:
+                bn_cands.append((32, 4, 1, 2))
+            elif not split_d:
+                bn_cands.append((32, 2, 1, 0))
+    else:
+        bn_cands = [
+            (16, 4, 1, 0), (32, 4, 1, 0), (32, 8, 1, 0),
+            (64, 4, 1, 0), (64, 8, 1, 0), (128, 8, 1, 0),
+        ]
+        if not split_d:
+            bn_cands.append((64, 4, 2, 0))
+    cands = [(bn // cr, nw, ns, wpe) for bn, nw, ns, wpe in bn_cands if bn >= cr and bn % cr == 0]
 
     with torch.cuda.device(dev):
         bk_sc = min(256, triton.next_power_of_2(max(k_sel + 1, 32)))
@@ -1003,6 +1064,12 @@ def qsa_sparse_attend_union(
             scale = float(sm_scale), G = G, BM = BM, SPLIT_D = split_d,
             k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
         )
+        def _cfg_kw(c):
+            kw = dict(BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2])
+            if c[3] > 0:
+                kw["waves_per_eu"] = c[3]
+            return kw
+
         # Benchmark on a saturated grid (>= 4 CTAs/SM) so a small initial call (e.g. R=256)
         # still picks the occupancy-optimal tile for full prefill chunks, while keeping one
         # consistent BLOCK_N per (shape, quant) so window and slab paths stay bit-identical.
@@ -1031,20 +1098,13 @@ def qsa_sparse_attend_union(
                     st = (n_groups, attn_args)
                 bench_state[0] = st
             bg, bargs = st
-            _qsa_union_attn_kernel[(kvh, bg)](
-                *bargs, BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
-            )
+            _qsa_union_attn_kernel[(kvh, bg)](*bargs, **_cfg_kw(c), **attn_kw)
 
-        block_blks, nw, ns = pick_fastest_config(
+        best_cfg = pick_fastest_config(
             dev, "qsa_union_attn", pick_key, cands,
-            lambda c: shared_bytes(
-                _qsa_union_attn_kernel, attn_args,
-                BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
-            ),
+            lambda c: shared_bytes(_qsa_union_attn_kernel, attn_args, **_cfg_kw(c), **attn_kw),
             _bench,
         )
         bench_state[0] = None
-        _qsa_union_attn_kernel[(kvh, n_groups)](
-            *attn_args, BLOCK_BLKS = block_blks, num_warps = nw, num_stages = ns, **attn_kw,
-        )
+        _qsa_union_attn_kernel[(kvh, n_groups)](*attn_args, **_cfg_kw(best_cfg), **attn_kw)
     return o

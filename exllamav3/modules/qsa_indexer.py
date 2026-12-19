@@ -914,14 +914,17 @@ class QSAIndexer(Module):
         """qsa_sparse_attend_union of one sequence on its selected blocks dequantized to fp16, through a
         block-granular table (page = block)."""
         import triton
-        from .attention_fn.qsa_triton import qsa_sparse_attend_union, _qsa_block_mark_kernel, _qsa_block_table_kernel
+        from .attention_fn.qsa_triton import (
+            _qsa_union_bm, qsa_sparse_attend_union, _qsa_block_mark_kernel, _qsa_block_table_kernel,
+        )
         seq = q_b.shape[0]
         cr, kvh, hd = self.compress_ratio, attn.num_kv_heads, attn.head_dim
         dev = q_b.device
         bpp = PAGE_SIZE // cr
-        # The kernel attends groups of G = min(8, 64 // group_size) consecutive rows over the union of their
+        # The kernel attends groups of G = min(8, BM // group_size) consecutive rows over the union of their
         # blocks, the group boundaries counted from the call's first row: slabs start on one
-        G = min(8, 64 // (attn.num_q_heads // kvh))
+        group_size = attn.num_q_heads // kvh
+        G = min(8, _qsa_union_bm(group_size, hd >= 256) // group_size)
 
         def mark_rows(mark, r0, r1):
             # Selected pools (the first block_topk columns, as the kernel's scatter reads) and each row's own

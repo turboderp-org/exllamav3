@@ -252,6 +252,18 @@ prefill chunks of 256 rows or more whose compression ratio and head dimension ar
 in the supported range. Quantized caches dequantize to FP16 once per chunk and run the FP16 union
 kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
 
+### `EXL3_ROCM_QSA_UNION_BM` (default: auto)
+
+ROCm-only rows-per-CTA (`BM`) override for the union-grouped QSA sparse prefill kernel
+(`EXL3_QSA_UNION`). Auto (unset) picks `32` when `group_size <= 8` (keeping `G >= 4`, cutting
+dead tile padding in half for `group_size <= 4` and enabling compact 2-warp tiles without
+cross-warp softmax LDS reductions) or when online quantized K/V dequantization runs with
+`head_dim >= 256` and `32 // group_size >= 2`, else `64` (preserving `G = 4..5` query-group
+sharing on wider GQA ratios like `24 / 2 = 12`). CUDA always uses `64` and ignores this
+variable. Set to `32` or `64` to force a width for A/B testing (a forced `32` falls back to
+`64` where it would leave fewer than 2 query rows per group); read per call. Tuning/testing
+knob.
+
 ### `EXL3_QSA_DEQUANT_TOKENS` (default: `131072`)
 
 Transient VRAM budget, in tokens, of the FP16 K/V that a quantized QSA cache's union sparse
