@@ -13,7 +13,6 @@ from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
 from .quant.exl3 import LinearEXL3
-from ..util.backend import DECODE_MAX_BSZ
 from ..util.tensor import g_tensor_cache
 
 _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
@@ -23,9 +22,14 @@ _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
 _mlp_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 # Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
-# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend. Which batches take those paths is a separate,
-# per-backend choice: DECODE_MAX_BSZ
+# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend.
 MAX_BSZN = 32
+_raw = os.environ.get("EXL3_BC_MLP_MAX_ROWS", "").strip()
+_bc_mlp_max_rows = max(1, min(int(_raw), MAX_BSZN)) if _raw else MAX_BSZN
+del _raw
+
+# Forward controls acted on by Linear.forward that fused BC_GatedMLP would skip
+_PER_PROJECTION_PARAMS = ("capture", "capture_sens", "quant_preserve", "ovr", "reconstruct")
 
 
 def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
@@ -492,11 +496,14 @@ class MLP(Module):
             self._lora_refresh()
         bsz, q_len, _ = x.shape
         use_lora = params.get("use_lora", True)
+        out_dt = out_dtype or self.out_dtype
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora)
+            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora) and
+            out_dt == self.out_dtype and
+            not any(k in params for k in _PER_PROJECTION_PARAMS)
         ):
-            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
+            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dt, device = x.device)
             self.bc.run_bsz1(x, d, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
@@ -1045,12 +1052,20 @@ class GatedMLP(Module):
 
         for s in r:
 
-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and (self._lora_bc or not use_lora):
-                d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
+            out_dt = out_dtype or self.out_dtype
+            per_proj = any(k in params for k in _PER_PROJECTION_PARAMS)
+            if (
+                self.bc is not None
+                and bsz * q_len <= _bc_mlp_max_rows
+                and (self._lora_bc or not use_lora)
+                and out_dt in (torch.half, torch.float)
+                and not per_proj
+            ):
+                d = torch.empty_like(x, dtype = out_dt)
                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                 self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
 
-            elif self.multi_gu[s] is None or bsz * q_len > 32:
+            elif self.multi_gu[s] is None or bsz * q_len > 32 or per_proj:
                 g = self.gates[s].forward(x, params)
                 u = self.ups[s].forward(x, params)
                 if "capture_sens" in params:

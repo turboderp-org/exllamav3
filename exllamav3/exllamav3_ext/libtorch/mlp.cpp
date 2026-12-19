@@ -105,15 +105,17 @@ void BC_GatedMLP::run_bszN
 {
     int num_tokens = (int) x.numel() / (int) x.size(-1);
     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
+    TORCH_CHECK(d.scalar_type() == at::kHalf || d.scalar_type() == at::kFloat, "run_bszN: output dtype must be fp16 or fp32");
+    int dtypeidx = d.scalar_type() == at::kHalf ? 0 : 1;
     int graphidx = num_tokens - 1;
 
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const bool active_lora = use_lora && any_lora();
-    if (active_lora && !graph_bszN_lora[graphidx])
-        graph_bszN_lora[graphidx] = std::make_unique<Graph>();
-    Graph& g = active_lora ? *graph_bszN_lora[graphidx] : graph_bszN[graphidx];
+    if (active_lora && !graph_bszN_lora[dtypeidx][graphidx])
+        graph_bszN_lora[dtypeidx][graphidx] = std::make_unique<Graph>();
+    Graph& g = active_lora ? *graph_bszN_lora[dtypeidx][graphidx] : graph_bszN[dtypeidx][graphidx];
     // A runtime LoRA attached or detached since capture changes the adapted graph's node list
     if (active_lora) g.refresh();
 

@@ -10,7 +10,7 @@ namespace py = pybind11;
 #include "../graph.cuh"
 
 // Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
-// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
+// modules/mlp.py. MoE paths gate on DECODE_MAX_BSZ (util/backend.py); dense GatedMLP gates on EXL3_BC_MLP_MAX_ROWS.
 #define MAX_BSZN 32
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
@@ -40,10 +40,10 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (LoRA off / none attached);
+    // graph_bszN[dtypeidx][num_tokens - 1] covers fp16 (0) / fp32 (1) output for num_tokens 1..MAX_BSZN;
     // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
-    Graph graph_bszN[MAX_BSZN];
-    std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
+    Graph graph_bszN[2][MAX_BSZN];
+    std::unique_ptr<Graph> graph_bszN_lora[2][MAX_BSZN];
 
     bool any_lora() const
     {
