@@ -460,13 +460,17 @@ class BCAttn:
 
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
-        from .triton_paged import decode_row_layout
+        from .triton_paged import decode_row_layout, decode_launch_overrides, decode_split_target
         hd_pad = triton.next_power_of_2(self.head_dim)
         kvh = self.num_kv_heads
         block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
+        env_warps, env_stages, env_block_n = decode_launch_overrides()
+        block_n = env_block_n or block_n
+        split_warps = split_warps if env_warps is None else env_warps
+        split_stages = split_stages if env_stages is None else env_stages
         block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
         programs = bsz * kvh * h_blocks
-        target = 2 * _get_sm_count(self.device)
+        target = decode_split_target(_get_sm_count(self.device), q_len)
         splits_cap = max(1, min(target // programs, 128))
         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
 
@@ -505,7 +509,7 @@ class BCAttn:
             _HAS_GATHER,
             combine_subtiles,
             decode_row_layout,
-            _paged_attn_decode_split_kernel,
+            decode_split_kernel_for,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
             _paged_attn_decode_combine_kernel_pq,
@@ -544,7 +548,8 @@ class BCAttn:
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        split_kernel = decode_split_kernel_for(self.k_bits if self.quant else 0, self.v_bits if self.quant else 0, hd, hd_pad)
+        combine_kernel = _paged_attn_decode_combine_kernel
         if self.per_query:
             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
             rb = self.module.rel_bias
@@ -565,8 +570,15 @@ class BCAttn:
                 SINK_ROWS = True, REL_EXTENT = rb.extent,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        try:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
+        except BCKernelTooLarge:
+            # Same fallback as the eager launch: a multi-stage pick that overflows at this row tile retries single-stage
+            if split_stages <= 1:
+                raise
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, 1,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",

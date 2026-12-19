@@ -48,6 +48,34 @@ span-heads head norms, non-EXL3 projections, compander-enabled quant cache, ...)
 the regular dispatch path by design. Unexpected errors while building the path are raised, not
 swallowed. Set to `0` to disable the path entirely.
 
+### `EXL3_DEC_GROUP` (default: `0`)
+
+Split-decode attention, graph-captured and eager: a program takes up to 32 of a kv head's
+(query position, GQA head) rows (`decode_row_layout`), so a verify step with more rows than that
+(q_len 8 with a group of 6 is 48) still reads and dequantizes each K/V tile in two programs. `1`
+raises the cap to 128 rows: one program per kv head while q_len x group <= 128 (every q_len up to
+16 for a group of 6 or 8; larger groups still split), and, unless
+`EXL3_DEC_SPLIT_MULT` is set, aims for 8 (single-token) or 4 (multi-token) programs per CU
+instead of 2. Tuned on gfx1201.
+
+### `EXL3_DEC_SPLIT_MULT` (default: unset)
+
+Programs per CU (a float) the split-decode split count aims for.
+
+### `EXL3_DEC_WARPS`, `EXL3_DEC_STAGES`, `EXL3_DEC_BLOCK_N` (default: unset)
+
+Override the split-decode kernel's warps, pipeline stages and kv tile (powers of two; stages
+non-negative) over the per-backend / per-architecture defaults (`attn_decode_config` in
+`exllamav3/util/backend.py`). Each applies on its own, in the eager launch and the
+graph-captured build alike; explicit arguments to `paged_attn_triton_decode` still win. A set
+`EXL3_DEC_BLOCK_N` replaces the shared-memory ladder with that one tile.
+
+### `EXL3_DEC_Q4W` (default: `0`)
+
+Word-sliced split-decode kernel for 4-bit K and V caches (head_dim a power of two, at least 128):
+each tile's packed words are loaded once and the dots split into 8 per-nibble partial dots,
+instead of unpacking through an LDS shuffle. 1.2-1.3x the packed kernel on gfx1201 at q_len 4-8.
+
 ### `EXL3_BC_ATTN_TRACE` (default: `0`)
 
 Print one line per attention module/cache-layer pair when the graph-captured decode path is

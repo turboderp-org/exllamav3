@@ -11,6 +11,7 @@ import torch
 from exllamav3.modules.attention_fn.triton_paged import (
     decode_row_layout, paged_attn_triton_decode, paged_attn_triton_prefill,
 )
+from exllamav3.modules.attention_fn import smem
 from testlib.attention import rand_packed_cache
 
 
@@ -23,7 +24,8 @@ def make_caches(n_kv, head_dim, bits, num_pages, page_size, device):
 
 
 @pytest.mark.nogpu
-def test_row_layout_shapes():
+def test_row_layout_shapes(monkeypatch):
+    monkeypatch.delenv("EXL3_DEC_GROUP", raising = False)
     # 5-token verify over a 6-head group: one 32-row program
     assert decode_row_layout(5, 6, 128) == (32, 1)
     assert decode_row_layout(5, 6, 256) == (32, 1)
@@ -31,6 +33,18 @@ def test_row_layout_shapes():
     assert decode_row_layout(1, 16, 128) == (16, 1)
     assert decode_row_layout(8, 8, 128) == (32, 2)
     assert decode_row_layout(1, 1, 256) == (16, 1)
+
+
+@pytest.mark.nogpu
+def test_row_layout_shapes_group_override(monkeypatch):
+    # EXL3_DEC_GROUP=1: rows capped at 128 instead of 32, so a kv head's rows share one program while they fit
+    monkeypatch.setenv("EXL3_DEC_GROUP", "1")
+    assert decode_row_layout(8, 8, 128) == (64, 1)
+    assert decode_row_layout(8, 6, 256) == (64, 1)
+    assert decode_row_layout(16, 6, 256) == (128, 1)
+    assert decode_row_layout(1, 6, 256) == (16, 1)
+    assert decode_row_layout(16, 16, 128) == (128, 2)
+    assert decode_row_layout(16, 32, 128) == (128, 4)
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])
@@ -56,3 +70,17 @@ def test_decode_layout_vs_prefill(device, head_dim, bits, q_len, group, num_spli
     o_dec = paged_attn_triton_decode(**common, num_splits = num_splits)
     o_pre = paged_attn_triton_prefill(**common)
     torch.testing.assert_close(o_dec, o_pre, rtol = 0, atol = 2e-3)
+
+
+@pytest.mark.parametrize("split_order", [(1, 16), (16, 1)])
+@torch.inference_mode()
+def test_decode_stage_fallback(device, monkeypatch, split_order):
+    # EXL3_DEC_STAGES=2 with the Q4W kernel at a 128-row tile (16 q heads per kv head, 8-token verify, head_dim 256)
+    # overflows 64 KB of shared memory, single-split (FINAL) only on gfx1201; the launch must drop to single-stage
+    # instead of raising, and a pick cached for one split count must not be reused for the other
+    for name, value in (("EXL3_DEC_GROUP", "1"), ("EXL3_DEC_Q4W", "1"), ("EXL3_DEC_STAGES", "2"),
+                        ("EXL3_DEC_BLOCK_N", "16")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(smem, "_picks", {})
+    for num_splits in split_order:
+        test_decode_layout_vs_prefill(device, head_dim = 256, bits = 4, q_len = 8, group = 16, num_splits = num_splits)

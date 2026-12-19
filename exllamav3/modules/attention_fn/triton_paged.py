@@ -1377,6 +1377,205 @@ def _decode_split_body(
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
+# Q4W split-decode for 4-bit caches (EXL3_DEC_Q4W=1). The packed path unpacks a whole (head_dim, BLOCK_N) tile with a
+# broadcast + reshape that the AMD backend lowers to a 16-bit LDS shuffle per value: on gfx1201 that leaves the kernel
+# at ~1/5 of DRAM bandwidth (an fp16 cache of 3.5x the bytes runs faster). Here each tile's packed words are loaded
+# once, as (head_dim / 8, BLOCK_N); nibble j of word i is value 8 i + j, so for each j the shifted words give a
+# (head_dim / 8)-deep slice and the dot splits into 8 partial dots against q's matching columns (picked out of the
+# rotated q once per program with exact 0/1 selection dots). Only the words change layout, never unpacked values.
+# Same signature as _paged_attn_decode_split_kernel; requires 4-bit K and V and HD_PAD == head_dim.
+
+@triton.jit
+def _q4w_sel(HD: tl.constexpr, WPH: tl.constexpr, j: tl.constexpr):
+    """(HD, WPH) fp16 0/1 matrix picking column 8 i + j into column i."""
+    d = tl.arange(0, HD)
+    i = tl.arange(0, WPH)
+    return tl.where(d[:, None] == i[None, :] * 8 + j, 1.0, 0.0).to(tl.float16)
+
+
+@triton.jit
+def _q4w_slice(words, s8, j: tl.constexpr):
+    return ((((words >> (4 * j)) & 15).to(tl.float32) - 7.5) * s8).to(tl.float16)
+
+
+@triton.jit
+def _paged_attn_decode_split_q4w_kernel(
+    q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32,
+    split_len, num_pages_per_seq, num_splits, sinks,
+    QCK: tl.constexpr, QCV: tl.constexpr, q_len: tl.constexpr, kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr, n_kv_heads: tl.constexpr, page_size: tl.constexpr, head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr, scale: tl.constexpr, CAUSAL: tl.constexpr, WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr, SOFTCAP: tl.constexpr, FINAL: tl.constexpr, HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    # BC launches the grid at the split cap; splits past the live count skip the query prep entirely
+    if split >= num_splits:
+        return
+    WPH: tl.constexpr = head_dim // 8           # 4-bit words per head per token
+    qk_scale_log2e = scale * 1.4426950408889634
+    G: tl.constexpr = head_dim // 32
+    GPT: tl.constexpr = n_kv_heads * head_dim // 32
+
+    # Same dense (query position, sibling q head) rows as _paged_attn_decode_split_kernel (decode_row_layout)
+    group_size = n_q_heads // n_kv_heads
+    h_blocks = tl.cdiv(q_len * group_size, BLOCK_ROWS)
+    h_block = pid % h_blocks
+    bh = pid // h_blocks
+    batch = bh // n_kv_heads
+    kv_head = bh - batch * n_kv_heads
+
+    rows = tl.arange(0, BLOCK_ROWS)
+    row_idx = h_block * BLOCK_ROWS + rows
+    row_q = row_idx % q_len
+    row_h_local = row_idx // q_len
+    q_head = kv_head * group_size + row_h_local
+    valid_row = row_idx < q_len * group_size
+
+    offs_d = tl.arange(0, HD_PAD)
+    q_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
+    q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask=valid_row[:, None], other=0.0)
+    q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
+    q0 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 0)).to(tl.float16)
+    q1 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 1)).to(tl.float16)
+    q2 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 2)).to(tl.float16)
+    q3 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 3)).to(tl.float16)
+    q4 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 4)).to(tl.float16)
+    q5 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 5)).to(tl.float16)
+    q6 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 6)).to(tl.float16)
+    q7 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 7)).to(tl.float16)
+
+    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
+    q_abs = total_k_len - q_len + row_q
+    if WINDOW_LEFT >= 0:
+        w_lo = tl.maximum(total_k_len - q_len - WINDOW_LEFT, 0)
+        w_lo = (w_lo // BLOCK_N) * BLOCK_N
+        w_span = tl.cdiv(tl.cdiv(total_k_len - w_lo, num_splits), BLOCK_N) * BLOCK_N
+        n_start = w_lo + split * w_span
+        n_end = tl.minimum(n_start + w_span, total_k_len)
+    else:
+        n_start = split * split_len
+        n_end = tl.minimum(n_start + split_len, total_k_len)
+
+    wi = tl.arange(0, WPH)
+    m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
+    l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
+    acc0 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc1 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc2 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc3 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc4 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc5 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc6 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+    acc7 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
+
+    for n0 in range(n_start, n_end, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < n_end
+        page = offs_n // page_size
+        page_off = offs_n - page * page_size
+        phys = tl.load(block_table + batch * num_pages_per_seq + page, mask=mask_n, other=0)
+        tok = phys * page_size + page_off
+
+        kw = tl.load(k_cache + kv_head * WPH + tok[None, :] * (GPT * 4) + wi[:, None], mask=mask_n[None, :], other=0)
+        ks8 = tl.load(k_scales + tok[None, :] * GPT + kv_head * G + (wi // 4)[:, None], mask=mask_n[None, :], other=0.0).to(tl.float32) * 0.125
+        scores = tl.dot(q0, _q4w_slice(kw, ks8, 0))
+        scores += tl.dot(q1, _q4w_slice(kw, ks8, 1))
+        scores += tl.dot(q2, _q4w_slice(kw, ks8, 2))
+        scores += tl.dot(q3, _q4w_slice(kw, ks8, 3))
+        scores += tl.dot(q4, _q4w_slice(kw, ks8, 4))
+        scores += tl.dot(q5, _q4w_slice(kw, ks8, 5))
+        scores += tl.dot(q6, _q4w_slice(kw, ks8, 6))
+        scores += tl.dot(q7, _q4w_slice(kw, ks8, 7))
+        # log2 domain, as in _decode_split_body: the combine kernel reads the partial maxima as log2 values
+        if SOFTCAP > 0.0:
+            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        else:
+            scores = scores * qk_scale_log2e
+
+        valid = valid_row[:, None] & mask_n[None, :]
+        if CAUSAL:
+            valid = valid & (offs_n[None, :] <= q_abs[:, None])
+        if WINDOW_LEFT >= 0:
+            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+        if WINDOW_RIGHT >= 0:
+            valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
+        scores = tl.where(valid, scores, -float("inf"))
+
+        m_new = tl.maximum(m, tl.max(scores, axis=1))
+        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_exp[:, None])
+        p = tl.where(valid, p, 0.0)
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
+        l = l * alpha + tl.sum(p, axis=1)
+        p16 = p.to(tl.float16)
+
+        vw = tl.load(v_cache + kv_head * WPH + tok[:, None] * (GPT * 4) + wi[None, :], mask=mask_n[:, None], other=0)
+        vs8 = tl.load(v_scales + tok[:, None] * GPT + kv_head * G + (wi // 4)[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32) * 0.125
+        acc0 = acc0 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 0))
+        acc1 = acc1 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 1))
+        acc2 = acc2 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 2))
+        acc3 = acc3 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 3))
+        acc4 = acc4 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 4))
+        acc5 = acc5 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 5))
+        acc6 = acc6 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 6))
+        acc7 = acc7 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 7))
+        m = m_new
+
+    if FINAL:
+        if HAS_SINKS:
+            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
+            m_top = tl.maximum(m, sink)
+            alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_top))
+            l = l * alpha_s + tl.exp2(sink - m_top)
+            acc0 = acc0 * alpha_s[:, None]
+            acc1 = acc1 * alpha_s[:, None]
+            acc2 = acc2 * alpha_s[:, None]
+            acc3 = acc3 * alpha_s[:, None]
+            acc4 = acc4 * alpha_s[:, None]
+            acc5 = acc5 * alpha_s[:, None]
+            acc6 = acc6 * alpha_s[:, None]
+            acc7 = acc7 * alpha_s[:, None]
+        inv_l = 1.0 / tl.where(l == 0.0, 1.0, l)
+        # back to head-dim order with exact selection dots (transposed), then the inverse rotation
+        out_tile = tl.dot((acc0 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 0)))
+        out_tile += tl.dot((acc1 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 1)))
+        out_tile += tl.dot((acc2 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 2)))
+        out_tile += tl.dot((acc3 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 3)))
+        out_tile += tl.dot((acc4 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 4)))
+        out_tile += tl.dot((acc5 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 5)))
+        out_tile += tl.dot((acc6 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 6)))
+        out_tile += tl.dot((acc7 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 7)))
+        out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, HD_PAD)
+        out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
+        tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None])
+    else:
+        if split < num_splits:
+            po_base = (pid * num_splits + split) * BLOCK_ROWS * HD_PAD
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 0)[None, :], acc0)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 1)[None, :], acc1)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 2)[None, :], acc2)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 3)[None, :], acc3)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 4)[None, :], acc4)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 5)[None, :], acc5)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 6)[None, :], acc6)
+            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 7)[None, :], acc7)
+            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
+            tl.store(partial_ml + ml_base + rows * 2, m)
+            tl.store(partial_ml + ml_base + rows * 2 + 1, l)
+
+
+def decode_split_kernel_for(qck, qcv, head_dim, hd_pad):
+    """The split-decode kernel to use: Q4W when enabled and applicable, else the generic one."""
+    if (os.environ.get("EXL3_DEC_Q4W", "0") != "0" and qck == 4 and qcv == 4 and hd_pad == head_dim
+            and head_dim >= 128):
+        return _paged_attn_decode_split_q4w_kernel
+    return _paged_attn_decode_split_kernel
+
+
+
+
 # The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
 # arguments by position, sinks last), and the per-query variants taking a relative bias table and per-query sinks
 @triton.jit
@@ -1637,7 +1836,10 @@ def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, in
     32 rows pays off at every head_dim up to 256 on Ampere, Blackwell and RDNA3 alike, the fp32
     accumulator notwithstanding, since the tile loads dominate; at least 16 rows, the dots' minimum."""
     rows = q_len * group_size
-    block_rows = max(16, min(32, triton.next_power_of_2(rows)))
+    # EXL3_DEC_GROUP=1: all of a kv head's rows in one program, so each K/V tile is read and dequantized once
+    # per kv head however long the verify step (on gfx1201 the 32-row cap costs 1.6x at 60k context, q_len 8)
+    cap = 128 if os.environ.get("EXL3_DEC_GROUP", "0") != "0" else 32
+    block_rows = max(16, min(cap, triton.next_power_of_2(rows)))
     return block_rows, triton.cdiv(rows, block_rows)
 
 
@@ -1654,6 +1856,39 @@ def combine_subtiles(block_rows: int, hd_pad: int) -> tuple[int, int]:
 
 
 _decode_sm_count = {}
+
+def _env_pow2(name: str) -> int | None:
+    """A power-of-two launch override from the environment, None when unset"""
+    if not (v := os.environ.get(name)):
+        return None
+    n = int(v)
+    if n <= 0 or n & (n - 1):
+        raise ValueError(f"{name}={v}: must be a positive power of two")
+    return n
+
+def decode_launch_overrides(num_warps: int | None = None, num_stages: int | None = None,
+                            block_n: int | None = None) -> tuple[int | None, int | None, int | None]:
+    """Fills each of (num_warps, num_stages, block_n) left as None from EXL3_DEC_WARPS / EXL3_DEC_STAGES /
+    EXL3_DEC_BLOCK_N (still None when unset). Both the eager split-decode launch and the BC graph build resolve
+    through here, so a fallback keeps the tuning. An env value is only read (and validated) when it applies."""
+    if num_warps is None:
+        num_warps = _env_pow2("EXL3_DEC_WARPS")
+    if num_stages is None and (v := os.environ.get("EXL3_DEC_STAGES")):
+        num_stages = int(v)
+        if num_stages < 0:
+            raise ValueError(f"EXL3_DEC_STAGES={v}: must be non-negative")
+    if block_n is None:
+        block_n = _env_pow2("EXL3_DEC_BLOCK_N")
+    return num_warps, num_stages, block_n
+
+def decode_split_target(sm_count: int, q_len: int) -> int:
+    """Programs to aim for across (kv-head row blocks x splits). EXL3_DEC_SPLIT_MULT overrides the per-SM factor;
+    with EXL3_DEC_GROUP=1 it defaults to the gfx1201 sweep's best (8 for single-token decode, 4 for verify)."""
+    if (v := os.environ.get("EXL3_DEC_SPLIT_MULT")):
+        return int(float(v) * sm_count)
+    if os.environ.get("EXL3_DEC_GROUP", "0") != "0":
+        return (8 if q_len == 1 else 4) * sm_count
+    return 2 * sm_count
 
 def paged_attn_triton_decode(
     q: torch.Tensor,
@@ -1675,8 +1910,8 @@ def paged_attn_triton_decode(
     qc: tuple | None = None,            # (k_scales, v_scales, k_bits, v_bits): caches are packed int32
     pre_appended_len: int = 0,          # new tokens already written to the cache; count but don't append
     n_kv_heads_override: int | None = None,
-    num_warps: int | None = None,
-    num_stages: int | None = None,
+    num_warps: int | None = None,       # None: EXL3_DEC_WARPS, else the backend default
+    num_stages: int | None = None,      # None: EXL3_DEC_STAGES, else the backend default
     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
                                             # then also be per query, (bsz, q_len, q_heads)
 ) -> torch.Tensor:
@@ -1735,7 +1970,6 @@ def paged_attn_triton_decode(
     )
     per_query = sink_rows or rel_extent > 0
     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1743,9 +1977,11 @@ def paged_attn_triton_decode(
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
+    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else decode_split_kernel_for(qck, qcv, head_dim, hd_pad)
 
-    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
-    # launch shape per backend / architecture (util/backend.py) unless the caller sets them
+    # Tile and launch shape: explicit arguments win over the EXL3_DEC_* overrides, which win over the
+    # per backend / architecture defaults (util/backend.py)
+    num_warps, num_stages, block_n = decode_launch_overrides(num_warps, num_stages, block_n)
     cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
     if d_rel > 0 and q_len > 1 and not ROCM:
         # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
@@ -1754,7 +1990,12 @@ def paged_attn_triton_decode(
         num_warps = cfg_warps
     if num_stages is None:
         num_stages = cfg_stages
-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile, then retries
+    # single-stage (a multi-stage pick, e.g. EXL3_DEC_STAGES, can overflow at the widest row tiles)
+    block_ns = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+    candidates = [(num_stages, bn) for bn in block_ns]
+    if num_stages > 1:
+        candidates += [(1, bn) for bn in block_ns]
 
     group_size = n_q_heads // n_kv_heads
     block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
@@ -1771,13 +2012,16 @@ def paged_attn_triton_decode(
     dev = q.device.index
     if dev not in _decode_sm_count:
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
-    target = 2 * _decode_sm_count[dev]
+    target = decode_split_target(_decode_sm_count[dev], q_len)
+
+    def split_count(block_n):
+        if num_splits is not None:
+            return num_splits
+        return max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
 
     def prepare(block_n):
         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
-        splits = num_splits
-        if splits is None:
-            splits = max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
+        splits = split_count(block_n)
         split_len = triton.cdiv(triton.cdiv(max_k_len, splits), block_n) * block_n
         if splits > 1:
             partial_o = torch.empty(programs * splits * block_rows * hd_pad, dtype = torch.float32, device = q.device)
@@ -1799,13 +2043,16 @@ def paged_attn_triton_decode(
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
+        # The single-split (FINAL) specialization has its own footprint, and the automatic split count depends on
+        # the kv tile, so the key carries FINAL per candidate
+        finals = tuple(split_count(bn) == 1 for _, bn in candidates)
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, num_warps, tuple(candidates), finals, split_kernel.__name__) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
-        block_n = pick_config(
+        num_stages, block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
-            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
-                                    num_warps = num_warps, num_stages = num_stages))
+            lambda c: shared_bytes(split_kernel, prepare(c[1])[0],
+                                   num_warps = num_warps, num_stages = c[0]))
         args, num_splits, partial_o, partial_ml = prepare(block_n)
 
         if k is not None and kv_append_len:
