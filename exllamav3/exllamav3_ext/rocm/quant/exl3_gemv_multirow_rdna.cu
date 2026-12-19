@@ -68,13 +68,15 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <atomic>
+#include <cstring>
 
 int exl3_gemv_max_m()
 {
     const char* env = std::getenv("EXL3_GEMV_MAX_M");
-    if (!env) return 8;
+    if (!env) return 32;
     int v = atoi(env);
-    return v < 1 ? 1 : (v > 8 ? 8 : v);
+    return v < 1 ? 1 : (v > 32 ? 32 : v);
 }
 
 // m == 1 goes through this structure too, with a row tile of 1 -- rows read
@@ -341,10 +343,12 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
 {
     if (lane < 16)
     {
+        // Predicated rather than an early break: the break form stops the full unroll at M = 32, which
+        // leaves acc dynamically indexed (in scratch)
         #pragma unroll
         for (int r = 0; r < M; ++r)
         {
-            if (r >= rows_valid) break;
+            if (r >= rows_valid) continue;
             const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
             if constexpr (c_fp32)
                 ((float*) Cb)[out_idx] = acc[r];
@@ -441,10 +445,12 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr_conv1d
 {
     if (lane < 16)
     {
+        // Predicated rather than an early break: the break form stops the full unroll at M = 32, which
+        // leaves acc dynamically indexed (in scratch)
         #pragma unroll
         for (int r = 0; r < M; ++r)
         {
-            if (r >= rows_valid) break;
+            if (r >= rows_valid) continue;
             const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
             ((float*) Cb)[out_idx] = acc[r];
         }
@@ -957,6 +963,347 @@ void exl3_gemv_mr_dot_single
     );
 }
 
+// =============================================================================
+// Kernel 2w: the m <= 32 GEMV on gfx12 WMMA (EXL3_GEMV_WMMA=1)
+// =============================================================================
+
+typedef _Float16 exl3_h8 __attribute__((ext_vector_type(8)));
+typedef float exl3_f8 __attribute__((ext_vector_type(8)));
+
+static inline int exl3_gemv_wmma_m(int rows)
+{
+    return rows <= 8 ? 8 : (rows <= 16 ? 16 : 32);
+}
+
+static inline size_t exl3_gemv_wmma_smem_bytes(int warps, int u, int rows)
+{
+    const int M = exl3_gemv_wmma_m(rows);
+    const size_t sb = (size_t) warps * u * 256 * sizeof(half);
+    const size_t red = (size_t) warps * M * 16 * sizeof(float);
+    return M == 32 ? (sb > red ? sb : red) : sb + red;
+}
+
+__device__ __forceinline__ void exl3_gemv_wmma_tile
+(
+    half* sb, FragB f0, FragB f1, const half* a_ptr, bool row_ok, int lane, int b_off, exl3_f8& c
+)
+{
+    union { uint4 u; half2 h2[4]; } w;
+    w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
+    *((uint4*) (sb + lane * 8)) = w.u;
+
+    union { uint2 u[2]; exl3_h8 v; } a = {};
+    if (row_ok)
+    {
+        const uint2 lo = *((const uint2*) a_ptr);
+        const uint2 hi = *((const uint2*) (a_ptr + 8));
+        a.u[0] = make_uint2(lo.x, hi.x);
+        a.u[1] = make_uint2(lo.y, hi.y);
+    }
+
+    __syncwarp();
+    union { uint2 u[2]; exl3_h8 v; } b;
+    b.u[0] = *((const uint2*) (sb + b_off));
+    b.u[1] = *((const uint2*) (sb + b_off + 8));
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.v, b.v, c);
+}
+
+__device__ __forceinline__ void exl3_gemv_wmma_tile2
+(
+    half* sb, FragB f0, FragB f1, const half* a_ptr0, const half* a_ptr1, bool row_ok0, bool row_ok1,
+    int lane, int b_off, exl3_f8& c0, exl3_f8& c1
+)
+{
+    union { uint4 u; half2 h2[4]; } w;
+    w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
+    *((uint4*) (sb + lane * 8)) = w.u;
+
+    union AV { uint2 u[2]; exl3_h8 v; };
+    AV a0 = {}, a1 = {};
+    if (row_ok0)
+    {
+        const uint2 lo = *((const uint2*) a_ptr0);
+        const uint2 hi = *((const uint2*) (a_ptr0 + 8));
+        a0.u[0] = make_uint2(lo.x, hi.x);
+        a0.u[1] = make_uint2(lo.y, hi.y);
+    }
+    if (row_ok1)
+    {
+        const uint2 lo = *((const uint2*) a_ptr1);
+        const uint2 hi = *((const uint2*) (a_ptr1 + 8));
+        a1.u[0] = make_uint2(lo.x, hi.x);
+        a1.u[1] = make_uint2(lo.y, hi.y);
+    }
+
+    __syncwarp();
+    union { uint2 u[2]; exl3_h8 v; } b;
+    b.u[0] = *((const uint2*) (sb + b_off));
+    b.u[1] = *((const uint2*) (sb + b_off + 8));
+    c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0.v, b.v, c0);
+    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1.v, b.v, c1);
+}
+
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
+__device__ __forceinline__ void exl3_gemv_wmma_body
+(
+    const half* __restrict__ A,
+    const uint16_t* __restrict__ B,
+    const int n_tiles,
+    const int tile_n,
+    const int size_k,
+    void* Cb,
+    const int64_t row_off,
+    const int ldc,
+    const int size_m,
+    const half* __restrict__ svh,
+    int* seg_counters
+)
+{
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    static_assert(M == 8 || M == 16 || M == 32, "WMMA GEMV row tile");
+    constexpr int MT = M == 32 ? 2 : 1;
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+
+    extern __shared__ char shared_mem[];
+    half* sb = ((half*) shared_mem) + warp_id * U * 256;
+    float* sh_red = M == 32 ? (float*) shared_mem
+                            : (float*) (shared_mem + WARPS_PER_BLOCK * U * 256 * sizeof(half));
+
+    const int num_k_tiles = size_k / 16;
+    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const int kb0 = warp_id * chunk;
+    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+
+    const int h = lane >> 4;
+    const int r = lane & 15;
+    bool row_ok[MT];
+    const half* a_row[MT];
+    uint32_t a_off[MT];
+    typedef __attribute__((address_space(1))) const uint2 exl3_g_u2;
+    exl3_g_char* a_g = (exl3_g_char*) (const char*) exl3_uni_ptr(A);
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+    {
+        const int row = 16 * mt + r;
+        row_ok[mt] = row < size_m;
+        a_row[mt] = A + (int64_t) (row_ok[mt] ? row : 0) * size_k + 4 * h;
+        a_off[mt] = (uint32_t) (((row_ok[mt] ? row : 0) * size_k + 4 * h) * sizeof(half));
+    }
+    const int b_off = 32 * (r & 7) + 4 * (r >> 3) + 16 * h;
+
+    constexpr int R = Exl3LanePlan<bits>::R;
+    constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
+    const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>(lane);
+    uint32_t off[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) off[i] = lp.off[i];
+    const uint32_t b_stride = (uint32_t) exl3_uni(n_tiles) * tile_bytes;
+    exl3_g_char* b_c = (exl3_g_char*) (const char*) exl3_uni_ptr(B)
+                       + ((size_t) exl3_uni(kb0) * exl3_uni(n_tiles) + exl3_uni(tile_n)) * tile_bytes;
+
+    exl3_f8 cu[MT][U];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int u = 0; u < U; ++u) cu[mt][u] = exl3_f8{};
+    int kt = exl3_uni(kb0);
+    const int kend = exl3_uni(kb1);
+    for (; kt + U <= kend; kt += U)
+    {
+        #pragma unroll
+        for (int i = 0; i < R; ++i) exl3_opaque(off[i]);
+        uint32_t raw[U][R];
+        #pragma unroll
+        for (int u = 0; u < U; ++u)
+            #pragma unroll
+            for (int i = 0; i < R; ++i)
+                raw[u][i] = exl3_ld_g(b_c + (size_t) u * b_stride, off[i]);
+        union AV { uint2 u2[2]; exl3_h8 v; };
+        AV av[MT][U];
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+        {
+            exl3_opaque(a_off[mt]);
+            #pragma unroll
+            for (int u = 0; u < U; ++u)
+            {
+                exl3_g_char* ap = a_g + (size_t) (kt + u) * 32;
+                const uint2 lo = *(exl3_g_u2*) (ap + a_off[mt]);
+                const uint2 hi = *(exl3_g_u2*) (ap + a_off[mt] + 16);
+                av[mt][u].u2[0] = make_uint2(lo.x, hi.x);
+                av[mt][u].u2[1] = make_uint2(lo.y, hi.y);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u)
+        {
+            FragB f0, f1;
+            exl3_dq_tile_decode<bits, cb>(raw[u], lp, f0, f1);
+            union { uint4 u4; half2 h2[4]; } w;
+            w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
+            *((uint4*) (sb + u * 256 + lane * 8)) = w.u4;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int u = 0; u < U; ++u)
+        {
+            union { uint2 u2[2]; exl3_h8 v; } b;
+            b.u2[0] = *((const uint2*) (sb + u * 256 + b_off));
+            b.u2[1] = *((const uint2*) (sb + u * 256 + b_off + 8));
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                cu[mt][u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[mt][u].v, b.v, cu[mt][u]);
+        }
+        __syncwarp();
+        b_c += (size_t) U * b_stride;
+    }
+    for (; kt < kend; ++kt)
+    {
+        uint32_t raw[R];
+        #pragma unroll
+        for (int i = 0; i < R; ++i) raw[i] = exl3_ld_g(b_c, off[i]);
+        FragB f0, f1;
+        exl3_dq_tile_decode<bits, cb>(raw, lp, f0, f1);
+        if constexpr (MT == 1)
+            exl3_gemv_wmma_tile(sb, f0, f1, a_row[0] + kt * 16, row_ok[0], lane, b_off, cu[0][0]);
+        else
+            exl3_gemv_wmma_tile2(sb, f0, f1, a_row[0] + kt * 16, a_row[1] + kt * 16, row_ok[0], row_ok[1],
+                                 lane, b_off, cu[0][0], cu[1][0]);
+        __syncwarp();
+        b_c += b_stride;
+    }
+    exl3_f8 c[MT];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+    {
+        c[mt] = cu[mt][0];
+        #pragma unroll
+        for (int u = 1; u < U; ++u) c[mt] += cu[mt][u];
+    }
+
+    if constexpr (M == 32) __syncthreads();
+    if (M > 8 || lane < 16)
+    {
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                sh_red[(warp_id * M + 16 * mt + 8 * h + i) * 16 + r] = c[mt][i];
+    }
+    __syncthreads();
+    if (warp_id != 0) return;
+
+    float acc[M];
+    #pragma unroll
+    for (int i = 0; i < M; ++i)
+    {
+        float t = 0.0f;
+        if (lane < 16)
+        {
+            #pragma unroll
+            for (int w = 0; w < WARPS_PER_BLOCK; ++w) t += sh_red[(w * M + i) * 16 + lane];
+        }
+        acc[i] = t;
+    }
+    exl3_gemv_fused_epilogue_mr<c_fp32, M>
+    (
+        acc, Cb, row_off, ldc, size_m, tile_n, lane, svh, seg_counters + tile_n / 8
+    );
+#else
+    __builtin_trap();
+#endif
+}
+
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_gemv_wmma_dot_single
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const int size_k,
+    const int size_n,
+    const int size_m
+)
+{
+    exl3_gemv_wmma_body<bits, c_fp32, cb, WARPS_PER_BLOCK, U, M>
+    (
+        pb->A_had, pb->B, size_n / 16, blockIdx.x, size_k,
+        pb->C, 0, size_n, size_m, pb->svh, pb->seg_counters
+    );
+}
+
+// Multi-matrix form (unweighted single-token path, including sliced Attention QKV / GDN QKVZ)
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_gemv_wmma_dot_multi
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ svh_list,
+    const half* __restrict__ A_had,
+    const int size_k,
+    const int size_n,
+    const int size_m,
+    const int bszm,
+    const int min_index,
+    const int max_index,
+    const int* __restrict__ size_n_list,
+    void* const* __restrict__ c_list,
+    const int* __restrict__ n_stride_list,
+    const int* __restrict__ had_src_list
+)
+{
+    const int j = blockIdx.y;
+    const int tile_n = blockIdx.x;
+    int orig_pos;
+    const int mat_index = exl3_mgemv_mat_index(pb->indices, j, bszm, min_index, max_index, &orig_pos);
+    if (mat_index < 0) return;   // block-uniform
+    const int n_j = size_n_list ? size_n_list[mat_index] : size_n;
+    const int n_tiles_j = n_j / 16;
+    if (tile_n >= n_tiles_j) return;   // block-uniform
+    const int b_n_tiles = n_stride_list ? (n_stride_list[mat_index] / 16) : n_tiles_j;
+    const int ldc = n_stride_list ? n_stride_list[mat_index] : (c_list ? n_j : size_n);
+    const int had_slot = had_src_list ? had_src_list[j] : j;
+    exl3_gemv_wmma_body<bits, c_fp32, cb, WARPS_PER_BLOCK, U, M>
+    (
+        A_had + (int64_t) had_slot * size_m * size_k, (const uint16_t*) B_list[mat_index], b_n_tiles, tile_n, size_k,
+        c_list ? c_list[mat_index] : pb->Cm,
+        c_list ? 0 : (int64_t) j * size_m * size_n,
+        ldc,
+        size_m, (const half*) svh_list[mat_index], pb->seg_counters + j * (size_n / 128)
+    );
+}
+
+static inline bool exl3_gemv_wmma_enabled(int device)
+{
+    const char* env = std::getenv("EXL3_GEMV_WMMA");
+    static std::atomic<int8_t> eligible[64] = {};
+    if (!env || atoi(env) == 0 || device < 0 || device >= 64) return false;
+    int8_t e = eligible[device].load(std::memory_order_relaxed);
+    if (!e)
+    {
+        hipDeviceProp_t props{};
+        bool ok = hipGetDeviceProperties(&props, device) == hipSuccess && props.warpSize == 32 &&
+                  (std::strncmp(props.gcnArchName, "gfx1200", 7) == 0 ||
+                   std::strncmp(props.gcnArchName, "gfx1201", 7) == 0) &&
+                  (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+        e = ok ? 1 : -1;
+        eligible[device].store(e, std::memory_order_relaxed);
+    }
+    return e > 0;
+}
+
+static inline int exl3_gemv_wmma_unroll()
+{
+    const char* env = std::getenv("EXL3_GEMV_WMMA_U");
+    int v = env ? atoi(env) : 4;
+    return v >= 4 ? 4 : (v >= 2 ? 2 : 1);
+}
+
 template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
 static __global__
 __launch_bounds__(WARPS_PER_BLOCK * 32)
@@ -1186,6 +1533,44 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
         case EXL3_HALF_BITS(3): LAUNCH_MR_CB(EXL3_HALF_BITS(3), 2, kernel_name, __VA_ARGS__); break; \
     }
 
+// K x codebook x warps x U dispatch for the WMMA entry points (integer bitrates)
+#define LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, m_val, ...) \
+    if (c_fp32) hipLaunchKernelGGL((kernel<bits_val, true, codebook, warps_val, u_val, m_val>), grid, block, smem, stream, __VA_ARGS__); \
+    else hipLaunchKernelGGL((kernel<bits_val, false, codebook, warps_val, u_val, m_val>), grid, block, smem, stream, __VA_ARGS__);
+#define LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, u_val, ...) \
+    if (size_m <= 8) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 8, __VA_ARGS__) } \
+    else if (size_m <= 16) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 16, __VA_ARGS__) } \
+    else { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 32, __VA_ARGS__) }
+#define LAUNCH_WMMA_W(kernel, bits_val, codebook, warps_val, ...) \
+    switch (u) { \
+        case 1: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 1, __VA_ARGS__) break; \
+        case 2: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 2, __VA_ARGS__) break; \
+        default: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 4, __VA_ARGS__) break; \
+    }
+#define LAUNCH_WMMA_CB(kernel, bits_val, codebook, ...) \
+    switch (warps) { \
+        case 4:  LAUNCH_WMMA_W(kernel, bits_val, codebook, 4, __VA_ARGS__) break; \
+        case 8:  LAUNCH_WMMA_W(kernel, bits_val, codebook, 8, __VA_ARGS__) break; \
+        case 16: LAUNCH_WMMA_W(kernel, bits_val, codebook, 16, __VA_ARGS__) break; \
+    }
+#define LAUNCH_WMMA_K(kernel, bits_val, ...) \
+    switch (cb) { \
+        case 0: LAUNCH_WMMA_CB(kernel, bits_val, 0, __VA_ARGS__) break; \
+        case 1: LAUNCH_WMMA_CB(kernel, bits_val, 1, __VA_ARGS__) break; \
+        case 2: LAUNCH_WMMA_CB(kernel, bits_val, 2, __VA_ARGS__) break; \
+    }
+#define LAUNCH_WMMA(kernel, ...) \
+    switch (K) { \
+        case 1: LAUNCH_WMMA_K(kernel, 1, __VA_ARGS__) break; \
+        case 2: LAUNCH_WMMA_K(kernel, 2, __VA_ARGS__) break; \
+        case 3: LAUNCH_WMMA_K(kernel, 3, __VA_ARGS__) break; \
+        case 4: LAUNCH_WMMA_K(kernel, 4, __VA_ARGS__) break; \
+        case 5: LAUNCH_WMMA_K(kernel, 5, __VA_ARGS__) break; \
+        case 6: LAUNCH_WMMA_K(kernel, 6, __VA_ARGS__) break; \
+        case 7: LAUNCH_WMMA_K(kernel, 7, __VA_ARGS__) break; \
+        case 8: LAUNCH_WMMA_K(kernel, 8, __VA_ARGS__) break; \
+    }
+
 bool exl3_gemv_multirow_try_launch
 (
     const half* A_ptr,
@@ -1207,6 +1592,7 @@ bool exl3_gemv_multirow_try_launch
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
+    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
     if (size_k % 128 || size_n % 128) return false;
     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
     if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
@@ -1233,6 +1619,19 @@ bool exl3_gemv_multirow_try_launch
             graph->record_param(k, GP_gemm_B_svh, 5);
             graph->record_param(k, GP_end, 0);
         }
+    }
+
+    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer bitrates
+    if (exl3_gemv_wmma_enabled(device) && K >= 1 && K <= 8 && size_m >= 2)
+    {
+        const int n_tiles = size_n / 16;
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
+        dim3 grid(n_tiles, 1);
+        dim3 block(warps * 32);
+        const int u = exl3_gemv_wmma_unroll();
+        size_t smem = exl3_gemv_wmma_smem_bytes(warps, u, size_m);
+        LAUNCH_WMMA(exl3_gemv_wmma_dot_single, pb, size_k, size_n, size_m)
+        return true;
     }
 
     // 2. GEMV, M rows per warp, fused output epilogue
@@ -1283,9 +1682,11 @@ bool exl3_mgemv_multirow_try_launch
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
+    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
     if (size_k % 128 || size_n % 128) return false;
     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
     const bool weighted = weights_ptr != nullptr;
+    if (size_m > 8 && (weighted || num_tokens != 1)) return false;
     if (weighted && (size_m != 1 || !exl3_gemv_mr_weighted_enabled())) return false;
     if (weighted)
     {
@@ -1328,6 +1729,21 @@ bool exl3_mgemv_multirow_try_launch
             graph->record_param(k, GP_mgemm_weights, 3);
             graph->record_param(k, GP_end, 0);
         }
+    }
+
+    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer bitrates (including sliced QKV / GDN QKVZ)
+    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && K >= 1 && K <= 8 && size_m >= 2)
+    {
+        const int n_tiles = size_n / 16;
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm);
+        const int u = exl3_gemv_wmma_unroll();
+        dim3 grid(n_tiles, bszm);
+        dim3 block(warps * 32);
+        size_t smem = exl3_gemv_wmma_smem_bytes(warps, u, size_m);
+        LAUNCH_WMMA(exl3_gemv_wmma_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
+                    size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list,
+                    n_stride_list, had_src_list)
+        return true;
     }
 
     // 2. GEMV
@@ -1474,6 +1890,12 @@ bool exl3_mgemv_multirow_conv1d_try_launch
     return true;
 }
 
+#undef LAUNCH_WMMA
+#undef LAUNCH_WMMA_K
+#undef LAUNCH_WMMA_CB
+#undef LAUNCH_WMMA_W
+#undef LAUNCH_WMMA_U
+#undef LAUNCH_WMMA_M
 #undef LAUNCH_MR
 #undef LAUNCH_MR_K
 #undef LAUNCH_MR_CB

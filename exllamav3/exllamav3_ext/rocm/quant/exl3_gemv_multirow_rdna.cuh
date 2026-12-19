@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Multi-row GEMV for RDNA, m = 2..8 -- host interface
+// Multi-row GEMV for RDNA, m = 2..32 (m > 8: gfx12 WMMA only) -- host interface
 // =============================================================================
 //
 // See exl3_gemv_multirow_rdna.cu for the design. Both entry points return
@@ -13,7 +13,7 @@
 
 class Graph;
 
-// EXL3_GEMV_MAX_M (default 8, clamp 1..8): the largest m the multi-row GEMV
+// EXL3_GEMV_MAX_M (default 32, clamp 1..32): the largest m the multi-row GEMV
 // takes; 1 switches the path off. Re-read per call.
 int exl3_gemv_max_m();
 
