@@ -320,6 +320,70 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
 }
 
 
+// 5 bpw (40 uint32/tile): 8 consecutive 16-bit windows span 51 bits across 3 consecutive words,
+// with right-alignment shift in {0, 8, 16, 24}. Replaces 2x dq4 (4 loads + 6x 64-bit fshift).
+template <int cb>
+__device__ __forceinline__ void dq8_5bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int idx2 = ((40 * lane + 1319) >> 5) - 40;
+    const int idx1 = idx2 - 1;
+    const int idx0 = idx1 ? idx1 - 1 : 39;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = (24 - (lane << 3)) & 31;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 20);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 5);
+    BFE16_IMM(w5, lo, 10);
+    BFE16_IMM(w4, lo, 15);
+    w3 = m0 & 0xffffu;
+    BFE16_IMM(w2, m0, 5);
+    BFE16_IMM(w1, m0, 10);
+    BFE16_IMM(w0, m0, 15);
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+
+// 6 bpw (48 uint32/tile): 8 consecutive 16-bit windows span 58 bits across 3 consecutive words,
+// with right-alignment shift in {0, 16}. Replaces 2x dq4 (4 loads + 6x 64-bit fshift).
+template <int cb>
+__device__ __forceinline__ void dq8_6bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int idx2 = ((48 * lane + 1583) >> 5) - 48;
+    const int idx1 = idx2 - 1;
+    const int idx0 = idx1 ? idx1 - 1 : 47;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = (lane & 1) ? 0 : 16;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 18);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 6);
+    BFE16_IMM(w5, lo, 12);
+    w4 = m0 & 0xffffu;
+    BFE16_IMM(w3, m0, 6);
+    BFE16_IMM(w2, m0, 12);
+    BFE16_IMM(w1, mid, 4);
+    BFE16_IMM(w0, mid, 10);
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+
 // 7 bpw (56 uint32/tile): 8 consecutive 16-bit windows span 65 bits, always contained in 3 consecutive
 // words with right-alignment shift in {0, 8, 16, 24}. Replaces 4x dq2x2 (8 modulos + 8 smem loads).
 template <int cb>
@@ -406,13 +470,11 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 5)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_5bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 6)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_6bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 7)
     {

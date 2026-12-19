@@ -54,8 +54,8 @@ namespace cg_gemv = cooperative_groups;
 #define NUM_THREADS 256
 
 // ---------------------------------------------------------------------------------------------------------
-// Extract 8 packed 16-bit trellis windows for positions t0..t0+7 as masked uint32s. Index math copied
-// from the corresponding paths in exl3_dq.cuh (dq8_aligned_*, dq8, dq4, dq2x2).
+// Unsigned-x-signed dp4a helper and register-streaming extractors (generic K extraction uses
+// DqLaneMeta + dq_extract_w8_pre from exl3_dq.cuh).
 
 __device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c)
 {
@@ -66,210 +66,6 @@ __device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c)
     asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
 #endif
-}
-
-// i0/i2 land in [0, 2*words); a compare+subtract replaces the modulo (words is not a power of two for
-// odd bit widths)
-template <int bits, bool HALF = false>
-__device__ __forceinline__ int wrap_idx(int i)
-{
-    constexpr int words = HALF ? 4 * (2 * bits + 1) : bits * 256 / 32;
-    return i >= words ? i - words : i;
-}
-
-// Half-integer rate bits + 0.5: same two-group extraction as dq8_half (exl3_dq.cuh), 18 + 3 * bits bits per group
-template <int KA>
-__device__ __forceinline__ void ext8w_half
-(
-    const uint32_t* ptr, int t0,
-    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
-    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
-)
-{
-    constexpr int bits2 = 2 * KA + 1;
-    constexpr int gspan = 18 + 3 * KA;
-    const int e7 = ((t0 >> 1) + 4) * bits2 + 128 * bits2;
-    const int e3 = e7 - 2 * bits2;
-    {
-        int hi = (e7 - 1) >> 5, lo = (e7 - gspan) >> 5, s = (-e7) & 31;
-        uint32_t a = ptr[wrap_idx<KA, true>(lo)], b = ptr[wrap_idx<KA, true>(hi)];
-        uint32_t t = __funnelshift_r(b, a, s);
-        w7 = t & 0xffffu;
-        w6 = bfe16_const<KA + 1>(t);
-        w5 = bfe16_const<2 * KA + 1>(t);
-        w4 = bfe16_const<3 * KA + 2>(t);
-    }
-    {
-        int hi = (e3 - 1) >> 5, lo = (e3 - gspan) >> 5, s = (-e3) & 31;
-        uint32_t a = ptr[wrap_idx<KA, true>(lo)], b = ptr[wrap_idx<KA, true>(hi)];
-        uint32_t t = __funnelshift_r(b, a, s);
-        w3 = t & 0xffffu;
-        w2 = bfe16_const<KA + 1>(t);
-        w1 = bfe16_const<2 * KA + 1>(t);
-        w0 = bfe16_const<3 * KA + 2>(t);
-    }
-}
-
-template <int bits>
-__device__ __forceinline__ void ext4w(const uint32_t* ptr, int t0, uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3)
-{
-    int b0 = (t0 + 257) * bits - 16;
-    int b2 = b0 + 3 * bits + 16;
-    int i0 = b0 >> 5;
-    int i2 = (b2 - 1) >> 5;
-    int s2 = (-b2) & 31;
-    uint32_t a = ptr[wrap_idx<bits>(i0)];
-    uint32_t b = ptr[wrap_idx<bits>(i2)];
-    w3 = __funnelshift_r(b, a, s2)   & 0xffff;
-    w2 = fshift(b, a, s2 + bits)     & 0xffff;
-    w1 = fshift(b, a, s2 + bits * 2) & 0xffff;
-    w0 = fshift(b, a, s2 + bits * 3) & 0xffff;
-}
-
-template <int bits>
-__device__ __forceinline__ void ext2w(const uint32_t* ptr, int t0, uint32_t& w0, uint32_t& w1)
-{
-    int b0 = (t0 + 257) * bits - 16;
-    int b2 = b0 + bits + 16;
-    int i0 = b0 >> 5;
-    int i2 = (b2 - 1) >> 5;
-    int s2 = (-b2) & 31;
-    uint32_t a = ptr[wrap_idx<bits>(i0)];
-    uint32_t b = ptr[wrap_idx<bits>(i2)];
-    w1 = __funnelshift_r(b, a, s2) & 0xffff;
-    w0 = fshift(b, a, s2 + bits)   & 0xffff;
-}
-
-template <int bits, bool HALF = false>
-__device__ __forceinline__ void ext8w
-(
-    const uint32_t* ptr, int t0,
-    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
-    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
-)
-{
-    if constexpr (HALF)
-    {
-        ext8w_half<bits>(ptr, t0, w0, w1, w2, w3, w4, w5, w6, w7);
-    }
-    else if constexpr (bits == 1)
-    {
-        uint32_t i1 = t0 >> 5;
-        uint32_t i0 = (i1 + 7) & 7;
-        uint32_t a = ptr[i0];
-        uint32_t b = ptr[i1];
-        b = __funnelshift_r(b, a, (~t0) & 24);
-        w7 = b & 0xffff;
-        BFE16_IMM(w6, b, 1);
-        BFE16_IMM(w5, b, 2);
-        BFE16_IMM(w4, b, 3);
-        BFE16_IMM(w3, b, 4);
-        BFE16_IMM(w2, b, 5);
-        BFE16_IMM(w1, b, 6);
-        BFE16_IMM(w0, b, 7);
-    }
-    else if constexpr (bits == 2)
-    {
-        uint32_t i1 = t0 >> 4;
-        uint32_t i0 = (i1 + 15) & 15;
-        uint32_t a = ptr[i0];
-        uint32_t b = ptr[i1];
-        b = __funnelshift_r(b, a, ((~t0) & 8) << 1);
-        w7 = b & 0xffff;
-        BFE16_IMM(w6, b, 2);
-        BFE16_IMM(w5, b, 4);
-        BFE16_IMM(w4, b, 6);
-        BFE16_IMM(w3, b, 8);
-        BFE16_IMM(w2, b, 10);
-        BFE16_IMM(w1, b, 12);
-        BFE16_IMM(w0, b, 14);
-    }
-    else if constexpr (bits == 3)
-    {
-        int b1 = (t0 + 257) * bits;
-        int b0 = b1 - 16;
-        int b2 = b1 + bits * 7;
-        int i0 = b0 >> 5;
-        int i2 = (b2 - 1) >> 5;
-        int s2 = (-b2) & 31;
-        uint32_t a = ptr[wrap_idx<bits>(i0)];
-        uint32_t b = ptr[wrap_idx<bits>(i2)];
-        w7 = __funnelshift_r(b, a, s2);
-        w6 = w7 >> bits;
-        w5 = w6 >> bits;
-        w4 = w5 >> bits;
-        w3 = fshift(b, a, s2 + bits * 4);
-        w2 = w3 >> bits;
-        w1 = w2 >> bits;
-        w0 = w1 >> bits;
-        w7 &= 0xffff; w6 &= 0xffff; w5 &= 0xffff; w4 &= 0xffff;
-        w3 &= 0xffff; w2 &= 0xffff; w1 &= 0xffff; w0 &= 0xffff;
-    }
-    else if constexpr (bits == 4)
-    {
-        uint32_t i1 = t0 >> 3;
-        uint32_t i0 = (i1 + 31) & 31;
-        uint32_t a = ptr[i0];
-        uint32_t b = ptr[i1];
-        uint32_t s;
-        FSHF_IMM(s, b, a, 20);
-        w7 = b & 0xffff;
-        BFE16_IMM(w6, b, 4);
-        BFE16_IMM(w5, b, 8);
-        BFE16_IMM(w4, b, 12);
-        BFE16_IMM(w3, b, 16);
-        w2 = s & 0xffff;
-        BFE16_IMM(w1, s, 4);
-        BFE16_IMM(w0, s, 8);
-    }
-    else if constexpr (bits == 7)
-    {
-        const int lane = t0 >> 3;
-        const int i0 = (56 * lane + 1783) >> 5;
-        const int idx0 = i0 >= 56 ? i0 - 56 : i0;
-        const int idx1 = idx0 == 55 ? 0 : idx0 + 1;
-        const int idx2 = idx1 == 55 ? 0 : idx1 + 1;
-        const uint32_t u0 = ptr[idx0];
-        const uint32_t u1 = ptr[idx1];
-        const uint32_t u2 = ptr[idx2];
-        const int sh = ((lane + 1) & 3) << 3;
-        const uint32_t lo  = __funnelshift_r(u2, u1, sh);
-        const uint32_t mid = __funnelshift_r(u1, u0, sh);
-        const uint32_t hi  = u0 >> sh;
-        uint32_t m0;
-        FSHF_IMM(m0, lo, mid, 21);
-        w7 = lo & 0xffffu;
-        BFE16_IMM(w6, lo, 7);
-        BFE16_IMM(w5, lo, 14);
-        w4 = m0 & 0xffffu;
-        BFE16_IMM(w3, m0, 7);
-        BFE16_IMM(w2, m0, 14);
-        BFE16_IMM(w1, mid, 10);
-        FSHF_IMM(w0, mid, hi, 17);
-        w0 &= 0xffffu;
-    }
-    else if constexpr (bits == 8)
-    {
-        const int lane = t0 >> 3;
-        const uint32_t u0 = ptr[(2 * lane + 63) & 63];
-        const uint32_t u1 = ptr[(2 * lane) & 63];
-        const uint32_t u2 = ptr[(2 * lane + 1) & 63];
-        w7 = u2 & 0xffffu;
-        BFE16_IMM(w6, u2, 8);
-        BFE16_IMM(w5, u2, 16);
-        FSHF_IMM(w4, u2, u1, 24);
-        w4 &= 0xffffu;
-        w3 = u1 & 0xffffu;
-        BFE16_IMM(w2, u1, 8);
-        BFE16_IMM(w1, u1, 16);
-        FSHF_IMM(w0, u1, u0, 24);
-        w0 &= 0xffffu;
-    }
-    else  // 5, 6
-    {
-        ext4w<bits>(ptr, t0,     w0, w1, w2, w3);
-        ext4w<bits>(ptr, t0 + 4, w4, w5, w6, w7);
-    }
 }
 
 // 4bpw extraction from two already-loaded words (same window order)
@@ -600,13 +396,13 @@ __device__ __forceinline__ void gemv_int8_pair_row
 (
     const uint32_t* blockA, const uint32_t* blockB,
     const uint32_t* as_kb,             // sh_as + (kb << 4)
-    int slice_stride, int c2, int t0,
+    int slice_stride, int c2, const DqLaneMeta<bits, HALF>& dq_meta,
     int* ia0, int* ia1, int* ib0, int* ib1,
     int* ja0, int* ja1, int* jb0, int* jb1
 )
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    ext8w<bits, HALF>(blockA, t0, w0, w1, w2, w3, w4, w5, w6, w7);
+    dq_extract_w8_pre<bits, HALF>(blockA, dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
     w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
     w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
     #pragma unroll
@@ -639,7 +435,7 @@ __device__ __forceinline__ void gemv_int8_pair_row
         }
     }
 
-    ext8w<bits, HALF>(blockB, t0, w0, w1, w2, w3, w4, w5, w6, w7);
+    dq_extract_w8_pre<bits, HALF>(blockB, dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
     w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
     w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
     #pragma unroll
@@ -768,6 +564,7 @@ __device__ __forceinline__ void gemv_int8_unit_narrow
     int nbp = nb256 * 8 + warp;
     const int row_stride = size_n / 16 * TWORDS;
     const uint32_t* bp = ((const uint32_t*) B) + (size_t) kb0 * row_stride + (size_t) nbp * (2 * TWORDS);
+    const DqLaneMeta<bits, HALF> dq_meta(lane);
     int c2 = 2 * (lane & 3);
     int ia0[M] = {}, ia1[M] = {}, ib0[M] = {}, ib1[M] = {};
     int ja0[M] = {}, ja1[M] = {}, jb0[M] = {}, jb1[M] = {};
@@ -776,7 +573,7 @@ __device__ __forceinline__ void gemv_int8_unit_narrow
     {
         const uint32_t* blockA = bp + (size_t) kb * row_stride;
         gemv_int8_pair_row<bits, M, residual, HALF>(blockA, blockA + TWORDS,
-            sh_as + (kb << 4), slice_stride, c2, lane << 3,
+            sh_as + (kb << 4), slice_stride, c2, dq_meta,
             ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
     }
     gemv_int8_pair_tail<M, residual, atomic>(accs, acc_stride, nbp, lane, size_n, ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
@@ -821,6 +618,7 @@ __device__ __forceinline__ void gemv_int8_unit_smem
     #pragma unroll
     for (int r = 0; r < D - 1; ++r) stage_row(r);
 
+    const DqLaneMeta<bits, HALF> dq_meta(lane);
     int c2 = 2 * (lane & 3);
     int ia0[M] = {}, ia1[M] = {}, ib0[M] = {}, ib1[M] = {};
     int ja0[M] = {}, ja1[M] = {}, jb0[M] = {}, jb1[M] = {};
@@ -834,7 +632,7 @@ __device__ __forceinline__ void gemv_int8_unit_smem
 
         const uint32_t* blockA = sb + (kb % D) * pairwords;
         gemv_int8_pair_row<bits, M, residual, HALF>(blockA, blockA + TWORDS,
-            sh_as + (kb << 4), slice_stride, c2, lane << 3,
+            sh_as + (kb << 4), slice_stride, c2, dq_meta,
             ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
     }
     gemv_int8_pair_tail<M, residual, atomic>(accs, acc_stride, nbp, lane, size_n, ia0, ia1, ib0, ib1, ja0, ja1, jb0, jb1);
