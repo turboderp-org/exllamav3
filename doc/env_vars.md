@@ -408,6 +408,10 @@ pins it on every device.
 
 Set to disable original-basis weight reconstruction on the fp16 hgemm prefill path (used when
 `EXL3_INT8_PREFILL=0`, on ROCm/Turing, for non-`mul1` layers, or above `EXL3_INT8_PREFILL_MAX_K`).
+
+### `EXL3_ROCM_RECON_NT` (default: `0`)
+
+ROCm-only. Set to `1` to emit transposed `[N, K]` weights from fused original-basis reconstruction (`reconstruct_had_slice_t`, bit-identical to `reconstruct_had_slice().t()`, bank-conflict-free LDS transpose) and run `hgemm_recon_nt` (`OP_T, OP_N`), matching PyTorch `F.linear`'s col-major TN layout. Avoids rocBLAS Tensile NN fallback kernels on RDNA4 (e.g. 3.2x faster on `N=1024`, −24.8 ms across Qwen3.8 dense prefill GEMMs per 8k chunk on an R9700). Not bit-identical to `hgemm_recon` on prefill (different Tensile reduction order, prefill 4k KLD `2.46e-5`, 16/16 greedy match); decode (`rows <= 144`) is unaffected and bit-identical.
 Long inputs to EXL3 linears run reconstruct-then-GEMM; by default the fp16 reconstruct kernel emits
 the weights in the original basis. Both 128-point Hadamard transforms and the sign vectors are
 folded into the (memory-bound) reconstruct kernel's shared-memory epilogue, so the GEMM runs on the
