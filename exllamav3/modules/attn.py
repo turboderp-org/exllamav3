@@ -13,7 +13,7 @@ from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok, BCKernelTooLarge
 from .short_conv import assign_conv_tails, TailLayerState
 
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
@@ -1187,7 +1187,14 @@ class Attention(Module):
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
         if bca:
-            bca.autosplit_prepare()
+            try:
+                bca.autosplit_prepare()
+            except BCKernelTooLarge:
+                # A baked tile does not fit this device's shared-memory grant. Decline the
+                # BC path for the module, as build_bc_attn returning None already does, rather
+                # than leaving a half-armed slot: the dispatch path serves the layer, and a
+                # graph missing its indexer kernels would let the key planes go stale
+                self.bc_attn[key] = False
 
 
     def autosplit_extra_measure(self, params):
