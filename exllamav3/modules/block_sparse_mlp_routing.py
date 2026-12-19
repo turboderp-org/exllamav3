@@ -313,9 +313,8 @@ def routing_dots(bsz, cfg, y, params):
         activate_all_experts = params.get("activate_all_experts")
         if activate_all_experts:
             router_logits = torch.matmul(y, cfg.gate_tensor)
-            routing_weights = router_logits.sigmoid().float()
-            if cfg.e_score_correction_bias is not None:
-                routing_weights = routing_weights + cfg.e_score_correction_bias.unsqueeze(0).float()
+            # e_score_correction_bias is selection-only; mixing weights use unbiased sigmoid(logits)
+            routing_weights = router_logits.float().sigmoid()
             factor = cfg.routed_scaling_factor / (routing_weights.sum(dim = -1, keepdim = True) + 1e-20)
             routing_weights = (routing_weights * factor).half()
             selected_experts = (

@@ -84,16 +84,19 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
     eps = store["eps"]
     done = set()
     for m in module:
-        if not isinstance(m, BlockSparseMLP) or m.key not in store["layers"] or not m.gated:
+        if not isinstance(m, BlockSparseMLP) or m.key not in store["layers"]:
             continue
         st = store["layers"].pop(m.key)
         if not st["x"]:
             continue
         pending = {id(l) for l in linears}
-        experts = [(e, g, u) for e, (g, u) in enumerate(zip(m.gates, m.ups)) if id(g) in pending and id(u) in pending]
+        if m.gated:
+            experts = [(e, (g, u)) for e, (g, u) in enumerate(zip(m.gates, m.ups)) if id(g) in pending and id(u) in pending]
+        else:
+            experts = [(e, (u,)) for e, u in enumerate(m.ups) if id(u) in pending]
         if not experts:
             continue
-        shared_qmap = experts[0][1].qmap
+        shared_qmap = experts[0][1][0].qmap
         shared = capture_H[shared_qmap]
         H_shared = shared["H"].to(device, torch.float)
         if shared.get("packed"):
@@ -112,27 +115,35 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
             local = {}
             sub = []
             saved = []
-            for e, g, u in batch:
+            for e, lins in batch:
                 # rows routed to expert e and their routing weights
+                p = p_mean[e].item()
                 hit = (S == e)
                 rows = hit.any(dim = 1).nonzero().flatten()
-                B = torch.zeros((X.shape[1], X.shape[1]), dtype = torch.float, device = device)
-                for r in range(0, rows.numel(), ROW_CHUNK):
-                    ri = rows[r : r + ROW_CHUNK]
-                    xc = X.index_select(0, ri).float()
-                    wc = (W.index_select(0, ri).float() * hit.index_select(0, ri)).sum(dim = 1, keepdim = True).clamp_min_(0)
-                    B.addmm_((xc * wc).T, xc)
-                H = B.div_(n).add_(H_shared, alpha = eps * p_mean[e].item())
+                if p <= 0 or rows.numel() == 0:
+                    # Unrouted (or unsampled) expert: retain the unweighted shared Hessian (matching
+                    # combine_down) instead of emitting a zero/underflowed matrix that triggers q_fallback
+                    H = H_shared.clone()
+                else:
+                    B = torch.zeros((X.shape[1], X.shape[1]), dtype = torch.float, device = device)
+                    for r in range(0, rows.numel(), ROW_CHUNK):
+                        ri = rows[r : r + ROW_CHUNK]
+                        xc = X.index_select(0, ri).float()
+                        wc = (W.index_select(0, ri).float() * hit.index_select(0, ri)).sum(dim = 1, keepdim = True).clamp_min_(0)
+                        B.addmm_((xc * wc).T, xc)
+                    H = B.div_(n).add_(H_shared, alpha = eps * p)
+                    del B
                 qmap = f"{shared_qmap}.aff{e}"
                 # Swapped like the captured Hessians, so the quantization thread moves it to its own device
                 local[qmap] = {
-                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": g.key, "count": 1, "finalized": False,
+                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": lins[0].key, "count": 1, "finalized": False,
                     "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = device), "device": device,
                 }
-                del B, H
-                saved += [(g, g.qmap), (u, u.qmap)]
-                g.qmap = u.qmap = qmap
-                sub += [g, u]
+                del H
+                for lin in lins:
+                    saved.append((lin, lin.qmap))
+                    lin.qmap = qmap
+                    sub.append(lin)
             try:
                 quantize_fn(sub, local)
             finally:

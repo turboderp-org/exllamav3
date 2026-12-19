@@ -959,6 +959,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         by the first expert alone, so a pass without any of this module's experts runs expert 0"""
         if len(self.downs) != self.num_experts:
             return selected_experts, routing_weights
+        # Latent MoE: the pass that captures latent_out needs the complete routed sum across all experts
+        if self.latent_out is not None and self.latent_out.qmap and self.latent_out.qmap in capture_qmaps:
+            return selected_experts, routing_weights
         keep = [i for i, down in enumerate(self.downs) if down.qmap in capture_qmaps]
         if len(keep) == self.num_experts:
             return selected_experts, routing_weights
@@ -1480,26 +1483,38 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             y = self.latent_in.forward(y, params)
 
         # Calibration with every expert active: the routing the model would actually do, as dense per-expert
-        # row weights (zero where an expert is not selected), weights the experts' output sensitivity and,
-        # with affinity-weighted expert Hessians (convert.py --moe_affinity_eps), their Hessians
+        # row weights (zero where an expert is not selected), weights the experts' output sensitivity,
+        # latent_out's routed input sum (so latent_out is calibrated on the true top-K sum rather than the
+        # diluted all-experts sum) and, with affinity-weighted expert Hessians (convert.py --moe_affinity_eps),
+        # their Hessians
         aff = params.get("moe_affinity")
+        pass_qmaps = params.get("capture_qmaps")
+        latent_routed_cap = (
+            self.routing_gate is not None and
+            bool(params.get("activate_all_experts")) and
+            self.latent_out is not None and
+            "capture" in params and
+            bool(self.latent_out.qmap) and
+            (pass_qmaps is None or self.latent_out.qmap in pass_qmaps)
+        )
         sens_weights = None
         aff_w = None
         if self.routing_gate is not None and params.get("activate_all_experts"):
             need_sens = "capture_sens" in params and self.gated
-            if need_sens or aff is not None:
+            if need_sens or aff is not None or latent_routed_cap:
                 sel, w = self.routing_fn(
                     bsz, routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
                 routed_w = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
                 routed_w.scatter_(1, sel, w.float())
                 if need_sens:
                     sens_weights = routed_w
+                if latent_routed_cap:
+                    routing_weights = routed_w.gather(1, selected_experts).to(routing_weights.dtype)
                 if aff is not None:
                     aff_w = routed_w.clamp_min(0)
                     # Keep the per-expert weight sums and a fixed random sample of (expert input, routing) rows
                     # for the per-expert gate/up Hessians, built from the sample just before quantization (see
                     # conversion/moe_affinity.py). Once per module when the capture runs in passes
-                    pass_qmaps = params.get("capture_qmaps")
                     if pass_qmaps is None or self.ups[0].qmap in pass_qmaps:
                         st = aff["layers"].setdefault(self.key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
                         st["psum"] = st["psum"] + routed_w.sum(0)
@@ -1933,11 +1948,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 _index_accum(final_hidden_states, tx_s, out_state_)
                     else:
                         # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
-                        def mlp(exp_i, xc, tx_cur):
+                        def mlp(exp_i, xc, tx_cur, do_sens = True):
                             u = self.ups[exp_i].forward(xc, params)
                             if self.gated:
                                 g = self.gates[exp_i].forward(xc, params)
-                                if sens_weights is not None:
+                                if do_sens and sens_weights is not None:
                                     exp_g = exp_i if self.num_local_experts == self.num_experts \
                                         else exp_i + self.routing_first
                                     sw = sens_weights[tx_cur, exp_g]
@@ -1970,11 +1985,45 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             r1 = min(r0 + step, count)
                             tx_s = top_x[r0:r1]
                             w_s = w[r0:r1]
-                            current_state = y.index_select(0, tx_s)
-                            current_state = mlp(expert_idx, current_state, tx_s)
-                            current_state.mul_(w_s)
-                            _index_accum(final_hidden_states, tx_s, current_state)
-                            del current_state
+                            if latent_routed_cap:
+                                # Accumulate only top-K routed rows into final_hidden_states (avoids both
+                                # diluted all-experts weights and inf*0 NaNs from unselected experts)
+                                routed = w_s.squeeze(1).nonzero().flatten()
+                                d_q = self.downs[expert_idx].qmap
+                                if pass_qmaps is not None:
+                                    cap = params["capture"]
+                                    u_q = self.ups[expert_idx].qmap
+                                    g_q = self.gates[expert_idx].qmap if self.gated else None
+                                    need_all = (
+                                        (bool(d_q) and d_q in pass_qmaps) or
+                                        (bool(u_q) and u_q in pass_qmaps and (u_q not in cap or cap[u_q]["first_key"] == self.ups[expert_idx].key)) or
+                                        (bool(g_q) and g_q in pass_qmaps and (g_q not in cap or cap[g_q]["first_key"] == self.gates[expert_idx].key))
+                                    )
+                                    do_sens = (not d_q) or (d_q in pass_qmaps)
+                                else:
+                                    need_all = True
+                                    do_sens = True
+                                if need_all:
+                                    current_state = y.index_select(0, tx_s)
+                                    current_state = mlp(expert_idx, current_state, tx_s, do_sens = do_sens)
+                                    if routed.numel():
+                                        routed_out = current_state.index_select(0, routed)
+                                        routed_out.mul_(w_s.index_select(0, routed))
+                                        _index_accum(final_hidden_states, tx_s.index_select(0, routed), routed_out)
+                                    del current_state
+                                elif routed.numel():
+                                    tx_r = tx_s.index_select(0, routed)
+                                    current_state = y.index_select(0, tx_r)
+                                    current_state = mlp(expert_idx, current_state, tx_r, do_sens = False)
+                                    current_state.mul_(w_s.index_select(0, routed))
+                                    _index_accum(final_hidden_states, tx_r, current_state)
+                                    del current_state
+                            else:
+                                current_state = y.index_select(0, tx_s)
+                                current_state = mlp(expert_idx, current_state, tx_s)
+                                current_state.mul_(w_s)
+                                _index_accum(final_hidden_states, tx_s, current_state)
+                                del current_state
                     start = end
 
                 # Release GPU-expert temporaries before cpu_split_combine / shared_experts run
