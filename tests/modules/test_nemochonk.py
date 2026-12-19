@@ -652,3 +652,100 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
         attn.bc_attn.clear()
         layer_bc.free()
         layer_ref.free()
+
+
+@pytest.mark.parametrize("quant,sysmem,compand_a", [
+    (False, False, 0.0),
+    (False, True, 0.0),
+    (True, False, 0.0),
+    (True, True, 0.0),
+    (True, True, 0.5),
+])
+@torch.inference_mode()
+def test_nemochonk_dsa_sparse_prefill_union_parity(quant, sysmem, compand_a, device):
+    """DSAIndexer sparse prefill union + stage_unique / _union_dequant_slabs matches row-gather."""
+    from exllamav3.modules import Attention, Linear, LayerNorm
+    from exllamav3.modules.qsa_indexer import DSAIndexer
+    from exllamav3.modules.quant.fp16 import LinearFP16
+    from exllamav3.modules.attention_fn import qsa_triton as qt
+    from exllamav3.cache import CacheLayer_fp16, CacheLayer_quant
+
+    H, qh, kvh, hd = 256, 16, 1, 128
+    idx_h, idx_d, topk = 4, 64, 64
+    max_tok = 512
+    gen = torch.Generator().manual_seed(23)
+
+    def make_fp16(key, in_f, out_f, out_dtype = torch.half):
+        lin = Linear(None, key, in_f, out_f, qmap = None, out_dtype = out_dtype, pad_to = 1)
+        w = (torch.randn((in_f, out_f), generator = gen) * 0.05).half().to(device).contiguous()
+        lin.inner = LinearFP16(in_f, out_f, w, None, in_f, out_f, 0, 0, out_dtype = out_dtype, key = key)
+        lin.quant_type = "fp16"
+        lin.device = device
+        return lin
+
+    def make_ln(key, dim):
+        ln = LayerNorm(None, key, 1e-6, out_dtype = torch.half)
+        ln.weight = (torch.ones(dim) + 0.05 * torch.randn(dim, generator = gen)).half().to(device)
+        ln.bias = (0.02 * torch.randn(dim, generator = gen)).half().to(device)
+        ln.device = device
+        return ln
+
+    dsa = DSAIndexer(
+        config = None, key = "m", hidden_size = H, n_heads = idx_h, head_dim = idx_d,
+        token_budget = topk, norm_eps = 1e-6,
+        submodules = {
+            "q_input_norm": make_ln("m.qn", H),
+            "wq_b": make_fp16("m.wqb", H, idx_h * idx_d),
+            "wk": make_fp16("m.wk", H, idx_d),
+            "k_norm": make_ln("m.kn", idx_d),
+            "weights_proj": make_fp16("m.wp", H, idx_h),
+        },
+    )
+    dsa.device = device
+    attn = Attention(
+        config = None, key = "m", layer_idx = 0, hidden_size = H, head_dim = hd,
+        num_q_heads = qh, num_kv_heads = kvh, rope_settings = None, sm_scale = None,
+        q_proj = make_fp16("m.q", H, qh * hd),
+        k_proj = make_fp16("m.k", H, kvh * hd),
+        v_proj = make_fp16("m.v", H, kvh * hd),
+        o_proj = make_fp16("m.o", qh * hd, H, out_dtype = torch.float),
+        out_dtype = torch.float,
+        qsa_indexer = dsa,
+    )
+    attn.device = device
+
+    if quant:
+        cls, kw = attn.cache_layer_type(CacheLayer_quant, {"k_bits": 6, "v_bits": 6, "compand_a": compand_a})
+    else:
+        cls, kw = attn.cache_layer_type(CacheLayer_fp16, {})
+    kw = dict(kw)
+    if sysmem:
+        kw["sysmem"] = True
+        kw["hot_tokens"] = 0
+    layer = cls(None, attn, 0, max_tok, **kw)
+    layer.alloc(device)
+    bt = torch.arange(max_tok // 256, dtype = torch.int32, device = device).unsqueeze(0)
+    try:
+        x0 = (torch.randn((1, 128, H), generator = gen) * 0.2).half().to(device)
+        x1 = (torch.randn((1, 128, H), generator = gen) * 0.2).half().to(device)
+        attn.forward(x0, {
+            "cache": layer, "block_table": bt,
+            "cache_seqlens": torch.tensor([0], dtype = torch.int32),
+            "attn_mode": "flash_attn", "position": 0,
+        })
+        p1 = {
+            "cache": layer, "block_table": bt,
+            "cache_seqlens": torch.tensor([128], dtype = torch.int32),
+            "attn_mode": "flash_attn", "position": 128,
+        }
+        prev = qt._qsa_union_enable
+        try:
+            qt._qsa_union_enable = True
+            y_union = attn.forward(x1, dict(p1))
+            qt._qsa_union_enable = False
+            y_rows = attn.forward(x1, dict(p1))
+        finally:
+            qt._qsa_union_enable = prev
+        torch.testing.assert_close(y_union.float(), y_rows.float(), rtol = 1e-2, atol = 1e-2)
+    finally:
+        layer.free()

@@ -879,7 +879,7 @@ def qsa_union_eligible(
     """Whether a single-sequence QSA sparse prefill qualifies for the exact union-grouped path."""
     if not _qsa_union_enable or R < _QSA_UNION_MIN_R:
         return False
-    if cr < 2 or (cr & (cr - 1)) != 0 or cr > 32:
+    if cr < 1 or (cr & (cr - 1)) != 0 or cr > 32:
         return False
     if head_dim < 32 or (head_dim & (head_dim - 1)) != 0:
         return False

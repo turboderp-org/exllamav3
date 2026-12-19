@@ -777,10 +777,7 @@ class QSAIndexer(Module):
                     for b in range(bsz):
                         pos0 = lens[b]
                         bt_b = bt[b].contiguous()
-                        self._select_rows(
-                            q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
-                            pool_idx, block_table = bt_b, epp = epp, expand = False,
-                        )
+                        self._select_pools_b(q_idx, b, pool_flat, pos0, seq, bt_b, epp, pool_idx)
                         if not is_quant or not use_dequant_once:
                             qsa_sparse_attend_union(
                                 q[b].contiguous(), k_u, v_u, pool_idx, pos0,
@@ -822,13 +819,10 @@ class QSAIndexer(Module):
             for b in range(bsz):
                 pos0 = int(cache_seqlens_cpu[b])
                 bt_b = bt[b].contiguous()
-                self._select_rows(
-                    q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
-                    pool_idx, block_table = bt_b, epp = epp, expand = False,
-                )
+                self._select_pools_b(q_idx, b, pool_flat, pos0, seq, bt_b, epp, pool_idx)
                 self._rows_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, indices_b, pos0, bt_b, o[b])
             return o
-        indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
+        indices = self._select_indices_fallback(layer, q_idx, block_table, cache_seqlens_cpu)
         bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
             .reshape(bsz * seq, -1).contiguous()
         if is_quant:
@@ -846,6 +840,15 @@ class QSAIndexer(Module):
             qc = qc, n_kv_heads = kvh,
         )
         return o.view(bsz, seq, attn.num_q_heads, hd)
+
+    def _select_pools_b(self, q_idx_state, b: int, pool_flat, pos0: int, seq: int, bt_b, epp: int, pool_idx):
+        self._select_rows(
+            q_idx_state[b].contiguous(), pool_flat, pos0, (pos0 + seq) // self.compress_ratio,
+            pool_idx, block_table = bt_b, epp = epp, expand = False,
+        )
+
+    def _select_indices_fallback(self, layer, q_idx_state, block_table, cache_seqlens_cpu):
+        return self.select_indices_paged(layer, q_idx_state, block_table, cache_seqlens_cpu)
 
     def _dequant_slabs(self, layer, dev, mark_rows, R: int, unit: int, min_rows: int, tail_min: int):
         """
@@ -897,7 +900,7 @@ class QSAIndexer(Module):
                     break
                 s = s2
             if d > cap:
-                cap = max(full, -(-d // bpp) * bpp)
+                cap = -(-d // bpp) * bpp if (r0 == 0 and s == R) else max(full, -(-d // bpp) * bpp)
                 fp16 = None
                 fp16 = [torch.empty((cap, block, layer.token_dim), dtype = torch.half, device = dev) for _ in range(2)]
             src = torch.nonzero_static(mark, size = d).view(-1)
@@ -957,14 +960,17 @@ class QSAIndexer(Module):
         k_pad = indices_b.shape[1]
         kp = pool_idx.shape[1]
 
-        with torch.cuda.device(dev):
-            for r0 in range(0, seq, self.SEL_SLAB):
-                r1 = min(r0 + self.SEL_SLAB, seq)
-                _dsa_pool_expand_kernel[(r1 - r0, triton.cdiv(k_pad, 256))](
-                    pool_idx[r0 : r1], indices_b[r0 : r1], pos0 + r0,
-                    P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
-                    SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
-                )
+        if cr > 1:
+            with torch.cuda.device(dev):
+                for r0 in range(0, seq, self.SEL_SLAB):
+                    r1 = min(r0 + self.SEL_SLAB, seq)
+                    _dsa_pool_expand_kernel[(r1 - r0, triton.cdiv(k_pad, 256))](
+                        pool_idx[r0 : r1], indices_b[r0 : r1], pos0 + r0,
+                        P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
+                        SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
+                    )
+        else:
+            indices_b = pool_idx
 
         def mark_rows(mark, r0, r1):
             with torch.cuda.device(dev):
@@ -1003,6 +1009,13 @@ class DSAIndexer(Module):
     SEL_SLAB = QSAIndexer.SEL_SLAB
     SEL_TILE = QSAIndexer.SEL_TILE
     SCORE_DTYPE = QSAIndexer.SCORE_DTYPE
+    DEQUANT_TOKENS = QSAIndexer.DEQUANT_TOKENS
+    DEQUANT_PIECE_TOKENS = QSAIndexer.DEQUANT_PIECE_TOKENS
+    k_pad = QSAIndexer.k_pad
+    _dequant_slabs = QSAIndexer._dequant_slabs
+    _union_dequant_slabs = QSAIndexer._union_dequant_slabs
+    _rows_dequant_slabs = QSAIndexer._rows_dequant_slabs
+    sparse_attend = QSAIndexer.sparse_attend
 
     def __init__(
         self,
@@ -1152,6 +1165,7 @@ class DSAIndexer(Module):
         kv_len: int,
         bt_b: torch.Tensor | None,  # (npr,) int32 or None
         k_pad: int,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from .attention_fn.dsa_triton import dsa_indexer_scores
         from ..ext import exllamav3_ext as ext
@@ -1160,12 +1174,16 @@ class DSAIndexer(Module):
         dev = q_idx_b.device
         if kv_len <= self.token_budget:
             # Dense causal prefix for a shorter row in a mixed batch
-            out = torch.full((seq, k_pad), -1, dtype = torch.int32, device = dev)
+            if out is None:
+                out = torch.full((seq, k_pad), -1, dtype = torch.int32, device = dev)
+            else:
+                out.fill_(-1)
             cols = torch.arange(kv_len, dtype = torch.int32, device = dev)[None, :]
             q_pos = torch.arange(pos0, pos0 + seq, dtype = torch.int32, device = dev)[:, None]
             out[:, :kv_len] = torch.where(cols <= q_pos, cols, -1)
             return out
-        out = torch.empty((seq, k_pad), dtype = torch.int32, device = dev)
+        if out is None:
+            out = torch.empty((seq, k_pad), dtype = torch.int32, device = dev)
         k_sel = self.token_budget
         epp = PAGE_SIZE if bt_b is not None else 0
         t_tile = self.SEL_TILE
@@ -1241,45 +1259,23 @@ class DSAIndexer(Module):
         )
         return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)
 
-    def sparse_attend(
-        self,
-        layer,
-        attn,
-        q: torch.Tensor,
-        q_idx_state,
-        block_table: torch.Tensor,
-        cache_seqlens_cpu: torch.Tensor,
-    ) -> torch.Tensor:
-        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
-        from ..cache.quant import CacheLayer_quant
+    def _select_pools_b(self, q_idx_state, b: int, pool_flat, pos0: int, seq: int, bt_b, epp: int, pool_idx):
         q_idx, w_idx = q_idx_state
-        bsz, seq = q.shape[:2]
-        kvh, hd = attn.num_kv_heads, attn.head_dim
-        is_quant = isinstance(layer, CacheLayer_quant)
-        assert not (is_quant and layer.compand_a != 0.0), \
-            "DSAIndexer does not support companded quantized KV caches"
+        self._select_row_indices(
+            q_idx[b], w_idx[b], pool_flat, pos0, pos0 + seq, bt_b, pool_idx.shape[1], out = pool_idx,
+        )
+
+    def _select_indices_fallback(self, layer, q_idx_state, block_table, cache_seqlens_cpu):
+        q_idx, w_idx = q_idx_state
+        bsz, seq = q_idx.shape[:2]
         bt = block_table.int().contiguous()
         k_pool = layer.pooled.view(-1, self.head_dim)
         max_kv = int(cache_seqlens_cpu.max().item()) + seq
         k_pad = -(-min(self.token_budget, max_kv) // 32) * 32
-        indices = torch.empty((bsz, seq, k_pad), dtype = torch.int32, device = q.device)
+        indices = torch.empty((bsz, seq, k_pad), dtype = torch.int32, device = q_idx.device)
         for b in range(bsz):
             pos0 = int(cache_seqlens_cpu[b])
-            indices[b] = self._select_row_indices(
-                q_idx[b], w_idx[b], k_pool, pos0, pos0 + seq, bt[b], k_pad,
+            self._select_row_indices(
+                q_idx[b], w_idx[b], k_pool, pos0, pos0 + seq, bt[b], k_pad, out = indices[b],
             )
-        bt_rows = bt.unsqueeze(1).expand(bsz, seq, -1).reshape(bsz * seq, -1).contiguous()
-        if is_quant:
-            qk, sk, qv, sv, kb, vb = layer.get_qkv()
-            k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
-        else:
-            k_arg = layer.k.view(-1, kvh, hd)
-            v_arg = layer.v.view(-1, kvh, hd)
-            qc, page_size = None, layer.k.shape[1]
-        o = qsa_sparse_attend_rows(
-            q.reshape(bsz * seq, attn.num_q_heads, hd).contiguous(),
-            k_arg, v_arg, indices.view(bsz * seq, k_pad), attn.sm_scale,
-            block_table = bt_rows, page_size = page_size,
-            qc = qc, n_kv_heads = kvh,
-        )
-        return o.view(bsz, seq, attn.num_q_heads, hd)
+        return indices.view(bsz * seq, k_pad)
