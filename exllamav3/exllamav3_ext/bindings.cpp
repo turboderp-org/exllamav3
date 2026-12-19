@@ -89,11 +89,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // parts, whose fp32-accumulate MMA runs at half rate, while RDNA's hgemm goes through the WMMA GEMM
 #if defined(USE_ROCM)
     const bool cuda_only = false;
+    const bool rocm_only = true;
 #else
     const bool cuda_only = true;
+    const bool rocm_only = false;
 #endif
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
-    m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx
+    m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx (CUDA sm_80+)
+    m.attr("HAS_GR_MIX_ROCM") = rocm_only;      // same three entry points, RDNA wave32 WMMA prefill path (EXL3_GR_PREFILL_MMA)
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32

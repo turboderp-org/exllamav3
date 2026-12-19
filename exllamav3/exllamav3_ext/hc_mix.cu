@@ -7,6 +7,9 @@
 #include "util.h"
 #include "util.cuh"
 #include "graph.cuh"
+#if defined(USE_ROCM)
+#include "rocm/rdna_wmma.cuh"
+#endif
 
 /*
 
@@ -2553,11 +2556,30 @@ void gr_mix
 }
 
 // ----------------------------------------------------------------------------
-// Direct-upx FP16 Tensor-Core GatedResidual mix for sm_80+ (R = 9..256)
+// Direct-upx FP16 Tensor-Core GatedResidual mix (R >= 9, CUDA sm_80+ and ROCm RDNA3/4 wave32).
 // Eliminates Triton 8-block SM underutilization and per-call upx_h transpose.
+// gr_mix_norm_apply / gr_mix_silu_post are portable CUDA C (wave32); the gate GEMM uses
+// mma.sync.m16n8k16 on CUDA and 16x16x16 RDNA WMMA reading upx_h directly on ROCm.
 // ----------------------------------------------------------------------------
 
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+// The ROCm prefill kernels need wave32 RDNA3+ (gfx11+); CDNA/wave64 parts must stay on the
+// Triton fallback (the warp shuffles in gr_mix_norm_apply_kernel assume 32 lanes).
+static inline bool gr_rocm_wave32(int device)
+{
+    if (device < 0) device = at::cuda::current_device();
+    static bool known[32] = { false };
+    static bool ok[32] = { false };
+    if (device < 0 || device >= 32) return false;
+    if (!known[device])
+    {
+        const auto* prop = at::cuda::getDeviceProperties(device);
+        ok[device] = (prop != nullptr) && prop->warpSize == 32 && prop->major >= 11;
+        known[device] = true;
+    }
+    return ok[device];
+}
+#endif
 
 template <bool HAS_APPLY, bool Y_F32>
 __global__ void __launch_bounds__(256)
@@ -2590,27 +2612,30 @@ gr_mix_norm_apply_kernel(
     const bool fits_reg = (n_vec <= 1024);
 
     if (fits_reg) {
-        int iter = 0;
-        for (int v = tid; v < n_vec; v += 256, ++iter) {
-            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
-            if constexpr (HAS_APPLY) {
-                float4 yv;
-                if constexpr (Y_F32) {
-                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
-                } else {
-                    const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
-                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
-                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
-                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            int v = tid + (iter << 8);
+            if (v < n_vec) {
+                float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+                if constexpr (HAS_APPLY) {
+                    float4 yv;
+                    if constexpr (Y_F32) {
+                        yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
+                    } else {
+                        const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
+                        float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
+                        float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
+                        yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                    }
+                    sv.x += p_prev * yv.x;
+                    sv.y += p_prev * yv.y;
+                    sv.z += p_prev * yv.z;
+                    sv.w += p_prev * yv.w;
+                    *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
                 }
-                sv.x += p_prev * yv.x;
-                sv.y += p_prev * yv.y;
-                sv.z += p_prev * yv.z;
-                sv.w += p_prev * yv.w;
-                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+                reg[iter] = sv;
+                ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
             }
-            reg[iter] = sv;
-            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
         }
     } else {
         for (int v = tid; v < n_vec; v += 256) {
@@ -2651,15 +2676,18 @@ gr_mix_norm_apply_kernel(
     const float scale = smem_ss[0];
 
     if (fits_reg) {
-        int iter = 0;
-        for (int v = tid; v < n_vec; v += 256, ++iter) {
-            float4 sv = reg[iter];
-            const half* wp = w_row + (v << 2);
-            float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
-            float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
-            half* dst = xw_row + (v << 2);
-            *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
-            *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            int v = tid + (iter << 8);
+            if (v < n_vec) {
+                float4 sv = reg[iter];
+                const half* wp = w_row + (v << 2);
+                float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
+                float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
+                half* dst = xw_row + (v << 2);
+                *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
+                *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+            }
         }
     } else {
         for (int v = tid; v < n_vec; v += 256) {
@@ -2698,6 +2726,8 @@ gr_mix_silu_post_kernel(
         post_out[r * H + threadIdx.x] = 2.0f / (1.0f + __expf(-v));
     }
 }
+
+#if !defined(USE_ROCM)
 
 __device__ __forceinline__ void gr_mma_m16n8k16_f16(
     float d[4], const uint32_t a[4], const uint32_t b[2]
@@ -2808,6 +2838,245 @@ gr_mix_gate_upx_kernel(
     }
 }
 
+#else // defined(USE_ROCM)
+
+// RDNA3/RDNA4 wave32 WMMA counterpart of gr_mix_gate_upx_kernel (16x16x16 fp16 -> fp32):
+//   mixed[r, d] = sum_h sigmoid((t @ up_h^T)[r, d]) * xw_in[r, h, d]   (xw carries the 1 / H)
+// 4 warps per block cover BM = 64 rows x BN = 64 columns; warp w owns the 16-column strip
+// [w*16, w*16+16) and reuses its upx_h B tile across all TM = BM/16 = 4 row tiles (half the upx
+// traffic of the CUDA 16-row blocks). upx_h (H, D / 4, RANK, 4) is read directly: 16 output cols
+// = 4 consecutive quads = 16 consecutive halfs per lr row, staged as two coalesced int4 loads per
+// lane and transposed into a per-warp LDS tile with bank-free half2 quad-pair writes (same trick
+// as gr_finalize_decode_wmma_kernel). t_in streams in BK = 32 chunks through a double-buffered
+// shared tile [2][BM][BK + 16], keeping LDS at 18 KB and VGPR pressure low even at RANK = 512.
+
+constexpr int GR_GATE_WMMA_BM = 64;
+constexpr int GR_GATE_WMMA_BK = 32;
+
+__global__ void __launch_bounds__(128)
+gr_mix_gate_upx_wmma_kernel(
+    const half* __restrict__ t_in,      // (R, RANK) fp16
+    const half* __restrict__ upx_h,     // (H, D / 4, RANK, 4) fp16
+    const half* __restrict__ xw_in,     // (R, H, D) fp16
+    half* __restrict__ mixed_out,       // (R, D) fp16
+    const int R,
+    const int H,
+    const int D,
+    const int RANK
+)
+{
+    constexpr int BM = GR_GATE_WMMA_BM;
+    constexpr int BK = GR_GATE_WMMA_BK;
+    constexpr int TM = BM / 16;
+    constexpr int TS = BK + 16;                          // 48 halfs: 96B rows, 32B-aligned for half16 frag loads, bank-free
+    constexpr int US = BK + 16;
+    constexpr int T_ITERS = (BM * (BK / 8)) / 128;       // int4 t_staging iters per thread (2 at BM = 64)
+
+    __shared__ __align__(16) half t_sh[2][BM][TS];       // double-buffered A tile (12 KB)
+    __shared__ __align__(16) half sh_u[4][16][US];       // per-warp transposed upx quad pairs (6 KB)
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row_a = lane & 15;
+    const int q_sel = lane >> 4;
+    const int kp = lane & 15;
+#if RDNA_WMMA_GFX12
+    const int kh = (lane & 16) >> 1;                     // 0 or 8 (gfx12 half8 k-offset)
+#endif
+
+    const int r_base = blockIdx.y * BM;
+    const int d_base = blockIdx.x * 64;                  // BN = 4 warps x 16 cols
+    const int n0w = warp * 16;
+    const bool warp_valid = (d_base + n0w) < D;          // (D & 31) == 0 -> strip fully in or fully out
+    const int dq0w = (d_base + n0w) >> 2;                // first of the warp's 4 quads
+    const int D4 = D >> 2;
+    const int lr2 = RANK >> 1;                           // int4 entries per quad (quad = RANK * 4 halfs)
+    const int mt_act = (R - r_base < BM) ? ((R - r_base + 15) >> 4) : TM;
+
+    float out[TM][8];
+    #pragma unroll
+    for (int mt = 0; mt < TM; ++mt)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out[mt][i] = 0.0f;
+
+    const half* su_row = (const half*) sh_u[warp][row_a];
+    int buf = 0;
+
+    for (int h = 0; h < H; ++h)
+    {
+        const int4* ua = (const int4*) (upx_h + (((size_t) h * D4 + dq0w + q_sel) * RANK) * 4);
+        const int4* ub = (const int4*) (upx_h + (((size_t) h * D4 + dq0w + 2 + q_sel) * RANK) * 4);
+
+        int4 tv[T_ITERS];
+        #pragma unroll
+        for (int it = 0; it < T_ITERS; ++it)
+        {
+            const int idx = tid + (it << 7);
+            const int gr = r_base + (idx >> 2);
+            const int kk = (idx & 3) << 3;
+            tv[it] = (gr < R && kk < RANK) ? *reinterpret_cast<const int4*>(t_in + (size_t) gr * RANK + kk)
+                                           : make_int4(0, 0, 0, 0);
+        }
+
+        int4 pa = (kp < lr2 && warp_valid) ? ua[kp] : make_int4(0, 0, 0, 0);
+        int4 pb = (kp < lr2 && warp_valid) ? ub[kp] : make_int4(0, 0, 0, 0);
+
+        WmmaFragC fragC[TM];
+        #pragma unroll
+        for (int mt = 0; mt < TM; ++mt) fragC[mt].clear();
+
+        for (int k0 = 0; k0 < RANK; k0 += BK)
+        {
+            #pragma unroll
+            for (int it = 0; it < T_ITERS; ++it)
+            {
+                const int idx = tid + (it << 7);
+                *reinterpret_cast<int4*>(&t_sh[buf][idx >> 2][(idx & 3) << 3]) = tv[it];
+            }
+
+            if (warp_valid)
+            {
+                const half2* ha = reinterpret_cast<const half2*>(&pa);
+                ((half2*) sh_u[warp][q_sel * 4 + 0])[kp] = __halves2half2(ha[0].x, ha[2].x);
+                ((half2*) sh_u[warp][q_sel * 4 + 1])[kp] = __halves2half2(ha[0].y, ha[2].y);
+                ((half2*) sh_u[warp][q_sel * 4 + 2])[kp] = __halves2half2(ha[1].x, ha[3].x);
+                ((half2*) sh_u[warp][q_sel * 4 + 3])[kp] = __halves2half2(ha[1].y, ha[3].y);
+                const half2* hb = reinterpret_cast<const half2*>(&pb);
+                ((half2*) sh_u[warp][8 + q_sel * 4 + 0])[kp] = __halves2half2(hb[0].x, hb[2].x);
+                ((half2*) sh_u[warp][8 + q_sel * 4 + 1])[kp] = __halves2half2(hb[0].y, hb[2].y);
+                ((half2*) sh_u[warp][8 + q_sel * 4 + 2])[kp] = __halves2half2(hb[1].x, hb[3].x);
+                ((half2*) sh_u[warp][8 + q_sel * 4 + 3])[kp] = __halves2half2(hb[1].y, hb[3].y);
+            }
+
+            // Next-chunk global loads: issued before the barrier so they fly through the mma phase.
+            // t_sh[buf] was last read two iterations back (before the previous __syncthreads), so the
+            // write below is race-free; sh_u is per-warp, guarded by the wave barrier after the mmas.
+            const int k1 = k0 + BK;
+            int4 tv2[T_ITERS];
+            #pragma unroll
+            for (int it = 0; it < T_ITERS; ++it)
+            {
+                const int idx = tid + (it << 7);
+                const int gr = r_base + (idx >> 2);
+                const int kk = k1 + ((idx & 3) << 3);
+                tv2[it] = (gr < R && kk < RANK) ? *reinterpret_cast<const int4*>(t_in + (size_t) gr * RANK + kk)
+                                                : make_int4(0, 0, 0, 0);
+            }
+            int4 pa2 = make_int4(0, 0, 0, 0), pb2 = make_int4(0, 0, 0, 0);
+            if (warp_valid)
+            {
+                const int j = (k1 >> 1) + kp;
+                if (j < lr2) pa2 = ua[j];
+                if (j < lr2) pb2 = ub[j];
+            }
+
+            __syncthreads();
+
+            if (warp_valid)
+            {
+                #pragma unroll
+                for (int kk = 0; kk < BK; kk += 16)
+                {
+                    WmmaFragB fragB;
+#if RDNA_WMMA_GFX12
+                    fragB.data = *((const half8_t*) (su_row + kk + kh));
+#else
+                    fragB.data = *((const half16_t*) (su_row + kk));
+#endif
+                    #pragma unroll
+                    for (int mt = 0; mt < TM; ++mt)
+                    {
+                        if (mt < mt_act)
+                        {
+                            WmmaFragA fragA;
+#if RDNA_WMMA_GFX12
+                            fragA.data = *((const half8_t*) (&t_sh[buf][mt * 16 + row_a][kk + kh]));
+#else
+                            fragA.data = *((const half16_t*) (&t_sh[buf][mt * 16 + row_a][kk]));
+#endif
+                            rdna_wmma::mma_sync(fragC[mt], fragA, fragB);
+                        }
+                    }
+                }
+            }
+
+            // Wave-local: the next quad-pair transpose must not clobber sh_u rows other lanes are
+            // still reading as fragB.
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+            #pragma unroll
+            for (int it = 0; it < T_ITERS; ++it) tv[it] = tv2[it];
+            pa = pa2;
+            pb = pb2;
+            buf ^= 1;
+        }
+
+        // Blend: out += sigmoid(acc) * xw[r, h, d]; frag_c_col maps directly onto mixed_out
+        // columns, so no C-tile LDS scatter is needed.
+        if (warp_valid)
+        {
+            #pragma unroll
+            for (int mt = 0; mt < TM; ++mt)
+            {
+                if (mt < mt_act)
+                {
+                    const int gr = r_base + (mt << 4) + row_a;
+                    if (gr < R)
+                    {
+                        const half* xw_row = xw_in + ((size_t) gr * H + h) * D + d_base + n0w;
+#if RDNA_WMMA_GFX12
+                        const int4 xw_v = *reinterpret_cast<const int4*>(xw_row + kh);
+                        const half2* xw_h2 = reinterpret_cast<const half2*>(&xw_v);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            const float2 xf = __half22float2(xw_h2[i]);
+                            out[mt][2 * i + 0] = fmaf(sigmoidf_(fragC[mt][2 * i + 0]), xf.x, out[mt][2 * i + 0]);
+                            out[mt][2 * i + 1] = fmaf(sigmoidf_(fragC[mt][2 * i + 1]), xf.y, out[mt][2 * i + 1]);
+                        }
+#else
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            out[mt][i] = fmaf(sigmoidf_(fragC[mt][i]),
+                                              __half2float(xw_row[rdna_wmma::frag_c_col(lane, i)]),
+                                              out[mt][i]);
+#endif
+                    }
+                }
+            }
+        }
+    }
+
+    if (warp_valid)
+    {
+        #pragma unroll
+        for (int mt = 0; mt < TM; ++mt)
+        {
+            const int gr = r_base + (mt << 4) + row_a;
+            if (mt < mt_act && gr < R)
+            {
+                half* o = mixed_out + (size_t) gr * D + d_base + n0w;
+#if RDNA_WMMA_GFX12
+                half2 ov[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    ov[i] = __floats2half2_rn(out[mt][2 * i + 0], out[mt][2 * i + 1]);
+                *reinterpret_cast<int4*>(o + kh) = *reinterpret_cast<const int4*>(ov);
+#else
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    o[rdna_wmma::frag_c_col(lane, i)] = __float2half_rn(out[mt][i]);
+#endif
+            }
+        }
+    }
+}
+
+#endif // !defined(USE_ROCM)
+
 void gr_mix_norm_apply(
     at::Tensor s3,
     const c10::optional<at::Tensor>& y_prev,
@@ -2817,6 +3086,10 @@ void gr_mix_norm_apply(
     double eps
 )
 {
+#if defined(USE_ROCM)
+    TORCH_CHECK(gr_rocm_wave32(s3.device().index()),
+                "gr_mix_norm_apply: RDNA wave32 (gfx11+) required for the ROCm prefill path");
+#endif
     const at::cuda::OptionalCUDAGuard device_guard(s3.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int R = (int)s3.size(0);
@@ -2878,25 +3151,21 @@ void gr_mix_gate_upx(
     int D = (int)mixed_out.size(1);
     if (R == 0) return;
     TORCH_CHECK((D & 31) == 0 && (RANK & 15) == 0, "gr_mix_gate_upx: D%32==0 and RANK%16==0 required");
+#if !defined(USE_ROCM)
     dim3 grid(D / 32, (R + 15) / 16);
     size_t smem_bytes = (size_t)(16 * RANK + 512) * sizeof(half);
     gr_mix_gate_upx_kernel<<<grid, 128, smem_bytes, stream>>>(
         (const half*)t_in.data_ptr(), (const half*)upx_h.data_ptr(),
         (const half*)xw_in.data_ptr(), (half*)mixed_out.data_ptr(),
         R, H, D, RANK);
+#else
+    TORCH_CHECK(gr_rocm_wave32(t_in.device().index()),
+                "gr_mix_gate_upx: RDNA wave32 (gfx11+) required for the ROCm WMMA gate kernel");
+    dim3 grid((D + 63) / 64, (R + GR_GATE_WMMA_BM - 1) / GR_GATE_WMMA_BM);
+    gr_mix_gate_upx_wmma_kernel<<<grid, 128, 0, stream>>>(
+        (const half*)t_in.data_ptr(), (const half*)upx_h.data_ptr(),
+        (const half*)xw_in.data_ptr(), (half*)mixed_out.data_ptr(),
+        R, H, D, RANK);
+#endif
     cuda_check(cudaPeekAtLastError());
 }
-
-#else
-
-void gr_mix_norm_apply(at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const at::Tensor&, at::Tensor, double) {
-    TORCH_CHECK(false, "gr_mix_norm_apply is CUDA-only");
-}
-void gr_mix_silu_post(const at::Tensor&, at::Tensor, c10::optional<at::Tensor>, int64_t) {
-    TORCH_CHECK(false, "gr_mix_silu_post is CUDA-only");
-}
-void gr_mix_gate_upx(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor) {
-    TORCH_CHECK(false, "gr_mix_gate_upx is CUDA-only");
-}
-
-#endif

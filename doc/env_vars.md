@@ -138,6 +138,15 @@ Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R
 without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
 for A/B testing.
 
+### `EXL3_GR_PREFILL_MMA` (default: auto on RDNA4)
+
+ROCm counterpart of `EXL3_GR_CUDA` for non-TP `GatedResidual` prefill mixes (`R >= 9`, any prefill
+length, run row-slabbed): the same three `hc_mix.cu` entry points (portable `gr_mix_norm_apply` /
+`gr_mix_silu_post`, plus a native RDNA3/4 wave32 16x16x16-WMMA `gr_mix_gate_upx` that reads `upx_h`
+without the Triton path's per-call transpose) around one rocBLAS fp16 GEMM. Unset or empty enables
+the path on RDNA4 (`gfx12+`, wave32 only); `1` additionally opts in on RDNA3 (`gfx11+`); `0` always
+falls back to the Triton path for A/B testing.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:

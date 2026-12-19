@@ -141,7 +141,7 @@ void gr_mix_tiled
     const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );
 
-// Direct-upx FP16 Tensor-Core GatedResidual mix for sm_80+ (hc_mix.cu)
+// Direct-upx FP16 Tensor-Core GatedResidual mix (CUDA sm_80+ and ROCm RDNA3/4 wave32, hc_mix.cu)
 void gr_mix_norm_apply
 (
     at::Tensor s3,
