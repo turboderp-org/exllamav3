@@ -204,6 +204,29 @@ static int moe_blocks_per_sm(fp_exl3_moe_kernel kernel, int device, int smem)
         (void) cudaGetLastError();
         nb = 1;
     }
+    if (nb == 1 && block_dim == 512)
+    {
+        // ROCm CLR occupancy bug on gfx12 (vGPRAllocGranule = 24, 1536 VGPRs/SIMD):
+        // kernels with 177..184 VGPRs wrongly report 7 waves/SIMD (nb = 1), whereas
+        // both 169..176 and 185..192 report 8 waves/SIMD (nb = 2). Hardware allocates
+        // 192 VGPRs/wave for the entire 169..192 range (8 * 192 = 1536), so two
+        // 512-thread blocks are co-resident per WGP whenever LDS fits in 32 KB/block.
+        static int dev_major[MAX_DEVICES] = {};
+        if (!dev_major[device])
+        {
+            cudaDeviceProp prop;
+            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
+                dev_major[device] = prop.major;
+        }
+        if (dev_major[device] == 12)
+        {
+            cudaFuncAttributes attrs;
+            if (cudaFuncGetAttributes(&attrs, (const void*) kernel) == cudaSuccess
+                && attrs.numRegs >= 177 && attrs.numRegs <= 184
+                && (int) attrs.sharedSizeBytes + smem <= 32768)
+                nb = 2;
+        }
+    }
     return MAX(1, MIN(nb, 2));
 }
 

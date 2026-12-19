@@ -46,9 +46,9 @@
 //                  offset:imm, a scalar loop counter and s_cbranch_scc, zero
 //                  VALU address math per tile.
 //
-// K = 1, 2, 4 take the hand-laid aligned decoders; K = 3, 5..8 run the generic
-// dq8 / dq4 / dq2x2 bit arithmetic of quant/exl3_dq.cuh (unchanged) with the
-// fast pair decoder and the uniform addressing.
+// K = 1, 2, 4 and K = 5..8 take hand-laid aligned decoders; K = 3 runs the
+// generic dq8 bit arithmetic of quant/exl3_dq.cuh (unchanged) with the fast
+// pair decoder and the uniform addressing.
 //
 // Selected at runtime (exl3_gemv_core_mode(), EXL3_ROCM_GEMV_TILES=0 selects
 // the direct core; EXL3_GEMV_LDS=1 still pins the LDS core).
@@ -212,44 +212,28 @@ struct Exl3Width
 //
 //   bits 1, 2, 4  aligned decoders: 2 dwords, one shift (< 32)
 //   bits 3        dq8<3, cb, 4>:    2 dwords
-//   bits 5, 6, 8  dq4 x 2:          4 dwords
-//   bits 7        dq2x2 x 2:        8 dwords
+//   bits 5..8     aligned 3-window: 3 dwords, one shift (< 32), no 64-bit shift
 //   half K + 0.5  dq8_half:         4 dwords (two window groups of two), shifts < 32
+//
+// For bits 5..8 the lane's eight 16-bit windows span 7 * bits + 16 = 51/58/65/72
+// bits, so three consecutive dwords always hold all of them. The previous dq4/dq2
+// forms spent 4 (bits 5, 6, 8) or 8 (bits 7) loads per tile because each window
+// group re-derived its own two-word frame and re-read the shared middle dword, on
+// top of s2 + bits * k > 31 forcing 64-bit fshifts (v_lshrrev_b64, half rate).
 
-template <int bits> struct Exl3RawCount { static constexpr int R = Exl3Width<bits>::half ? 4 : ((bits <= 4) ? 2 : (bits == 7 ? 8 : 4)); };
+template <int bits> struct Exl3RawCount { static constexpr int R = Exl3Width<bits>::half ? 4 : ((bits <= 4) ? 2 : 3); };
 
 template <int bits>
 struct Exl3LanePlan
 {
     static constexpr int R = Exl3RawCount<bits>::R;
-    uint32_t off[R];     // byte offsets within the tile; off[2i] = "a" (hi), off[2i+1] = "b" (lo)
-    int sh[R / 2];       // funnel shift (aligned forms) or s2 (generic forms)
+    uint32_t off[R];     // byte offsets within the tile. The 3-dword form is {u0, u1, u2} in
+                         // ascending dword order; the 2/4-dword forms keep the dq frame order
+                         // off[2i] = "a" (hi), off[2i+1] = "b" (lo)
+    int sh[R / 2];       // funnel shift (one per lane for every hand-laid form, two for the half rates)
 };
 
-// Index helpers shared by plan and decode for the generic forms (the
-// arithmetic of quant/exl3_dq.cuh's dq8 / dq4 / dq2x2)
-template <int bits>
-__device__ __forceinline__ void exl3_dq4_idx(int t_offset, int& i0, int& i2, int& s2)
-{
-    int b0 = (t_offset + 257) * bits - 16;
-    int b1 = b0 + 3 * bits;
-    int b2 = b1 + 16;
-    i0 = (b0 / 32) % (bits * 256 / 32);
-    s2 = ((b2 - 1) / 32 + 1) * 32 - b2;
-    i2 = ((b2 - 1) / 32) % (bits * 256 / 32);
-}
-
-template <int bits>
-__device__ __forceinline__ void exl3_dq2_idx(int t_offset, int& i0, int& i2, int& s2)
-{
-    int b0 = (t_offset + 257) * bits - 16;
-    int b1 = b0 + 1 * bits;
-    int b2 = b1 + 16;
-    i0 = (b0 / 32) % (bits * 256 / 32);
-    s2 = ((b2 - 1) / 32 + 1) * 32 - b2;
-    i2 = ((b2 - 1) / 32) % (bits * 256 / 32);
-}
-
+// Index helper for the K = 3 path (the arithmetic of quant/exl3_dq.cuh's dq8)
 template <int bits>
 __device__ __forceinline__ void exl3_dq8_idx(int t_offset, int& i0, int& i2, int& s2)
 {
@@ -308,72 +292,68 @@ __device__ __forceinline__ Exl3LanePlan<bits> exl3_lane_plan(int lane)
         exl3_dq8_idx<bits>(t_offset, i0, i2, s2);
         p.off[0] = i0 * 4; p.off[1] = i2 * 4; p.sh[0] = s2;
     }
-    else if constexpr (bits == 7)
+    else // bits == 5, 6, 7, 8: three consecutive dwords {u0, u1, u2}, tail-aligned by sh[0]
     {
-        #pragma unroll
-        for (int h = 0; h < 2; ++h)
-            #pragma unroll
-            for (int i = 0; i < 2; ++i)
-            {
-                int i0, i2, s2;
-                exl3_dq2_idx<bits>(t_offset + 4 * h + 2 * i, i0, i2, s2);
-                p.off[(h * 2 + i) * 2] = i0 * 4; p.off[(h * 2 + i) * 2 + 1] = i2 * 4; p.sh[h * 2 + i] = s2;
-            }
-    }
-    else
-    {
-        #pragma unroll
-        for (int h = 0; h < 2; ++h)
-        {
-            int i0, i2, s2;
-            exl3_dq4_idx<bits>(t_offset + 4 * h, i0, i2, s2);
-            p.off[h * 2] = i0 * 4; p.off[h * 2 + 1] = i2 * 4; p.sh[h] = s2;
-        }
+        // b_hi = end bit of the lane's LAST window: the second window group starts at
+        // t_offset + 4, so its b2 is (t_offset + 4 + 260) * bits = (t_offset + 264) * bits,
+        // exactly dq4's/dq2x2's b2 for that group. The FIRST window of the lane starts
+        // b_hi - (7 * bits + 16) bits earlier, so i2 - 2 .. i2 always cover all eight.
+        // sh[0] tail-aligns b_hi to bit 32 of u2 and is < 32 by construction; over the
+        // 32 lanes it only takes the values {0, 8, 16, 24} (K = 5, 7), {0, 16} (K = 6)
+        // and {0} (K = 8, byte-aligned), so every funnel shift stays one v_alignbit_b32.
+        constexpr int words = 8 * bits;
+        const int b_hi = (t_offset + 264) * bits;
+        const int i2 = (b_hi - 1) >> 5;                   // >= 41 for bits >= 5, so i2 - 2 >= 0
+        p.off[0] = ((i2 - 2) % words) * 4;
+        p.off[1] = ((i2 - 1) % words) * 4;
+        p.off[2] = (i2 % words) * 4;
+        p.sh[0] = ((i2 + 1) << 5) - b_hi;
     }
     return p;
 }
 
 // Aligned decoders, from the two loaded dwords. Word k is decoded exactly as
 // dq8_aligned_{1bit,2bits,4bits}: w7 at bit 0 of the funnel result, w(7-i) at
-// bit i*bits; frag0 = (w0,w1),(w2,w3), frag1 = (w4,w5),(w6,w7).
+// bit i*bits; o0..o3 = (w0,w1),(w2,w3),(w4,w5),(w6,w7).
 
-template <int cb>
-__device__ __forceinline__ void exl3_dq8_2bits_fast(uint32_t a, uint32_t b, int shift, FragB& frag0, FragB& frag1)
+template <typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq8_2bits_fast(uint32_t a, uint32_t b, int shift, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
     b = __funnelshift_r(b, a, shift);            // shift is 0 or 16: one v_alignbit
-    frag0[0] = exl3_dq_pair<cb, false, false>(b >> 14, b >> 12);
-    frag0[1] = exl3_dq_pair<cb, false, false>(b >> 10, b >> 8);
-    frag1[0] = exl3_dq_pair<cb, false, false>(b >> 6,  b >> 4);
-    frag1[1] = exl3_dq_pair<cb, false, false>(b >> 2,  b);
+    o0 = PairDec::template decode<false, false>(b >> 14, b >> 12);
+    o1 = PairDec::template decode<false, false>(b >> 10, b >> 8);
+    o2 = PairDec::template decode<false, false>(b >> 6,  b >> 4);
+    o3 = PairDec::template decode<false, false>(b >> 2,  b);
 }
 
-template <int cb>
-__device__ __forceinline__ void exl3_dq8_1bit_fast(uint32_t a, uint32_t b, int shift, FragB& frag0, FragB& frag1)
+template <typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq8_1bit_fast(uint32_t a, uint32_t b, int shift, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
     b = __funnelshift_r(b, a, shift);            // shift in {0, 8, 16, 24}
-    frag0[0] = exl3_dq_pair<cb, false, false>(b >> 7, b >> 6);
-    frag0[1] = exl3_dq_pair<cb, false, false>(b >> 5, b >> 4);
-    frag1[0] = exl3_dq_pair<cb, false, false>(b >> 3, b >> 2);
-    frag1[1] = exl3_dq_pair<cb, false, false>(b >> 1, b);
+    o0 = PairDec::template decode<false, false>(b >> 7, b >> 6);
+    o1 = PairDec::template decode<false, false>(b >> 5, b >> 4);
+    o2 = PairDec::template decode<false, false>(b >> 3, b >> 2);
+    o3 = PairDec::template decode<false, false>(b >> 1, b);
 }
 
-template <int cb>
-__device__ __forceinline__ void exl3_dq8_4bits_fast(uint32_t a, uint32_t b, FragB& frag0, FragB& frag1)
+template <typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq8_4bits_fast(uint32_t a, uint32_t b, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
     uint32_t s = __funnelshift_r(b, a, 20);
     // w0..w2 from s (bits 8, 4, 0), w3..w7 from b (bits 16, 12, 8, 4, 0);
     // the bit-16 window is b's high half (no extraction op)
-    frag0[0] = exl3_dq_pair<cb, false, false>(s >> 8, s >> 4);
-    frag0[1] = exl3_dq_pair<cb, false, true >(s,      b);
-    frag1[0] = exl3_dq_pair<cb, false, false>(b >> 12, b >> 8);
-    frag1[1] = exl3_dq_pair<cb, false, false>(b >> 4,  b);
+    o0 = PairDec::template decode<false, false>(s >> 8, s >> 4);
+    o1 = PairDec::template decode<false, true >(s,      b);
+    o2 = PairDec::template decode<false, false>(b >> 12, b >> 8);
+    o3 = PairDec::template decode<false, false>(b >> 4,  b);
 }
 
-// Generic widths: dq8<3, cb, 4>, dq4, dq2 bit arithmetic verbatim (fshift is
-// the 64-bit funnel there: s2 + bits * k can exceed 31), fast pair decoder.
+// K = 3: dq8<3, cb, 4> bit arithmetic verbatim (fshift is the 64-bit funnel
+// there: s2 + bits * k can exceed 31). K = 5..8 no longer need a generic form,
+// see exl3_dq_tile_decode_impl.
 
-template <int bits, int cb>
-__device__ __forceinline__ void exl3_dq8_3bits_fast(uint32_t a, uint32_t b, int s2, FragB& frag0, FragB& frag1)
+template <int bits, typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq8_3bits_fast(uint32_t a, uint32_t b, int s2, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = fshift(b, a, s2);
@@ -384,36 +364,17 @@ __device__ __forceinline__ void exl3_dq8_3bits_fast(uint32_t a, uint32_t b, int 
     w2 = w3 >> bits;
     w1 = w2 >> bits;
     w0 = w1 >> bits;
-    frag0[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
-    frag0[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
-    frag1[0] = exl3_decode_3inst_2_fast<cb>(w4, w5);
-    frag1[1] = exl3_decode_3inst_2_fast<cb>(w6, w7);
-}
-
-template <int bits, int cb>
-__device__ __forceinline__ void exl3_dq4_fast(uint32_t a, uint32_t b, int s2, FragB& frag)
-{
-    uint32_t w3 = fshift(b, a, s2);
-    uint32_t w2 = fshift(b, a, s2 + bits);
-    uint32_t w1 = fshift(b, a, s2 + bits * 2);
-    uint32_t w0 = fshift(b, a, s2 + bits * 3);
-    frag[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
-    frag[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
-}
-
-template <int bits, int cb>
-__device__ __forceinline__ half2 exl3_dq2_fast(uint32_t a, uint32_t b, int s2)
-{
-    uint32_t w1 = fshift(b, a, s2);
-    uint32_t w0 = fshift(b, a, s2 + bits);
-    return exl3_decode_3inst_2_fast<cb>(w0, w1);
+    o0 = PairDec::template decode<false, false>(w0, w1);
+    o1 = PairDec::template decode<false, false>(w2, w3);
+    o2 = PairDec::template decode<false, false>(w4, w5);
+    o3 = PairDec::template decode<false, false>(w6, w7);
 }
 
 // Half-integer K + 0.5: dq8_half verbatim (the funnel shift is < 32, so one
-// v_alignbit per group), fast pair decoder on the low 16 bits of each window.
+// v_alignbit per group), pair decode on the low 16 bits of each window.
 // raw = { a7, b7, a3, b3 } (a = the lower-index word, the high half of the funnel)
-template <int KA, int cb>
-__device__ __forceinline__ void exl3_dq8_half_fast(const uint32_t* raw, int s7, int s3, FragB& frag0, FragB& frag1)
+template <int KA, typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq8_half_fast(const uint32_t* raw, int s7, int s3, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
     uint32_t w7 = __funnelshift_r(raw[1], raw[0], s7);
     uint32_t w6 = w7 >> (KA + 1);
@@ -423,10 +384,93 @@ __device__ __forceinline__ void exl3_dq8_half_fast(const uint32_t* raw, int s7, 
     uint32_t w2 = w3 >> (KA + 1);
     uint32_t w1 = w2 >> KA;
     uint32_t w0 = w1 >> (KA + 1);
-    frag0[0] = exl3_decode_3inst_2_fast<cb>(w0, w1);
-    frag0[1] = exl3_decode_3inst_2_fast<cb>(w2, w3);
-    frag1[0] = exl3_decode_3inst_2_fast<cb>(w4, w5);
-    frag1[1] = exl3_decode_3inst_2_fast<cb>(w6, w7);
+    o0 = PairDec::template decode<false, false>(w0, w1);
+    o1 = PairDec::template decode<false, false>(w2, w3);
+    o2 = PairDec::template decode<false, false>(w4, w5);
+    o3 = PairDec::template decode<false, false>(w6, w7);
+}
+
+// Pair-decode policy: two bit windows -> one frag entry. HI0/HI1 say which 16-bit
+// half of each source register carries the index, so a window that already sits in
+// a half of an aligned word costs no extraction op at all (v_mad_u32_u16 /
+// v_pk_mul_lo_u16 pick the half with op_sel).
+template <int cb>
+struct Exl3Fp16PairDec
+{
+    template <bool HI0, bool HI1>
+    static __device__ __forceinline__ half2 decode(uint32_t src0, uint32_t src1)
+    {
+        return exl3_dq_pair<cb, HI0, HI1>(src0, src1);
+    }
+};
+
+// Bit-window extraction for one lane's 8 weights, in accumulation order
+// (o0..o3 = frag0[0], frag0[1], frag1[0], frag1[1]). Single source of truth for
+// the tile layout: the fp16 GEMV / MoE decode and the INT8 MoE decode
+// (exl3_dq_tile_decode_i8) both run on it, so the two cannot drift apart.
+//
+// K = 5..8 use the three plan dwords {u0, u1, u2} in ascending order. Their eight
+// 16-bit windows end at the lane's tail bit b_hi, which the plan aligns to bit 32
+// of the pair (u1, u2) shifted by lp.sh[0] (< 32 for every lane), so the decode is
+// two tail-aligned 32-bit views plus one stitch (m0) across the group boundary --
+// v_alignbit_b32 and v_lshrrev_b32 only, both full rate, and no mask because the
+// u16 pair-decode operands ignore everything above the index. K = 8 is byte
+// aligned (sh[0] == 0), so its shifts are literals and two windows are free.
+template <int bits, typename PairDec, typename OutT>
+__device__ __forceinline__ void exl3_dq_tile_decode_impl
+(
+    const uint32_t* raw,                 // R dwords, plan order
+    const Exl3LanePlan<bits>& lp,
+    OutT& o0, OutT& o1, OutT& o2, OutT& o3
+)
+{
+    if constexpr (Exl3Width<bits>::half) exl3_dq8_half_fast<Exl3Width<bits>::ka, PairDec, OutT>(raw, lp.sh[0], lp.sh[1], o0, o1, o2, o3);
+    else if constexpr (bits == 1) exl3_dq8_1bit_fast<PairDec, OutT>(raw[0], raw[1], lp.sh[0], o0, o1, o2, o3);
+    else if constexpr (bits == 2) exl3_dq8_2bits_fast<PairDec, OutT>(raw[0], raw[1], lp.sh[0], o0, o1, o2, o3);
+    else if constexpr (bits == 4) exl3_dq8_4bits_fast<PairDec, OutT>(raw[0], raw[1], o0, o1, o2, o3);
+    else if constexpr (bits == 3) exl3_dq8_3bits_fast<bits, PairDec, OutT>(raw[0], raw[1], lp.sh[0], o0, o1, o2, o3);
+    else if constexpr (bits == 5)   // 3 * 5 + 16 = 31 <= 32: one view holds a group
+    {                               // m0: w3 w2 w1 w0 at bits 0 5 10 15, lo: w7..w4 at 0 5 10 15
+        uint32_t lo  = __funnelshift_r(raw[2], raw[1], lp.sh[0]);
+        uint32_t mid = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
+        uint32_t m0  = __funnelshift_r(lo, mid, 20);
+        o0 = PairDec::template decode<false, false>(m0 >> 15, m0 >> 10);
+        o1 = PairDec::template decode<false, false>(m0 >> 5,  m0);
+        o2 = PairDec::template decode<false, false>(lo >> 15, lo >> 10);
+        o3 = PairDec::template decode<false, false>(lo >> 5,  lo);
+    }
+    else if constexpr (bits == 6)   // 3 * 6 + 16 = 34 > 32: m0 stitches w3 and w4
+    {                               // mid: w1 w0 at 4 10, m0: w3 w2 at 6 12 + w4 at 0, lo: w7 w6 w5 at 0 6 12
+        uint32_t lo  = __funnelshift_r(raw[2], raw[1], lp.sh[0]);
+        uint32_t mid = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
+        uint32_t m0  = __funnelshift_r(lo, mid, 18);
+        o0 = PairDec::template decode<false, false>(mid >> 10, mid >> 4);
+        o1 = PairDec::template decode<false, false>(m0 >> 12,  m0 >> 6);
+        o2 = PairDec::template decode<false, false>(m0,        lo >> 12);
+        o3 = PairDec::template decode<false, false>(lo >> 6,   lo);
+    }
+    else if constexpr (bits == 7)   // dq8_7bits verbatim: 8 windows over 65 bits, sh[0] in {0, 8, 16, 24}
+    {                               // lo: w7 w6 w5 at 0 7 14, m0: w4 w3 w2 at 0 7 14, mid: w1 at 10, w0 via hi
+        uint32_t lo  = __funnelshift_r(raw[2], raw[1], lp.sh[0]);
+        uint32_t mid = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
+        uint32_t hi  = raw[0] >> lp.sh[0];
+        uint32_t m0  = __funnelshift_r(lo, mid, 21);
+        uint32_t w0  = __funnelshift_r(mid, hi, 17);
+        o0 = PairDec::template decode<false, false>(w0,       mid >> 10);
+        o1 = PairDec::template decode<false, false>(m0 >> 14, m0 >> 7);
+        o2 = PairDec::template decode<false, false>(m0,       lo >> 14);
+        o3 = PairDec::template decode<false, false>(lo >> 7,  lo);
+    }
+    else                            // bits == 8: byte aligned (sh[0] == 0), dq8_8bits verbatim
+    {                               // raw[1]: w3 w2 w1 at bits 0 8 16 (w1 = high half, free), w0 via u0
+                                    // raw[2]: w7 w6 w5 at bits 0 8 16 (w5 = high half, free), w4 via u1
+        uint32_t w0 = __funnelshift_r(raw[1], raw[0], 24);
+        uint32_t w4 = __funnelshift_r(raw[2], raw[1], 24);
+        o0 = PairDec::template decode<false, true >(w0,        raw[1]);
+        o1 = PairDec::template decode<false, false>(raw[1] >> 8, raw[1]);
+        o2 = PairDec::template decode<false, true >(w4,        raw[2]);
+        o3 = PairDec::template decode<false, false>(raw[2] >> 8, raw[2]);
+    }
 }
 
 template <int bits, int cb>
@@ -438,23 +482,7 @@ __device__ __forceinline__ void exl3_dq_tile_decode
     FragB& frag1
 )
 {
-    if constexpr (Exl3Width<bits>::half) exl3_dq8_half_fast<Exl3Width<bits>::ka, cb>(raw, lp.sh[0], lp.sh[1], frag0, frag1);
-    else if constexpr (bits == 1) exl3_dq8_1bit_fast<cb>(raw[0], raw[1], lp.sh[0], frag0, frag1);
-    else if constexpr (bits == 2) exl3_dq8_2bits_fast<cb>(raw[0], raw[1], lp.sh[0], frag0, frag1);
-    else if constexpr (bits == 4) exl3_dq8_4bits_fast<cb>(raw[0], raw[1], frag0, frag1);
-    else if constexpr (bits == 3) exl3_dq8_3bits_fast<bits, cb>(raw[0], raw[1], lp.sh[0], frag0, frag1);
-    else if constexpr (bits == 7)
-    {
-        frag0[0] = exl3_dq2_fast<bits, cb>(raw[0], raw[1], lp.sh[0]);
-        frag0[1] = exl3_dq2_fast<bits, cb>(raw[2], raw[3], lp.sh[1]);
-        frag1[0] = exl3_dq2_fast<bits, cb>(raw[4], raw[5], lp.sh[2]);
-        frag1[1] = exl3_dq2_fast<bits, cb>(raw[6], raw[7], lp.sh[3]);
-    }
-    else
-    {
-        exl3_dq4_fast<bits, cb>(raw[0], raw[1], lp.sh[0], frag0);
-        exl3_dq4_fast<bits, cb>(raw[2], raw[3], lp.sh[1], frag1);
-    }
+    exl3_dq_tile_decode_impl<bits, Exl3Fp16PairDec<cb>, half2>(raw, lp, frag0[0], frag0[1], frag1[0], frag1[1]);
 }
 
 // Loads through a wave-uniform base + per-lane 32-bit byte offset

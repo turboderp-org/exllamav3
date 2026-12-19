@@ -40,6 +40,21 @@ __device__ __forceinline__ uint16_t exl3_dq_pair_i8(uint32_t src0, uint32_t src1
     return (uint16_t) __builtin_amdgcn_perm((uint32_t) s1, (uint32_t) s0, 0x0c0c0400u);
 }
 
+// Pair-decode policy for the INT8 output: two 16-bit mul1 indices -> two signed
+// int8 weights packed into uint16_t. Same window contract as the fp16 policy.
+struct Exl3I8PairDec
+{
+    template <bool HI0, bool HI1>
+    static __device__ __forceinline__ uint16_t decode(uint32_t src0, uint32_t src1)
+    {
+        return exl3_dq_pair_i8<HI0, HI1>(src0, src1);
+    }
+};
+
+// Bit-window extraction for the INT8 MoE decode: the GEMV tiles core's one
+// implementation (exl3_dq_tile_decode_impl), so the INT8 and fp16 decode cannot
+// drift apart -- both read the same lanes, plan and windows, and only the pair
+// decoder differs.
 template <int bits>
 __device__ __forceinline__ void exl3_dq_tile_decode_i8
 (
@@ -49,84 +64,7 @@ __device__ __forceinline__ void exl3_dq_tile_decode_i8
     uint16_t& p10, uint16_t& p11
 )
 {
-    if constexpr (Exl3Width<bits>::half)
-    {
-        constexpr int KA = Exl3Width<bits>::ka;
-        uint32_t w7 = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
-        uint32_t w6 = w7 >> (KA + 1);
-        uint32_t w5 = w6 >> KA;
-        uint32_t w4 = w5 >> (KA + 1);
-        uint32_t w3 = __funnelshift_r(raw[3], raw[2], lp.sh[1]);
-        uint32_t w2 = w3 >> (KA + 1);
-        uint32_t w1 = w2 >> KA;
-        uint32_t w0 = w1 >> (KA + 1);
-        p00 = exl3_dq_pair_i8<false, false>(w0, w1);
-        p01 = exl3_dq_pair_i8<false, false>(w2, w3);
-        p10 = exl3_dq_pair_i8<false, false>(w4, w5);
-        p11 = exl3_dq_pair_i8<false, false>(w6, w7);
-    }
-    else if constexpr (bits == 1)
-    {
-        uint32_t b = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
-        p00 = exl3_dq_pair_i8<false, false>(b >> 7, b >> 6);
-        p01 = exl3_dq_pair_i8<false, false>(b >> 5, b >> 4);
-        p10 = exl3_dq_pair_i8<false, false>(b >> 3, b >> 2);
-        p11 = exl3_dq_pair_i8<false, false>(b >> 1, b);
-    }
-    else if constexpr (bits == 2)
-    {
-        uint32_t b = __funnelshift_r(raw[1], raw[0], lp.sh[0]);
-        p00 = exl3_dq_pair_i8<false, false>(b >> 14, b >> 12);
-        p01 = exl3_dq_pair_i8<false, false>(b >> 10, b >> 8);
-        p10 = exl3_dq_pair_i8<false, false>(b >> 6,  b >> 4);
-        p11 = exl3_dq_pair_i8<false, false>(b >> 2,  b);
-    }
-    else if constexpr (bits == 4)
-    {
-        uint32_t s = __funnelshift_r(raw[1], raw[0], 20);
-        p00 = exl3_dq_pair_i8<false, false>(s >> 8,  s >> 4);
-        p01 = exl3_dq_pair_i8<false, true >(s,       raw[1]);
-        p10 = exl3_dq_pair_i8<false, false>(raw[1] >> 12, raw[1] >> 8);
-        p11 = exl3_dq_pair_i8<false, false>(raw[1] >> 4,  raw[1]);
-    }
-    else if constexpr (bits == 3)
-    {
-        uint32_t w7 = fshift(raw[1], raw[0], lp.sh[0]);
-        uint32_t w6 = w7 >> 3;
-        uint32_t w5 = w6 >> 3;
-        uint32_t w4 = w5 >> 3;
-        uint32_t w3 = fshift(raw[1], raw[0], lp.sh[0] + 12);
-        uint32_t w2 = w3 >> 3;
-        uint32_t w1 = w2 >> 3;
-        uint32_t w0 = w1 >> 3;
-        p00 = exl3_dq_pair_i8<false, false>(w0, w1);
-        p01 = exl3_dq_pair_i8<false, false>(w2, w3);
-        p10 = exl3_dq_pair_i8<false, false>(w4, w5);
-        p11 = exl3_dq_pair_i8<false, false>(w6, w7);
-    }
-    else if constexpr (bits == 7)
-    {
-        auto dq2 = [] (uint32_t a, uint32_t b, int s2) {
-            return exl3_dq_pair_i8<false, false>(fshift(b, a, s2 + 7), fshift(b, a, s2));
-        };
-        p00 = dq2(raw[0], raw[1], lp.sh[0]);
-        p01 = dq2(raw[2], raw[3], lp.sh[1]);
-        p10 = dq2(raw[4], raw[5], lp.sh[2]);
-        p11 = dq2(raw[6], raw[7], lp.sh[3]);
-    }
-    else
-    {
-        auto dq4 = [] (uint32_t a, uint32_t b, int s2, uint16_t& q0, uint16_t& q1) {
-            uint32_t w3 = fshift(b, a, s2);
-            uint32_t w2 = fshift(b, a, s2 + bits);
-            uint32_t w1 = fshift(b, a, s2 + bits * 2);
-            uint32_t w0 = fshift(b, a, s2 + bits * 3);
-            q0 = exl3_dq_pair_i8<false, false>(w0, w1);
-            q1 = exl3_dq_pair_i8<false, false>(w2, w3);
-        };
-        dq4(raw[0], raw[1], lp.sh[0], p00, p01);
-        dq4(raw[2], raw[3], lp.sh[1], p10, p11);
-    }
+    exl3_dq_tile_decode_impl<bits, Exl3I8PairDec, uint16_t>(raw, lp, p00, p01, p10, p11);
 }
 
 constexpr int BT_STRIDE = 16;   // int8 bytes per N-row of a 16x16 B block (zero bank conflicts)
