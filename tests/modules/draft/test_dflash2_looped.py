@@ -457,7 +457,7 @@ def test_sample_from_state_sparse_head_fallback_when_underpopulated():
     model, head = _sampling_drafter("after_correction", 30.0, sparse_head = good_sh)
     params = {"dflash2_anchor_ids": torch.tensor([[1]]), "sparse_head": True, "export_draft_conf": True}
     DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), params)
-    assert recorded_kw == {"scale": 1.0, "softcap": 0.0, "head_softcap": False, "vocab_size": 6}
+    assert recorded_kw == {"scale": 1.0, "softcap": 0.0, "head_softcap": False, "head_pre_scale": True, "vocab_size": 6}
     assert hasattr(model.selector, "cands") and not hasattr(model.selector, "logits")
     expected = torch.tanh(torch.tensor([[0.0, 45.0, -45.0]]) / 30.0) * 30.0
     torch.testing.assert_close(params["draft_conf"], expected)
@@ -513,6 +513,81 @@ def test_tp_topk_and_argmax_clamp_to_unpadded_vocab_and_dflash2_tp_softcap():
     assert tp_calls == [(("staged", {"head_raw_logits": True}), 2, {"scale": 1.0, "softcap": 0.0, "vocab_size": 200058})]
     expected = torch.tanh(torch.tensor([[0.0, 45.0, -45.0]]) / 30.0) * 30.0
     torch.testing.assert_close(params["draft_conf"], expected)
+
+
+@pytest.mark.nogpu
+def test_pre_scale_bypass_across_linear_sparse_dense_and_tp():
+    # Linear.forward honors head_raw_unscaled + head_raw_logits independently
+    lin = Linear(config = None, key = "lm_head", in_features = 4, out_features = 4, pad_to = 1,
+                 pre_scale = 0.2, softcap = 20.0)
+    lin.inner = SimpleNamespace(forward = lambda x, params, out_dtype: x.clone())
+    x = torch.tensor([[10.0, -10.0, 0.0, 5.0]])
+
+    def fake_softcap(inp, out, cap):
+        out.copy_(torch.tanh(inp / cap) * cap)
+
+    with patch("exllamav3.modules.linear.ext.softcap", side_effect = fake_softcap):
+        full_out = lin.forward(x, {})
+        raw_scaled = lin.forward(x, {"head_raw_logits": True})
+        raw_unscaled = lin.forward(x, {"head_raw_logits": True, "head_raw_unscaled": True})
+
+    torch.testing.assert_close(full_out, torch.tanh((x * 0.2) / 20.0) * 20.0)
+    torch.testing.assert_close(raw_scaled, x * 0.2)
+    torch.testing.assert_close(raw_unscaled, x)
+
+    # SparseHead.topk honors head_pre_scale alongside head_softcap
+    sh = object.__new__(SparseHead)
+    sh.linear = SimpleNamespace(pre_scale = 0.2, softcap = 20.0, post_scale = 1.0)
+    sh.vocab_size = 4
+    sh.n_active = 4
+    sh.cols = torch.tensor([0, 1, 2, 3])
+    sh._logits = lambda _: torch.tensor([[10.0, 40.0, 5.0, 20.0]])
+    u_raw, _ = SparseHead.topk(sh, torch.zeros(1, 1, 4), k = 2, head_softcap = False, head_pre_scale = False)
+    u_pre, _ = SparseHead.topk(sh, torch.zeros(1, 1, 4), k = 2, head_softcap = False, head_pre_scale = True)
+    torch.testing.assert_close(u_raw[0, 0].sort(descending = True).values, torch.tensor([40.0, 20.0]))
+    torch.testing.assert_close(u_pre[0, 0].sort(descending = True).values, torch.tensor([8.0, 4.0]))
+
+    # DFlash2Model.sample_from_state bypasses target pre_scale + softcap across dense, sparse, and TP
+    for use_sparse in (False, True):
+        recorded_kw = {}
+        fake_sh = SimpleNamespace(
+            ready = True,
+            n_active = 4,
+            topk = lambda x, k, **kw: (recorded_kw.update(kw) or torch.full((1, 2, k), 45.0), torch.tensor([[[1, 2], [3, 4]]])),
+        ) if use_sparse else None
+        model, head = _sampling_drafter("before_correction", 0.0, sparse_head = fake_sh)
+        head.pre_scale = 0.2
+        params = {"dflash2_anchor_ids": torch.tensor([[1]])}
+        if use_sparse:
+            params["sparse_head"] = True
+        DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), params)
+        if use_sparse:
+            assert recorded_kw == {"scale": 1.0, "softcap": 0.0, "head_softcap": False, "head_pre_scale": False, "vocab_size": 6}
+        else:
+            assert head.params["head_raw_logits"] is True
+            assert head.params["head_raw_unscaled"] is True
+
+    tp_calls = []
+    tp_target = SimpleNamespace(
+        loaded_tp = True,
+        logit_layer_idx = 0,
+        modules = [SimpleNamespace(pre_scale = 0.2, softcap = 20.0)],
+        config = SimpleNamespace(vocab_size = 8, unpadded_vocab_size = 6),
+        tp_producer = SimpleNamespace(send = lambda x: "staged"),
+        tp_dispatch_lm_head_topk = lambda args, k, **kw: (
+            tp_calls.append((args, k, kw)) or (torch.zeros(1, 2, k), torch.zeros(1, 2, k, dtype = torch.long))
+        ),
+    )
+    tp_model = object.__new__(DFlash2Model)
+    tp_model.config = SimpleNamespace(output_multiplier = 1.0, final_logit_softcapping = 0.0, selector_softcap_mode = "before_correction")
+    tp_model.attached_model = lambda: tp_target
+    tp_model.selector = _RecordingSelector()
+    DFlash2Model.sample_from_state(tp_model, torch.zeros(1, 3, 4), {"dflash2_anchor_ids": torch.tensor([[1]])})
+    assert tp_calls == [(
+        ("staged", {"head_raw_logits": True, "head_raw_unscaled": True}),
+        2,
+        {"scale": 1.0, "softcap": 0.0, "vocab_size": 6},
+    )]
 
 
 @pytest.mark.nogpu

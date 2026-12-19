@@ -356,17 +356,14 @@ class DFlash2Model(Model):
         # output is used as is
         raw = after or cap > 0.0
         topk_cap = 0.0 if after else cap
-        lm = target.modules[target.logit_layer_idx]
+        lm = target.modules[target.logit_layer_idx] if getattr(target, "modules", None) else None
         # Targets like Muse Glimmer 1.5 fold output_multiplier (e.g. 1/sqrt(26) = 0.1961) into
         # target.lm_head.pre_scale and final_logit_softcapping into lm_head.softcap, whereas the
-        # reference DFlash2 drafter calls bare target.lm_head (unscaled linear logits) unless its
-        # own dflash_config declares output_multiplier / final_logit_softcapping. Applying target
-        # pre_scale compresses unary logits 5.1x relative to the selector's pairwise dot product.
-        raw_unscaled = (
-            self.config.output_multiplier == 1.0
-            and cap == 0.0
-            and getattr(lm, "pre_scale", 1.0) != 1.0
-        )
+        # reference DFlash2 drafter calls bare target.lm_head (unscaled linear logits) and applies
+        # any dflash_config output_multiplier / final_logit_softcapping itself. Bypass target
+        # pre_scale whenever present so unary logits are never compressed or double-scaled relative
+        # to the selector's pairwise dot product (and bypass target softcap alongside it).
+        raw_unscaled = getattr(lm, "pre_scale", 1.0) != 1.0
         if raw_unscaled:
             raw = True
             head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
