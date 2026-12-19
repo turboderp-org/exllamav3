@@ -69,3 +69,22 @@ def test_zero_eos_id_is_registered_as_a_stop_token(tmp_path, source):
     Tokenizer(config)
     assert config.eos_token_id_list == [3, 0]
     assert config.eos_token_id == (0 if source == "tokenizer" else 3)
+
+
+def test_config_unions_generation_config_eos_ids_without_tokenizer(tmp_path):
+    from exllamav3.model.config import Config
+
+    class _DummyConfig(Config):
+        arch_string = "DummyArch"
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["DummyArch"],
+        "text_config": {"eos_token_id": 200001, "vocab_size": 202048},
+    }))
+    (tmp_path / "generation_config.json").write_text(json.dumps({
+        "eos_token_id": [200001, 200008],
+    }))
+
+    cfg = _DummyConfig(str(tmp_path), {})
+    assert cfg.eos_token_id == 200001
+    assert cfg.eos_token_id_list == [200001, 200008]

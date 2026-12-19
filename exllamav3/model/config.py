@@ -177,13 +177,33 @@ class Config(ABC):
         self.image_token_id = self.read_cfg(int, ["image_token_id", "image_token_index"], None)
         self.vocab_size = self.read_cfg(int, ["vocab_size", "text_config->vocab_size"], None)
         if isinstance(self.eos_token_id, list):
-            self.eos_token_id_list = self.eos_token_id
-            self.eos_token_id = self.eos_token_id[0]
+            self.eos_token_id_list = list(self.eos_token_id)
+            self.eos_token_id = self.eos_token_id[0] if self.eos_token_id else None
         else:
             self.eos_token_id_list = [self.eos_token_id]
 
         # Make sure no None entries in list
         self.eos_token_id_list = [e for e in self.eos_token_id_list if e is not None]
+
+        # Union extra EOS token IDs from generation_config.json (e.g. <|eot|> alongside <|end_of_text|>)
+        # so callers reading config.eos_token_id_list before/without constructing Tokenizer get the full set.
+        gen_cfg_path = os.path.join(directory, "generation_config.json")
+        if os.path.isfile(gen_cfg_path):
+            try:
+                with open(gen_cfg_path, encoding = "utf8") as f:
+                    gen_cfg = json.load(f)
+                if isinstance(gen_cfg, dict):
+                    gen_eos = gen_cfg.get("eos_token_id")
+                    if gen_eos is not None:
+                        if not isinstance(gen_eos, list):
+                            gen_eos = [gen_eos]
+                        for e in gen_eos:
+                            if isinstance(e, int) and not isinstance(e, bool) and e not in self.eos_token_id_list:
+                                self.eos_token_id_list.append(e)
+                        if self.eos_token_id is None and self.eos_token_id_list:
+                            self.eos_token_id = self.eos_token_id_list[0]
+            except (OSError, ValueError):
+                pass
 
         # Standard params, unused
         self.initializer_range = self.read_cfg(float, "initializer_range", 0.02)
