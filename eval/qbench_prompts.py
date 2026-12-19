@@ -684,6 +684,11 @@ def clean_response_for_context(tokenizer, response_ids: torch.Tensor) -> str:
         for stop in ("<|return|>", "<|end|>", "<|call|>"):
             text = text.split(stop)[0]
         return text.strip()
+    if "[/THINK]" in full:                                 # mistral / nemochonk style
+        text = full.rsplit("[/THINK]", 1)[1]
+        return text.split("</s>")[0].strip()
+    if "[TOOL_CALLS]" in full:                             # mistral tool call without think block
+        return full.split("</s>")[0].strip()
     plain = tokenizer.decode(response_ids, decode_special_tokens = False)
     if "</think>" in plain:                                # qwen/deepseek style
         plain = plain.rsplit("</think>", 1)[1]

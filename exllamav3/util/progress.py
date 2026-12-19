@@ -1,4 +1,5 @@
 import sys
+from rich.console import Console
 from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 
 class ProgressBar:
@@ -9,11 +10,12 @@ class ProgressBar:
         self.transient = transient
         if self.text:
             self.progress = Progress(
-                TextColumn("[progress.description]{task.description}"),
+                TextColumn("{task.description}", style = "progress.description", markup = False),
                 BarColumn(bar_width = None),
-                "[progress.percentage]{task.percentage:>3.0f}%",
+                TextColumn("{task.percentage:>3.0f}%", style = "progress.percentage", markup = False),
                 TimeElapsedColumn(),
                 TimeRemainingColumn(),
+                console = Console(markup = False, highlight = False),
                 transient = transient,
                 speed_estimate_period = 600.0,
             )
