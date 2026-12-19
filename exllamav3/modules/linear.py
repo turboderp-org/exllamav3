@@ -934,10 +934,13 @@ class Linear(Module):
         if lora_input is not None:
             self.apply_lora(lora_input, x)
 
-        if self.pre_scale != 1.0:
+        # head_raw_logits / head_raw_unscaled: DFlash2 drafters whose reference calls bare target.lm_head
+        # without the target's output_multiplier (pre_scale) or final_logit_softcapping (softcap)
+        raw_head = bool(params and params.get("head_raw_logits"))
+        raw_unscaled = bool(params and params.get("head_raw_unscaled"))
+        if self.pre_scale != 1.0 and not raw_unscaled:
             x *= self.pre_scale
-        # head_raw_logits: a drafter that applies its own softcap rule to the head's output (DFlash2)
-        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
+        if self.softcap != 0.0 and not raw_head:
             ext.softcap(x, x, self.softcap)
         if self.post_scale != 1.0:
             x *= self.post_scale

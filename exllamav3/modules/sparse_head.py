@@ -532,10 +532,10 @@ class SparseHead:
         return logits
 
 
-    def _transform(self, v: torch.Tensor, head_softcap: bool = True) -> torch.Tensor:
+    def _transform(self, v: torch.Tensor, head_softcap: bool = True, head_pre_scale: bool = True) -> torch.Tensor:
         """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
         lin = self.linear
-        if lin.pre_scale != 1.0:
+        if lin.pre_scale != 1.0 and head_pre_scale:
             v = v * lin.pre_scale
         if lin.softcap != 0.0 and head_softcap:
             v = torch.tanh(v / lin.softcap) * lin.softcap
@@ -606,13 +606,15 @@ class SparseHead:
         scale: float = 1.0,
         softcap: float = 0.0,
         head_softcap: bool = True,
+        head_pre_scale: bool = True,
         vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
         DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
-        leaves out the head's own softcap (the drafter then applies its own rule, or none); vocab_size filters
-        out padding columns if the subset was built against a padded vocabulary
+        leaves out the head's own softcap (the drafter then applies its own rule, or none); head_pre_scale = False
+        likewise leaves out target pre_scale (output_multiplier) when the drafter expects bare linear logits;
+        vocab_size filters out padding columns if the subset was built against a padded vocabulary
         """
         shape = x.shape[:-1]
         n = self.n_active
@@ -622,7 +624,7 @@ class SparseHead:
             valid = (cols >= 0) & (cols < vocab_size)
             logits = logits[:, valid]
             cols = cols[valid]
-        logits = self._transform(logits, head_softcap) * scale
+        logits = self._transform(logits, head_softcap, head_pre_scale) * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)

@@ -356,7 +356,22 @@ class DFlash2Model(Model):
         # output is used as is
         raw = after or cap > 0.0
         topk_cap = 0.0 if after else cap
-        head_params = {"head_raw_logits": True} if raw else {}
+        lm = target.modules[target.logit_layer_idx]
+        # Targets like Muse Glimmer 1.5 fold output_multiplier (e.g. 1/sqrt(26) = 0.1961) into
+        # target.lm_head.pre_scale and final_logit_softcapping into lm_head.softcap, whereas the
+        # reference DFlash2 drafter calls bare target.lm_head (unscaled linear logits) unless its
+        # own dflash_config declares output_multiplier / final_logit_softcapping. Applying target
+        # pre_scale compresses unary logits 5.1x relative to the selector's pairwise dot product.
+        raw_unscaled = (
+            self.config.output_multiplier == 1.0
+            and cap == 0.0
+            and getattr(lm, "pre_scale", 1.0) != 1.0
+        )
+        if raw_unscaled:
+            raw = True
+            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
+        else:
+            head_params = {"head_raw_logits": True} if raw else {}
         # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
         vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         if target.loaded_tp:
@@ -377,7 +392,6 @@ class DFlash2Model(Model):
                 params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
             return out
 
-        lm = target.modules[target.logit_layer_idx]
         sh = getattr(lm, "sparse_head", None)
         flag = params.get("sparse_head") if sh is not None else None
         # A subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows
@@ -386,7 +400,7 @@ class DFlash2Model(Model):
             unary, cands = sh.topk(
                 lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
                 scale = self.config.output_multiplier, softcap = topk_cap,
-                head_softcap = not raw, vocab_size = vocab_size,
+                head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
             )
             if cands.shape[-1] == self.selector.top_k:
                 out, confidence = self.selector.walk_candidates(
