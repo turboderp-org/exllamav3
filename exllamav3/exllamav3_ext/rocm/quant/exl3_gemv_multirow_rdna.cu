@@ -1569,6 +1569,9 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
         case 6: LAUNCH_WMMA_K(kernel, 6, __VA_ARGS__) break; \
         case 7: LAUNCH_WMMA_K(kernel, 7, __VA_ARGS__) break; \
         case 8: LAUNCH_WMMA_K(kernel, 8, __VA_ARGS__) break; \
+        case EXL3_HALF_BITS(1): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(1), 2, __VA_ARGS__) break; \
+        case EXL3_HALF_BITS(2): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(2), 2, __VA_ARGS__) break; \
+        case EXL3_HALF_BITS(3): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(3), 2, __VA_ARGS__) break; \
     }
 
 bool exl3_gemv_multirow_try_launch
@@ -1592,7 +1595,7 @@ bool exl3_gemv_multirow_try_launch
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
-    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
+    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
     if (size_k % 128 || size_n % 128) return false;
     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
     if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
@@ -1621,8 +1624,8 @@ bool exl3_gemv_multirow_try_launch
         }
     }
 
-    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer bitrates
-    if (exl3_gemv_wmma_enabled(device) && K >= 1 && K <= 8 && size_m >= 2)
+    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer and half-integer bitrates
+    if (exl3_gemv_wmma_enabled(device) && size_m >= 2)
     {
         const int n_tiles = size_n / 16;
         const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
@@ -1682,7 +1685,7 @@ bool exl3_mgemv_multirow_try_launch
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
-    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
+    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
     if (size_k % 128 || size_n % 128) return false;
     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
     const bool weighted = weights_ptr != nullptr;
@@ -1731,8 +1734,8 @@ bool exl3_mgemv_multirow_try_launch
         }
     }
 
-    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer bitrates (including sliced QKV / GDN QKVZ)
-    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && K >= 1 && K <= 8 && size_m >= 2)
+    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer and half-integer bitrates (including sliced QKV / GDN QKVZ)
+    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && size_m >= 2)
     {
         const int n_tiles = size_n / 16;
         const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm);
