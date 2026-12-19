@@ -129,7 +129,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("w_scale") = py::none());
 
     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
-    m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group");
+    m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("bias_on_logits") = false);
     m.def("routing_gemv_f32", &routing_gemv_f32, "routing_gemv_f32");
     m.def("routing_ds3_nogroup_logits", &routing_ds3_nogroup_logits, "routing_ds3_nogroup_logits");
     m.def("routing_sel_norm", &routing_sel_norm, "routing_sel_norm");

@@ -266,7 +266,7 @@ def nemochonk_block(
             key_e_score_bias = "router_biases",
             activation_fn = "clamped_relu2",
             act_limit = config.squared_relu_tanh_clamp_scale,
-            router_type = "ds3",
+            router_type = "ds3_logit" if config.moe_router_bias_space == "logit" else "ds3",
             routed_scaling_factor = config.moe_routed_scale,
             n_group = 1,
             topk_group = 1,
@@ -371,14 +371,16 @@ class NemoChonkConfig(Config):
         self.moe_num_shared_experts = self.read_cfg(int, "text_config->moe_num_shared_experts", 1)
         self.moe_expert_latent_dim = self.read_cfg(int, "text_config->moe_expert_latent_dim", 768)
         self.moe_expert_latent_rms_norm = self.read_cfg(bool, "text_config->moe_expert_latent_rms_norm", True)
-        self.assert_cfg(str, "text_config->moe_router_bias_space", "score", True)
+        self.moe_router_bias_space = self.read_cfg(str, "text_config->moe_router_bias_space", "score")
+        assert self.moe_router_bias_space in ("score", "logit"), \
+            f"Unsupported NemoChonk moe_router_bias_space: {self.moe_router_bias_space!r}"
         self.assert_cfg(bool, "text_config->moe_shortcut_pos1", True, True)
 
         # MTP draft config (optional)
         self.mtp_num_hidden_layers = self.read_cfg(int, "text_config->mtp_num_hidden_layers", 0)
         self.mtp_depth = self.read_cfg(int, "text_config->mtp_depth", 3)
         self.mtp_is_moe = self.read_cfg(bool, "text_config->mtp_is_moe", True)
-        self.mtp_shortcut_moe = self.read_cfg(bool, "text_config->mtp_shortcut_moe", True)
+        self.mtp_shortcut_moe = self.read_cfg(bool, "text_config->mtp_shortcut_moe", False)
         self.mtp_dsa_topk = self.read_cfg(int, "text_config->mtp_dsa_topk", self.dsa_topk)
         self.mtp_dsa_n_heads = self.read_cfg(int, "text_config->mtp_dsa_n_heads", self.dsa_n_heads)
         self.mtp_dsa_head_dim = self.read_cfg(int, "text_config->mtp_dsa_head_dim", self.dsa_head_dim)

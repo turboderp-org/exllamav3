@@ -39,7 +39,16 @@ def _clamped_relu2_ref(x: torch.Tensor, c: float = 16.0) -> torch.Tensor:
     return F.relu(c * torch.tanh(x.float() / c)).pow(2)
 
 
-def _build_synthetic_nemochonk(tmp_path, dsa_topk = 16, include_mtp = True, include_vision = True):
+def _build_synthetic_nemochonk(
+    tmp_path,
+    dsa_topk = 16,
+    include_mtp = True,
+    include_vision = True,
+    router_bias_space = "score",
+    gdp_decay_lower_bound = None,
+    mtp_shortcut_moe = True,
+    omit_mtp_shortcut_moe = False,
+):
     """Build a small self-contained NemoChonk HF checkpoint on disk with every block type
     ('M-M*E': GDP+dense, GDP-only, SparseMQA+ShortcutLatentMoE) + optional MTP + Vision."""
     H = 256
@@ -99,7 +108,7 @@ def _build_synthetic_nemochonk(tmp_path, dsa_topk = 16, include_mtp = True, incl
             "gdp_v_head_dim": gdp_dv,
             "gdp_conv_kernel_size": 4,
             "gdp_num_householder": gdp_p,
-            "gdp_decay_lower_bound": None,
+            "gdp_decay_lower_bound": gdp_decay_lower_bound,
             "dsa_topk": dsa_topk,
             "dsa_n_heads": dsa_h,
             "dsa_head_dim": dsa_d,
@@ -111,19 +120,21 @@ def _build_synthetic_nemochonk(tmp_path, dsa_topk = 16, include_mtp = True, incl
             "moe_num_shared_experts": 1,
             "moe_expert_latent_dim": latent,
             "moe_expert_latent_rms_norm": True,
-            "moe_router_bias_space": "score",
+            "moe_router_bias_space": router_bias_space,
             "moe_shortcut_pos1": True,
             "moe_packed_mxfp4": True,
             "mtp_num_hidden_layers": 1 if include_mtp else 0,
             "mtp_depth": 3,
             "mtp_is_moe": True,
-            "mtp_shortcut_moe": True,
+            "mtp_shortcut_moe": mtp_shortcut_moe,
             "mtp_dsa_topk": dsa_topk,
             "mtp_dsa_n_heads": dsa_h,
             "mtp_dsa_head_dim": dsa_d,
             "mtp_dsa_norm_eps": 1e-6,
         },
     }
+    if omit_mtp_shortcut_moe:
+        cfg["text_config"].pop("mtp_shortcut_moe", None)
     if include_vision:
         cfg["vision_config"] = {
             "model_type": "nemochonk_vision",
@@ -195,10 +206,11 @@ def _build_synthetic_nemochonk(tmp_path, dsa_topk = 16, include_mtp = True, incl
         t[f"{pfx}.indexer_k_norm.bias"] = torch.zeros((dsa_d,), dtype = torch.bfloat16)
         t[f"{pfx}.indexer_weights_proj.weight"] = rbf((dsa_h, H))
 
-    def add_moe(t, pfx, has_reader = True):
+    def add_moe(t, pfx, has_reader = True, has_shortcut = True):
         if has_reader:
             t[f"{pfx}.shortcut_moe_reader.read_logit"] = rbf((S,), 0.5)
-        t[f"{pfx}.shortcut_moe_pre_norm.weight"] = torch.ones((H,), dtype = torch.bfloat16)
+        if has_shortcut:
+            t[f"{pfx}.shortcut_moe_pre_norm.weight"] = torch.ones((H,), dtype = torch.bfloat16)
         t[f"{pfx}.gate.weight"] = rbf((E, H), 0.2)
         t[f"{pfx}.router_biases"] = (torch.randn((E,), generator = g) * 0.05).float()
         t[f"{pfx}.routed_expert_down_proj.weight"] = rbf((latent, H))
@@ -249,8 +261,10 @@ def _build_synthetic_nemochonk(tmp_path, dsa_topk = 16, include_mtp = True, incl
         t["mtp.layers.0.attention_norm.weight"] = torch.ones((H,), dtype = torch.bfloat16)
         add_mqa(t, "mtp.layers.0.mixer")
         t["mtp.layers.0.ffn_norm.weight"] = torch.ones((H,), dtype = torch.bfloat16)
-        add_moe(t, "mtp.layers.0.ffn", has_reader = False)
+        add_moe(t, "mtp.layers.0.ffn", has_reader = False, has_shortcut = mtp_shortcut_moe and not omit_mtp_shortcut_moe)
 
+    if omit_mtp_shortcut_moe:
+        cfg["text_config"].pop("mtp_shortcut_moe", None)
     if include_vision:
         vt = "model.vision_tower"
         mmp = "model.multi_modal_projector"
@@ -288,6 +302,14 @@ def test_parse_hybrid_layer_pattern():
         "block_idx": 2, "mixer_type": "gdp", "mixer_sublayer_idx": 4,
         "ffn_type": "none", "ffn_sublayer_idx": None,
     }
+    flash = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+    fspecs = parse_hybrid_layer_pattern(flash)
+    assert len(fspecs) == 52
+    assert sum(1 for s in fspecs if s["mixer_type"] == "gdp") == 40
+    assert sum(1 for s in fspecs if s["mixer_type"] == "sparse_mqa") == 12
+    assert sum(1 for s in fspecs if s["ffn_type"] == "dense") == 4
+    assert sum(1 for s in fspecs if s["ffn_type"] == "moe") == 36
+    assert sum(1 for s in fspecs if s["ffn_type"] == "none") == 12
     with pytest.raises(ValueError):
         parse_hybrid_layer_pattern("-M")
     with pytest.raises(ValueError):
@@ -515,6 +537,99 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     })
     assert v_out.shape == (1, 4, 256) and torch.isfinite(v_out).all()
     vis.unload()
+
+
+@torch.inference_mode()
+def test_nemochonk_flash_logit_bias_and_non_shortcut_mtp(tmp_path, device):
+    """Flash config (moe_router_bias_space='logit', gdp_decay_lower_bound=-20.0, omitted mtp_shortcut_moe):
+    router selects in logit space with unbiased sigmoid weights, MTP loads without shortcut_moe_pre_norm,
+    and calibration capture covers every quantized linear."""
+    from exllamav3.modules import Linear as _Linear
+
+    _build_synthetic_nemochonk(
+        tmp_path,
+        dsa_topk = 8,
+        include_mtp = True,
+        include_vision = False,
+        router_bias_space = "logit",
+        gdp_decay_lower_bound = -20.0,
+        mtp_shortcut_moe = False,
+        omit_mtp_shortcut_moe = True,
+    )
+    cfg = Config.from_directory(str(tmp_path))
+    assert cfg.moe_router_bias_space == "logit"
+    assert cfg.gdp_decay_lower_bound == -20.0
+    assert cfg.mtp_shortcut_moe is False
+
+    model = Model.from_config(cfg)
+    cache = Cache(model, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_dtype = torch.float)
+    model.load(device = device)
+    draft = Model.from_config(cfg, component = "mtp")
+    draft_cache = Cache(draft, max_num_tokens = 512, max_batch_size = 2)
+    draft.attach_to(model)
+    draft.load(device = device)
+    try:
+        moe_blk = model.modules[model.first_block_idx + 2]
+        assert moe_blk.mlp.router_type == "ds3_logit"
+        mtp_blk = draft.modules[draft.first_block_idx]
+        assert mtp_blk.mlp.router_type == "ds3_logit"
+        assert mtp_blk.alt_mlp_norm is None
+        assert mtp_blk.mlp.alt_residual_channel is False
+
+        # Verify logit-space selection parity against fp32 reference on both bsz=1 and bsz>1
+        rcfg = moe_blk.mlp.routing_cfg
+        rcfg.e_score_correction_bias = torch.tensor(
+            [1.5, -1.2, 0.8, -0.9, 1.1, -0.6, 0.4, -1.4], dtype = torch.float32, device = device,
+        )
+        rcfg.e_score_bias_f32 = None
+        for bsz in (1, 5):
+            y = torch.randn((bsz, 256), generator = torch.Generator().manual_seed(bsz), dtype = torch.half).to(device)
+            sel, w = moe_blk.mlp.routing_fn(bsz, rcfg, y, {})
+            logits = y.float() @ rcfg.gate_tensor.float()
+            scores = torch.sigmoid(logits)
+            ref_sel = torch.topk(logits + rcfg.e_score_correction_bias.unsqueeze(0), k = 2, dim = -1).indices
+            ref_w = scores.gather(1, ref_sel)
+            ref_w = (ref_w / (ref_w.sum(dim = -1, keepdim = True) + 1e-20) * rcfg.routed_scaling_factor).half()
+            assert torch.equal(sel, ref_sel)
+            torch.testing.assert_close(w, ref_w, rtol = 2e-3, atol = 2e-3)
+
+        # Prefill + decode + MTP forward
+        ids = torch.randint(0, 256, (1, 18), generator = torch.Generator().manual_seed(1), dtype = torch.long)
+        out_nc = model.forward(ids, params = {"attn_mode": "flash_attn_nc"}).float().cpu()
+        rs = cache.get_new_state()
+        bt = torch.tensor([[0]], dtype = torch.int32)
+        out_pf = model.forward(ids[:, :14], params = {
+            "attn_mode": "flash_attn", "block_table": bt, "cache": cache,
+            "cache_seqlens": torch.tensor([0], dtype = torch.int32), "recurrent_states": [rs],
+        }).float().cpu()
+        out_dec = model.forward(ids[:, 14:18], params = {
+            "attn_mode": "flash_attn", "block_table": bt, "cache": cache,
+            "cache_seqlens": torch.tensor([14], dtype = torch.int32), "recurrent_states": [rs],
+        }).float().cpu()
+        torch.testing.assert_close(torch.cat([out_pf, out_dec], dim = 1), out_nc, rtol = 2e-2, atol = 2e-2)
+
+        p = {"attn_mode": "flash_attn_nc"}
+        p.update(draft.draft_verifier_params)
+        model.forward(ids, params = p)
+        mtp_out = draft.forward(ids, params = {
+            "attn_mode": "flash_attn", "block_table": bt, "cache": draft_cache,
+            "cache_seqlens": torch.tensor([0], dtype = torch.int32), "target_hidden": p["export_states"][-1],
+        })
+        assert mtp_out.shape == (1, 18, 256) and torch.isfinite(mtp_out).all()
+
+        # Calibration capture on Flash MoE block (activate_all_experts + logit bias)
+        capture_H = {}
+        x_in = torch.randn((1, 4, 3, 256), device = device, dtype = torch.float)
+        moe_blk.forward(x_in, params = {
+            "attn_mode": "flash_attn_nc", "capture": capture_H,
+            "activate_all_experts": True, "capture_only": True,
+        })
+        for lin in moe_blk:
+            if isinstance(lin, _Linear) and lin.qmap is not None:
+                assert lin.qmap in capture_H, f"Missing capture_H for {lin.key} ({lin.qmap})"
+    finally:
+        draft.unload()
+        model.unload()
 
 
 @pytest.mark.parametrize("quant,sysmem", [(False, False), (False, True), (True, True)])

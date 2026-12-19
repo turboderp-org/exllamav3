@@ -22,7 +22,7 @@ from ..util import profile_opt
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
-    routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    routing_std, routing_std_bias, routing_ds3, routing_ds3_logit, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
     _routing_buffers, _gate_t, _esb_h,
 )
 
@@ -306,7 +306,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             "fp32 router logits are implemented for the std routers"
         self.router_dtype = router_dtype
         if interm_div != 1.0:
-            assert router_type in ("dots", "ds3", "std"), \
+            assert router_type in ("dots", "ds3", "ds3_logit", "std"), \
                 "interm_div requires a router type that can fold the compensation into the routing weights"
             if router_type != "std":
                 routed_scaling_factor = (routed_scaling_factor if routed_scaling_factor is not None else 1.0) * interm_div
@@ -596,6 +596,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             case "std": self.routing_fn = routing_std
             case "std_bias": self.routing_fn = routing_std_bias
             case "ds3": self.routing_fn = routing_ds3
+            case "ds3_logit": self.routing_fn = routing_ds3_logit
             case "dots": self.routing_fn = routing_dots
             case "sqrtsp": self.routing_fn = routing_sqrtsp
             case "sqrtsp_hash": self.routing_fn = routing_sqrtsp_hash

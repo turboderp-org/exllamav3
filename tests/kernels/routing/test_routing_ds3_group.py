@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 from exllamav3.ext import exllamav3_ext as ext
 
-CONFIGS = [(64, 8, 4, 8), (256, 8, 4, 8), (512, 8, 4, 8), (512, 16, 2, 6), (160, 10, 5, 6), (32, 2, 1, 2), (24, 24, 3, 3)]
+CONFIGS = [(64, 8, 4, 8), (256, 8, 4, 8), (512, 8, 4, 8), (512, 16, 2, 6), (512, 1, 1, 10), (160, 10, 5, 6), (32, 2, 1, 2), (24, 24, 3, 3)]
 
 
 def _act(s, act):
@@ -37,23 +37,28 @@ def _reference(keys, n_group, topk_group, K):
     return masked.topk(K, dim = -1).values, elig
 
 
+@pytest.mark.parametrize("bias_on_logits", [False, True], ids = ["score_bias", "logit_bias"])
 @pytest.mark.parametrize("act", [0, 1], ids = ["sigmoid", "sqrtsp"])
 @pytest.mark.parametrize("with_bias", [False, True], ids = ["nobias", "bias"])
 @pytest.mark.parametrize("rows", [1, 77])
 @torch.inference_mode()
-def test_routing_ds3_group(device, rows, with_bias, act):
+def test_routing_ds3_group(device, rows, with_bias, act, bias_on_logits):
     for i, (E, n_group, topk_group, K) in enumerate(CONFIGS):
-        g = torch.Generator().manual_seed(100 * i + rows + act)
+        g = torch.Generator().manual_seed(100 * i + rows + act + 17 * int(bias_on_logits))
         scores = (torch.randn((rows, E), generator = g) * 2.0).to(device)
-        bias = ((torch.rand(E, generator = g) - 0.5) * 0.4).to(device) if with_bias else None
+        bias = ((torch.rand(E, generator = g) - 0.5) * (2.0 if bias_on_logits else 0.4)).to(device) if with_bias else None
         sel = torch.full((rows, K), -7, dtype = torch.long, device = device)
         w = torch.full((rows, K), 99.0, dtype = torch.half, device = device)
-        ext.routing_ds3_group(scores, bias, sel, w, 2.5, act, n_group, topk_group)
-        label = f"E={E} n_group={n_group} topk_group={topk_group} K={K}"
+        if bias_on_logits:
+            ext.routing_ds3_group(scores, bias, sel, w, 2.5, act, n_group, topk_group, True)
+        else:
+            ext.routing_ds3_group(scores, bias, sel, w, 2.5, act, n_group, topk_group)
+        label = f"E={E} n_group={n_group} topk_group={topk_group} K={K} bias_on_logits={bias_on_logits}"
 
         assert ((sel >= 0) & (sel < E)).all(), label
         assert (sel.sort(dim = 1).values.diff(dim = 1) != 0).all(), f"{label}: duplicate experts"
-        keys = _act(scores, act) + (bias.double() if bias is not None else 0.0)
+        base = scores.double() if bias_on_logits else _act(scores, act)
+        keys = base + (bias.double() if bias is not None else 0.0)
         ref_keys, elig = _reference(keys, n_group, topk_group, K)
         assert elig.gather(1, sel).all(), f"{label}: selected an expert outside the eligible groups"
         k_sel = keys.gather(1, sel)

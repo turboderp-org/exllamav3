@@ -20,7 +20,8 @@ void routing_ds3_group
     const float scaling_factor,
     const int act_fn,
     const int n_group,
-    const int topk_group
+    const int topk_group,
+    const bool bias_on_logits = false
 );
 
 void routing_gemv_f32

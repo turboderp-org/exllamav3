@@ -210,15 +210,16 @@ def routing_std_bias(bsz, cfg, y, params):
 
 
 # TODO: Optimize top_k groups (for DS3)
-def routing_ds3(bsz, cfg, y, params):
+def routing_ds3(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
     with hundreds of experts the selection margins sit below fp16 resolution), group scores
-    from each group's two best biased scores, the topk_group best groups eligible, top-K over
-    those, weights from the unbiased scores. Single rows project with the fixed-order fp32
-    GEMV, other row counts with an fp32 matmul; selection and weights run in one kernel
-    (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
+    from each group's two best biased keys (score-space or logit-space), the topk_group best
+    groups eligible, top-K over those, weights from the unbiased scores. Single rows project
+    with the fixed-order fp32 GEMV, other row counts with an fp32 matmul; selection and
+    weights run in one kernel (routing_ds3_group). The torch composition stays for the
+    all-experts calibration pass."""
     if params.get("activate_all_experts"):
-        return _routing_ds3_torch(bsz, cfg, y, params)
+        return _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits = bias_on_logits)
     E = cfg.num_experts
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
@@ -237,18 +238,25 @@ def routing_ds3(bsz, cfg, y, params):
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
+        bias_on_logits,
     )
     return selected_experts, routing_weights
 
 
-def _routing_ds3_torch(bsz, cfg, y, params):
+def routing_ds3_logit(bsz, cfg, y, params):
+    """DS3 sigmoid routing with selection bias in logit space (NemoChonk Flash): top-K
+    selects on logits + bias while mixing weights use unbiased sigmoid(logits)."""
+    return routing_ds3(bsz, cfg, y, params, bias_on_logits = True)
+
+
+def _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Torch composition of the group-limited DS3 router (the all-experts calibration pass,
     and the reference the kernel is tested against)"""
     activate_all_experts = params.get("activate_all_experts")
     router_logits = torch.matmul(y.float(), cfg.gate_tensor.float())
 
     scores = router_logits.sigmoid()
-    scores_for_choice = scores.view(-1, cfg.num_experts)
+    scores_for_choice = (router_logits if bias_on_logits else scores).view(-1, cfg.num_experts)
     if cfg.e_score_correction_bias is not None:
         scores_for_choice = scores_for_choice + cfg.e_score_correction_bias.unsqueeze(0)
 

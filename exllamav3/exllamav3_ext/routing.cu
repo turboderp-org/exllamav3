@@ -828,7 +828,7 @@ __global__ void routing_std_kernel
 // arrive in fp32: with hundreds of experts the selection margins sit below fp16 resolution, so
 // the router projection is kept in fp32 for this path (routing_gemv_f32 for single rows).
 // One block per row, one thread per expert; warp w scores groups w, w + warps, ...
-template <int ACT>
+template <int ACT, bool LOGIT_BIAS = false>
 __launch_bounds__(MAX_NUM_EXPERTS)
 __global__ void routing_ds3_group_topk_kernel
 (
@@ -863,8 +863,10 @@ __global__ void routing_ds3_group_topk_kernel
 
     if (mask)
     {
-        float act = routing_act<ACT>(scores[t]);
-        sh_key[t] = bias ? act + bias[t] : act;
+        float logit = scores[t];
+        float act = routing_act<ACT>(logit);
+        float key = LOGIT_BIAS ? logit : act;
+        sh_key[t] = bias ? key + bias[t] : key;
         sh_payload[t] = act;
     }
     if (t < n_group) sh_gsel[t] = 0;
@@ -1206,7 +1208,8 @@ void routing_ds3_group
     const float scaling_factor,
     const int act_fn,
     const int n_group,
-    const int topk_group
+    const int topk_group,
+    const bool bias_on_logits
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1239,9 +1242,13 @@ void routing_ds3_group
     int num_warps = CEIL_DIVIDE(num_experts, 32);
     int num_threads = num_warps * 32;
     size_t shmem = num_experts * 2 * sizeof(float) + n_group * (sizeof(float) + sizeof(int));
-    auto kernel = act_fn == ROUTING_ACT_SQRTSP ?
-        routing_ds3_group_topk_kernel<ROUTING_ACT_SQRTSP> :
-        routing_ds3_group_topk_kernel<ROUTING_ACT_SIGMOID>;
+    auto kernel = bias_on_logits
+        ? (act_fn == ROUTING_ACT_SQRTSP
+            ? routing_ds3_group_topk_kernel<ROUTING_ACT_SQRTSP, true>
+            : routing_ds3_group_topk_kernel<ROUTING_ACT_SIGMOID, true>)
+        : (act_fn == ROUTING_ACT_SQRTSP
+            ? routing_ds3_group_topk_kernel<ROUTING_ACT_SQRTSP, false>
+            : routing_ds3_group_topk_kernel<ROUTING_ACT_SIGMOID, false>);
     kernel<<<bsz, num_threads, shmem, stream>>>
     (
         (const float*) scores.data_ptr(),
