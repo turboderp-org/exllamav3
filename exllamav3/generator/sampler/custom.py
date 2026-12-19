@@ -78,6 +78,8 @@ class SS_Base:
         return False
     def reqs_torch_seed(self):
         return False
+    def is_stateful(self):
+        return False
 
 
 class SS_NoOp(SS_Base):
@@ -1136,6 +1138,9 @@ class SS_AdaptiveP(SS_Base):
             return SS_NoOp()
         return None
 
+    def is_stateful(self):
+        return True
+
 
 class CustomSampler(Sampler):
     def __init__(
@@ -1163,6 +1168,7 @@ class CustomSampler(Sampler):
                 continue
             self.reqs_past_ids = self.reqs_past_ids or step.reqs_past_ids()
             self.reqs_torch_seed = self.reqs_torch_seed or step.reqs_torch_seed()
+            self.is_stateful = self.is_stateful or step.is_stateful()
             simplified.append(step)
 
         head = []
