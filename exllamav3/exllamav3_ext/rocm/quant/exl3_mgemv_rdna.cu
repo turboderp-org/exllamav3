@@ -287,12 +287,14 @@ void exl3_mgemv_dot_kernel
     int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
     if (mat_index < 0) return;   // block-uniform
 
-    // Dynamic shared memory -- the single-matrix carve, then the rotated input
+    // Dynamic shared memory -- the single-matrix carve, then the rotated
+    // input. The B staging exists only for the LDS core (offsets and host
+    // sizes both go through exl3_gemv_smem_bytes_lds_b).
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
+    half* sh_b_dq = (half*) shared_mem;                                   // LDS core only
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    half* sh_a = (half*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+    half* sh_a = (half*) (shared_mem + exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 
@@ -389,9 +391,9 @@ void exl3_mgemv_dot_kernel_splitk
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
+    half* sh_b_dq = (half*) shared_mem;                                   // LDS core only
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+    float* sh_red = (float*) (shared_mem + exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16 * EXL3_GEMV_TILES_TMAX);
     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
@@ -660,7 +662,7 @@ bool exl3_mgemv_try_launch
 
         dim3 grid(splitk ? n_tiles / tpb : CEIL_DIVIDE(n_tiles, warps), bszm);
         dim3 block(warps * 32);
-        size_t smem = exl3_gemv_smem_bytes_fused(warps, splitk, size_k);
+        size_t smem = exl3_gemv_smem_bytes_fused(lds_core, warps, splitk, size_k);
 
         #define LAUNCH_MGEMV_FP(bits_val, codebook, warps_val, kernel_name, EXTRA_ARGS) \
             if (c_fp32) { \
