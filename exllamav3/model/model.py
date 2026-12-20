@@ -164,6 +164,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                 assert not epilog, "Inner layers are not consecutive"
                 inner.append(m)
 
+        bad = [idx for idx in layer_map if not 0 <= idx < len(inner)]
+        if bad:
+            raise ValueError(f"layer_map refers to layers {bad}, model has layers 0..{len(inner) - 1}")
+
         # Compile relayered list
         relayered = []
         inner_count = [0] * len(inner)
