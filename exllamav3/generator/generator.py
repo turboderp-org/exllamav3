@@ -18,6 +18,7 @@ from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 from ..model.moe_cpu_host import set_moe_cpu_hot
+from ..model.moe_cpu_affinity import sync_host_torch_threads
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
 from .pagetable import prev_ids
@@ -690,6 +691,7 @@ class Generator:
             int: (List of) unique serial number(s) for job(s)
         """
 
+        sync_host_torch_threads()
         if isinstance(job, list):
             serials = []
             for j in job:
@@ -803,6 +805,7 @@ class Generator:
             }
         """
 
+        sync_host_torch_threads()
         assert self.cache.initialized, \
             "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
         owner_serial = getattr(self.cache, "owner_serial", None)

@@ -14,8 +14,9 @@ import pytest
 
 import exllamav3.model.moe_cpu_host as mch
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.model import moe_cpu_affinity as mca
 from exllamav3.model.moe_cpu_affinity import (apply_process_affinity, default_worker_threads, parse_host_lps,
-                                              plan_host_cpus, process_cpus)
+                                              plan_host_cpus, process_cpus, sync_host_torch_threads)
 
 pytestmark = pytest.mark.nogpu
 
@@ -177,6 +178,7 @@ def test_worker_spawned_after_host_pin_can_restore_full_mask():
 def fresh_host_affinity(monkeypatch):
     calls = []
     orig_threads = mch.torch.get_num_threads()
+    mca._reset_host_torch_threads_state()
     monkeypatch.setattr(mch, "apply_process_affinity", lambda cpus: calls.append(list(cpus)) or None)
     monkeypatch.setattr(mch, "process_cpus", lambda: list(range(8)))
     monkeypatch.setattr(mch, "_HOST_AFFINITY_THREADS", None)
@@ -185,6 +187,7 @@ def fresh_host_affinity(monkeypatch):
     monkeypatch.setattr(mch, "_HOST_AFFINITY_LIVE", 0)
     monkeypatch.setattr(mch.ext, "exl3_moe_cpu_core_order", lambda: (ORDER_SMT, 4))
     yield calls
+    mca._reset_host_torch_threads_state()
     mch.torch.set_num_threads(orig_threads)
 
 
@@ -351,3 +354,73 @@ def test_shutdown_host_affinity_refcount(fresh_host_affinity):
     counted.shutdown()   # double shutdown (e.g. atexit) must not double-count
     assert fresh_host_affinity == [[6, 7], list(range(8))]
     assert mch._HOST_AFFINITY_LIVE == 0
+
+
+def test_sync_host_torch_threads_updates_preexisting_and_late_worker_threads(fresh_host_affinity):
+    import threading
+    import torch
+
+    torch.set_num_threads(4)
+    ready = threading.Event()
+    check_cap = threading.Event()
+    capped = threading.Event()
+    check_restore = threading.Event()
+    observed = {}
+
+    def preexisting_worker():
+        # Initialize OpenMP TLS on this thread before host affinity is applied (like a server worker)
+        torch.set_num_threads(4)
+        _ = torch.zeros(1024)
+        observed["initial"] = torch.get_num_threads()
+        ready.set()
+
+        check_cap.wait()
+        observed["before_sync"] = torch.get_num_threads()
+        sync_host_torch_threads()
+        observed["after_cap_sync"] = torch.get_num_threads()
+        capped.set()
+
+        check_restore.wait()
+        sync_host_torch_threads()
+        observed["after_restore_sync"] = torch.get_num_threads()
+
+    t_pre = threading.Thread(target = preexisting_worker)
+    t_pre.start()
+    ready.wait()
+
+    # Main thread applies host affinity (2 LPs -> cap = 2)
+    assert mch._apply_host_affinity(threads = 3, host_cores = 1) is True
+    assert torch.get_num_threads() == 2
+
+    check_cap.set()
+    capped.wait()
+    assert observed["initial"] == 4
+    assert observed["after_cap_sync"] == 2
+
+    # Late worker spawned while cap is active also restores cleanly once affinity is released
+    late_ready = threading.Event()
+    late_restore = threading.Event()
+    late_obs = {}
+
+    def late_worker():
+        sync_host_torch_threads()
+        late_obs["during_cap"] = torch.get_num_threads()
+        late_ready.set()
+        late_restore.wait()
+        sync_host_torch_threads()
+        late_obs["after_restore"] = torch.get_num_threads()
+
+    t_late = threading.Thread(target = late_worker)
+    t_late.start()
+    late_ready.wait()
+    assert late_obs["during_cap"] == 2
+
+    mch._restore_host_affinity()
+    assert torch.get_num_threads() == 4
+    check_restore.set()
+    late_restore.set()
+    t_pre.join()
+    t_late.join()
+
+    assert observed["after_restore_sync"] == 4
+    assert late_obs["after_restore"] == 4

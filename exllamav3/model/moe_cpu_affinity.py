@@ -10,6 +10,62 @@ placement, with the workers pinned or floating alike (the pool reports its topol
 """
 import os
 import sys
+import threading
+
+# Per-thread OpenMP (libgomp) thread cap synced across threads when host affinity is active.
+# Under libgomp, torch.set_num_threads() updates the calling thread's TLS nthreads-var and
+# the global default for uninitialized future threads, but leaves pre-existing threads (such
+# as an API server's generation worker thread) at their old count -- causing severe barrier
+# thrashing when those threads are pinned to 1-2 LPs.
+# State tuple is (epoch, cap, restore), swapped atomically as an immutable reference.
+_HOST_TORCH_STATE: tuple[int, int | None, int | None] = (0, None, None)
+_HOST_TORCH_TLS = threading.local()
+
+
+def set_host_torch_threads_cap(cap: int | None, restore: int | None = None):
+    """Set (cap > 0) or clear (cap is None) the PyTorch CPU thread cap for host-pinned
+    execution, applying it immediately on the calling thread. Other threads sync on their
+    next call to sync_host_torch_threads()."""
+    global _HOST_TORCH_STATE
+    epoch = _HOST_TORCH_STATE[0] + 1
+    _HOST_TORCH_STATE = (epoch, cap, restore)
+    sync_host_torch_threads()
+
+
+def sync_host_torch_threads():
+    """Sync the calling thread's PyTorch CPU thread count to the active host-affinity cap
+    (or restore it once host affinity has been released). Fast path is a single integer
+    check (~30 ns when inactive, ~60-80 ns once synced on this thread)."""
+    state = _HOST_TORCH_STATE
+    epoch = state[0]
+    if epoch == 0:
+        return
+    tls = _HOST_TORCH_TLS
+    if getattr(tls, "epoch", 0) == epoch:
+        return
+    import torch
+    _, cap, restore = state
+    if cap is not None:
+        cur = torch.get_num_threads()
+        if getattr(tls, "orig", None) is None and cur > cap:
+            tls.orig = cur
+        if cur > cap:
+            torch.set_num_threads(cap)
+    else:
+        orig = getattr(tls, "orig", None)
+        if orig is not None:
+            tls.orig = None
+            torch.set_num_threads(orig)
+        elif restore is not None and torch.get_num_threads() < restore:
+            torch.set_num_threads(restore)
+    tls.epoch = epoch
+
+
+def _reset_host_torch_threads_state():
+    """Reset the process-wide epoch and thread-local sync state (tests only)."""
+    global _HOST_TORCH_STATE, _HOST_TORCH_TLS
+    _HOST_TORCH_STATE = (0, None, None)
+    _HOST_TORCH_TLS = threading.local()
 
 
 def _lp(enc: int) -> int:

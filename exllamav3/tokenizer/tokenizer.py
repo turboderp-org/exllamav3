@@ -6,6 +6,7 @@ from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
 from ..util.file import maybe_read_json
 from ..model.config import Config
+from ..model.moe_cpu_affinity import sync_host_torch_threads
 from functools import lru_cache, cached_property
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -563,6 +564,7 @@ class Tokenizer:
             Tensor of shape (batch_size, max_seq_len), optionally offsets Tensor of shape (batch_size)
         """
 
+        sync_host_torch_threads()
         if embeddings is None:
             embeddings = []
 

@@ -8,6 +8,7 @@ from ..util import parse_int_list
 from ..util.memory import free_mem
 from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
+from .moe_cpu_affinity import sync_host_torch_threads
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
 
@@ -404,6 +405,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
         if not self.default_use_lora and "use_lora" not in params:
             params["use_lora"] = False
         if self.pipeline is not None:
@@ -481,6 +483,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
         if not self.default_use_lora and "use_lora" not in params:
             params["use_lora"] = False
         if self.pipeline is not None:
