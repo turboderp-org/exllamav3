@@ -37,12 +37,13 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
-from .smem import pick_config, pick_fastest_config, shared_bytes, halving_ladder, NoFittingConfig
+from .smem import pick_config, pick_fastest_config, shared_bytes, halving_ladder, NoFittingConfig, smem_limit, device_capability
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
 # blocks are loaded once from K/V cache into SRAM and masked per (query, block). 0 disables.
 _qsa_union_enable = os.environ.get("EXL3_QSA_UNION", "1") != "0"
+_qsa_union_bm = {}
 _QSA_UNION_MIN_R = 256
 
 @triton.jit(do_not_specialize = ["R"])
@@ -929,23 +930,11 @@ def qsa_sparse_attend_union(
         kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
-    BM = 64
-    G = min(8, BM // group_size)
-    n_groups = triton.cdiv(R, G)
     nb = triton.cdiv(pos0 + R, cr)
-    L = G * (k_sel + 1)
-    max_u = triton.cdiv(max(1, min(nb, L)), 4) * 4
     paged = block_table is not None
     bt_arg = block_table if paged else pool_idx
     ps = page_size if paged else 1
     o = out if out is not None else torch.empty((R, H, hd), dtype = torch.half, device = dev)
-
-    keys = torch.empty((n_groups, L), dtype = torch.int32, device = dev)
-    union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_masks_i32 = torch.zeros((n_groups, max_u // 4), dtype = torch.int32, device = dev)
-    union_masks = union_masks_i32.view(torch.uint8)
-    union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
     is_quant = k_bits > 0 or v_bits > 0
     split_d = hd >= 256
@@ -956,97 +945,131 @@ def qsa_sparse_attend_union(
         bn_cands.append((64, 4, 2))
     cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
 
+    # Prefer BM=64; fall back to BM=32 on devices with smaller shared memory (e.g. Turing sm_75,
+    # 64 KB limit where every BM=64 config overflows because there is no cp.async). Skip BM=32
+    # when halving leaves G < 2 (a 1-row union shares nothing). Cached per (arch, limit, shape).
+    bm_key = (device_capability(dev), smem_limit(dev), H, kvh, hd, cr, split_d, k_bits, v_bits)
+    cached_bm = _qsa_union_bm.get(bm_key)
+    if cached_bm is not None:
+        bm_cands = (cached_bm,)
+    elif min(8, 32 // group_size) >= 2:
+        bm_cands = (64, 32)
+    else:
+        bm_cands = (64,)
+
     with torch.cuda.device(dev):
         bk_sc = min(256, triton.next_power_of_2(max(k_sel + 1, 32)))
-        _qsa_union_pack_kernel[(n_groups, G)](
-            pool_idx, keys, R, pos0, nb,
-            K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
-            num_warps = 4,
-        )
-        sorted_keys = torch.sort(keys, dim = 1).values
-        del keys
         mark_any = bool(stage_unique and paged)
-        any_blk = torch.zeros((nb,), dtype = torch.uint8, device = dev) if mark_any else union_len
-        _qsa_union_dedup_kernel[(n_groups,)](
-            sorted_keys, bt_arg, union_phys, union_blks, union_masks_i32, union_len, any_blk,
-            max_u, L = L, CR = cr, page_size = ps, PAGED = 1 if paged else 0,
-            MARK_ANY = 1 if mark_any else 0, BC = 512,
-            num_warps = 4,
-        )
-        del sorted_keys
-        if mark_any:
-            # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
-            # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
-            # union_blks keeps the original logical block ids so the tail causality check holds.
-            uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
-            u_cnt = int(uniq_blks.numel())
-            if u_cnt > 0:
-                bpp = ps // cr
-                phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
-                if is_quant:
-                    k = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
-                    v = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
-                    k_scales = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
-                    v_scales = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
-                else:
-                    k = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                    v = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                remap = torch.empty((nb,), dtype = torch.int32, device = dev)
-                remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
-                union_phys = remap[union_blks.clamp(0, nb - 1)]
-                kv_rows = u_cnt * cr
-        pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
-        attn_args = (q, k, v, union_phys, union_blks, union_masks, union_len, o,
-                     R, pos0, kv_rows, max_u)
-        attn_kw = dict(
-            n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-            scale = float(sm_scale), G = G, BM = BM, SPLIT_D = split_d,
-            k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
-        )
-        # Benchmark on a saturated grid (>= 4 CTAs/SM) so a small initial call (e.g. R=256)
-        # still picks the occupancy-optimal tile for full prefill chunks, while keeping one
-        # consistent BLOCK_N per (shape, quant) so window and slab paths stay bit-identical.
-        bench_state = [None]
+        for bi, BM in enumerate(bm_cands):
+            G = min(8, BM // group_size)
+            n_groups = triton.cdiv(R, G)
+            L = G * (k_sel + 1)
+            max_u = triton.cdiv(max(1, min(nb, L)), 4) * 4
 
-        def _bench(c):
-            st = bench_state[0]
-            if st is None:
-                min_groups = triton.cdiv(4 * _get_sms(dev), kvh)
-                if n_groups < min_groups:
-                    rep = triton.cdiv(min_groups, n_groups)
-                    try:
-                        pad = n_groups * G - R
-                        q_pad = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, pad)) if pad else q
-                        q_b = q_pad.repeat(rep, 1, 1)
-                        o_b = torch.empty_like(q_b)
-                        st = (
-                            n_groups * rep,
-                            (q_b, k, v, union_phys.repeat(rep, 1), union_blks.repeat(rep, 1),
-                             union_masks.repeat(rep, 1), union_len.repeat(rep), o_b,
-                             q_b.shape[0], pos0, kv_rows, max_u),
-                        )
-                    except torch.OutOfMemoryError:
-                        st = (n_groups, attn_args)
-                else:
-                    st = (n_groups, attn_args)
-                bench_state[0] = st
-            bg, bargs = st
-            _qsa_union_attn_kernel[(kvh, bg)](
-                *bargs, BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
+            keys = torch.empty((n_groups, L), dtype = torch.int32, device = dev)
+            union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+            union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+            union_masks_i32 = torch.zeros((n_groups, max_u // 4), dtype = torch.int32, device = dev)
+            union_masks = union_masks_i32.view(torch.uint8)
+            union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
+
+            _qsa_union_pack_kernel[(n_groups, G)](
+                pool_idx, keys, R, pos0, nb,
+                K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
+                num_warps = 4,
             )
+            sorted_keys = torch.sort(keys, dim = 1).values
+            del keys
+            any_blk = torch.zeros((nb,), dtype = torch.uint8, device = dev) if mark_any else union_len
+            _qsa_union_dedup_kernel[(n_groups,)](
+                sorted_keys, bt_arg, union_phys, union_blks, union_masks_i32, union_len, any_blk,
+                max_u, L = L, CR = cr, page_size = ps, PAGED = 1 if paged else 0,
+                MARK_ANY = 1 if mark_any else 0, BC = 512,
+                num_warps = 4,
+            )
+            del sorted_keys
+            k_use, v_use, ks_use, vs_use, kv_rows_use = k, v, k_scales, v_scales, kv_rows
+            if mark_any:
+                # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
+                # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
+                # union_blks keeps the original logical block ids so the tail causality check holds.
+                uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
+                u_cnt = int(uniq_blks.numel())
+                if u_cnt > 0:
+                    bpp = ps // cr
+                    phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
+                    if is_quant:
+                        k_use = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
+                        v_use = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
+                        ks_use = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
+                        vs_use = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
+                    else:
+                        k_use = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                        v_use = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                    remap = torch.empty((nb,), dtype = torch.int32, device = dev)
+                    remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
+                    union_phys = remap[union_blks.clamp(0, nb - 1)]
+                    kv_rows_use = u_cnt * cr
+            pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
+            attn_args = (q, k_use, v_use, union_phys, union_blks, union_masks, union_len, o,
+                         R, pos0, kv_rows_use, max_u)
+            attn_kw = dict(
+                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
+                scale = float(sm_scale), G = G, BM = BM, SPLIT_D = split_d,
+                k_scales = ks_use, v_scales = vs_use, h32 = h32, QCK = k_bits, QCV = v_bits,
+            )
+            # Benchmark on a saturated grid (>= 4 CTAs/SM) so a small initial call (e.g. R=256)
+            # still picks the occupancy-optimal tile for full prefill chunks, while keeping one
+            # consistent BLOCK_N per (shape, quant) so window and slab paths stay bit-identical.
+            bench_state = [None]
 
-        block_blks, nw, ns = pick_fastest_config(
-            dev, "qsa_union_attn", pick_key, cands,
-            lambda c: shared_bytes(
-                _qsa_union_attn_kernel, attn_args,
-                BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
-            ),
-            _bench,
-        )
-        bench_state[0] = None
-        _qsa_union_attn_kernel[(kvh, n_groups)](
-            *attn_args, BLOCK_BLKS = block_blks, num_warps = nw, num_stages = ns, **attn_kw,
-        )
+            def _bench(c):
+                st = bench_state[0]
+                if st is None:
+                    min_groups = triton.cdiv(4 * _get_sms(dev), kvh)
+                    if n_groups < min_groups:
+                        rep = triton.cdiv(min_groups, n_groups)
+                        try:
+                            pad = n_groups * G - R
+                            q_pad = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, pad)) if pad else q
+                            q_b = q_pad.repeat(rep, 1, 1)
+                            o_b = torch.empty_like(q_b)
+                            st = (
+                                n_groups * rep,
+                                (q_b, k_use, v_use, union_phys.repeat(rep, 1), union_blks.repeat(rep, 1),
+                                 union_masks.repeat(rep, 1), union_len.repeat(rep), o_b,
+                                 q_b.shape[0], pos0, kv_rows_use, max_u),
+                            )
+                        except torch.OutOfMemoryError:
+                            st = (n_groups, attn_args)
+                    else:
+                        st = (n_groups, attn_args)
+                    bench_state[0] = st
+                bg, bargs = st
+                _qsa_union_attn_kernel[(kvh, bg)](
+                    *bargs, BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
+                )
+
+            try:
+                block_blks, nw, ns = pick_fastest_config(
+                    dev, "qsa_union_attn", pick_key, cands,
+                    lambda c: shared_bytes(
+                        _qsa_union_attn_kernel, attn_args,
+                        BLOCK_BLKS = c[0], num_warps = c[1], num_stages = c[2], **attn_kw,
+                    ),
+                    _bench,
+                )
+            except NoFittingConfig:
+                if bi + 1 < len(bm_cands):
+                    continue
+                raise
+            if cached_bm is None:
+                _qsa_union_bm[bm_key] = BM
+            bench_state[0] = None
+            _qsa_union_attn_kernel[(kvh, n_groups)](
+                *attn_args, BLOCK_BLKS = block_blks, num_warps = nw, num_stages = ns, **attn_kw,
+            )
+            break
     return o
 
 
