@@ -14,6 +14,7 @@ namespace cg = cooperative_groups;
 #include "exl3_gemv_int8.cuh"
 #if !defined(USE_ROCM)
     #include "exl3_gemv_fp32.cuh"
+    #include "exl3_gemm_reg_m16.cuh"
 #endif
 #include "coop_autotune.cuh"
 #if defined(USE_ROCM)
@@ -270,6 +271,17 @@ int exl3_gemm_gr
         if (exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
             return 0;
     }
+
+#if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+        exl3_gemm_reg_m16_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                     size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                     device, cc, num_sms, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 93;
+    }
+#endif
 
 #if !defined(USE_ROCM)
     if (force_shape_idx <= 0 && force_num_sms <= 0 &&
@@ -772,6 +784,17 @@ int exl3_mgemm_gr
 #endif
 
 #if !defined(USE_ROCM)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && min_index < 0 && num_tokens == 1 &&
+        !indices_ptr && !weights_ptr &&
+        exl3_mgemm_reg_m16_try_launch(A_ptr, (const uint16_t**) B_ptr_ptr, C_ptr, (const half**) suh_ptr_ptr, (half*) A_had_ptr, (const half**) svh_ptr_ptr,
+                                      size_m, size_k, size_n, bszm_in, bszm_out,
+                                      K, half_k, cb, c_fp32,
+                                      size_n_list_ptr, (const uintptr_t*) c_list_ptr, n_stride_list_ptr, had_src_list_ptr, num_had_src, n_div,
+                                      device, cc, num_sms, stream, graph))
+    {
+        cuda_check(cudaPeekAtLastError());
+        return 93;
+    }
     if (force_shape_idx <= 0 && force_num_sms <= 0 && min_index < 0 && num_tokens == 1 &&
         exl3_mgemm_fp32_try_launch(A_ptr, B_ptr_ptr, C_ptr, suh_ptr_ptr, svh_ptr_ptr,
                                    indices_ptr, weights_ptr, size_n_list_ptr, c_list_ptr,

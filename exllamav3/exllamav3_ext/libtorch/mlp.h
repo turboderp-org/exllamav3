@@ -44,6 +44,7 @@ struct BC_GatedMLP
     // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
     Graph graph_bszN[MAX_BSZN];
     std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
+    bool fused_reg_m16[MAX_BSZN] = {};
 
     bool any_lora() const
     {

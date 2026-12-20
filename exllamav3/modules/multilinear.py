@@ -120,16 +120,40 @@ class SlicedMultiLinear:
         self.had_src_list = torch.tensor(srcs, dtype = torch.int32, device = device)
         # CPU descriptor for the C++ graph builders: target, column offset, width, row stride, source
         self.meta = torch.tensor([targets, offsets, slice_widths, strides, srcs], dtype = torch.int32)
+        self._c_ptrs_cache: dict[tuple[int, ...], torch.Tensor] = {}
+        self._c_ptrs_pin: list[torch.Tensor] = []
+        self._c_ptrs_pin_idx: int = 0
 
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""
         assert len(outputs) == self.num_src
+        key = tuple(o.data_ptr() for o in outputs)
+        cached = self._c_ptrs_cache.get(key)
+        if cached is not None:
+            return cached
         ptrs = []
         for t, n0 in zip(self.slice_targets, self.slice_offsets):
             o = outputs[t]
             assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
             ptrs.append(o.data_ptr() + n0 * o.element_size())
-        return torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        if self.device.type == "cuda":
+            if not self._c_ptrs_pin:
+                self._c_ptrs_pin = [
+                    torch.empty(self.num_slices, dtype = torch.long, pin_memory = True)
+                    for _ in range(8)
+                ]
+            pin = self._c_ptrs_pin[self._c_ptrs_pin_idx]
+            self._c_ptrs_pin_idx = (self._c_ptrs_pin_idx + 1) & 7
+            for i, p in enumerate(ptrs):
+                pin[i] = p
+            out = torch.empty(self.num_slices, dtype = torch.long, device = self.device)
+            out.copy_(pin, non_blocking = True)
+        else:
+            out = torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        if len(self._c_ptrs_cache) >= 32:
+            self._c_ptrs_cache.clear()
+        self._c_ptrs_cache[key] = out
+        return out
 
     def q_cb(self):
         return self.mcg, self.mul1

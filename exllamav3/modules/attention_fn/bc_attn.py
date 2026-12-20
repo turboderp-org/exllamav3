@@ -506,11 +506,13 @@ class BCAttn:
             combine_subtiles,
             decode_row_layout,
             _paged_attn_decode_split_kernel,
+            _paged_attn_decode_split_kernel_tree,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
             _paged_attn_decode_combine_kernel_pq,
             _paged_kv_update_kernel,
             _normalize_window,
+            get_tree_meta,
         )
 
         dev = self.device
@@ -545,6 +547,17 @@ class BCAttn:
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        use_tree = (
+            os.environ.get("EXL3_DFLASH2_TREE", "0") != "0"
+            and q_len == 16
+            and causal
+            and not self.per_query
+            and not self.qsa
+            and self.hot is None
+        )
+        if use_tree:
+            split_kernel = _paged_attn_decode_split_kernel_tree
+            sig["sinks"] = "*i32"
         if self.per_query:
             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
             rb = self.module.rel_bias
@@ -660,6 +673,8 @@ class BCAttn:
             block_n, splits_cap, programs,
             xp, yp,
         )
+        if use_tree:
+            self.bc.set_slot_tree_meta(bsz, q_len, regime, get_tree_meta(dev, q_len))
 
         if self.qsa:
             self._configure_qsa(bsz, q_len, regime)
