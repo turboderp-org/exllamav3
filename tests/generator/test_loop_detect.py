@@ -115,7 +115,8 @@ def test_job_wiring():
     assert Job(input_ids = ids, stop_on_loop = False).loop_detector is None
 
     job = Job(input_ids = ids, stop_on_loop = True)
-    assert isinstance(job.loop_detector, LoopDetector) and job.loop_detector._bloom is not None   # primed
+    assert isinstance(job.loop_detector, LoopDetector) and job.loop_detector.primed
+    assert job.loop_detector._impl.table_bytes() == 0 and job.loop_detector._impl.bloom_bytes() == 0   # lazy alloc
 
     assert isinstance(Job(input_ids = ids, stop_on_loop = (300, 3)).loop_detector, LoopDetector)  # legacy form
     assert Job(input_ids = ids, stop_on_loop = {"min_len": 4096}).loop_detector.min_len == 4096
@@ -125,3 +126,33 @@ def test_job_wiring():
     det.feed_many([9, 10, 11])
     requeued = Job(input_ids = ids, stop_on_loop = True, rq_state = {"loop_detector": det, "rq_new_tokens": 3})
     assert requeued.loop_detector is det and det._t == 2
+
+
+def test_lazy_table_growth_and_deferred_bloom():
+    det = LoopDetector()
+    assert det._impl.table_bytes() == 0
+    assert det._impl.bloom_bytes() == 0
+
+    # Priming a long prompt defers Bloom allocation until an active run actually needs it
+    prompt = list(range(1000, 17384))
+    det.prime(torch.tensor([prompt]))
+    assert det.primed
+    assert det._impl.bloom_bytes() == 0
+
+    # Short non-repeating stream stays tiny (well under 100 KiB vs ~3.9 MiB eager) and never builds Bloom
+    det.feed_many(list(range(20000, 20200)))
+    assert 0 < det._impl.table_bytes() < 64 * 1024
+    assert det._impl.bloom_bytes() == 0
+
+    # Feeding a long exact loop across multiple table doublings still detects cleanly
+    rng = random.Random(11)
+    unit = _varied(rng, 2000)
+    det2 = LoopDetector()
+    hit = det2.feed_many(unit * 6)
+    assert hit is not None and det2.period == 2000
+    assert det2._impl.table_bytes() > 64 * 1024
+
+    det2.reset()
+    assert det2._impl.table_bytes() == 0
+    assert det2._impl.bloom_bytes() == 0
+    assert not det2.primed

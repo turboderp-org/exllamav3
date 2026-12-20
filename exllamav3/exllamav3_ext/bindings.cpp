@@ -40,6 +40,7 @@
 
 #include "generator/strings.h"
 #include "generator/staging.h"
+#include "generator/loop_detect.h"
 #include "generator/sampling_basic.cuh"
 #include "generator/sampling_extra.cuh"
 #include "generator/gumbel.cuh"
@@ -456,4 +457,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     #include "libtorch/dsv4_compressor_bc.h"
     #include "libtorch/dsv4_attn_bc.h"
     #include "sam_bc.h"
+
+    py::class_<BC_LoopDetector, std::shared_ptr<BC_LoopDetector>>(m, "BC_LoopDetector")
+        .def(py::init<int, int, int, int, int, int, double, int, int, double, double, int, double, int, int>(),
+             py::arg("k") = 6,
+             py::arg("max_period") = 32768,
+             py::arg("min_reps") = 8,
+             py::arg("min_len") = 8192,
+             py::arg("exact_reps") = 4,
+             py::arg("exact_len") = 1024,
+             py::arg("tol") = 0.05,
+             py::arg("gap") = 24,
+             py::arg("max_mult") = 3,
+             py::arg("min_frac") = 0.5,
+             py::arg("min_recent") = 0.75,
+             py::arg("lowdiv_len") = 2400,
+             py::arg("prompt_frac") = 0.25,
+             py::arg("max_runs") = 8,
+             py::arg("ways_pos") = 4)
+        .def("reset", &BC_LoopDetector::reset)
+        .def("prime_tensor", &BC_LoopDetector::prime_tensor)
+        .def("prime_list", &BC_LoopDetector::prime_list)
+        .def("feed", &BC_LoopDetector::feed)
+        .def("feed_many_tensor", &BC_LoopDetector::feed_many_tensor)
+        .def("feed_many_list", &BC_LoopDetector::feed_many_list)
+        .def("detected", &BC_LoopDetector::detected)
+        .def("primed", &BC_LoopDetector::primed)
+        .def("table_bytes", &BC_LoopDetector::table_bytes)
+        .def("bloom_bytes", &BC_LoopDetector::bloom_bytes)
+        .def_readonly("t", &BC_LoopDetector::t)
+        .def_readonly("detected_at", &BC_LoopDetector::detected_at)
+        .def_readonly("period", &BC_LoopDetector::period);
 }

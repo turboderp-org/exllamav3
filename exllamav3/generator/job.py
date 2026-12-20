@@ -261,7 +261,7 @@ class Job:
                 else:
                     raise ValueError("Unsupported type in stop_conditions")
             self.stop_strings_utf32_buffer, self.stop_strings_utf32_offsets = \
-                _strings_to_utf32(tuple(list(self.stop_strings)))
+                _strings_to_utf32(tuple(sorted(self.stop_strings)))
         else:
             self.stop_strings_utf32_buffer = rq_state.get("stop_strings_utf32_buffer")
             self.stop_strings_utf32_offsets = rq_state.get("stop_strings_utf32_offsets")
@@ -1602,7 +1602,7 @@ class Job:
                 # spans of at most 280 tokens.)
                 # The mask covers only the prompt: a rewind replay chunk past it (generated tokens
                 # are never multimodal) must not index beyond the mask
-                if atomic_mm_prefill:
+                if atomic_mm_prefill and seq.multimodal_mask is not None:
                     ext_prefill_end = prefill_end
                     while (
                         ext_prefill_end < len(seq.sequence_ids) - 1 and
@@ -1619,7 +1619,7 @@ class Job:
                 # span rather than just the in-chunk suffix
                 mm_span_prefix = 0
                 # The mask covers only the prompt; generated tokens are never multimodal
-                if self.embeddings and prefill_start <= len(seq.multimodal_mask):
+                if self.embeddings and seq.multimodal_mask is not None and prefill_start <= len(seq.multimodal_mask):
                     pp = prefill_start
                     while pp > 0 and seq.multimodal_mask[pp - 1]:
                         mm_span_prefix += 1
