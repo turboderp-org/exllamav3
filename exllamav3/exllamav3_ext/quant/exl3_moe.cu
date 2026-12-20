@@ -64,6 +64,22 @@ fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe[] =
     exl3_moe_kernel_k8_n128_cb1_pipe(), exl3_moe_kernel_k8_n256_cb1_pipe(), exl3_moe_kernel_k8_n128_cb2_pipe(), exl3_moe_kernel_k8_n256_cb2_pipe()
 };
 
+// OPT pipelined instances (EXL3_ROCM_MOE_PIPE_OPT): wide 80 / 96 / 128-row tiles + double-buffered
+// B staging for N = 128, indexed [2 * K + cb_idx]. N = 256 and half-integer rates stay on the plain
+// pipe instances (N = 256 wider tiles exceed the 192-VGPR / two-blocks-per-WGP budget)
+fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe_opt[] =
+{
+    exl3_moe_kernel_k0_n128_cb1_pipe_opt(), exl3_moe_kernel_k0_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k1_n128_cb1_pipe_opt(), exl3_moe_kernel_k1_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k2_n128_cb1_pipe_opt(), exl3_moe_kernel_k2_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k3_n128_cb1_pipe_opt(), exl3_moe_kernel_k3_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k4_n128_cb1_pipe_opt(), exl3_moe_kernel_k4_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k5_n128_cb1_pipe_opt(), exl3_moe_kernel_k5_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k6_n128_cb1_pipe_opt(), exl3_moe_kernel_k6_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k7_n128_cb1_pipe_opt(), exl3_moe_kernel_k7_n128_cb2_pipe_opt(),
+    exl3_moe_kernel_k8_n128_cb1_pipe_opt(), exl3_moe_kernel_k8_n128_cb2_pipe_opt()
+};
+
 // Half-integer rates on the pipelined mainloop: [K - 1][N_off], mul1 only, uniform gate / up / down
 // (comp_units/exl3_moe_inst_h*_cb2.cu, ROCm arm)
 fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe_half[] =
@@ -162,6 +178,19 @@ static bool moe_half_pipe_enabled()
     return !(e && e[0] == '0');
 }
 
+// EXL3_ROCM_MOE_PIPE_OPT: 1 = the OPT pipelined instances for N = 128 (row tiles up to 128 rows, so
+// an expert of 65..128 rows streams its trellis once instead of twice, plus double-buffered B staging
+// in 32 KB LDS to overlap decode and fragment loads). Default 1 on gfx12 (RDNA4), 0 elsewhere; 0/1
+// force either way. Output is bit-identical to the plain pipelined kernel for the same launch (see
+// the notes in exl3_moe_kernel.cuh), so one process can A/B both mainloops across calls. Read on
+// every call, like moe_pipe_enabled()
+static bool moe_pipe_opt_enabled(int device)
+{
+    const char* e = getenv("EXL3_ROCM_MOE_PIPE_OPT");
+    if (e && *e) return e[0] != '0';
+    return rocm_is_gfx12(device);
+}
+
 // Expert group width (blocks per expert): MOE_SMS_PER_EXPERT, or EXL3_ROCM_MOE_GROUP. Sets the buffer
 // count through exl3_moe_max_concurrency, so it must be in the environment before the model loads
 static int moe_group_width()
@@ -176,10 +205,11 @@ static int moe_group_width()
     return v;
 }
 
-static int moe_pipe_smem(int n_tile)
+static int moe_pipe_smem(int n_tile, bool opt = false)
 {
-    return n_tile == 256 ? moe_pipe::smem_launch_bytes<MOE_TILESIZE_K, 256>()
-                         : moe_pipe::smem_launch_bytes<MOE_TILESIZE_K, 128>();
+    if (n_tile == 256) return moe_pipe::smem_launch_bytes<MOE_TILESIZE_K, 256>();
+    return opt ? moe_pipe::smem_launch_bytes<MOE_TILESIZE_K, 128, true>()
+               : moe_pipe::smem_launch_bytes<MOE_TILESIZE_K, 128>();
 }
 
 // Blocks of `kernel` the runtime can keep resident per WGP at the MoE launch shape, capped at 2. The
@@ -530,14 +560,24 @@ void exl3_moe
     if (hidden_dim % 256 == 0 && intermediate_dim % 256 == 0 && moe_tile_n_override() != 128) N_off = 1;
     fp_exl3_moe_kernel kernel;
 #if defined(USE_ROCM)
+    bool pipe_opt = false;
     if (pipe)
     {
         // The pipelined kernel picks 16 / 32 / 64-row tiles per expert by itself (fixed-K instances), so the
-        // caller's m_tile tier split runs through the same instance
+        // caller's m_tile tier split runs through the same instance. For N = 128 uniform integer rates, the
+        // OPT instances extend that to 80 / 96 / 128-row tiles and double-buffered B staging (32 KB LDS);
+        // N = 256 and half-integer rates keep the plain pipe instances
         if (m_tile > 16)
             TORCH_CHECK(max_tokens_per_expert >= (size_t) m_tile, "exl3_moe: temp buffers hold fewer rows than the tile");
-        kernel = pipe_half ? exl3_moe_kernel_instances_pipe_half[2 * (K - 1) + N_off]
-                           : exl3_moe_kernel_instances_pipe[4 * K + 2 * cb_idx + N_off];
+        if (pipe_half)
+            kernel = exl3_moe_kernel_instances_pipe_half[2 * (K - 1) + N_off];
+        else if (N_off == 0 && moe_pipe_opt_enabled(device))
+        {
+            pipe_opt = true;
+            kernel = exl3_moe_kernel_instances_pipe_opt[2 * K + cb_idx];
+        }
+        else
+            kernel = exl3_moe_kernel_instances_pipe[4 * K + 2 * cb_idx + N_off];
     }
     else
     {
@@ -680,7 +720,7 @@ void exl3_moe
         pipe && gate_mul1 && K >= 1 && K <= (pipe_half ? 3 : 5) &&
         rocm_has_wmma_i8(device) && moe_pipe_i8_enabled(device);
     const int i8_min = moe_pipe_i8_min_rows();
-    const int fp16_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128) : smem_max;
+    const int fp16_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128, pipe_opt) : smem_max;
 
     if (pipe_i8_avail && count_hi >= i8_min && bsz >= (size_t) i8_min && (count_lo >= i8_min || !_order))
     {

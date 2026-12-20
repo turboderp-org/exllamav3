@@ -77,7 +77,19 @@ void moe_gemm_tile
 // fragment across the row blocks. Mixed-K mul1 kernels (t_bits == 0, cb == 2) also handle half-integer
 // rates (1.5 / 2.5 / 3.5 bpw) and wide row tiles (64 / 32 / 16) for the common 2.0..4.0 bpw mixed rates,
 // so mixed-bitrate models (e.g. 3.0/3.5 or 3.0/4.0) stay pipelined and amortize B loads at prefill.
-template<int t_bits, int cb, int N_TILE, bool t_half>
+//
+// OPT (EXL3_ROCM_MOE_PIPE_OPT, host-side default on for gfx12, N_TILE == 128 only): row tiles up
+// to 128 rows for compile-time rates - 80 / 96 / 128 cover an expert of 65..128 rows in ONE pass,
+// so the trellis of prefill-sized experts (the majority at a 4k prefill with EXL3_MOE_FUSED_ROWS =
+// 128, average ~80 rows at Qwen3-Next geometry) is streamed and decoded once, not twice as the
+// 64 + 16 split does. At N = 128 (FN = 1), 128 rows use 64 accumulator VGPRs and double-buffered
+// B staging fits in 32 KB LDS, keeping two 512-thread blocks per WGP with zero register spills;
+// N = 256 (FN = 2) stays on the plain pipelined kernel (<= 64 rows) because wider tiles exceed the
+// 192-VGPR budget. Runtime-K mul1 gets the 128-row tile on top of the existing wide chain. Each
+// row block accumulates the same k order regardless of how rows are grouped into tiles, and the
+// stream-K slices depend only on (size_k, size_n, grid), so an expert's output is bit-identical
+// between the OPT and the existing dispatch.
+template<int t_bits, int cb, int N_TILE, bool t_half, bool OPT = false>
 __device__ __forceinline__
 void moe_gemm_rows_pipe
 (
@@ -91,22 +103,43 @@ void moe_gemm_rows_pipe
     const int K
 )
 {
+    static_assert(!OPT || N_TILE == 128, "PIPE_OPT wide tiles are for N_TILE == 128 only");
     constexpr int PB = t_half ? EXL3_HALF_BITS(t_bits) : t_bits;
     #define PIPE_ARGS(MT) in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks
     #define PIPE_DISPATCH_WIDE(BITS) \
         do { \
-            if (size_m > 24) { moe_pipe::moe_gemm_pipe<BITS, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; } \
-            else             { moe_pipe::moe_gemm_pipe<BITS, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; } \
+            if constexpr (OPT) { \
+                if (size_m > 80)      { moe_pipe::moe_gemm_pipe<BITS, cb, 8, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(128)); tm = 128; } \
+                else if (size_m > 48) { moe_pipe::moe_gemm_pipe<BITS, cb, 4, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(64)); tm = 64; } \
+                else if (size_m > 16) { moe_pipe::moe_gemm_pipe<BITS, cb, 2, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(32)); tm = 32; } \
+                else                  { moe_pipe::moe_gemm_pipe<BITS, cb, 1, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(16)); tm = 16; } \
+            } else { \
+                if (size_m > 24) { moe_pipe::moe_gemm_pipe<BITS, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; } \
+                else             { moe_pipe::moe_gemm_pipe<BITS, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; } \
+            } \
         } while (0)
     while (size_m > 0)
     {
         int tm = 16;
         if constexpr (t_bits)
         {
-            if (size_m > 48)      { moe_pipe::moe_gemm_pipe<PB, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; }
-            else if (size_m > 32) { moe_pipe::moe_gemm_pipe<PB, cb, 3, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(48)); tm = 48; }
-            else if (size_m > 16) { moe_pipe::moe_gemm_pipe<PB, cb, 2, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(32)); tm = 32; }
-            else                  { moe_pipe::moe_gemm_pipe<PB, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; }
+            if constexpr (OPT)
+            {
+                if (size_m > 96)      { moe_pipe::moe_gemm_pipe<PB, cb, 8, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(128)); tm = 128; }
+                else if (size_m > 80) { moe_pipe::moe_gemm_pipe<PB, cb, 6, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(96)); tm = 96; }
+                else if (size_m > 64) { moe_pipe::moe_gemm_pipe<PB, cb, 5, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(80)); tm = 80; }
+                else if (size_m > 48) { moe_pipe::moe_gemm_pipe<PB, cb, 4, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(64)); tm = 64; }
+                else if (size_m > 32) { moe_pipe::moe_gemm_pipe<PB, cb, 3, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(48)); tm = 48; }
+                else if (size_m > 16) { moe_pipe::moe_gemm_pipe<PB, cb, 2, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(32)); tm = 32; }
+                else                  { moe_pipe::moe_gemm_pipe<PB, cb, 1, MOE_TILESIZE_K, N_TILE, true>(PIPE_ARGS(16)); tm = 16; }
+            }
+            else
+            {
+                if (size_m > 48)      { moe_pipe::moe_gemm_pipe<PB, cb, 4, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(64)); tm = 64; }
+                else if (size_m > 32) { moe_pipe::moe_gemm_pipe<PB, cb, 3, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(48)); tm = 48; }
+                else if (size_m > 16) { moe_pipe::moe_gemm_pipe<PB, cb, 2, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(32)); tm = 32; }
+                else                  { moe_pipe::moe_gemm_pipe<PB, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); tm = 16; }
+            }
         }
         else if constexpr (cb == 2)
         {
@@ -193,7 +226,9 @@ void moe_gemm_rows_pipe_i8
 // PIPE (RDNA only): true = the g/u/d GEMMs run the pipelined mainloop (EXL3_ROCM_MOE_PIPE=1, default),
 // false = the shared inner through moe_gemm_tile (the CUDA path, EXL3_ROCM_MOE_PIPE=0 on RDNA).
 // PIPE_I8 (RDNA only, mul1): true = INT8 WMMA pipelined mainloop (EXL3_ROCM_MOE_INT8=1, gfx11/gfx12).
-template<int t_bits, int MOE_TILESIZE_N, int cb, int M_TILE = MOE_TILESIZE_M, bool t_half = false, bool PIPE = false, bool PIPE_I8 = false>
+// PIPE_OPT (RDNA only, N = 128 only): pipelined mainloop with wide 80 / 96 / 128-row tiles and
+// double-buffered B staging (EXL3_ROCM_MOE_PIPE_OPT, default on for gfx12). CUDA never instantiates it.
+template<int t_bits, int MOE_TILESIZE_N, int cb, int M_TILE = MOE_TILESIZE_M, bool t_half = false, bool PIPE = false, bool PIPE_I8 = false, bool PIPE_OPT = false>
 __global__ __launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
 EXL3_MOE_KERNEL_ATTR
 void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
@@ -469,7 +504,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
             if constexpr (PIPE_I8)
                 moe_gemm_rows_pipe_i8<t_bits, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, token_count, size_k, size_n, locks);
             else if constexpr (PIPE)
-                moe_gemm_rows_pipe<t_bits, cb, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, token_count, size_k, size_n, locks, K);
+                moe_gemm_rows_pipe<t_bits, cb, MOE_TILESIZE_N, t_half, PIPE_OPT>(in_addr, trellis, out_addr, token_count, size_k, size_n, locks, K);
             else
                 gemm(in_addr, out_addr, trellis, K, size_k, size_n);
         }
