@@ -64,6 +64,14 @@ def smem_limit(device) -> int:
     return lim
 
 
+def cached_config(device, name: str, key):
+    """Return the cached config for (device, name, key), or None if not yet picked (or failed)."""
+    idx = _dev_index(device)
+    full_key = (device_capability(idx), smem_limit(idx), name, key)
+    cfg = _picks.get(full_key)
+    return cfg
+
+
 def pick_config(device, name: str, key, candidates, probe):
     """First config in `candidates` whose compiled kernel fits the device's shared memory.
 
