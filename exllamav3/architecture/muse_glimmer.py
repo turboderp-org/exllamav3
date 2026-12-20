@@ -432,6 +432,7 @@ class MuseGlimmerVisionModel(Model):
                         key_down = "fc2",
                         activation_fn = "gelu_exact",
                         qmap = "block.mlp",
+                        out_dtype = torch.float,
                         pad_to = 1,
                     ),
                 )
