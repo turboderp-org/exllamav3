@@ -15,6 +15,7 @@ from ...util.tensor import g_tensor_cache
 _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 _ROCM = tl.constexpr(ROCM)
+_PREFILL_FP16_ACC = os.environ.get("EXL3_PREFILL_FP16_ACC", "1") != "0"
 
 
 def _is_power_of_2(x: int) -> bool:
@@ -1890,6 +1891,7 @@ def _paged_attn_prefill_inner(
     BLOCK_N: tl.constexpr,
     REL_EXTENT: tl.constexpr,  # > 0: add rel[row, d] to the logit of the key d positions back, d < REL_EXTENT
     WIDE_INDEX: tl.constexpr = False,
+    FP16_ACC: tl.constexpr = False,
 ):
     """One pass over kv tiles [n_start, n_end). With MASKED = False the tiles are known to be
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
@@ -1960,11 +1962,14 @@ def _paged_attn_prefill_inner(
                 else:
                     k_tile = tl.load(k_ptrs)
 
-        scores = tl.dot(q_tile, k_tile)
-        if SOFTCAP > 0.0:
-            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        if FP16_ACC:
+            scores = tl.dot(q_tile, k_tile, out_dtype = tl.float16).to(tl.float32)
         else:
-            scores = scores * qk_scale_log2e
+            scores = tl.dot(q_tile, k_tile)
+            if SOFTCAP > 0.0:
+                scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+            else:
+                scores = scores * qk_scale_log2e
         if REL_EXTENT > 0:
             # (log2 domain, as the scores)
             dist = q_abs[:, None] - offs_n[None, :]
@@ -2038,7 +2043,10 @@ def _paged_attn_prefill_inner(
                 else:
                     v_tile = tl.load(v_ptrs)
         acc *= alpha[:, None]
-        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        if FP16_ACC:
+            acc += tl.dot(p.to(v_tile.dtype), v_tile, out_dtype = tl.float16).to(tl.float32)
+        else:
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
     return acc, m, l
 
@@ -2089,6 +2097,7 @@ def _paged_attn_prefill_kernel(
     BLOCK_N: tl.constexpr,
     SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
     REL_EXTENT: tl.constexpr,  # > 0: relative bias on the logits of the REL_EXTENT nearest keys (rel)
+    FP16_ACC: tl.constexpr = False,
 ):
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
@@ -2165,6 +2174,8 @@ def _paged_attn_prefill_kernel(
 
     q_abs = total_k_len - q_len + offs_m
     qk_scale_log2e = scale * 1.4426950408889634
+    if FP16_ACC:
+        q_tile = (q_tile.to(tl.float32) * qk_scale_log2e).to(tl.float16)
     if WIDE_INDEX:
         rel_row = ((batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head) * REL_EXTENT
     else:
@@ -2206,7 +2217,7 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         n_new = tl.maximum(s_lo, past)
         if CAUSAL and HAS_WINDOW_LEFT:
@@ -2221,26 +2232,26 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_new, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_new, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
     elif NEW_KV == 2:
         # Cache known empty: same structure as the cache path, reading the contiguous source
@@ -2255,19 +2266,19 @@ def _paged_attn_prefill_kernel(
                     q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                     offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                     n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                    False, True, BLOCK_N, 0,
+                    False, True, BLOCK_N, 0, False, FP16_ACC,
                 )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         elif CAUSAL and HAS_WINDOW_LEFT:
             n_in = tl.minimum(
@@ -2278,19 +2289,19 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
             n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
@@ -2298,20 +2309,20 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
     elif CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
@@ -2324,19 +2335,19 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, False, BLOCK_N, 0, WIDE_INDEX,
+                False, False, BLOCK_N, 0, WIDE_INDEX, FP16_ACC,
             )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     elif CAUSAL and HAS_WINDOW_LEFT:
         n_in = tl.minimum(
@@ -2347,19 +2358,19 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
@@ -2367,20 +2378,20 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     else:
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
 
     if IS_SPLIT:
@@ -3205,9 +3216,27 @@ def paged_attn_triton_prefill(
     # each warp on whole 16-row MMA tiles; eight warps split the rows below that granularity
     # and stall the dots (issue #384). Blackwell prefers narrower kv tiles and a third stage
     # (HIP reports the gfx generation as the major version, so the threshold only applies to CUDA)
-    blackwell = not ROCM and device_capability(q.device)[0] >= 10
+    cc = device_capability(q.device) if not ROCM else (0, 0)
+    blackwell = not ROCM and cc[0] >= 10
+    # Consumer Ampere/Ada/Blackwell (sm_86, sm_89, sm_120) run f16->f16 MMA at 2x the throughput
+    # of f16->f32 MMA (datacenter sm_80/sm_90 run f16->f32 at full rate). Pre-scale q_tile by
+    # qk_scale_log2e and accumulate per-tile fp16 PV into the fp32 acc.
+    fp16_acc = (
+        _PREFILL_FP16_ACC
+        and not ROCM
+        and (cc in ((8, 6), (8, 9)) or cc[0] >= 12)
+        and q.dtype == torch.float16
+        and qc is None
+        and hd_pad <= 128
+        and (softcap or 0.0) == 0.0
+        and rel_extent == 0
+        and q_len >= 512
+    )
     if hd_pad <= 128:
-        cfg = (128, 32, 4, 3) if blackwell else (128, 32, 4, 2)
+        if fp16_acc:
+            cfg = (128, 64, 8, 3)
+        else:
+            cfg = (128, 32, 4, 3) if blackwell else (128, 32, 4, 2)
     elif hd_pad <= 256:
         cfg = (64, 32, 4, 2)
     else:
@@ -3344,7 +3373,7 @@ def paged_attn_triton_prefill(
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
             window_left >= 0, window_right >= 0, float(softcap or 0.0),
-            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent,
+            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent, fp16_acc,
         )
         return grid, args, num_warps, num_stages, q_blocks, splits, partial_o, partial_ml, block_m, wide_index
 
@@ -3354,7 +3383,7 @@ def paged_attn_triton_prefill(
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
+                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None, fp16_acc) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
             if staging_slices is None:
