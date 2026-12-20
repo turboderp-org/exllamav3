@@ -1065,9 +1065,9 @@ void BC_Attention::run_gr
 
     // Fused head norm + RoPE, in place on the statics. All position sources and inv_freq are
     // patched per call; the kernel branches on the pointers at runtime, so one graph covers the
-    // scalar/positions/position_ids modes. NoPE modules (no inv_freq, and by eligibility no
-    // fused head norms either) skip the stage entirely; whether the stage exists must be
-    // constant between capture and replay, so it keys on the member alone
+    // scalar/positions/position_ids modes. NoPE modules (no inv_freq) skip RoPE and, when head
+    // RMSNorm weights are present, run rms_norm_gr in place on q4 / k4 directly. Whether each
+    // stage exists must be constant between capture and replay, so it keys on members alone
     TORCH_CHECK(inv_freq || !inv_freq_override, "BC_Attention: inv_freq override on a NoPE module");
     if (inv_freq)
     {
@@ -1076,6 +1076,20 @@ void BC_Attention::run_gr
         rope_gr(s.q4, s.q4, s.k4, out_k4, ivf, (uint32_t) position, positions, position_ids, rope_style,
                 attn_factor, q_norm, k_norm, norm_eps, norm_constant_bias, l4_scaling_beta,
                 l4_scaling_original, rotate_dims, 0, graph);
+    }
+    else if (q_norm || k_norm)
+    {
+        // NoPE with head RMSNorm (e.g. Muse Glimmer 1.5 full-attention layers)
+        if (q_norm)
+        {
+            at::Tensor q2h = s.q4.view({R * num_q_heads, head_dim});
+            rms_norm_gr(q2h, q_norm, q2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
+        if (k_norm)
+        {
+            at::Tensor k2h = s.k4.view({R * num_kv_heads, head_dim});
+            rms_norm_gr(k2h, k_norm, k2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
     }
 
     // Head clips, in place on the statics, and the relative bias table: the clipped relative states through
