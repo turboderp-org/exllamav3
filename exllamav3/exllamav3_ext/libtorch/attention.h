@@ -276,6 +276,7 @@ struct BC_Attention
         at::Tensor rel_st;       // (R, qh * d_rel) projected relative states
         at::Tensor rel;          // (R, qh, extent) relative bias table
         at::Tensor qsinks;       // (R, qh) fp32 sink logits
+        c10::optional<at::Tensor> tree_meta; // optional (16,) int32 tree (depth<<16)|mask for k_split
 
         std::unique_ptr<Graph> graph[2];   // [0] base (no LoRA), [1] with LoRA (lazy)
     };
@@ -458,6 +459,14 @@ struct BC_Attention
         int programs,
         c10::optional<at::Tensor> xp,
         c10::optional<at::Tensor> yp
+    );
+
+    void set_slot_tree_meta
+    (
+        int bsz,
+        int q_len,
+        int regime,
+        at::Tensor tree_meta
     );
 
     // Attaches the QSA statics/kernels to an already-configured slot. Selection pieces are

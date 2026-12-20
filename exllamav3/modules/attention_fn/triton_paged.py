@@ -1159,6 +1159,8 @@ def _decode_split_body(
     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
+    TREE_MASK: tl.constexpr = False,
+    FP16_ACC: tl.constexpr = False,
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1217,7 +1219,16 @@ def _decode_split_body(
 
     q_abs_0 = total_k_len - q_len
     q_abs = q_abs_0 + row_q
+    if TREE_MASK:
+        # sinks holds 2 * q_len int32 entries: [0..q_len-1] = uint32 ancestor mask, [q_len..2*q_len-1] = depth
+        t_anc_mask = tl.load(sinks + row_q).to(tl.uint32)
+        t_depth = tl.load(sinks + q_len + row_q)
+        q_eff = q_abs_0 + t_depth
+    else:
+        q_eff = q_abs
     qk_scale_log2e = scale * 1.4426950408889634
+    if FP16_ACC:
+        q_tile = (q_tile.to(tl.float32) * qk_scale_log2e).to(tl.float16)
 
     if D_REL > 0:
         offs_rel = tl.arange(0, D_REL_PAD)
@@ -1241,7 +1252,50 @@ def _decode_split_body(
     # BLOCK_ROWS == 16 (q_len=1..2), HD_PAD <= 128, and CUDA benefit from it
     SCALAR_PAGE: tl.constexpr = (page_size % BLOCK_N == 0) and not (_ROCM and HD_PAD >= 256 and BLOCK_ROWS >= 32)
 
-    for n0 in range(n_start, n_end, BLOCK_N):
+    # Unmasked prefix fast-loop for quantized global decode: when there is no sliding window or relative
+    # bias, all tiles strictly before q_abs_0 are 100% unmasked (skipping causal/tree bitmasks and -inf checks).
+    FAST_PREFIX: tl.constexpr = (
+        WINDOW_LEFT < 0 and WINDOW_RIGHT < 0 and REL_EXTENT == 0 and
+        SCALAR_PAGE and QCK > 0 and QCV > 0 and HD_PAD == head_dim
+    )
+    if FAST_PREFIX:
+        unmasked_limit = tl.minimum(n_end, q_abs_0)
+        tail_start = n_start + ((tl.maximum(unmasked_limit - n_start, 0)) // BLOCK_N) * BLOCK_N
+        for n0 in range(n_start, tail_start, BLOCK_N):
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            k_tile = _qc_load_kt(
+                k_cache + base_row * (gpt * QCK),
+                k_scales + base_row * gpt,
+                offs_n_base, kv_head, offs_d, offs_n_base >= 0, QCK, n_kv_heads, head_dim, HD_PAD, False,
+            )
+            if FP16_ACC:
+                scores = tl.dot(q_tile, k_tile, out_dtype=tl.float16).to(tl.float32)
+            else:
+                scores = tl.dot(q_tile, k_tile)
+                if SOFTCAP > 0.0:
+                    scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+                else:
+                    scores = scores * qk_scale_log2e
+            m_new = tl.maximum(m, tl.max(scores, axis=1))
+            p = tl.exp2(scores - m_new[:, None])
+            alpha = tl.exp2(m - m_new)
+            l = l * alpha + tl.sum(p, axis=1)
+            v_tile = _qc_load_v(
+                v_cache + base_row * (gpt * QCV),
+                v_scales + base_row * gpt,
+                offs_n_base, kv_head, offs_d, offs_n_base >= 0, QCV, n_kv_heads, head_dim, HD_PAD, False,
+            )
+            acc *= alpha[:, None]
+            if FP16_ACC:
+                acc += tl.dot(p.to(tl.float16), v_tile, out_dtype=tl.float16).to(tl.float32)
+            else:
+                acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+    else:
+        tail_start = n_start
+
+    for n0 in range(tail_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
         if SCALAR_PAGE:
             phys = tl.load(block_table_b + n0 // page_size)
@@ -1276,11 +1330,14 @@ def _decode_split_body(
                     k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
                 else:
                     k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
-        scores = tl.dot(q_tile, k_tile)
-        if SOFTCAP > 0.0:
-            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        if FP16_ACC:
+            scores = tl.dot(q_tile, k_tile, out_dtype=tl.float16).to(tl.float32)
         else:
-            scores = scores * qk_scale_log2e
+            scores = tl.dot(q_tile, k_tile)
+            if SOFTCAP > 0.0:
+                scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+            else:
+                scores = scores * qk_scale_log2e
         if REL_EXTENT > 0:
             if D_REL > 0:
                 if n0 + BLOCK_N > q_abs_0 - REL_EXTENT:
@@ -1311,10 +1368,16 @@ def _decode_split_body(
                 scores += bias.to(tl.float32) * 1.4426950408889634
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
-        if CAUSAL and q_len > 1:
+        if TREE_MASK:
+            rel_k = offs_n[None, :] - q_abs_0
+            in_prefix = offs_n[None, :] < q_abs_0
+            rel_clamped = tl.maximum(rel_k, 0)
+            in_tree = (rel_k >= 0) & (rel_k < q_len) & (((t_anc_mask[:, None] >> rel_clamped.to(tl.uint32)) & 1) != 0)
+            valid = valid & (in_prefix | in_tree)
+        elif CAUSAL and q_len > 1:
             valid = valid & (offs_n[None, :] <= q_abs[:, None])
         if WINDOW_LEFT >= 0:
-            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+            valid = valid & (offs_n[None, :] >= q_eff[:, None] - WINDOW_LEFT)
         if WINDOW_RIGHT >= 0 and not CAUSAL:
             valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
         scores = tl.where(valid, scores, -float("inf"))
@@ -1349,7 +1412,10 @@ def _decode_split_body(
                 else:
                     v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
         acc *= alpha[:, None]
-        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        if FP16_ACC:
+            acc += tl.dot(p.to(tl.float16), v_tile, out_dtype=tl.float16).to(tl.float32)
+        else:
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
         l = l_new
 
@@ -1414,9 +1480,92 @@ def _paged_attn_decode_split_kernel(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FP16_ACC: tl.constexpr = False,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, False, FP16_ACC,
+    )
+
+
+_tree_meta_bufs: dict[tuple[int, int], torch.Tensor] = {}
+_tree_meta_causal_bufs: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _make_causal_tree_meta(q_len: int, device: torch.device) -> torch.Tensor:
+    masks = []
+    for i in range(q_len):
+        m = (1 << (i + 1)) - 1
+        if m >= (1 << 31):
+            m -= (1 << 32)
+        masks.append(m)
+    depths = list(range(q_len))
+    return torch.tensor(masks + depths, dtype=torch.int32, device=device)
+
+
+def get_tree_meta(device: torch.device | int, q_len: int = 16) -> torch.Tensor:
+    """Static per-(device, q_len) buffer of 2*q_len int32s: [0..q_len-1] = uint32 ancestor mask,
+    [q_len..2*q_len-1] = depth. Initialized to standard causal lower-triangular mask."""
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    idx = dev.index if dev.index is not None else 0
+    key = (idx, q_len)
+    buf = _tree_meta_bufs.get(key)
+    if buf is None:
+        with torch.inference_mode(False):
+            buf = _make_causal_tree_meta(q_len, dev)
+            _tree_meta_bufs[key] = buf
+            _tree_meta_causal_bufs[key] = buf.clone()
+    return buf
+
+
+def reset_tree_meta(device: torch.device | int, q_len: int = 16):
+    """Restore the static per-(device, q_len) tree_meta buffer back to standard causal triangle."""
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    idx = dev.index if dev.index is not None else 0
+    key = (idx, q_len)
+    buf = _tree_meta_bufs.get(key)
+    if buf is not None:
+        buf.copy_(_tree_meta_causal_bufs[key], non_blocking=True)
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_tree(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    FP16_ACC: tl.constexpr = False,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, True, FP16_ACC,
     )
 
 
@@ -1735,7 +1884,19 @@ def paged_attn_triton_decode(
     )
     per_query = sink_rows or rel_extent > 0
     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+    use_tree = (
+        os.environ.get("EXL3_DFLASH2_TREE", "0") != "0"
+        and q_len == 16
+        and causal
+        and not per_query
+        and not has_sinks
+    )
+    if use_tree:
+        split_kernel = _paged_attn_decode_split_kernel_tree
+        sinks_split = get_tree_meta(q.device, q_len)
+    else:
+        split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+        sinks_split = sinks
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1757,7 +1918,22 @@ def paged_attn_triton_decode(
     candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
 
     group_size = n_q_heads // n_kv_heads
-    block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+    decode_fp16_acc = (
+        not ROCM and not per_query and qck > 0 and qcv > 0 and
+        hd_pad <= 128 and float(softcap or 0.0) == 0.0 and
+        q_len * group_size >= 128 and
+        os.environ.get("EXL3_DECODE_FP16_ACC", "1") != "0" and
+        torch.cuda.get_device_capability(q.device) >= (12, 0)
+    )
+    if decode_fp16_acc:
+        block_rows = 128
+        h_blocks = triton.cdiv(q_len * group_size, block_rows)
+        if block_n is None:
+            candidates = [128, 64]
+        num_warps = 8
+        num_stages = 3
+    else:
+        block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
     num_pages_per_seq = block_table.shape[1]
 
     # Upper bound on kv length: caller-provided hint, else from the block table shape
@@ -1771,7 +1947,7 @@ def paged_attn_triton_decode(
     dev = q.device.index
     if dev not in _decode_sm_count:
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
-    target = 2 * _decode_sm_count[dev]
+    target = _decode_sm_count[dev] if decode_fp16_acc else 2 * _decode_sm_count[dev]
 
     def prepare(block_n):
         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
@@ -1789,18 +1965,18 @@ def paged_attn_triton_decode(
         args = (
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
-            split_len, num_pages_per_seq, splits, sinks,
+            split_len, num_pages_per_seq, splits, sinks_split,
         ) + ((rel, rel_bank) if per_query else ()) + (
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
             splits == 1, has_sinks, block_rows, block_n,
-        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
+        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else (decode_fp16_acc,))
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, use_tree, decode_fp16_acc, num_warps, num_stages, candidates[0]) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,

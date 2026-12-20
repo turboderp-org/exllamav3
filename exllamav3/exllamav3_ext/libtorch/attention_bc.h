@@ -190,6 +190,12 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("xp"),
     py::arg("yp")
 )
+.def("set_slot_tree_meta", &BC_Attention::set_slot_tree_meta,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("regime"),
+    py::arg("tree_meta")
+)
 .def("configure_slot_qsa", &BC_Attention::configure_slot_qsa,
     py::arg("bsz"),
     py::arg("q_len"),
