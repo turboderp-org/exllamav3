@@ -20,6 +20,40 @@ from .config import Config
 from abc import ABC, abstractmethod
 
 
+class _LSDeviceContext:
+    """
+    Keeps the per-thread CUDA current device on the module's device across a layer-split module
+    loop. Module.prepare_for_device moves the tensor and stock ext wrappers self-guard on it,
+    so keeping the ambient device aligned prevents unguarded launches (new kernels, Triton
+    helpers, capture code) from running on the wrong device.
+
+    Modules are device-contiguous, so this costs at most one exchange per device transition plus
+    one restore. Uses _exchange_device / _maybe_exchange_device (matching torch.cuda.device):
+    restoring never creates a CUDA context on an idle device (e.g. cuda:0 under -gs 0,24,24).
+    """
+    __slots__ = ("prev", "cur")
+
+    def __init__(self):
+        self.prev = -1
+        self.cur = -1
+
+    def enter(self, device):
+        if device is None or getattr(device, "type", None) != "cuda":
+            return
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        if idx == self.cur:
+            return
+        prev = torch.cuda._exchange_device(idx)
+        if self.cur == -1:
+            self.prev = prev
+        self.cur = idx
+
+    def restore(self):
+        if self.cur != -1:
+            torch.cuda._maybe_exchange_device(self.prev)
+            self.cur = -1
+
+
 def _unload_keep_pinned(module):
     """Unload a module but leave its children placed on the split's attention device (caps["attn_device"],
     loaded ahead of it by _load_autosplit) where they are"""
@@ -601,11 +635,42 @@ class Model_LSMixin(ABC):
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
-        if prefill:
+        ctx = _LSDeviceContext()
+        try:
+            if prefill:
+                for i in range(a, b):
+                    module, instance, idx = mods[i]
+                    params["layer_instance"] = instance
+                    params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
+                    ctx.enter(module.device)
+                    x = module.prepare_for_device(x, params)
+                    patched = "forward" in module.__dict__
+                    if patched:
+                        pending = params.pop("resid_pending", None)
+                        if pending is not None:
+                            x += pending
+                        if "hc_pending" in params:
+                            hc_flush(params)
+                    # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                    nxt = mods[i + 1][0] if i + 1 < b else None
+                    params["resid_defer"] = (
+                        not patched and type(module) is TransformerBlock and
+                        type(nxt) is TransformerBlock and nxt.device == module.device and
+                        "forward" not in nxt.__dict__
+                    )
+                    x = module.forward(x, params)
+                params.pop("resid_defer", None)
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                return x
+
             for i in range(a, b):
                 module, instance, idx = mods[i]
                 params["layer_instance"] = instance
-                params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
+                if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+                    x = x[..., -num:, :].contiguous()
+                ctx.enter(module.device)
                 x = module.prepare_for_device(x, params)
                 patched = "forward" in module.__dict__
                 if patched:
@@ -614,7 +679,7 @@ class Model_LSMixin(ABC):
                         x += pending
                     if "hc_pending" in params:
                         hc_flush(params)
-                # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                # A block may leave its final residual add to the next block's input norm (same device)
                 nxt = mods[i + 1][0] if i + 1 < b else None
                 params["resid_defer"] = (
                     not patched and type(module) is TransformerBlock and
@@ -622,34 +687,9 @@ class Model_LSMixin(ABC):
                     "forward" not in nxt.__dict__
                 )
                 x = module.forward(x, params)
-            params.pop("resid_defer", None)
-            pending = params.pop("resid_pending", None)
-            if pending is not None:
-                x += pending
             return x
-
-        for i in range(a, b):
-            module, instance, idx = mods[i]
-            params["layer_instance"] = instance
-            if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
-                x = x[..., -num:, :].contiguous()
-            x = module.prepare_for_device(x, params)
-            patched = "forward" in module.__dict__
-            if patched:
-                pending = params.pop("resid_pending", None)
-                if pending is not None:
-                    x += pending
-                if "hc_pending" in params:
-                    hc_flush(params)
-            # A block may leave its final residual add to the next block's input norm (same device)
-            nxt = mods[i + 1][0] if i + 1 < b else None
-            params["resid_defer"] = (
-                not patched and type(module) is TransformerBlock and
-                type(nxt) is TransformerBlock and nxt.device == module.device and
-                "forward" not in nxt.__dict__
-            )
-            x = module.forward(x, params)
-        return x
+        finally:
+            ctx.restore()
 
 
     def prefill_ls(

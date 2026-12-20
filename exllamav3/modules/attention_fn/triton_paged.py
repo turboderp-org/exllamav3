@@ -3195,11 +3195,12 @@ def paged_attn_triton_prefill(
         _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks)
     ):
         from .torch import sdpa_prefill_paged
-        if k is not None and kv_append_len:
-            _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1], bsz,
-                             kv_append_len, n_kv_heads, page_size, head_dim)
-        return sdpa_prefill_paged(q, k_cache, v_cache, block_table, cache_seqlens, kv_append_len, causal,
-                                  softmax_scale, out)
+        with torch.cuda.device(q.device):
+            if k is not None and kv_append_len:
+                _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1], bsz,
+                                 kv_append_len, n_kv_heads, page_size, head_dim)
+            return sdpa_prefill_paged(q, k_cache, v_cache, block_table, cache_seqlens, kv_append_len, causal,
+                                      softmax_scale, out)
 
     # Tile configs by head_dim, sized for ~100 KB of smem. Four warps over a 64-row tile keep
     # each warp on whole 16-row MMA tiles; eight warps split the rows below that granularity
