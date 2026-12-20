@@ -999,6 +999,7 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_a(float K_gu, int cb, int Hi, int I,
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
 
+    const int smem_max = std::min(98 * 1024, DevCtx::instance().get_smem_max(device) - 1024);
     const bool wide = pick_dp4a_wide(slots * 2 * (I / 128), bsz1, device, wide_override);
     const int tcols = wide ? 128 : 64;
 
@@ -1006,13 +1007,13 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_a(float K_gu, int cb, int Hi, int I,
         do { \
             if (bsz1) { \
                 int smem = dp4a_smem_a_bytes<K_, H_, true>(Hi); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, true, true> \
                                 : (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, false, true>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
             } else { \
                 int smem = dp4a_smem_a_bytes<K_, H_, false>(Hi); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, true, false> \
                                 : (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, false, false>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
@@ -1050,6 +1051,7 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_b(float K_d, int cb, int I, int Ho, 
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
 
+    const int smem_max = std::min(98 * 1024, DevCtx::instance().get_smem_max(device) - 1024);
     const bool wide = pick_dp4a_wide(slots * (Ho / 128), bsz1, device, wide_override);
     const int tcols = wide ? 128 : 64;
 
@@ -1057,13 +1059,13 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_b(float K_d, int cb, int I, int Ho, 
         do { \
             if (bsz1) { \
                 int smem = dp4a_smem_b_bytes<K_, H_, true>(I); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, true, true> \
                                 : (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, false, true>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
             } else { \
                 int smem = dp4a_smem_b_bytes<K_, H_, false>(I); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, true, false> \
                                 : (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, false, false>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \

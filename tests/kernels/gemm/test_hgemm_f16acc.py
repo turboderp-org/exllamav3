@@ -11,7 +11,7 @@ import torch
 from exllamav3.ext import exllamav3_ext as ext
 
 pytestmark = [
-    pytest.mark.cc(8, 0),
+    pytest.mark.cc(7, 5),
     pytest.mark.skipif(not getattr(ext, "HAS_HGEMM_F16ACC", False), reason = "extension built without hgemm_f16acc"),
 ]
 
