@@ -458,11 +458,32 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
+    def _use_sm120_decode_fp16(self, q_len: int) -> bool:
+        if ROCM or not self.quant or self.per_query or self.qsa or self.hot is not None:
+            return False
+        if float(self.softcap or 0.0) != 0.0 or self.k_bits <= 0 or self.v_bits <= 0:
+            return False
+        if os.environ.get("EXL3_DECODE_FP16_ACC", "1") == "0":
+            return False
+        import triton
+        hd_pad = triton.next_power_of_2(self.head_dim)
+        if hd_pad > 128 or q_len * (self.num_q_heads // self.num_kv_heads) < 128:
+            return False
+        return torch.cuda.get_device_capability(self.device) >= (12, 0)
+
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
         from .triton_paged import decode_row_layout
         hd_pad = triton.next_power_of_2(self.head_dim)
         kvh = self.num_kv_heads
+        if self._use_sm120_decode_fp16(q_len):
+            block_rows = 128
+            h_blocks = triton.cdiv(q_len * (self.num_q_heads // kvh), block_rows)
+            block_n, split_warps, split_stages = 128, 8, 3
+            programs = bsz * kvh * h_blocks
+            target = _get_sm_count(self.device)
+            splits_cap = max(1, min(target // programs, 128))
+            return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
         block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
         block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
         programs = bsz * kvh * h_blocks
@@ -578,6 +599,9 @@ class BCAttn:
                 SINK_ROWS = True, REL_EXTENT = rb.extent,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
+        if not self.per_query:
+            sig["FP16_ACC"] = "constexpr"
+            consts["FP16_ACC"] = self._use_sm120_decode_fp16(q_len)
         k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
                                   pointer_range_32 = self._pointer_range_32())
 
@@ -1153,9 +1177,16 @@ def _module_eligible(m, split_inputs: bool = False):
         bc_attn_enable and
         _qsa_module_eligible(m) and
         _inkling_stages_eligible(m, split_inputs) and
-        # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
-        # kernel, so a norm-only module without rope has nowhere to apply them
-        (m.rope is not None or m.q_norm is None or clip) and
+        # NoPE is supported: without head norms the rope stage is skipped; with head RMSNorm
+        # (q_norm_tensor/k_norm_tensor, constant_scale == 1, non-TP-spanned) BC_Attention runs
+        # in-place rms_norm_gr on s.q4 and s.k4 directly
+        (
+            m.rope is not None or m.q_norm is None or clip or (
+                m.q_norm_tensor is not None and not m.tp_span_heads_norm and
+                getattr(m.q_norm, "constant_scale", 1.0) == 1.0 and
+                getattr(m.k_norm, "constant_scale", 1.0) == 1.0
+            )
+        ) and
         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
         # projection runs as a captured cublas gemm over the statically staged input, so it
         # needs a weight that passes the fp16-gate checks

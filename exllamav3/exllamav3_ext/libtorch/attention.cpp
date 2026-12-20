@@ -1090,6 +1090,20 @@ void BC_Attention::run_gr
                 attn_factor, q_norm, k_norm, norm_eps, norm_constant_bias, l4_scaling_beta,
                 l4_scaling_original, rotate_dims, 0, graph);
     }
+    else if (q_norm || k_norm)
+    {
+        // NoPE with head RMSNorm (e.g. Muse Glimmer 1.5 full-attention layers)
+        if (q_norm)
+        {
+            at::Tensor q2h = s.q4.view({R * num_q_heads, head_dim});
+            rms_norm_gr(q2h, q_norm, q2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
+        if (k_norm)
+        {
+            at::Tensor k2h = s.k4.view({R * num_kv_heads, head_dim});
+            rms_norm_gr(k2h, k_norm, k2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
+    }
 
     // Head clips, in place on the statics, and the relative bias table: the clipped relative states through
     // the bank. The positions (log position scales) are patched per call
