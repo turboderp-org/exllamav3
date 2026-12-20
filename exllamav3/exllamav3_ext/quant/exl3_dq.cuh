@@ -592,16 +592,18 @@ __device__ __forceinline__ void dq_dispatch_pre
         const uint32_t a = ptr[m.p0 & 31u];
         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
         const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
         uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        FSHF_IMM(t3, t7, hi, 12);
         w7 = t7 & 0xffffu;
-        w6 = (t7 >> 3) & 0xffffu;
-        w5 = (t7 >> 6) & 0xffffu;
-        w4 = (t7 >> 9) & 0xffffu;
-        uint32_t t3 = fshift(b, a, s0 + 12);
+        BFE16_IMM(w6, t7, 3);
+        BFE16_IMM(w5, t7, 6);
+        BFE16_IMM(w4, t7, 9);
         w3 = t3 & 0xffffu;
-        w2 = (t3 >> 3) & 0xffffu;
-        w1 = (t3 >> 6) & 0xffffu;
-        w0 = (t3 >> 9) & 0xffffu;
+        BFE16_IMM(w2, t3, 3);
+        BFE16_IMM(w1, t3, 6);
+        BFE16_IMM(w0, t3, 9);
     }
     else if constexpr (bits == 5)
     {
@@ -726,16 +728,18 @@ __device__ __forceinline__ void dq_extract_w8_pre
         const uint32_t a = ptr[m.p0 & 31u];
         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
         const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
         uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        FSHF_IMM(t3, t7, hi, 12);
         w7 = t7 & 0xffffu;
-        w6 = (t7 >> 3) & 0xffffu;
-        w5 = (t7 >> 6) & 0xffffu;
-        w4 = (t7 >> 9) & 0xffffu;
-        uint32_t t3 = fshift(b, a, s0 + 12);
+        BFE16_IMM(w6, t7, 3);
+        BFE16_IMM(w5, t7, 6);
+        BFE16_IMM(w4, t7, 9);
         w3 = t3 & 0xffffu;
-        w2 = (t3 >> 3) & 0xffffu;
-        w1 = (t3 >> 6) & 0xffffu;
-        w0 = (t3 >> 9) & 0xffffu;
+        BFE16_IMM(w2, t3, 3);
+        BFE16_IMM(w1, t3, 6);
+        BFE16_IMM(w0, t3, 9);
     }
     else if constexpr (bits == 4)
     {

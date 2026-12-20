@@ -6,6 +6,9 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
+#if !defined(USE_ROCM)
+    #include "../quant/exl3_gemm_reg_m16.cuh"
+#endif
 #include "../activation.cuh"
 #include "../add.cuh"
 
@@ -29,6 +32,49 @@ void BC_GatedMLP::run_bszN_gr
     at::Tensor gu_n      = slot_pair_view(gu, num_tokens);
     at::Tensor a_n       = a.slice(1, 0, num_tokens);
     at::Tensor down_xh_n = down_xh.slice(1, 0, num_tokens);
+
+#if !defined(USE_ROCM)
+    if (!active_lora)
+        fused_reg_m16[num_tokens - 1] = false;
+    if (!active_lora && !gu_ptrs_trellis && gate && up && down &&
+        !gate->bias && !up->bias && !down->bias &&
+        act_silu && act_limit == 0.0f &&
+        gate->mul1 && up->mul1 && down->mul1 &&
+        gate->suh.defined() && gate->svh.defined() &&
+        up->suh.defined() && up->svh.defined() &&
+        down->suh.defined() && down->svh.defined() &&
+        x.dtype() == at::kHalf && (d.dtype() == at::kHalf || d.dtype() == at::kFloat) &&
+        num_tokens >= 3 && num_tokens <= 16)
+    {
+        const int tg_u16 = gate->trellis.size(2);
+        const int tu_u16 = up->trellis.size(2);
+        const int td_u16 = down->trellis.size(2);
+        if ((tg_u16 % 8) == 0 && (tu_u16 % 8) == 0 && (td_u16 % 8) == 0)
+        {
+            const int K_g = tg_u16 / 16;
+            const int K_u = tu_u16 / 16;
+            const int K_d = td_u16 / 16;
+            const bool half_g = (tg_u16 % 16) == 8;
+            const bool half_u = (tu_u16 % 16) == 8;
+            const bool half_d = (td_u16 % 16) == 8;
+            const int hidden_size = (int) x.size(-1);
+            const int interm_size = (int) gate->trellis.size(1) * 16;
+            cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+            if (exl3_mlp_reg_m16_try_launch(
+                    (const half*) x.data_ptr(),
+                    (const uint16_t*) gate->trellis.data_ptr(), (const half*) gate->suh.data_ptr(), (const half*) gate->svh.data_ptr(),
+                    (const uint16_t*) up->trellis.data_ptr(),   (const half*) up->suh.data_ptr(),   (const half*) up->svh.data_ptr(),
+                    (const uint16_t*) down->trellis.data_ptr(), (const half*) down->suh.data_ptr(), (const half*) down->svh.data_ptr(),
+                    (half*) guh_n.data_ptr(), (half*) down_xh_n.data_ptr(), (void*) d.data_ptr(),
+                    num_tokens, hidden_size, interm_size, K_g, half_g, K_u, half_u, K_d, half_d,
+                    d.dtype() == at::kFloat, x.device().index(), stream, graph))
+            {
+                fused_reg_m16[num_tokens - 1] = true;
+                return;
+            }
+        }
+    }
+#endif
 
     if (gu_ptrs_trellis)
     {
@@ -134,42 +180,50 @@ void BC_GatedMLP::run_bszN
         // The two slots of the (2, num_tokens, width) view run_bszN_gr takes of gu
         // (slot_pair_view), as raw offsets: no per-step tensor views on the replay path
         std::vector<PPTR> args;
-        if (gu_ptrs_trellis)
+        if (!active_lora && fused_reg_m16[graphidx])
         {
-            args.emplace_back(GP_mgemm_A, (void*) x.data_ptr());
+            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
+            args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
         }
         else
         {
-            void* gu0 = (void*) gu.data_ptr();
-            void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
-            // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
-            // patch them with their (static) values so the site walk stays aligned and the final
-            // GP_gemm_C entry binds to the down projection
-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
-            args.emplace_back(GP_gemm_C, gu0);
-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
-            args.emplace_back(GP_gemm_C, gu1);
-        }
-        // Runtime LoRA sites, in run_bszN_gr's order (static outputs patched with their own values)
-        if (active_lora && ((gate && gate->has_lora()) || (up && up->has_lora())))
-        {
-            void* gu0 = (void*) gu.data_ptr();
-            if (gate && gate->has_lora())
-                gate->lora_args(args, (void*) x.data_ptr(), gu0);
-            if (up && up->has_lora())
+            if (gu_ptrs_trellis)
             {
-                void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
-                up->lora_args(args, (void*) x.data_ptr(), gu1);
+                args.emplace_back(GP_mgemm_A, (void*) x.data_ptr());
             }
+            else
+            {
+                void* gu0 = (void*) gu.data_ptr();
+                void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
+                // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
+                // patch them with their (static) values so the site walk stays aligned and the final
+                // GP_gemm_C entry binds to the down projection
+                args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
+                args.emplace_back(GP_gemm_C, gu0);
+                args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
+                args.emplace_back(GP_gemm_C, gu1);
+            }
+            // Runtime LoRA sites, in run_bszN_gr's order (static outputs patched with their own values)
+            if (active_lora && ((gate && gate->has_lora()) || (up && up->has_lora())))
+            {
+                void* gu0 = (void*) gu.data_ptr();
+                if (gate && gate->has_lora())
+                    gate->lora_args(args, (void*) x.data_ptr(), gu0);
+                if (up && up->has_lora())
+                {
+                    void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
+                    up->lora_args(args, (void*) x.data_ptr(), gu1);
+                }
+            }
+            args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
+            if (down->bias)
+            {
+                args.emplace_back(GP_add_x, (void*) d.data_ptr());
+                args.emplace_back(GP_add_z, (void*) d.data_ptr());
+            }
+            if (active_lora && down->has_lora())
+                down->lora_args(args, (void*) a.data_ptr(), (void*) d.data_ptr());
         }
-        args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
-        if (down->bias)
-        {
-            args.emplace_back(GP_add_x, (void*) d.data_ptr());
-            args.emplace_back(GP_add_z, (void*) d.data_ptr());
-        }
-        if (active_lora && down->has_lora())
-            down->lora_args(args, (void*) a.data_ptr(), (void*) d.data_ptr());
 
         g.launch(args, stream);
     }
