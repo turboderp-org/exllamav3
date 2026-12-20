@@ -3032,15 +3032,18 @@ void batched_scan_replay
     bool mamba2 = kind == 1;
     bool channelwise = kind == 2;
     float scale = 1.0f / sqrtf(k_head_dim);
-    // One job per block.x; the batch rows of a single sequence replay serially per layer, so the
-    // v-split that keeps bsz = 1 passes occupied applies here as well
-    int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
-    dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
-    dim3 threads_128(128 / v_split, SUBK);
+    bool can_v_split = !mamba2 && k_head_dim <= 128 && v_head_dim == 128;
 
     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
     {
         int n = (int) MIN(jobs.size() - base, (size_t) REPLAY_MAX_JOBS);
+        // One job per block.x. V-split only when this launch would otherwise have <= 64 blocks
+        // (matching the forward bsz == 1 threshold); saturated multi-layer launches run unsplit
+        // at a quarter of the blocks and Q/K traffic
+        int v_split = (can_v_split && (int64_t) n * num_v_heads <= 64) ? 4 : 1;
+        dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+        dim3 threads_128(128 / v_split, SUBK);
+
         ScanReplayJobBatch batch;
         batch.num_jobs = n;
         for (int i = 0; i < n; ++i)
