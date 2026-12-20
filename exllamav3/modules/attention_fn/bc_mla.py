@@ -336,15 +336,14 @@ class BCMLA:
                  BLOCK_K = mla_unfold_block_k(dev, H, D_c, D_v, unfold_bm)),
             4, 2, pointer_range_32 = ROCM)
 
-        # Static intermediates, shared between layers on the same device. Bucketed flat
-        # backings sliced to shape: every (bsz, q_len) slot draws from the same per-tag
-        # allocations instead of keeping a fresh set per distinct R, so late-configured
-        # slots (odd prefill-tail lengths, new draft depths) do not grow the footprint
-        # beyond the largest slot's
+        # Static intermediates, shared between layers on the same device: each tag allocates once
+        # at the fixed max slot capacity and every (bsz, q_len) slot slices its view from it.
+        max_r = MAX_QLEN if self.index_kpool else MAX_BSZ * MAX_QLEN
         def sbuf(tag, *shape, dtype = torch.half):
             n = 1
             for s in shape: n *= s
-            return g_tensor_cache.get_bucketed(dev, n, dtype, tag).view(*shape)
+            cap = (n // R) * max(R, max_r)
+            return g_tensor_cache.get(dev, (cap,), dtype, tag)[:n].view(*shape)
         q_full = sbuf("bcm_qfull", R, self.w_q)
         q_a = sbuf("bcm_qa", R, self.q_lora_rank) if self.q_lora_rank else None
         ckv_kpe = sbuf("bcm_ckvkpe", R, self.w_kv)
@@ -354,8 +353,20 @@ class BCMLA:
         q_lat = sbuf("bcm_qlat", H, R, D_c)
         o_lat = sbuf("bcm_olat", H, R, D_c)
         o = sbuf("bcm_o", R, H * D_v)
-        partial_o = sbuf("bcm_po", programs * splits_cap * block_rows * D_c if dense else 1, dtype = torch.float)
-        partial_ml = sbuf("bcm_ml", programs * splits_cap * block_rows * 2 if dense else 1, dtype = torch.float)
+        if dense:
+            def _mla_po(b, ql):
+                bm = triton.next_power_of_2(ql)
+                bh = min(max(16 // bm, 1), max(1, triton.next_power_of_2(H)))
+                pr = b * triton.cdiv(H, bh)
+                return pr * max(1, min(target // pr, 128)) * bm * bh
+            max_b = 1 if self.index_kpool else MAX_BSZ
+            p_cur = programs * splits_cap * block_rows
+            p_cap = max(p_cur, *(_mla_po(b, ql) for b, ql in ((1, 1), (1, MAX_QLEN), (max_b, 1), (max_b, MAX_QLEN))))
+            partial_o = g_tensor_cache.get(dev, (p_cap * D_c,), torch.float, "bcm_po")[:p_cur * D_c]
+            partial_ml = g_tensor_cache.get(dev, (p_cap * 2,), torch.float, "bcm_ml")[:p_cur * 2]
+        else:
+            partial_o = g_tensor_cache.get(dev, (1,), torch.float, "bcm_po")
+            partial_ml = g_tensor_cache.get(dev, (1,), torch.float, "bcm_ml")
         if self.quant:
             qtmp = sbuf("bcm_qtmp", R, D_c // 32 * self.k_bits, dtype = torch.int)
             stmp = sbuf("bcm_stmp", R, D_c // 32)
@@ -394,9 +405,10 @@ class BCMLA:
         D_c, D_r = self.kv_lora_rank, self.qk_rope_head_dim
         R = bsz * q_len
         R_pad = max(R, 8)   # cuBLASLt picks a ~13x slower kernel below M = 8 (bc_dsa pattern)
+        max_r = MAX_QLEN if self.index_kpool else MAX_BSZ * MAX_QLEN
+        max_r_pad = max(max_r, 8)
         full = self.indexer_mode == "full"
         BLOCK_H = 16
-        N_SPLITS = 16
         hb = -(-H // BLOCK_H)
         # kpool: selection picks topk/P pools, expansion emits raw indices plus up to P-1
         # tail tokens per query row
@@ -409,10 +421,11 @@ class BCMLA:
             sel = kp_pool = 0
             kp = -(-self.index_topk // 32) * 32
 
-        def sbuf(tag, *shape, dtype = torch.half):
+        def sbuf(tag, *shape, dtype = torch.half, r = R, cap_r = max_r):
             n = 1
             for s in shape: n *= s
-            return g_tensor_cache.get_bucketed(dev, n, dtype, tag).view(*shape)
+            cap = (n // r) * max(r, cap_r)
+            return g_tensor_cache.get(dev, (cap,), dtype, tag)[:n].view(*shape)
 
         k_idx_norm = k_plane_append = k_fewq = None
         x_st = kidx = kidx_n = qidx = wts = scores = None
@@ -420,9 +433,9 @@ class BCMLA:
         pr32 = self._pointer_range_32()
         if full:
             Hi, Di = m.index_n_heads, m.index_head_dim
-            x_st = sbuf("bcm_xst", R_pad, self.hidden_size)
+            x_st = sbuf("bcm_xst", R_pad, self.hidden_size, r = R_pad, cap_r = max_r_pad)
             x_st.zero_()
-            kidx = sbuf("bcm_kidxr", R_pad, Di)
+            kidx = sbuf("bcm_kidxr", R_pad, Di, r = R_pad, cap_r = max_r_pad)
             kidx_n = sbuf("bcm_kidxn", R, Di)
             k_idx_norm = _compile_kernel(dev, _mla_idx_norm_kernel,
                 {"k_raw": "*fp16:16", "w": "*fp16:16", "b": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
@@ -439,7 +452,7 @@ class BCMLA:
         k_gate_append = k_pool_update = k_pool_expand = None
         if full and P:
             from .dsa_triton import _dsa_pool_update_kernel
-            gidx = sbuf("bcm_gidx", R_pad, Di)
+            gidx = sbuf("bcm_gidx", R_pad, Di, r = R_pad, cap_r = max_r_pad)
             gidx.zero_()
             k_gate_append = _compile_kernel(dev, _mla_plane_update_kernel, plane_sig,
                 dict(page_size = PAGE_SIZE, D = Di, DST_D = 2 * Di, DST_OFF = Di), 2, 2,
@@ -454,11 +467,12 @@ class BCMLA:
 
         indices = dsa_arr = ws_ml = ws_acc = None
         k_dsa_split = k_dsa_combine = None
+        N_SPLITS = 0
         if regime >= 1:
             if full:
                 Hi, Di = m.index_n_heads, m.index_head_dim
                 qidx = sbuf("bcm_qidx", R, Hi * Di)
-                wts = sbuf("bcm_wts", R_pad, Hi)
+                wts = sbuf("bcm_wts", R_pad, Hi, r = R_pad, cap_r = max_r_pad)
                 wts.zero_()
                 # Scoring covers the full plane capacity every step (bounds written -inf in
                 # kernel), so no stale scores survive from longer contexts
@@ -580,9 +594,15 @@ class BCMLA:
 
             hb = -(-H // BLOCK_H)
             self.dsa_block_h = BLOCK_H
+            sms2 = 2 * _get_sm_count(dev)
+            N_SPLITS = max(1, min(16, sms2 // max(R * hb, 1)))
+            max_ws_units = max(
+                r_ * hb * max(1, min(16, sms2 // max(r_ * hb, 1)))
+                for r_ in range(1, max(R, max_r) + 1)
+            )
             # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
-            ws_ml = sbuf("bcm_dsa_wsml", R * hb * N_SPLITS * BLOCK_H * 2, dtype = torch.float)
-            ws_acc = sbuf("bcm_dsa_wsacc", R * hb * N_SPLITS * BLOCK_H * D_c, dtype = torch.float)
+            ws_ml = g_tensor_cache.get(dev, (max_ws_units * BLOCK_H * 2,), torch.float, "bcm_dsa_wsml")[:R * hb * N_SPLITS * BLOCK_H * 2]
+            ws_acc = g_tensor_cache.get(dev, (max_ws_units * BLOCK_H * D_c,), torch.float, "bcm_dsa_wsacc")[:R * hb * N_SPLITS * BLOCK_H * D_c]
             self.slot_indices[(bsz, q_len)] = indices
 
         self.bc.configure_slot_dsa(
@@ -598,14 +618,14 @@ class BCMLA:
             if self.quant:
                 groups = D_c // 32
                 w_tot = groups * self.k_bits
-                stage_ckv = sbuf("bcm_stage_ckv_q", kp, w_tot, dtype = torch.int)
-                stage_scales = sbuf("bcm_stage_sc", kp, groups, dtype = torch.half)
+                stage_ckv = g_tensor_cache.get(dev, (kp, w_tot), torch.int, "bcm_stage_ckv_q")
+                stage_scales = g_tensor_cache.get(dev, (kp, groups), torch.half, "bcm_stage_sc")
                 c_ptr_t = "*i32:16"
             else:
-                stage_ckv = sbuf("bcm_stage_ckv", kp, D_c, dtype = torch.half)
+                stage_ckv = g_tensor_cache.get(dev, (kp, D_c), torch.half, "bcm_stage_ckv")
                 stage_scales = None
                 c_ptr_t = "*fp16:16"
-            stage_kpe = sbuf("bcm_stage_kpe", kp, D_r, dtype = torch.half) if D_r > 0 else None
+            stage_kpe = g_tensor_cache.get(dev, (kp, D_r), torch.half, "bcm_stage_kpe") if D_r > 0 else None
             stage_bt = g_tensor_cache.get(dev, (npw,), torch.int32, "bcm_stage_bt")
             stage_bt.copy_(torch.arange(npw, dtype = torch.int32, device = dev))
             stage_indices = sbuf("bcm_stage_idx", R, kp, dtype = torch.int32)

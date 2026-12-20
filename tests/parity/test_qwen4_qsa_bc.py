@@ -85,10 +85,11 @@ def test_bc_vs_eager(qsa_attn, cache, device):
             return attn.forward(x, params(pos)).clone()
 
     def bc_indices():
-        """The BC sparse slot's expanded index static (shared bucketed buffer)"""
+        """The BC sparse slot's expanded index static (shared fixed-capacity buffer)"""
+        from exllamav3.modules.attention_fn.bc_attn import MAX_R
         cr, sel = idx.compress_ratio, idx.block_topk
         k_pad = -(-(sel * cr + cr - 1) // 32) * 32
-        return g_tensor_cache.get_bucketed(device, k_pad, torch.int32, "bca_qsa_indices").view(1, k_pad)
+        return g_tensor_cache.get(device, (MAX_R * k_pad,), torch.int32, "bca_qsa_indices")[:k_pad].view(1, k_pad)
 
     def eager_selection(q_idx, pos):
         """Reference selected token set for the single query at pos (fp32 torch, independent of the kernel path)"""

@@ -402,12 +402,16 @@ class AttnResidual(Module):
         return self.bc
 
     def _bc_scratch(self, bc, rows: int) -> torch.Tensor | None:
-        """Scratch for a step of this many rows: a shared static per device (its users finish with it within
-        their call), bucketed by size"""
+        """Scratch for a step of this many rows: sliced from a single fixed max-capacity static per device"""
         sc = self.bc_scratch.get(rows, False)
         if sc is False:
             n = bc.scratch_size(rows)
-            sc = self.bc_scratch[rows] = g_tensor_cache.get_bucketed(self.device, n, torch.float, "attn_res_scratch") if n else None
+            if n:
+                cap = max(n, bc.scratch_size(BC_MAX_ROWS))
+                sc = g_tensor_cache.get(self.device, (cap,), torch.float, "attn_res_scratch")[:n]
+            else:
+                sc = None
+            self.bc_scratch[rows] = sc
         return sc
 
     def _bc_mix(self, x: torch.Tensor, later_pass: bool, normed: bool) -> torch.Tensor:

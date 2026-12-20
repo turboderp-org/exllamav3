@@ -283,11 +283,11 @@ class HyperConnection(Module):
                 chunks = ext.hc_mix_num_chunks(R, H * D)
                 M1 = 2 * H + H * H + 1
                 dev = streams.device
-                partials = g_tensor_cache.get_bucketed(dev, R * chunks * M1, torch.float, "hc_mix_partials").view(R, chunks, M1)
-                post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "hc_post").view(R, H)
-                comb = g_tensor_cache.get_bucketed(dev, R * H * H, torch.float, "hc_comb").view(R, H, H)
-                collapsed = g_tensor_cache.get_bucketed(dev, R * D, torch.half, "hc_coll").view(R, D)
-                normed = g_tensor_cache.get_bucketed(dev, R * D, torch.half, "hc_normed").view(R, D) if fold_norm else None
+                partials = g_tensor_cache.get_scratch(dev, R * chunks * M1, torch.float, "hc_mix_partials", R, _HC_FOLD_MAX_R).view(R, chunks, M1)
+                post = g_tensor_cache.get_scratch(dev, R * H, torch.float, "hc_post", R, _HC_FOLD_MAX_R).view(R, H)
+                comb = g_tensor_cache.get_scratch(dev, R * H * H, torch.float, "hc_comb", R, _HC_FOLD_MAX_R).view(R, H, H)
+                collapsed = g_tensor_cache.get_scratch(dev, R * D, torch.half, "hc_coll", R, _HC_FOLD_MAX_R).view(R, D)
+                normed = g_tensor_cache.get_scratch(dev, R * D, torch.half, "hc_normed", R, _HC_FOLD_MAX_R).view(R, D) if fold_norm else None
                 if self.fn_h is None:
                     self.fn_h = self.fn.half()
                 py, ppost, pcomb = (pend[1].view(R, D), pend[2].view(R, H), pend[3].view(R, H, H)) if pend else (None, None, None)
@@ -815,13 +815,14 @@ class GatedResidual(Module):
                 if wc is not None and wc[0] == ws_key:
                     dots, post0, post1, mixed = wc[1]
                 else:
-                    dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
+                    rmax = self.FUSED_MAX_R
+                    dots = g_tensor_cache.get(dev, (rmax, M, H), torch.float, "gr_mix_dots")[:R]
                     if self.use_combine:
-                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
-                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
+                        post0 = g_tensor_cache.get(dev, (rmax, H), torch.float, "gr_mix_post")[:R]
+                        post1 = g_tensor_cache.get(dev, (rmax, H), torch.float, "gr_mix_post_b")[:R]
                     else:
                         post0 = post1 = None
-                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+                    mixed = g_tensor_cache.get(dev, (rmax, Dh), torch.half, "gr_mix_mixed")[:R]
                     self._ws_cache = (ws_key, (dots, post0, post1, mixed))
                 if post0 is None:
                     post = None
@@ -973,7 +974,7 @@ class GatedResidual(Module):
             if xc is not None and xc[0] == xw_key:
                 xw = xc[1]
             else:
-                xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
+                xw = g_tensor_cache.get(x.device, (self.FUSED_MAX_R, self.hc_mult, self.hidden_size), torch.float, "gr_apply_xw")[:R]
                 self._xw_cache = (xw_key, xw)
         ext.hc_apply(
             x3,

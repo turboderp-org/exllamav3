@@ -345,8 +345,7 @@ class QSAIndexer(Module):
             rows = r1 - r0
             T_slab = min(T, (pos0 + r1) // cr)
             if expand:
-                pool_idx = g_tensor_cache.get_bucketed(dev, rows * kp, torch.int32, "qsa_sel_pool") \
-                    .view(rows, kp)
+                pool_idx = g_tensor_cache.get(dev, (self.SEL_SLAB, kp), torch.int32, "qsa_sel_pool")[:rows]
             else:
                 pool_idx = out_rows[r0 : r1]
             q_slab = q_rows[r0 : r1]

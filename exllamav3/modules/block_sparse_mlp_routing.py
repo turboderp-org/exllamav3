@@ -46,13 +46,15 @@ def _routing_buffers(cfg, bsz, device):
     static cache is meant to hold only small buffers)."""
     E, K = cfg.num_experts, cfg.num_experts_per_tok
     if bsz <= ROUTING_CACHE_ROWS:
-        ws = lambda numel, dtype, tag: g_tensor_cache.get_bucketed(device, numel, dtype, tag)
-    else:
-        ws = lambda numel, dtype, tag: torch.empty((numel,), dtype = dtype, device = device)
+        return (
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, E), cfg.logits_dtype, "moe_route_logits")[:bsz],
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.long, "moe_route_sel")[:bsz],
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.half, "moe_route_w")[:bsz],
+        )
     return (
-        ws(bsz * E, cfg.logits_dtype, "moe_route_logits").view(bsz, E),
-        ws(bsz * K, torch.long, "moe_route_sel").view(bsz, K),
-        ws(bsz * K, torch.half, "moe_route_w").view(bsz, K),
+        torch.empty((bsz, E), dtype = cfg.logits_dtype, device = device),
+        torch.empty((bsz, K), dtype = torch.long, device = device),
+        torch.empty((bsz, K), dtype = torch.half, device = device),
     )
 
 # Score activations for the nogroup routing kernels (must match routing.cu)

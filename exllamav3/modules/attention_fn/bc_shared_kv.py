@@ -129,15 +129,22 @@ class BCSharedKVAttn:
                                     pointer_range_32 = ROCM)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
         R = bsz * q_len
-        q = g_tensor_cache.get(dev, (bsz, q_len, qh, hd), torch.half, "bcs_q")
-        o = g_tensor_cache.get(dev, (bsz, q_len, qh, hd), torch.half, "bcs_o")
-        partial_o = g_tensor_cache.get_bucketed(dev, programs * splits_cap * block_rows * hd_pad, torch.float, "bcs_po")
-        partial_ml = g_tensor_cache.get_bucketed(dev, programs * splits_cap * block_rows * 2, torch.float, "bcs_ml")
+        q = g_tensor_cache.get(dev, (MAX_R, qh, hd), torch.half, "bcs_q")[:R].view(bsz, q_len, qh, hd)
+        o = g_tensor_cache.get(dev, (MAX_R, qh, hd), torch.half, "bcs_o")[:R].view(bsz, q_len, qh, hd)
+        sms2 = 2 * _get_sm_count(dev)
+        def _po_elems(b, ql):
+            br, hb = decode_row_layout(ql, qh // kvh, hd_pad)
+            pr = b * kvh * hb
+            return pr * max(1, min(sms2 // pr, 128)) * br
+        p_cur = programs * splits_cap * block_rows
+        p_cap = max(p_cur, *(_po_elems(b, ql) for b, ql in ((1, 1), (1, MAX_QLEN), (MAX_BSZ, 1), (MAX_BSZ, MAX_QLEN))))
+        partial_o = g_tensor_cache.get(dev, (p_cap * hd_pad,), torch.float, "bcs_po")[:p_cur * hd_pad]
+        partial_ml = g_tensor_cache.get(dev, (p_cap * 2,), torch.float, "bcs_ml")[:p_cur * 2]
         xp = yp = None
         if self.hidden_padded != self.hidden_size:
-            xp = g_tensor_cache.get(dev, (R, self.hidden_padded), torch.half, "bcs_xp")
+            xp = g_tensor_cache.get(dev, (MAX_R, self.hidden_padded), torch.half, "bcs_xp")[:R]
             xp.zero_()
-            yp = g_tensor_cache.get(dev, (R, self.hidden_padded), self.o_dtype or torch.half, "bcs_yp")
+            yp = g_tensor_cache.get(dev, (MAX_R, self.hidden_padded), self.o_dtype or torch.half, "bcs_yp")[:R]
         self.bc.configure_slot(
             bsz, q_len, q, o, partial_o, partial_ml, k_split, k_combine, block_n, splits_cap, programs, xp, yp,
         )

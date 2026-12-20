@@ -88,8 +88,7 @@ class LinearFP16:
             # first. cuBLAS re-reads B once per m-tile, so computing straight from the zero-copy
             # alias multiplies the PCIe traffic by ~m/128 (measured 56x wall time on a large
             # tower at m ~4k); a single async H2D pass then a normal GEMM costs one transfer
-            from ...util.tensor import g_tensor_cache
-            weight = g_tensor_cache.get_bucketed(x.device, pinned.numel(), pinned.dtype, "fp16_pin_stage").view(pinned.shape)
+            weight = torch.empty(pinned.shape, dtype = pinned.dtype, device = x.device)
             weight.copy_(pinned, non_blocking = True)
         if dtype == x.dtype:
             torch.matmul(x, weight, out = y)

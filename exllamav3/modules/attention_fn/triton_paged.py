@@ -3128,9 +3128,9 @@ def paged_attn_triton_prefill(
 
             far_bm = 128
             if need_far:
-                far_acc = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads * hd_pad, torch.float32, "pfr_acc")
-                far_m = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_m")
-                far_l = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_l")
+                far_acc = torch.empty((bsz * q_len * n_q_heads * hd_pad,), dtype = torch.float32, device = q.device)
+                far_m = torch.empty((bsz * q_len * n_q_heads,), dtype = torch.float32, device = q.device)
+                far_l = torch.empty((bsz * q_len * n_q_heads,), dtype = torch.float32, device = q.device)
                 blackwell_far = not ROCM and device_capability(q.device)[0] >= 10
                 far_cands = (
                     [(128, 32, 4, 3), (128, 64, 8, 2), (128, 32, 8, 2), (128, 32, 4, 2), (128, 32, 8, 1), (64, 32, 4, 1)]

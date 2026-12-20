@@ -433,7 +433,7 @@ def vram_accounting(model, cache = None, generator = None, devices = None) -> li
     tag_of = {}
     for key, (refc, v) in g_tensor_cache.cache.items():
         if v.is_cuda and v.device in dev_set:
-            mark([v], "statics"); tag_of[_storage_key(v)] = key.split("/")[-1]
+            mark([v], "statics"); tag_of[_storage_key(v)] = key[-1] if isinstance(key, tuple) else key.split("/")[-1]
     if generator is not None:
         ts = []
         _walk_tensors(generator, ts, {id(model), id(cache)}, {})

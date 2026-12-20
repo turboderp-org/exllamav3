@@ -430,7 +430,26 @@ class BCAttn:
             )
             self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
-        self.static_caps = {}
+        self._init_static_caps()
+
+    def _init_static_caps(self):
+        """Fixed max-capacity bounds across all served (bsz, q_len, regime) slots so every slot slices from
+        one static backing per tag (no multi-bucket growth and predictable upfront VRAM)."""
+        regimes = (0, 1) if self.qsa else (0,)
+        if self.hot is None:
+            self._cap_r = MAX_R
+            corners = ((1, 1), (1, MAX_QLEN), (MAX_BSZ, 1), (MAX_BSZ, MAX_QLEN))
+            sizes = [self._partial_sizes(b, q, r) for r in regimes for b, q in corners]
+        else:
+            served = [
+                (b, q, r) for r in regimes
+                for b in range(1, DECODE_MAX_BSZ + 1) for q in range(1, MAX_QLEN + 1)
+                if decode_slot_ok(b, q) and self._hot_serves(b, q, r)
+            ]
+            self._cap_r = max((b * q for b, q, _ in served), default = 1)
+            sizes = [self._partial_sizes(b, q, r) for b, q, r in served] or [(1, 1)]
+        self._cap_po = max(po for po, _ in sizes)
+        self._cap_ml = max(ml for _, ml in sizes)
 
     def autosplit_prepare(self):
         """Configure slots whose statics bound every served decode shape before autosplit measures."""
@@ -441,16 +460,11 @@ class BCAttn:
                     self._configure(b, q, True, r)
             return
         slots = []
-        caps = self.static_caps
         for r in regimes:
             served = [
                 (b, q) for b in range(1, DECODE_MAX_BSZ + 1) for q in range(1, MAX_QLEN + 1)
                 if decode_slot_ok(b, q) and self._hot_serves(b, q, r)
             ]
-            for b, q in served:
-                pn_o, pn_ml = self._partial_sizes(b, q, r)
-                caps["bca_po"] = max(caps.get("bca_po", 0), pn_o)
-                caps["bca_ml"] = max(caps.get("bca_ml", 0), pn_ml)
             for key in (lambda s: (s[0] * s[1], s[0]), lambda s: (s[0], s[0] * s[1])):
                 slot = (*max(served, key = key), r) if served else None
                 if slot is not None and slot not in slots:
@@ -476,17 +490,13 @@ class BCAttn:
         hd_pad, _, _, _, block_rows, programs, splits_cap = self._dense_geometry(bsz, q_len)
         return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
 
-    def _bucketed(self, tag: str, numel: int, dtype: torch.dtype) -> torch.Tensor:
-        if self.hot is not None:
-            nb = max(numel, self.static_caps.get(tag, 0))
-            self.static_caps[tag] = nb
-            return g_tensor_cache.get_bucketed(self.device, nb, dtype, tag)[:numel]
-        return g_tensor_cache.get_bucketed(self.device, numel, dtype, tag)
+    def _static_flat(self, tag: str, numel: int, cap: int, dtype: torch.dtype) -> torch.Tensor:
+        return g_tensor_cache.get(self.device, (max(numel, cap),), dtype, tag)[:numel]
 
-    def _static(self, tag: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
-        if self.hot is not None:
-            return self._bucketed(tag, math.prod(shape), dtype).view(shape)
-        return g_tensor_cache.get(self.device, shape, dtype, tag)
+    def _static_r(self, tag: str, shape: tuple, r: int, dtype: torch.dtype) -> torch.Tensor:
+        numel = math.prod(shape)
+        cap = (numel // r) * max(r, self._cap_r)
+        return g_tensor_cache.get(self.device, (cap,), dtype, tag)[:numel].view(shape)
 
     def _pointer_range_32(self) -> bool:
         """Whether the split kernels may assume 32-bit buffer offsets (AMD buffer loads): every
@@ -617,29 +627,29 @@ class BCAttn:
         if self.gate_mode == 2:
             # Full gate: one (2, R, n) buffer; q is its first slice so the fused q+g mgemm can
             # write both halves in one pass
-            gate_a = self._static("bca_qg", (2, R, qh * hd), torch.half)
+            gate_a = self._static_r("bca_qg", (2, R, qh * hd), R, torch.half)
             if (qh * hd) % 8 == 0:
                 assert gate_a[1].data_ptr() % 16 == 0, "BC_Attention: gate slice must be 16-byte aligned"
             q = gate_a[0].view(bsz, q_len, qh, hd)
         else:
-            q = self._static("bca_q", (bsz, q_len, qh, hd), torch.half)
+            q = self._static_r("bca_q", (bsz, q_len, qh, hd), R, torch.half)
             if self.gate_mode == 1:
                 # Headwise gate: one fp16 value per head
-                gate_a = self._static("bca_gh", (R, qh), torch.half)
+                gate_a = self._static_r("bca_gh", (R, qh), R, torch.half)
             elif self.gate_mode == 3:
-                gate_a = self._static("bca_qgi", (R, 2 * qh * hd), torch.half)
-                gate_b = self._static("bca_g", (R, qh * hd), torch.half)
-        kv = self._static("bca_kv", (2, R, kvh * hd), torch.half)
+                gate_a = self._static_r("bca_qgi", (R, 2 * qh * hd), R, torch.half)
+                gate_b = self._static_r("bca_g", (R, qh * hd), R, torch.half)
+        kv = self._static_r("bca_kv", (2, R, kvh * hd), R, torch.half)
         if not self.quant:
             assert kv[0].data_ptr() % 16 == 0, "BC_Attention: k slice must be 16-byte aligned"
             if hd % 8 == 0:
                 assert kv[1].data_ptr() % 16 == 0, "BC_Attention: v slice must be 16-byte aligned"
         # Attention output in o_proj's input layout: v_head_dim lanes per head (the combine
         # kernel drops the padded V lanes of an asymmetric module)
-        o = self._static("bca_o", (bsz, q_len, qh, self.v_head_dim), torch.half)
+        o = self._static_r("bca_o", (bsz, q_len, qh, self.v_head_dim), R, torch.half)
         pn_o, pn_ml = self._partial_sizes(bsz, q_len, regime)
-        partial_o = self._bucketed("bca_po", pn_o, torch.float)
-        partial_ml = self._bucketed("bca_ml", pn_ml, torch.float)
+        partial_o = self._static_flat("bca_po", pn_o, self._cap_po, torch.float)
+        partial_ml = self._static_flat("bca_ml", pn_ml, self._cap_ml, torch.float)
 
         # Padded hidden dim: zero-padded input staging and padded o_proj output. The pad columns
         # of xp are zeroed here and never written afterwards (the graph copies only the exact
@@ -647,10 +657,10 @@ class BCAttn:
         # for captured cublas nodes), without the padded output
         xp, yp = None, None
         if self.hidden_padded != self.hidden_size or self.g_weight is not None or self.qsa_dsa:
-            xp = self._static("bca_xp", (R, self.hidden_padded), torch.half)
+            xp = self._static_r("bca_xp", (R, self.hidden_padded), R, torch.half)
             xp.zero_()
         if self.hidden_padded != self.hidden_size:
-            yp = self._static("bca_yp", (R, self.hidden_padded), self.o_dtype or torch.half)
+            yp = self._static_r("bca_yp", (R, self.hidden_padded), R, self.o_dtype or torch.half)
 
         self.bc.configure_slot(
             bsz, q_len, regime,
@@ -670,13 +680,13 @@ class BCAttn:
             kvc = dyn = rel_st = rel = qsinks = None
             if self.kv_conv:
                 kc = self.module.k_conv
-                kvc = g_tensor_cache.get(dev, (2, R, kvh * hd), torch.half, "bca_kvc")
+                kvc = self._static_r("bca_kvc", (2, R, kvh * hd), R, torch.half)
                 if kc.dynamic:
-                    dyn = g_tensor_cache.get(dev, (2, R, kc.num_heads * kc.kernel_size), torch.float, "bca_dyn")
+                    dyn = self._static_r("bca_dyn", (2, R, kc.num_heads * kc.kernel_size), R, torch.float)
             if self.per_query:
                 rb = self.module.rel_bias
-                rel_st = g_tensor_cache.get(dev, (R, qh * rb.d_rel), torch.half, "bca_relst")
-                qsinks = g_tensor_cache.get(dev, (R, qh), torch.float, "bca_qsinks")
+                rel_st = self._static_r("bca_relst", (R, qh * rb.d_rel), R, torch.half)
+                qsinks = self._static_r("bca_qsinks", (R, qh), R, torch.float)
             self.bc.configure_slot_extras(bsz, q_len, regime, kvc, dyn, rel_st, rel, qsinks)
 
     # ---- QSA -----------------------------------------------------------------------------------
@@ -725,7 +735,7 @@ class BCAttn:
         R = bsz * q_len
 
         def sbuf(tag, *shape, dtype = torch.half):
-            return self._bucketed(tag, math.prod(shape), dtype).view(*shape)
+            return self._static_r(tag, shape, R, dtype)
 
         pr32 = self._pointer_range_32()
         dsa_qin = dsa_knorm = None

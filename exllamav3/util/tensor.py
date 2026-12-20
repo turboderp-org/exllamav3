@@ -230,45 +230,41 @@ class GTensorCache:
         self.cache = {}
         self.gen = 0
 
-    def make_key(self, device, shape, dtype, x):
-        device = torch.device(device)
-        return f"{device}/{str(shape)}/{str(dtype)}/{x}"
-
     def get(self, device, shape, dtype, x = ""):
-        key = self.make_key(device, shape, dtype, x)
-        if key not in self.cache:
-            refc, v = (0, torch.empty(shape, dtype = dtype, device = device))
-        else:
-            refc, v = self.cache[key]
+        if type(device) is not torch.device:
+            device = torch.device(device)
+        tshape = shape if type(shape) is tuple else tuple(shape)
+        key = (device, tshape, dtype, x)
+        entry = self.cache.get(key)
+        if entry is None:
+            v = torch.empty(tshape, dtype = dtype, device = device)
+            self.cache[key] = (1, v)
+            return v
+        refc, v = entry
         self.cache[key] = (refc + 1, v)
         return v
 
-    def get_bucketed(self, device, numel, dtype, x = ""):
-        """Flat backing rounded up to the next power of two, sliced to numel. For workspaces
-        whose size is parameterized by a runtime shape (batch size, query length, split
-        count): nearby sizes share one kept entry instead of ratcheting a new allocation per
-        distinct size, and the total kept per tag is bounded by 2x the largest use."""
-        nb = 1 << max(numel - 1, 0).bit_length()
-        return self.get(device, (nb,), dtype, x)[:numel]
-
     def get_scratch(self, device, numel, dtype, x, rows: int, static_rows: int | None = None):
         """Flat workspace of numel elements for one call processing `rows` rows. Decode-class calls (rows up to
-        static_rows, default SCRATCH_STATIC_ROWS) take a kept bucketed backing (get_bucketed); larger calls allocate
-        through the caching allocator, rounded up to a power of two so the freed block is reused across chunk sizes
-        and context lengths instead of one segment being cached per size. Must not be used for buffers a CUDA graph
-        captures (those have to stay static at any size)"""
+        static_rows, default SCRATCH_STATIC_ROWS) reuse a single kept backing per (device, dtype, tag), growing
+        it in place if a larger decode call arrives; larger calls allocate transiently through the caching
+        allocator (rounded up to a power of two so freed blocks reuse across chunk sizes). Must not be used for
+        buffers a CUDA graph captures (those allocate at fixed max capacity via get())."""
+        if type(device) is not torch.device:
+            device = torch.device(device)
         if rows <= (self.SCRATCH_STATIC_ROWS if static_rows is None else static_rows):
-            return self.get_bucketed(device, numel, dtype, x)
-        nb = 1 << max(numel - 1, 0).bit_length()
+            key = (device, None, dtype, x)
+            entry = self.cache.get(key)
+            if entry is not None:
+                refc, v = entry
+                if v.numel() >= numel:
+                    self.cache[key] = (refc + 1, v)
+                    return v[:numel]
+            v = torch.empty((numel,), dtype = dtype, device = device)
+            self.cache[key] = (1, v)
+            return v
+        nb = 1 << (numel - 1).bit_length() if numel > 1 else 1
         return torch.empty((nb,), dtype = dtype, device = device)[:numel]
-
-    # def drop(self, device, shape, dtype, x = ""):
-    #     key = self.make_key(device, shape, dtype, x)
-    #     refc, v = self.cache[key]
-    #     if refc == 1:
-    #         del self.cache[key]
-    #     else:
-    #         self.cache[key] = (refc - 1, v)
 
     def drop_all(self):
         self.cache.clear()
