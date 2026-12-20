@@ -807,23 +807,41 @@ void exl3_gemv_mr_fused_single
 
     const int num_k_tiles = size_k / 16;
     const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
-    const int kb0 = exl3_uni(warp_id) * chunk;
-    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
-    if (kb0 < kb1)
+    if ((chunk & 7) == 0)
     {
-        const int s0 = kb0 / 8;
-        const int s1 = (kb1 + 7) / 8;
+        // Each wave's K-chunk starts and ends on a 128-element (8-tile) segment boundary,
+        // so waves rotate disjoint segments into LDS and need only a wavefront barrier.
+        const int kb0 = exl3_uni(warp_id) * chunk;
+        const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+        if (kb0 < kb1)
+        {
+            const int s0 = kb0 / 8;
+            const int s1 = (kb1 + 7) / 8;
+            for (int row = 0; row < size_m; ++row)
+                for (int seg = s0; seg < s1; ++seg)
+                {
+                    const int64_t off = (int64_t) row * size_k + seg * 128;
+                    exl3_gemv_had_in_128(A + off, sh_a + off, suh + seg * 128, lane);
+                }
+        }
+        // The wave's LDS writes before its reads (cross-lane, same wave)
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    }
+    else
+    {
+        // Chunk boundaries straddle 128-element Hadamard segments: assign disjoint segments
+        // round-robin across waves and synchronize the block before reading sh_a.
+        const int num_segs = size_k / 128;
         for (int row = 0; row < size_m; ++row)
-            for (int seg = s0; seg < s1; ++seg)
+            for (int seg = warp_id; seg < num_segs; seg += WARPS_PER_BLOCK)
             {
                 const int64_t off = (int64_t) row * size_k + seg * 128;
                 exl3_gemv_had_in_128(A + off, sh_a + off, suh + seg * 128, lane);
             }
+        __syncthreads();
     }
-    // The wave's LDS writes before its reads (cross-lane, same wave)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
 
     exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M, true>
     (
