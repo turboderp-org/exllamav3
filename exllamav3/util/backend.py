@@ -46,12 +46,40 @@ INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 # INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
 INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
-# Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
-# rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
-# tile instances apply to it
+# Fused MoE prefill kernel: on RDNA3 and earlier the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh)
+# pipelines and tiles rows up to 512 without the batched reconstruct tier. On RDNA4 (gfx12+) and CUDA,
+# handing experts above 128 rows to the batched reconstruct tier (moe_batch_recon.py) is substantially
+# faster (+15-31% prefill on gfx1201) and shrinks the fused-tier scratch buffers by 4x. Per-device
+# helpers avoid initializing CUDA/HIP at import time; the module constants remain for compatibility.
 MOE_FUSED_ROWS = int(_env("EXL3_MOE_FUSED_ROWS", 128, 512))
 MOE_BATCH_RECON = _env("EXL3_MOE_BATCH_RECON", 1, 0) != "0"
 MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
+
+
+def moe_batch_recon(device = None) -> bool:
+    """Whether the batched reconstruct tier handles MoE prefill experts above moe_fused_rows(device).
+    Explicit EXL3_MOE_BATCH_RECON overrides; enabled by default on CUDA and RDNA4 (gfx12+), off on earlier ROCm."""
+    env = os.environ.get("EXL3_MOE_BATCH_RECON")
+    if env is not None:
+        return env != "0"
+    if not ROCM:
+        return True
+    if device is None and not torch.cuda.is_available():
+        return False
+    return gfx_arch(0 if device is None else device).startswith("gfx12")
+
+
+def moe_fused_rows(device = None) -> int:
+    """Fused MoE prefill row cap per expert before handing off to batched/per-expert reconstruct.
+    Explicit EXL3_MOE_FUSED_ROWS overrides; 128 on CUDA and RDNA4 (gfx12+), 512 on earlier ROCm."""
+    env = os.environ.get("EXL3_MOE_FUSED_ROWS")
+    if env is not None:
+        return int(env)
+    if not ROCM:
+        return 128
+    if device is None and not torch.cuda.is_available():
+        return 512
+    return 128 if gfx_arch(0 if device is None else device).startswith("gfx12") else 512
 
 # CPU MoE handoff (model/moe_cpu_host.py, cpu/moe_handoff.cu): stream memory operations for the flag waits and
 # writes on CUDA. On ROCm, hipStreamWriteValue64 / hipStreamWaitValue64 do not reliably order the slot copies
