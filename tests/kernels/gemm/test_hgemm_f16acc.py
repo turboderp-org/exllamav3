@@ -5,6 +5,10 @@ exactly, rejects unsafe views, and (on GeForce Blackwell, where hgemm_recon/hgem
 bit-identical through the dispatching entry points, also under CUDA graph replay.
 """
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -142,6 +146,87 @@ def test_empty_f16acc(device, dtype, batch, M, N, K):
         ext.hgemm_f16acc(a[..., :0], torch.empty((batch, 0, 100), dtype = torch.half, device = device),
                          torch.empty((batch, M, 100), dtype = dtype, device = device))
     _device_still_works(device)
+
+
+@pytest.mark.cc(7, 5)
+@pytest.mark.cc_max(7, 5)
+@pytest.mark.parametrize("env_mode,expected_status", [(None, 0), ("0", 0), ("1", 1)])
+def test_f16acc_sm75_env_and_dispatch_boundary(env_mode, expected_status):
+    """
+    On Turing (sm_75), hgemm_f16acc defaults to opt-in (auto=0) on both datacenter (T4) and GeForce (2080 Ti).
+    With EXL3_HGEMM_F16ACC=1, hgemm_recon dispatches only for batch == 1, M in [96, 128], and single-wave
+    Config<64, true> grid (0.5 * SMs <= blocks <= SMs); everything else falls back to cuBLAS (ext.hgemm).
+    Each mode runs in a fresh interpreter because g_enabled[device] is cached per process.
+    """
+    script = r"""
+import os, torch
+from exllamav3.ext import exllamav3_ext as ext
+
+dev = torch.cuda.current_device()
+props = torch.cuda.get_device_properties(dev)
+assert (props.major, props.minor) == (7, 5)
+status = ext.hgemm_f16acc_status(dev)
+expected = int(os.environ["_EXPECTED_STATUS"])
+assert status == expected, f"got status={status}, expected={expected}"
+
+sms = props.multi_processor_count
+# Single-wave Config<64, true> N % 128 == 0: 4096 (64 blocks) on 68-SM 2080 Ti, 2560 (40 blocks) on 40-SM T4
+win_n = 4096 if 64 <= sms <= 128 else ((sms * 64) // 128) * 128
+if win_n // 64 * 2 < sms:
+    win_n = None
+K = 4096
+torch.manual_seed(20261220)
+
+def check_case(M, N, expect_f16acc, batched=False):
+    if batched:
+        a = torch.randn((2, M, K), device="cuda", dtype=torch.half) * 0.25
+        b = torch.randn((2, K, N), device="cuda", dtype=torch.half) * 0.25
+        c_rec = torch.empty((2, M, N), device="cuda", dtype=torch.half)
+        c_f16 = torch.empty_like(c_rec)
+        c_ref = torch.empty_like(c_rec)
+        ext.hgemm_batched(a, b, c_rec)
+        ext.hgemm_f16acc(a, b, c_f16)
+        for i in range(2):
+            ext.hgemm(a[i], b[i], c_ref[i])
+    else:
+        a = torch.randn((M, K), device="cuda", dtype=torch.half) * 0.25
+        b = torch.randn((K, N), device="cuda", dtype=torch.half) * 0.25
+        c_rec = torch.empty((M, N), device="cuda", dtype=torch.half)
+        c_f16 = torch.empty_like(c_rec)
+        c_ref = torch.empty_like(c_rec)
+        ext.hgemm_recon(a, b, c_rec)
+        ext.hgemm_f16acc(a, b, c_f16)
+        ext.hgemm(a, b, c_ref)
+    assert not torch.equal(c_f16.view(torch.int16), c_ref.view(torch.int16)), "non-discriminating fixture"
+    if expect_f16acc:
+        assert torch.equal(c_rec.view(torch.int16), c_f16.view(torch.int16)), f"expected f16acc for M={M} N={N}"
+    else:
+        assert torch.equal(c_rec.view(torch.int16), c_ref.view(torch.int16)), f"expected cuBLAS for M={M} N={N}"
+
+if win_n is not None:
+    check_case(64, win_n, False)
+    check_case(96, win_n, expected == 1)
+    check_case(128, win_n, expected == 1)
+    check_case(160, win_n, False)
+    check_case(512, win_n, False)
+    check_case(128, win_n, False, batched=True)
+
+if sms < 64:
+    # 64 blocks > 40 SMs on Tesla T4: must fall back even with EXL3_HGEMM_F16ACC=1
+    check_case(128, 4096, False)
+# Multi-wave N (172 blocks > SMs on both 40-SM T4 and 68-SM 2080 Ti) must fall back
+check_case(128, 11008, False)
+"""
+    import pathlib
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env = os.environ.copy()
+    env.pop("EXL3_HGEMM_F16ACC", None)
+    env["PYTHONPATH"] = os.pathsep.join([p for p in [repo_root, env.get("PYTHONPATH", "")] if p])
+    if env_mode is not None:
+        env["EXL3_HGEMM_F16ACC"] = env_mode
+    env["_EXPECTED_STATUS"] = str(expected_status)
+    res = subprocess.run([sys.executable, "-c", script], env = env, capture_output = True, text = True)
+    assert res.returncode == 0, f"env_mode={env_mode} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])

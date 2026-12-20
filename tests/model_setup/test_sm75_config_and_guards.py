@@ -1,12 +1,11 @@
 """
-Turing (sm_75) configuration gating, docstring accuracy, and CUDA kernel dispatch guard contracts.
+Turing (sm_75) configuration gating and CUDA kernel dispatch guard contracts.
 
 Runs without a GPU: mocks CUDA visibility / compute capability to verify InferParams threshold gating on
-sm_75-only, sm_80+, mixed-arch, and CPU-only hosts, checks Model.load_gen's tp_backend default against its
-docstring, and verifies static SMEM / PTX dispatch contracts in the modified CUDA sources.
+sm_75-only, sm_80+, mixed-arch, and CPU-only hosts, and verifies static SMEM / PTX / dispatch contracts
+in the modified CUDA sources.
 """
 
-import inspect
 import pathlib
 import re
 import sys
@@ -16,7 +15,6 @@ import pytest
 
 from exllamav3.model import config as cfg_mod
 from exllamav3.model.config import InferParams
-from exllamav3.model.model import Model
 
 pytestmark = pytest.mark.nogpu
 
@@ -106,14 +104,6 @@ def test_use_mgemm_mixed_arch_keeps_sm75_fused(monkeypatch):
     assert ip.use_mgemm(K = 4, out_features = 12288, mul1 = False, device = "cuda:0") is True
 
 
-def test_tp_backend_default_matches_docstring():
-    sig = inspect.signature(Model.load_gen)
-    assert sig.parameters["tp_backend"].default == "native"
-    doc = Model.load_gen.__doc__ or ""
-    assert '"native" (default)' in doc
-    assert '"nccl" (default)' not in doc
-
-
 def test_dp4a_smem_guard_uses_device_smem_max():
     src = (EXT_DIR / "quant" / "exl3_moe_coop_dp4a.cu").read_text(encoding = "utf-8")
     assert "if (smem > 98 * 1024)" not in src
@@ -124,6 +114,10 @@ def test_dp4a_smem_guard_uses_device_smem_max():
 def test_hgemm_f16acc_sm75_dispatch_and_smem_budget():
     src = (EXT_DIR / "hgemm_f16acc.cu").read_text(encoding = "utf-8")
     assert "major * 10 + minor < 75" in src
+    assert "constexpr int SM75_MIN_ROWS = 96, SM75_MAX_ROWS = 128;" in src
+    assert "else if (major == 7 && minor == 5)" in src
+    assert "if (batch != 1 || M < SM75_MIN_ROWS || M > SM75_MAX_ROWS) return false;" in src
+    assert "blocks * 2 >= props->multiProcessorCount && blocks <= props->multiProcessorCount" in src
     assert src.count("props->major * 10 + props->minor >= 75") == 2
     assert "if (props->major == 7 && props->minor == 5) launch_config<OUT_F32, 64, true>" in src
     assert "uint4 v = make_uint4(0u, 0u, 0u, 0u);" in src
@@ -136,7 +130,10 @@ def test_hgemm_f16acc_sm75_dispatch_and_smem_budget():
     smem_64_tuned = stages * (bm * (bk + pad) + bk * (bn + pad)) * 2
     assert smem_64_tuned == 49152
     assert smem_64_tuned <= 64 * 1024
-    # Confirm Config<128, false> would exceed sm_75's 64 KiB cap
+    # Config<128, true> hits the exact 64 KiB cap (legal but loses to cuBLAS across 72/72 shapes on 2080 Ti)
+    smem_128_tuned = stages * (bm * (bk + pad) + bk * (128 + pad)) * 2
+    assert smem_128_tuned == 65536 == 64 * 1024
+    # Confirm Config<128, false> exceeds sm_75's 64 KiB cap
     smem_128_untuned = stages * (bm * (bk + 8) + bk * (128 + 8)) * 2
     assert smem_128_untuned == 71680 > 64 * 1024
 

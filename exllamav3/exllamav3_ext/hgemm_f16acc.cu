@@ -39,6 +39,7 @@ constexpr int AS_STRIDE = BK + PAD, BS_STRIDE = BN + PAD;
 constexpr int A_STAGE = BM * AS_STRIDE, B_STAGE = BK * BS_STRIDE;
 constexpr size_t SMEM_BYTES = (size_t) STAGES * (A_STAGE + B_STAGE) * sizeof(half);
 constexpr int MIN_ROWS = 384;
+constexpr int SM75_MIN_ROWS = 96, SM75_MAX_ROWS = 128;
 
 // Preserve the existing configuration on pre-Blackwell GPUs. The two tuned layouts
 // share the 32-term partial-sum interval and differ only in scheduling and storage.
@@ -432,6 +433,17 @@ bool enabled(int device)
         on = 0;
     else if (env && std::strcmp(env, "1") == 0)
         on = 1;
+    else if (major == 7 && minor == 5)
+    {
+        // Turing (sm_75) defaults to opt-in (EXL3_HGEMM_F16ACC=1):
+        // - Datacenter T4 (40 SMs): rate probe ratio is 1.0002 (< 1.5), loses 71/72 shapes.
+        // - GeForce RTX 2080 Ti (68 SMs): rate probe ratio is 1.9918 (>= 1.5), yet Config<64, true>
+        //   (48 KiB, 252 regs, 4 warps/SM = 12.5% occ) loses 65/72 shapes (0.46-0.87x outside
+        //   wave-aligned M in [96, 128], N=4096 where it wins 1.26-1.36x). Config<128, true>
+        //   (64 KiB, 236 regs, 8 warps/SM = 25% occ) reaches 45.95 TF vs cuBLAS 58.3 TF (0.79x,
+        //   0/72 wins) due to synchronous uint4 loads (no cp.async) and missing add.rn.f32.f16.
+        on = 0;
+    }
     else
     {
         // Auto: enable where the fp16-accumulator MMA is at least 1.5x faster than the
@@ -526,9 +538,17 @@ static bool worthwhile(const at::Tensor& a, const at::Tensor& b)
         // The measured small-M and batched wins include grids below one block per SM.
         return blocks * 2 >= props->multiProcessorCount;
     }
+    if (props->major == 7 && props->minor == 5)
+    {
+        // Opt-in EXL3_HGEMM_F16ACC=1 on sm_75: restrict to the measured single-wave Config<64, true>
+        // win window (batch == 1, M in [96, 128], 0.5*SMs <= blocks <= SMs; e.g. N=4096 on 68-SM
+        // RTX 2080 Ti -> 64 blocks, 1.26-1.36x). Reject M < 96, M > 128, batched, and multi-wave N.
+        if (batch != 1 || M < SM75_MIN_ROWS || M > SM75_MAX_ROWS) return false;
+        int64_t blocks = ((M + BM - 1) / BM) * (N / 64);
+        return blocks * 2 >= props->multiProcessorCount && blocks <= props->multiProcessorCount;
+    }
     if (M < MIN_ROWS) return false;
-    const int tile_n = (props->major == 7 && props->minor == 5) ? 64 : BN;
-    int64_t blocks = ((M + BM - 1) / BM) * (N / tile_n) * batch;
+    int64_t blocks = ((M + BM - 1) / BM) * (N / BN) * batch;
     return blocks >= props->multiProcessorCount;
 }
 
@@ -574,8 +594,10 @@ template <bool OUT_F32>
 static void launch(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream,
                    const at::Tensor* tiles = nullptr)
 {
-    // Turing (sm_75) caps dynamic shared memory at 64 KiB: Config<128, false> needs 70 KiB and
-    // Config<128, true> sits exactly at 64 KiB, whereas Config<64, true> needs 48 KiB (16 KiB headroom).
+    // Turing (sm_75) caps dynamic shared memory at 64 KiB: Config<128, false> needs 70 KiB (illegal),
+    // Config<128, true> is legal at exactly 64 KiB (236 regs, 8 warps/SM) and beats Config<64, true>
+    // by 1.18-1.26x at M >= 160 (45.95 TF max) yet still loses to cuBLAS (58.3 TF, 0.79x, 0/72 wins)
+    // and hurts at M=96..128 (0.58-0.62x). Keep Config<64, true> (48 KiB, 16 KiB headroom) for sm_75.
     // Ada (sm_89) runs the narrow tuned layout for every shape: its smaller L2 favours the
     // 128x64 tile with the wider raster group, while Ampere loses with it (issue #384)
     const auto* props = at::cuda::getDeviceProperties(a.device().index());

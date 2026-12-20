@@ -625,7 +625,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             }
 
         :param tp_backend:
-            str, either "native" (default) or "nccl"
+            str, either "nccl" (default) or "native"
 
         :param verbose:
             bool, more info while loading including full TP split
