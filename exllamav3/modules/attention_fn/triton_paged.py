@@ -3394,12 +3394,13 @@ def paged_attn_triton_prefill(
     # (HIP reports the gfx generation as the major version, so the threshold only applies to CUDA)
     cc = device_capability(q.device) if not ROCM else (0, 0)
     blackwell = not ROCM and cc[0] >= 10
-    # Consumer Blackwell (sm_120) runs f16->f16 MMA at 2x the throughput of f16->f32 MMA.
-    # Pre-scale q_tile by qk_scale_log2e and accumulate per-tile fp16 PV into the fp32 acc.
+    # Consumer Ampere/Ada/Blackwell (sm_86, sm_89, sm_120) run f16->f16 MMA at 2x the throughput
+    # of f16->f32 MMA (datacenter sm_80/sm_90 run f16->f32 at full rate). Pre-scale q_tile by
+    # qk_scale_log2e and accumulate per-tile fp16 PV into the fp32 acc.
     fp16_acc = (
         _PREFILL_FP16_ACC
         and not ROCM
-        and cc[0] >= 12
+        and (cc in ((8, 6), (8, 9)) or cc[0] >= 12)
         and q.dtype == torch.float16
         and qc is None
         and hd_pad <= 128

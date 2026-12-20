@@ -301,10 +301,6 @@ class DFlash2Model(Model):
         elif any(not 0 <= layer_id < target.config.num_hidden_layers
                  for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
-        else:
-            embed_norm = target.modules[1] if len(target.modules) > 1 else None
-            if isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm"):
-                embed_modules = 2
         return verifier, embed_modules
 
 

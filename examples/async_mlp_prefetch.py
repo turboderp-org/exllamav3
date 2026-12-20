@@ -20,6 +20,7 @@ immediately as each layer loads (avoiding any peak-VRAM spike during startup).
 from __future__ import annotations
 
 import gc
+import math
 import types
 from dataclasses import dataclass
 
@@ -155,6 +156,117 @@ def _target_linears(mlp: GatedMLP, mode: str):
     if mode == "mlp":
         return [mlp.gates[0], mlp.ups[0], mlp.downs[0]]
     return [mlp.downs[0]]
+
+
+def estimate_auto_async_mlp(
+    model,
+    cache=None,
+    chunk_size: int = 1024,
+    reserve_mib: int = 256,
+    device: str | torch.device = "cuda:0",
+    mode: str = "mlp",
+) -> tuple[int, dict]:
+    """Choose the minimum `net_offload` count so the model + KV cache + prefill scratch
+    stay cleanly above `reserve_mib` of free VRAM given current desktop/GPU usage.
+
+    Call right before `model.load(...)` (after draft model / draft cache are loaded).
+    Returns `(net_offload, info_dict)`.
+    """
+    if mode not in ("mlp", "down"):
+        raise ValueError(f"Unsupported async prefetch mode: {mode!r}")
+
+    cuda_dev = torch.device(device)
+    torch.cuda.empty_cache()
+    free_b, total_b = torch.cuda.mem_get_info(cuda_dev)
+    free_mib = free_b / (1024 * 1024)
+    total_mib = total_b / (1024 * 1024)
+
+    stc = getattr(model.config, "stc", None)
+    weights_b = 0
+    layer_trellis_b = 0
+    tb_count = 0
+
+    if stc is not None and hasattr(stc, "tensor_file_map") and hasattr(stc, "file_headers"):
+        def _collect_prefixes(mod, out: list[str]):
+            k = getattr(mod, "key", None)
+            if k:
+                out.append(k)
+            for sub in getattr(mod, "modules", ()):
+                _collect_prefixes(sub, out)
+
+        gpu_prefixes: list[str] = []
+        sample_mlp_prefix: str | None = None
+        for mod in model.modules:
+            if mod.caps.get("prefer_cpu"):
+                continue
+            _collect_prefixes(mod, gpu_prefixes)
+            if isinstance(mod, TransformerBlock) and isinstance(mod.mlp, GatedMLP):
+                tb_count += 1
+                if sample_mlp_prefix is None and getattr(mod.mlp, "key", None):
+                    sample_mlp_prefix = mod.mlp.key
+
+        seen: set[str] = set()
+        for k, fn in stc.tensor_file_map.items():
+            if k in seen:
+                continue
+            for p in gpu_prefixes:
+                if k == p or k.startswith(p + "."):
+                    seen.add(k)
+                    hdr = stc.file_headers.get(fn, {}).get(k)
+                    if hdr and "data_offsets" in hdr:
+                        a, b = hdr["data_offsets"]
+                        weights_b += b - a
+                    break
+
+        if sample_mlp_prefix is not None:
+            want_suffix = ".down_proj.trellis" if mode == "down" else ".trellis"
+            for k, fn in stc.tensor_file_map.items():
+                if k.startswith(sample_mlp_prefix + ".") and k.endswith(want_suffix):
+                    hdr = stc.file_headers.get(fn, {}).get(k)
+                    if hdr and "data_offsets" in hdr:
+                        a, b = hdr["data_offsets"]
+                        layer_trellis_b += b - a
+    else:
+        tb_count = sum(
+            1 for m in model.modules if isinstance(m, TransformerBlock) and isinstance(m.mlp, GatedMLP)
+        )
+
+    cache_b = 0
+    if cache is not None and not getattr(cache, "initialized", False):
+        for layer in getattr(cache, "layers", {}).values():
+            cache_b += layer.storage_size() + (layer.overhead_size() if hasattr(layer, "overhead_size") else 0)
+        for layer in getattr(cache, "recurrent_layers", {}).values():
+            cache_b += layer.storage_size() + (layer.overhead_size() if hasattr(layer, "overhead_size") else 0)
+
+    weights_mib = weights_b / (1024 * 1024)
+    cache_mib = cache_b / (1024 * 1024)
+    layer_mib = layer_trellis_b / (1024 * 1024)
+    # Empirically calibrated on RTX 5070 12 GB (Muse 30B 262K K4V4):
+    # CUDA graphs + PyTorch allocator overhead ~240 MiB, peak prefill scratch ~290 + 0.32 * chunk_size MiB
+    # (618 MiB @ chunk=1024, 454 MiB @ chunk=512).
+    load_overhead_mib = 240.0
+    scratch_mib = 290.0 + 0.32 * max(128, int(chunk_size))
+    needed_mib = weights_mib + cache_mib + load_overhead_mib + scratch_mib + float(reserve_mib)
+    deficit_mib = needed_mib - free_mib
+
+    max_offload = max(0, tb_count - 2)
+    if deficit_mib <= 0 or layer_mib <= 0 or max_offload == 0:
+        net_offload = 0
+    else:
+        net_offload = min(max_offload, max(1, int(math.ceil(deficit_mib / layer_mib))))
+
+    info = {
+        "free_before_mib": round(free_mib, 1),
+        "total_mib": round(total_mib, 1),
+        "weights_mib": round(weights_mib, 1),
+        "cache_mib": round(cache_mib, 1),
+        "scratch_mib": round(scratch_mib, 1),
+        "reserve_mib": float(reserve_mib),
+        "layer_mib": round(layer_mib, 1),
+        "deficit_mib": round(deficit_mib, 1),
+        "net_offload": net_offload,
+    }
+    return net_offload, info
 
 
 def install_async_mlp_loader(
