@@ -9,7 +9,7 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
+from ..util.backend import ROCM, MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass, replace
 from .mlp import MLP, GatedMLP, capture_out_sensitivity, capture_out_sensitivity_batched, MAX_BSZN
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
@@ -48,6 +48,23 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
 # Prefill internal sub-chunk size (shared experts accumulation + FUSED_DET scratch wave cap); 0 disables
 _moe_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+
+_count_bins_cache = {}
+
+def _count_bins(device: torch.device, n: int, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, n, dtype)
+    t = _count_bins_cache.get(key)
+    if t is None:
+        t = _count_bins_cache[key] = torch.arange(n, dtype = dtype, device = device)
+    return t
+
+def _index_accum(dst: torch.Tensor, idx: torch.Tensor, src: torch.Tensor):
+    # dst[idx] += src for unique idx (a token picks each expert at most once). On ROCm/RDNA4 fp32
+    # global atomics run at ~25 GB/s, so gather + add + scatter is ~5x faster; CUDA keeps atomic index_add_.
+    if ROCM:
+        dst.index_copy_(0, idx, dst.index_select(0, idx).add_(src))
+    else:
+        dst.index_add_(0, idx, src)
 
 @dataclass
 class FusedBuffers:
@@ -1601,16 +1618,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     flat_expert_local = torch.where(valid, flat_expert_local, torch.full_like(flat_expert_local, E))
 
                 # Group once by local expert id (including sentinel for expert-P mode)
-                order = flat_expert_local.argsort()
+                expert_sorted, order = flat_expert_local.sort()
                 token_sorted = flat_token[order]
                 weight_sorted = flat_weight[order]
 
-                # Count how many assignments per expert without a host sync (torch.bincount syncs to size its
-                # output). A token picks each expert at most once, so with no more rows than the fused
-                # kernel's row capacity no expert can exceed it: the counts stay on the device and everything
-                # is fused, which keeps the GPU fed through decode-sized batches. Larger batches read the
-                # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
-                # between the readback and the launches stays short
+                # Count how many assignments per expert from the already-sorted expert ids via
+                # searchsorted (avoids a host sync from bincount and avoids serialized int64 atomics
+                # on the out-of-shard sentinel bucket under TP / CPU expert-split). A token picks
+                # each expert at most once, so with no more rows than the fused kernel's row capacity
+                # no expert can exceed it: the counts stay on the device and everything is fused.
+                # Larger batches read the counts back to plan the tiers (one sync per layer).
                 A = flat_expert_local.shape[0]
                 pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
                 self._split_prefill_gpu_counts = None
@@ -1621,8 +1638,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     cnt = np.asarray(pre_gpu_cnt, dtype = np.int64)
                     expert_count = host_to_device(torch.from_numpy(cnt), y.device)
                 else:
-                    expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
-                    expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                    bounds = torch.searchsorted(expert_sorted, _count_bins(y.device, E + 2, expert_sorted.dtype))
+                    expert_count = bounds[1:] - bounds[:-1]
                     if fused_ok and num_tokens <= self.fused_rows:
                         expert_count_list = None
                         cnt = None
@@ -1855,7 +1872,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     sens_weights is None and aff_w is None and "capture" not in params and "ovr" not in params
                 ):
                     self._lora_bank_forward(
-                        y, params, order, flat_expert_local.index_select(0, order), token_sorted, weight_sorted,
+                        y, params, order, expert_sorted, token_sorted, weight_sorted,
                         expert_count_list, num_ex, final_hidden_states)
                     bank_done = True
 
@@ -1878,7 +1895,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             self.bc.run_single_expert(current_state, expert_idx)
                             current_state = self.experts_cfg.out_d2[:count]
                             current_state.mul_(w)
-                            final_hidden_states.index_add_(0, top_x, current_state)
+                            _index_accum(final_hidden_states, top_x, current_state)
 
                         # DQ path: slab very heavy experts (> dq_sub rows) so single-expert
                         # workspaces stay bounded instead of scaling to full chunk size
@@ -1912,7 +1929,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 self.bc.run_single_expert_dq(current_state, expert_idx, yh, interm_, interm_a_, out_state_)
                                 del yh, current_state
                                 out_state_.mul_(w_s)
-                                final_hidden_states.index_add_(0, tx_s, out_state_)
+                                _index_accum(final_hidden_states, tx_s, out_state_)
                     else:
                         # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
                         def mlp(exp_i, xc, tx_cur):
@@ -1955,7 +1972,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             current_state = y.index_select(0, tx_s)
                             current_state = mlp(expert_idx, current_state, tx_s)
                             current_state.mul_(w_s)
-                            final_hidden_states.index_add_(0, tx_s, current_state)
+                            _index_accum(final_hidden_states, tx_s, current_state)
                             del current_state
                     start = end
 
