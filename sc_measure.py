@@ -22,6 +22,8 @@ from exllamav3.modules.quant.fp16 import LinearFP16
 from exllamav3.modules.quant.exl3_lib.quantize import finalize_capture_H, get_hadamard_dt, had_k
 from datasets import load_dataset
 
+import sc_offload as so   # 3-tier (VRAM / pinned-RAM / disk) placement + streaming primitives
+
 """
 Single-model quantization sensitivity measurement by weight-space noise injection.
 
@@ -78,12 +80,17 @@ class ModuleRunner:
         self.modules = modules
         self.device = device
         self.streaming = streaming
+        # module index -> tier ("vram"/"ram"/"disk"), set by main in tiered streaming mode.
+        # vram/ram modules are pre-loaded once and stay resident; only disk modules are
+        # loaded/unloaded per pass (the plain streaming behavior).
+        self.tiers = {}
 
     @contextmanager
     def loaded(self, idx):
         mod = self.modules[idx]
+        tier = self.tiers.get(idx, "disk")
         try:
-            if self.streaming:
+            if self.streaming and tier == "disk":
                 defer = mod.can_defer_load()
                 if defer:
                     self.config.stc.begin_deferred_load()
@@ -95,9 +102,10 @@ class ModuleRunner:
                     if defer:
                         self.config.stc.abort_deferred_load()
                     raise
+            # vram/ram tier: already loaded (resident); nothing to do here
             yield mod
         finally:
-            if self.streaming:
+            if self.streaming and tier == "disk":
                 mod.unload()
                 g_tensor_cache.drop_all()
 
@@ -158,15 +166,40 @@ def estimate_resident_bytes(modules, rows, length, vocab_size, shaped, h_rows, s
     return math.ceil(1.15 * (weights + states + logits + workspace))
 
 
-def sysmem_budget(max_sys_gb):
-    """Pending-state budget in bytes; default to half the RAM available after the reference pass"""
+import re as _re
+
+def _parse_bytes(s):
+    """'512M'/'512MiB' -> 512 MiB; '2G' -> 2 GiB; '1000000' -> raw bytes; None -> None."""
+    if s is None:
+        return None
+    if isinstance(s, int):
+        return s
+    m = _re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(i?B)?", str(s).strip(), _re.IGNORECASE)
+    if not m:
+        raise ValueError(f"Bad size {s!r} (use e.g. 512M, 2G, or raw bytes)")
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2).upper()]
+    return int(float(m.group(1)) * mult)
+
+
+def _free_vram_bytes(device):
+    try:
+        free, _ = torch.cuda.mem_get_info(device)
+        return free
+    except Exception:
+        return 0
+
+
+def sysmem_budget(max_sys_gb, meminfo = "/proc/meminfo"):
+    """Pending-state budget in bytes; default to the RAM available after the reference pass minus the
+    1.5 GB free-RAM floor (the same margin rule as the yaqa and sc_trace tiers; the old
+    half-of-MemAvailable default wasted RAM on small boxes). Falls back to 8 GB."""
     if max_sys_gb is not None:
         return int(max_sys_gb * 1024 ** 3)
     try:
-        with open("/proc/meminfo") as f:
+        with open(meminfo) as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024 // 2
+                    return max(int(line.split()[1]) * 1024 - int(1.5 * 1024 ** 3), 2 * 1024 ** 3)
     except OSError:
         pass
     return 8 * 1024 ** 3
@@ -186,6 +219,36 @@ def plan_fanout_passes(measurements_by_idx, state_bytes, budget):
     if current:
         passes.append(current)
     return passes
+
+
+def plan_streaming_tiers(mods, passes, vram_budget, ram_budget, bytes_fn=None, fixed_host=None):
+    """3-tier placement for streaming measurement.
+
+    A module at index i is run by every pass whose start is <= i, so later modules are hotter
+    (run by more passes); rank by pass frequency. Reserve the streaming working set (the largest
+    module, loaded at a time, plus the Hessian/noise workspace) and the KV cache of the resident
+    (vram/ram) attention modules (two-pass: place, reserve the resident KV, re-place). Fills VRAM
+    then pinned RAM then disk. Returns (plan, resident_kv, headroom).
+
+    Sizes tiers by the stored checkpoint bytes (what a resident tier actually holds) and accepts
+    ``fixed_host`` for host-resident modules (x_cpu RowTable embeddings); defaults keep the old
+    fp16 working-form sizing."""
+    bytes_fn = bytes_fn or so.module_weight_bytes
+    pass_starts = [members[0] for members in passes]
+    pass_count = [sum(1 for s in pass_starts if s <= idx) for idx in range(len(mods))]
+    hotness = so.hotness_by_pass_frequency(mods, pass_count)
+    largest = max(bytes_fn(m) for m in mods)
+    headroom = largest + 3 * so.GB
+    plan = so.plan_tiers(mods, vram_budget, ram_budget, kv_reserve = 0,
+                         headroom = headroom, hotness = hotness, bytes_fn = bytes_fn,
+                         fixed_host = fixed_host)
+    resident_kv = sum(so.kv_bytes_of_module(m) for m in mods
+                      if plan[m.key] in ("vram", "ram"))
+    plan = so.plan_tiers(mods, vram_budget, ram_budget, kv_reserve = resident_kv,
+                         headroom = headroom, hotness = hotness, bytes_fn = bytes_fn,
+                         fixed_host = fixed_host)
+    return plan, resident_kv, headroom
+
 
 class Target:
     """One measurement target: a single quantizable Linear, or every routed-expert Linear of one
@@ -457,12 +520,18 @@ def main(args):
     # Resume from partial output
     results = []
     done = set()
+    stored_tiers = None
     if args.out and os.path.exists(args.out):
         with open(args.out, "r") as f:
             prev = json.load(f)
         results = [r for r in prev["results"] if r["key"] in expected_keys]
         done = {r["key"] for r in results}
+        stored_tiers = prev.get("tiers")   # tier placement from the original run, reused on resume
         print(f" -- Resuming: {len(done)} tensors already measured")
+
+    # Tier placement ({module.key: "vram"/"ram"/"disk"}), computed in streaming mode and
+    # written to the checkpoint so a resume reuses the original placement. None until set.
+    plan = None
 
     def save():
         if not args.out:
@@ -482,6 +551,10 @@ def main(args):
                 rfn = None if args.rfn_ref else args.rfn,
                 results = results,
             )
+            # tier placement is additive metadata; omitted when offloading is off so the
+            # default checkpoint is byte-for-byte unchanged
+            if plan is not None:
+                output["tiers"] = plan
             json.dump(output, f, indent = 2)
         os.replace(tmp, args.out)
 
@@ -723,8 +796,56 @@ def main(args):
               f"{len(todo_by_idx)} module(s) in {len(passes)} pass(es); peak pending states "
               f"{peak * state_bytes / 1024 ** 3:.1f} GiB, budget {budget / 1024 ** 3:.1f} GiB")
 
+        # 3-tier placement: keep the hottest modules resident (VRAM) or pinned in RAM so the
+        # coldest (disk) set is as small as possible. Gated on an explicit budget; with no budget
+        # the plain one-module-at-a-time disk streaming is unchanged.
+        tiered = args.vram_budget is not None or args.ram_budget is not None
+        if tiered:
+            # explicit 0 is a real value (disable the RAM tier); only None means "auto"
+            ram_budget = _parse_bytes(args.ram_budget) if args.ram_budget is not None else sysmem_budget(None)
+            # Size tiers by the stored checkpoint bytes, not the fp16 working form; host-resident
+            # x_cpu tables (embedding trellis) count against the RAM budget, never the VRAM tier
+            sizes = so.stc_module_stored_bytes(config.stc, mods)
+            bytes_fn = lambda m: sizes.get(m.key, 0)
+            fixed_host = {m.key: split for m in mods
+                          if (split := so.host_resident_split(config.stc, m, bytes_fn(m))) != (0, 0)}
+            display = lambda m: fixed_host[m.key][1] if m.key in fixed_host else bytes_fn(m)
+            if stored_tiers is not None:
+                # Resume: reuse the original run's placement for determinism
+                plan = dict(stored_tiers)
+                print(f" -- Reusing tier placement from checkpoint: "
+                      f"{sum(1 for t in plan.values() if t == 'vram')} vram, "
+                      f"{sum(1 for t in plan.values() if t == 'ram')} ram, "
+                      f"{sum(1 for t in plan.values() if t == 'disk')} disk")
+            else:
+                vram_budget = _parse_bytes(args.vram_budget) or _free_vram_bytes(device)
+                plan, resident_kv, headroom = plan_streaming_tiers(mods, passes, vram_budget, ram_budget,
+                                                                   bytes_fn = bytes_fn,
+                                                                   fixed_host = fixed_host)
+                print(f" -- 3-tier: VRAM budget {vram_budget / so.GB:.2f} GiB, RAM budget "
+                      f"{ram_budget / so.GB:.2f} GiB, KV reserve {resident_kv / so.GB:.2f} GiB, "
+                      f"working-set headroom {headroom / so.GB:.2f} GiB")
+                so.print_plan(plan, mods, display)
+            ram_used = sum(display(m) for m in mods if plan.get(m.key, "disk") == "ram")
+            if stored_tiers is None:
+                # Feasibility before loading anything: the resident KV + working-set headroom land
+                # on the compute device no matter where the weights go (on resume the placement
+                # was already validated in the original run)
+                so.assert_tier_feasible(vram_budget, resident_kv, headroom, ram_used, ram_budget,
+                                        "3-tier streaming")
+            # Load the vram/ram modules once (resident); disk modules stream per pass. sc_measure
+            # builds no cache at all, so attention modules allocate no KV here and recurrent
+            # modules no state pool — disk-tier modules re-allocate nothing per forward
+            base_rss = so.ram_bytes()
+            so.load_resident_tiers(mods, plan, device, config.stc, check_disk_kv = False)
+            runner.tiers = {i: plan.get(m.key, "disk") for i, m in enumerate(mods)}
+            so.flush()
+            so.assert_ram_growth(base_rss, ram_used, "tiered load")
+
         cap_idx = 0  # next module for capture rows
         for pass_no, members in enumerate(passes):
+            # Baseline for the per-pass leak check (tiered only)
+            pass_base = so.ram_bytes() if tiered else None
             # Capture rows stop where the next pass starts, so each module is captured once
             cap_stop = passes[pass_no + 1][0] - 1 if pass_no + 1 < len(passes) else members[-1]
             pending = []
@@ -802,7 +923,12 @@ def main(args):
             del pending
             results.extend(pass_results)
             save()
-            torch.cuda.empty_cache()
+            so.flush()      # gc.collect() + torch.cuda.empty_cache() + malloc_trim
+            if tiered:
+                # Leak detector: no net RSS growth within a pass. Fan-out states are bounded by
+                # --max-sys (not ram_budget) and the process baseline isn't the tier's, so an
+                # absolute RSS check would false-positive; flush() trims the arenas first
+                so.assert_ram_growth(pass_base, 0, "pass")
 
     else:
         for top_idx in range(num_mods):
@@ -890,8 +1016,33 @@ def main(args):
     config.stc.close()
 
 
+OFFLOAD_GUIDE = """
+3-tier streaming (VRAM / pinned-RAM / disk)
+-------------------------------------------
+--streaming runs the measurement one module at a time. With --vram_budget and/or
+--ram_budget, the modules are placed in three tiers, sized by their checkpoint bytes
+(the stored, quantized size):
+
+  vram : loaded once, resident on the GPU (the hot set: the modules the most passes run).
+  ram  : loaded once, pinned host memory; the linears are swapped for zero-copy CUDA
+         aliases, so each pass's GEMMs run on the GPU reading the weights over PCIe.
+  disk : streamed from the checkpoint per pass (loaded just before the pass runs it,
+         released after).
+
+Sizing rules
+  - The VRAM budget is for weights only: the streaming working set (the largest module,
+    loaded at a time, plus the Hessian/noise workspace) and the KV caches of the resident
+    attention modules are reserved out of it (two-pass placement).
+  - Modules the most passes run are hottest and fill VRAM first, then pinned RAM, then disk.
+  - --max-sys budgets the pending fan-out states (default: free RAM minus 1.5 GiB), not the
+    pinned weights.
+
+The tier placement is stored in the output checkpoint; a resumed run reuses it.
+"""
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(allow_abbrev = False)
+    parser = argparse.ArgumentParser(allow_abbrev = False, epilog = OFFLOAD_GUIDE,
+                                     formatter_class = argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-m", "--model", type = str, required = True, help = "Unquantized model directory")
     parser.add_argument("-r", "--rows", type = int, default = 10, help = "Number of eval rows, default: 10")
     parser.add_argument("-l", "--length", type = int, default = 1024, help = "Tokens per row, default: 1024")
@@ -904,7 +1055,13 @@ if __name__ == "__main__":
     loading.add_argument("--no-streaming", dest = "load_mode", action = "store_const", const = "resident",
                          help = "Force full-model loading, bypassing the VRAM preflight")
     parser.add_argument("-ms", "--max-sys", dest = "max_sys", type = float, default = None,
-                        help = "Streaming: system RAM for pending fan-out states, in GB (default: half of what is available)")
+                        help = "Streaming: system RAM for pending fan-out states, in GB (default: available minus 1.5 GB)")
+    parser.add_argument("--vram_budget", type = str, default = None,
+                        help = "Streaming: VRAM bytes for resident (vram-tier) weights, e.g. 20G (default: free VRAM). "
+                               "Enables 3-tier placement with --ram_budget.")
+    parser.add_argument("--ram_budget", type = str, default = None,
+                        help = "Streaming: system-RAM bytes for the pinned (ram-tier) weights, e.g. 64G (default: MemAvailable minus 1.5 GB). "
+                               "Enables 3-tier placement with --vram_budget.")
     parser.add_argument("-tr", "--trace", type = str, default = None, help = "Packed self-sampled trace (safetensors from sc_trace.py) to use as eval")
     parser.add_argument("-sh", "--shaped", action = "store_true", help = "LDLQ-shaped noise from captured Hessians (recommended; extra capture pass)")
     parser.add_argument("-hr", "--h_rows", type = int, default = 64, help = "Calibration rows for Hessian capture in shaped mode, default: 64")
