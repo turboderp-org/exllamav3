@@ -386,8 +386,14 @@ class DFlash2Selector(Module):
         bsz, rows = logits.shape[:2]
         cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
         if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
-            unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
-            cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+            tbuf = getattr(self, "_topk_bufs", None)
+            key = (bsz, rows, self.top_k, hidden.device)
+            if tbuf is None or tbuf[0] != key:
+                unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
+                cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+                self._topk_bufs = (key, unary, cands)
+            else:
+                _, unary, cands = tbuf
             ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
         else:
             logits = logits[..., :vocab_size].float() * scale

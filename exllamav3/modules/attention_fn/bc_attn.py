@@ -1138,9 +1138,16 @@ def _module_eligible(m, split_inputs: bool = False):
         bc_attn_enable and
         _qsa_module_eligible(m) and
         _inkling_stages_eligible(m, split_inputs) and
-        # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
-        # kernel, so a norm-only module without rope has nowhere to apply them
-        (m.rope is not None or m.q_norm is None or clip) and
+        # NoPE is supported: without head norms the rope stage is skipped; with head RMSNorm
+        # (q_norm_tensor/k_norm_tensor, constant_scale == 1, non-TP-spanned) BC_Attention runs
+        # in-place rms_norm_gr on s.q4 and s.k4 directly
+        (
+            m.rope is not None or m.q_norm is None or clip or (
+                m.q_norm_tensor is not None and not m.tp_span_heads_norm and
+                getattr(m.q_norm, "constant_scale", 1.0) == 1.0 and
+                getattr(m.k_norm, "constant_scale", 1.0) == 1.0
+            )
+        ) and
         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
         # projection runs as a captured cublas gemm over the statically staged input, so it
         # needs a weight that passes the fp16-gate checks

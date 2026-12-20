@@ -1,8 +1,10 @@
 from __future__ import annotations
 from typing_extensions import override
 from functools import partial
+import os
 import torch
 from torch import nn
+import torch.nn.functional as F
 from ..model.config import Config
 from ..util.tensor import to2
 from ..ext import exllamav3_ext as ext
@@ -97,6 +99,9 @@ class Embedding(Module):
         self.hidden_size = hidden_size
         self.out_dtype = out_dtype
         self._pinned_staging = {}
+        self._pinned_weight = None
+        self._cuda_weight_views = {}
+        self._zero_copy_enabled = os.environ.get("EXL3_ZERO_COPY_EMBED", "1") != "0"
         self._numel = vocab_size * hidden_size
         self.normalize = normalize
         self.multiplier = multiplier
@@ -139,16 +144,50 @@ class Embedding(Module):
         # a large part of torch's Python decomposition machinery
         self.embedding = nn.Embedding(*weight.shape, _weight = weight, _freeze = True)
 
+    def _get_cuda_weight_view(self, dev: torch.device) -> torch.Tensor | None:
+        if not self._zero_copy_enabled or isinstance(self.embedding, TableEmbedding) or self.embedding is None:
+            return None
+        w = self.embedding.weight
+        if w.device.type != "cpu":
+            return None
+        dev_idx = dev.index if dev.index is not None else 0
+        view = self._cuda_weight_views.get(dev_idx)
+        if view is not None:
+            return view
+        try:
+            if self._pinned_weight is None:
+                self._pinned_weight = w.detach().contiguous().pin_memory()
+                self.embedding.weight = nn.Parameter(self._pinned_weight, requires_grad = False)
+            view = ext.pinned_cuda_view(self._pinned_weight, dev_idx)
+            self._cuda_weight_views[dev_idx] = view
+            return view
+        except RuntimeError:
+            self._zero_copy_enabled = False
+            return None
+
     @override
     def unload(self):
         if isinstance(self.embedding, TableEmbedding):
             self.embedding.table.close()
+        self._cuda_weight_views.clear()
+        self._pinned_weight = None
         self.device = None
         self.embedding = None
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
-        return x if isinstance(self.embedding, TableEmbedding) else super().prepare_for_device(x, params)
+        if isinstance(self.embedding, TableEmbedding):
+            return x
+        if (
+            x.is_cuda
+            and self._zero_copy_enabled
+            and not params.get("indexed_embeddings")
+            and self.embedding is not None
+            and self.embedding.weight.device.type == "cpu"
+            and self._get_cuda_weight_view(x.device) is not None
+        ):
+            return x
+        return super().prepare_for_device(x, params)
 
     @override
     def get_tensors(self):
@@ -270,9 +309,17 @@ class Embedding(Module):
             if isinstance(self.embedding, TableEmbedding):
                 x = self.embedding.forward(x, bool(params.get("pinned_staging")), out_dtype)
             else:
-                # Drafting loops hand over device-resident ids; a CPU-resident table gathers on the host
+                # Drafting loops / DFlash-2 tree pass device-resident ids; if the CPU table has a
+                # zero-copy pinned CUDA view, gather directly on GPU (0 MiB VRAM, zero host sync)
                 w_dev = self.embedding.weight.device
-                x = self.embedding.forward(x if x.device == w_dev else x.to(w_dev))
+                if x.is_cuda and w_dev.type == "cpu":
+                    cuda_w = self._get_cuda_weight_view(x.device)
+                    if cuda_w is not None:
+                        x = F.embedding(x, cuda_w)
+                    else:
+                        x = self.embedding.forward(x.to(w_dev))
+                else:
+                    x = self.embedding.forward(x if x.device == w_dev else x.to(w_dev))
             if self.multiplier != 1.0:
                 x *= self.multiplier
             x = to2(x, out_dtype, self.out_dtype)
