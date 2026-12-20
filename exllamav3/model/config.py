@@ -2,12 +2,19 @@ from __future__ import annotations
 from abc import ABC
 import os, json
 import torch
-from ..util.backend import INT8_GEMV_MODE
+from ..util.backend import INT8_GEMV_MODE, compute_capability
 from dataclasses import dataclass
 from ..util.rope import RopeSettings, RopeStyle
 from ..loader import SafetensorsCollection
 from ..util.file import read_dict, no_value, no_default
 import uuid
+
+
+def _has_int8_gemv_device() -> bool:
+    """True when CUDA is available and at least one visible device is sm_80+ (exl3_gemv_int8 declines on sm_75)."""
+    if not torch.cuda.is_available():
+        return False
+    return any(compute_capability(idx) >= (8, 0) for idx in range(torch.cuda.device_count()))
 
 @dataclass
 class InferParams:
@@ -33,8 +40,8 @@ class InferParams:
         # only when a single matrix is wide enough to fill the GPU on its own (and K is within the
         # int8 gate); narrow same-input pairs stay fused, where batching is what restores
         # utilization. Only pairs the int8 path can take (mul1 codebook) are ever unfused
-        # (the int8 mode is off by default on ROCm, see exl3_gemv_int8.cu)
-        if INT8_GEMV_MODE > 0:
+        # (the int8 mode is off by default on ROCm and declines on sm_75, see exl3_gemv_int8.cu)
+        if INT8_GEMV_MODE > 0 and _has_int8_gemv_device():
             self.mgemm_K_threshold = int(os.environ.get("EXL3_MGEMM_K_THRESHOLD", 6))
             self.mgemm_n_threshold = int(os.environ.get("EXL3_MGEMM_N_THRESHOLD", 8192))
         self.mgemm_K_env = "EXL3_MGEMM_K_THRESHOLD" in os.environ
@@ -99,6 +106,8 @@ class InferParams:
             import torch
             device = torch.device(device)
             if device.type == "cuda" and device.index is not None:
+                if compute_capability(device) < (8, 0):
+                    return True
                 from ..ext import exllamav3_ext as ext
                 K_thr = ext.exl3_gemv_int8_max_k(device.index) + 1
         return K >= K_thr or (self.mgemm_n_threshold > 0 and out_features < self.mgemm_n_threshold)

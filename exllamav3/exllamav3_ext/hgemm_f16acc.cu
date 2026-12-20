@@ -39,6 +39,7 @@ constexpr int AS_STRIDE = BK + PAD, BS_STRIDE = BN + PAD;
 constexpr int A_STAGE = BM * AS_STRIDE, B_STAGE = BK * BS_STRIDE;
 constexpr size_t SMEM_BYTES = (size_t) STAGES * (A_STAGE + B_STAGE) * sizeof(half);
 constexpr int MIN_ROWS = 384;
+constexpr int SM75_MIN_ROWS = 96, SM75_MAX_ROWS = 128;
 
 // Preserve the existing configuration on pre-Blackwell GPUs. The two tuned layouts
 // share the 32-term partial-sum interval and differ only in scheduling and storage.
@@ -81,7 +82,10 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pr
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(smem)), "l"(gmem), "r"(src_size));
 #else
-    (void) smem; (void) gmem; (void) pred;
+    // Turing (sm_75) has no cp.async; the main loop's __syncthreads() separates stage writes and reads.
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (pred) v = *reinterpret_cast<const uint4*>(gmem);
+    *reinterpret_cast<uint4*>(smem) = v;
 #endif
 }
 __device__ __forceinline__ void cp_async_commit()
@@ -121,6 +125,12 @@ __device__ __forceinline__ void mma_f16(uint32_t* c, const uint32_t* a, const ui
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+    // Split m16n8k16 into two m16n8k8 halves (matching ptx.cuh's EXL3_SM75 fallback).
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #else
     (void) c; (void) a; (void) b;
 #endif
@@ -131,6 +141,13 @@ __device__ __forceinline__ void mma_f32(float* c, const uint32_t* a, const uint3
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #else
     (void) c; (void) a; (void) b;
 #endif
@@ -407,14 +424,26 @@ bool enabled(int device)
 
     int on = 0;
     const char* env = std::getenv("EXL3_HGEMM_F16ACC");
-    int major = 0;
+    int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    if (major < 8)
-        on = 0;                                   // cp.async / ldmatrix.x4 / m16n8k16 need sm80+
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (major * 10 + minor < 75)
+        on = 0;                                   // ldmatrix.x4 / mma.m16n8k8 need sm_75+
     else if (env && std::strcmp(env, "0") == 0)
         on = 0;
     else if (env && std::strcmp(env, "1") == 0)
         on = 1;
+    else if (major == 7 && minor == 5)
+    {
+        // Turing (sm_75) defaults to opt-in (EXL3_HGEMM_F16ACC=1):
+        // - Datacenter T4 (40 SMs): rate probe ratio is 1.0002 (< 1.5), loses 71/72 shapes.
+        // - GeForce RTX 2080 Ti (68 SMs): rate probe ratio is 1.9918 (>= 1.5), yet Config<64, true>
+        //   (48 KiB, 252 regs, 4 warps/SM = 12.5% occ) loses 65/72 shapes (0.46-0.87x outside
+        //   wave-aligned M in [96, 128], N=4096 where it wins 1.26-1.36x). Config<128, true>
+        //   (64 KiB, 236 regs, 8 warps/SM = 25% occ) reaches 45.95 TF vs cuBLAS 58.3 TF (0.79x,
+        //   0/72 wins) due to synchronous uint4 loads (no cp.async) and missing add.rn.f32.f16.
+        on = 0;
+    }
     else
     {
         // Auto: enable where the fp16-accumulator MMA is at least 1.5x faster than the
@@ -472,7 +501,8 @@ static bool covered(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
         if (a.stride(0) % 8 || b.stride(0) % 8 || c.stride(0) % 2) return false;
         if (a.size(0) > 1 && c.stride(0) < (M - 1) * c.stride(-2) + N) return false;
     }
-    return at::cuda::getDeviceProperties(a.device().index())->major >= 8;
+    const auto* props = at::cuda::getDeviceProperties(a.device().index());
+    return props->major * 10 + props->minor >= 75;
 }
 
 static bool tuned_device(int device)
@@ -508,6 +538,15 @@ static bool worthwhile(const at::Tensor& a, const at::Tensor& b)
         // The measured small-M and batched wins include grids below one block per SM.
         return blocks * 2 >= props->multiProcessorCount;
     }
+    if (props->major == 7 && props->minor == 5)
+    {
+        // Opt-in EXL3_HGEMM_F16ACC=1 on sm_75: restrict to the measured single-wave Config<64, true>
+        // win window (batch == 1, M in [96, 128], 0.5*SMs <= blocks <= SMs; e.g. N=4096 on 68-SM
+        // RTX 2080 Ti -> 64 blocks, 1.26-1.36x). Reject M < 96, M > 128, batched, and multi-wave N.
+        if (batch != 1 || M < SM75_MIN_ROWS || M > SM75_MAX_ROWS) return false;
+        int64_t blocks = ((M + BM - 1) / BM) * (N / 64);
+        return blocks * 2 >= props->multiProcessorCount && blocks <= props->multiProcessorCount;
+    }
     if (M < MIN_ROWS) return false;
     int64_t blocks = ((M + BM - 1) / BM) * (N / BN) * batch;
     return blocks >= props->multiProcessorCount;
@@ -524,6 +563,10 @@ static void launch_config(const at::Tensor& a, const at::Tensor& b, const at::Te
     TORCH_CHECK(device >= 0 && device < MAX_DEVICES, "hgemm_f16acc: device index");
     std::call_once(attr_set[device], [&]()
     {
+        const int smem_max = DevCtx::instance().get_smem_max(device);
+        TORCH_CHECK(CF::SMEM_BYTES <= (size_t) smem_max,
+                    "hgemm_f16acc: tile config needs ", CF::SMEM_BYTES,
+                    " B dynamic shared memory, device ", device, " provides ", smem_max, " B");
         cuda_check(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) CF::SMEM_BYTES));
     });
     bool batched = a.dim() == 3;
@@ -551,10 +594,15 @@ template <bool OUT_F32>
 static void launch(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, cudaStream_t stream,
                    const at::Tensor* tiles = nullptr)
 {
+    // Turing (sm_75) caps dynamic shared memory at 64 KiB: Config<128, false> needs 70 KiB (illegal),
+    // Config<128, true> is legal at exactly 64 KiB (236 regs, 8 warps/SM) and beats Config<64, true>
+    // by 1.18-1.26x at M >= 160 (45.95 TF max) yet still loses to cuBLAS (58.3 TF, 0.79x, 0/72 wins)
+    // and hurts at M=96..128 (0.58-0.62x). Keep Config<64, true> (48 KiB, 16 KiB headroom) for sm_75.
     // Ada (sm_89) runs the narrow tuned layout for every shape: its smaller L2 favours the
     // 128x64 tile with the wider raster group, while Ampere loses with it (issue #384)
     const auto* props = at::cuda::getDeviceProperties(a.device().index());
-    if (props->major == 8 && props->minor == 9) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
+    if (props->major == 7 && props->minor == 5) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
+    else if (props->major == 8 && props->minor == 9) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
     else if (!tuned_device(a.device().index())) launch_config<OUT_F32, 128, false>(a, b, c, stream, tiles);
     else if (narrow_tile(a, b, tiles != nullptr)) launch_config<OUT_F32, 64, true>(a, b, c, stream, tiles);
     else launch_config<OUT_F32, 128, true>(a, b, c, stream, tiles);
@@ -576,7 +624,8 @@ static bool covered_ragged(const at::Tensor& a, const at::Tensor& b, const at::T
     const uintptr_t output_alignment = c.dtype() == at::kFloat ? 8 : 4;
     if (((uintptr_t) a.data_ptr() & 15) || ((uintptr_t) b.data_ptr() & 15) ||
         ((uintptr_t) c.data_ptr() & (output_alignment - 1))) return false;
-    return at::cuda::getDeviceProperties(a.device().index())->major >= 8;
+    const auto* props = at::cuda::getDeviceProperties(a.device().index());
+    return props->major * 10 + props->minor >= 75;
 }
 
 } // namespace f16acc
@@ -603,7 +652,7 @@ void hgemm_f16acc(at::Tensor a, at::Tensor b, at::Tensor c)
         if (c.numel()) c.zero_();
         return;
     }
-    TORCH_CHECK(f16acc::covered(a, b, c), "hgemm_f16acc: unsupported device, shape, strides or alignment (Ampere+, K % 64, N % 128; 16-byte input and vector-aligned output)");
+    TORCH_CHECK(f16acc::covered(a, b, c), "hgemm_f16acc: unsupported device, shape, strides or alignment (Turing+, K % 64, N % 128; 16-byte input and vector-aligned output)");
     const at::cuda::OptionalCUDAGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     if (c.dtype() == at::kFloat) f16acc::launch<true>(a, b, c, stream);

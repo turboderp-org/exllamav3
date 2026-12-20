@@ -7,13 +7,16 @@
 // shared memory footprint
 #include "exl3_kernel_map.cuh"
 
-// On GA10x, HMMA with fp32 accumulation runs at half rate and dominates the m=1 (decode-bound) case.
-// Accumulate MMA results in fp16 instead and fold into the fp32 accumulators once per k-slice: ~14%
-// faster at bsz 1 on RTX 3090 together with the codebook.cuh IMUL change (see benchmarks/exl3_m1_bench).
-// Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
-// Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
+// On GA10x and GeForce Turing, HMMA with fp32 accumulation runs at half rate and dominates the
+// m=1 (decode-bound) case. Accumulate MMA results in fp16 instead and fold into the fp32
+// accumulators once per k-slice: ~14% faster at bsz 1 on RTX 3090 together with the codebook.cuh
+// IMUL change (see benchmarks/exl3_m1_bench). Max observed error vs fp32 accumulation is ~1% of
+// output RMS at k=4096, well below quantization noise. Enabled for sm_86 and sm_75 (adds 0 bytes
+// SMEM and +4..16 regs/thread; uses ptx.cuh's two-op m16n8k8 f16-acc split on sm_75). Because
+// this is a compile-time gate, datacenter Turing (T4, 1x f16-acc rate) shares the cubin; pass
+// -DEXL3_GEMM_H_ACC=0 to override when A/B benchmarking.
 #ifndef EXL3_GEMM_H_ACC
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 750)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
