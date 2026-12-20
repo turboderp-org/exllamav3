@@ -627,6 +627,19 @@ void BC_Attention::configure_slot_qsa
     }
 }
 
+void BC_Attention::set_slot_tree_meta
+(
+    int bsz,
+    int q_len,
+    int regime,
+    at::Tensor tree_meta
+)
+{
+    Slot& s = slot(bsz, q_len, regime);
+    TORCH_CHECK(s.configured, "BC_Attention: configure_slot before set_slot_tree_meta");
+    s.tree_meta = std::move(tree_meta);
+}
+
 void BC_Attention::configure_slot_hot
 (
     int bsz,
@@ -1447,7 +1460,7 @@ void BC_Attention::run_gr
             (void*) (intptr_t) split_len,
             (void*) (intptr_t) (hot ? (int) hot_vbt.size(1) : (int) block_table.size(1)),
             (void*) (intptr_t) num_splits,
-            (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
+            s.tree_meta ? (void*) s.tree_meta.value().data_ptr() : (void*) s.q.data_ptr(),  // sinks (dead) or tree_meta when TREE_MASK=True
         };
         // Per-query kernels take the clipped relative states and reversed fp16 bank
         if (per_query)

@@ -386,8 +386,14 @@ class DFlash2Selector(Module):
         bsz, rows = logits.shape[:2]
         cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
         if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
-            unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
-            cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+            tbuf = getattr(self, "_topk_bufs", None)
+            key = (bsz, rows, self.top_k, hidden.device)
+            if tbuf is None or tbuf[0] != key:
+                unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
+                cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+                self._topk_bufs = (key, unary, cands)
+            else:
+                _, unary, cands = tbuf
             ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
         else:
             logits = logits[..., :vocab_size].float() * scale
@@ -411,6 +417,86 @@ class DFlash2Selector(Module):
         gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
         cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
         return self._walk(hidden, gate, unary, cands, anchor_ids.long(), return_confidence, cuda)
+
+
+    def tree16_block(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        temp_scale: float = 0.35,
+        vocab_size: int | None = None,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        tree_size: int = 16,
+        force_spine: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build a 16-node speculative tree from draft block logits + pairwise selector."""
+        vocab_size = vocab_size or logits.shape[-1]
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        anchor_ids = anchor_ids.long()
+        bsz, rows = logits.shape[:2]
+        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
+        if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
+            tbuf = getattr(self, "_topk_bufs", None)
+            key = (bsz, rows, self.top_k, hidden.device)
+            if tbuf is None or tbuf[0] != key:
+                unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
+                cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+                self._topk_bufs = (key, unary, cands)
+            else:
+                _, unary, cands = tbuf
+            ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
+        else:
+            logits = logits[..., :vocab_size].float() * scale
+            if softcap > 0.0:
+                logits = torch.tanh(logits / softcap) * softcap
+            unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
+        return self._tree(hidden, gate, unary, cands, anchor_ids, temp_scale, tree_size, force_spine)
+
+
+    def tree16_candidates(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        cands: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        temp_scale: float = 0.35,
+        tree_size: int = 16,
+        force_spine: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        return self._tree(hidden, gate, unary, cands, anchor_ids.long(), temp_scale, tree_size, force_spine)
+
+
+    def _tree(self, hidden, gate, unary, cands, anchor_ids, temp_scale: float, tree_size: int = 16, force_spine: bool = False):
+        dev = hidden.device
+        tbuf = getattr(self, "_tree_bufs", None)
+        key = (tree_size, dev)
+        if tbuf is None or tbuf[0] != key:
+            out_ids = torch.empty((tree_size,), dtype = torch.long, device = dev)
+            out_parent = torch.empty((tree_size,), dtype = torch.int32, device = dev)
+            out_depth = torch.empty((tree_size,), dtype = torch.int32, device = dev)
+            out_meta = torch.empty((2 * tree_size,), dtype = torch.int32, device = dev)
+            self._tree_bufs = (key, out_ids, out_parent, out_depth, out_meta)
+        else:
+            _, out_ids, out_parent, out_depth, out_meta = tbuf
+        ext.dflash2_selector_tree(
+            unary.float().contiguous(),
+            cands.long().contiguous(),
+            gate.contiguous(),
+            self.pred_codebook,
+            self.succ_codebook,
+            anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
+            float(temp_scale),
+            int(tree_size),
+            bool(force_spine),
+            out_ids,
+            out_parent,
+            out_depth,
+            out_meta,
+        )
+        return out_ids.unsqueeze(0), out_parent, out_depth, out_meta
 
 
     def _walk(self, hidden, gate, unary, cands, anchor_ids, return_confidence, cuda):

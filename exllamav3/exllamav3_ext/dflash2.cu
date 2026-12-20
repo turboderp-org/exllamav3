@@ -307,7 +307,6 @@ void dflash2_selector_walk
     cuda_check(cudaPeekAtLastError());
 }
 
-
 // Top-k over the draft block's logits for the selector, one launch for all rows (torch.topk
 // spends ~18 launches on its radix select). Each row is split over blocks of 256 threads x E
 // elements; every thread holds its E elements in registers and tracks its running maximum,
@@ -530,16 +529,37 @@ void dflash2_topk
                 (logits.stride(1) * logits.element_size()) % 16 == 0, "dflash2_topk: logits rows must be 16-byte aligned");
     int splits = CEIL_DIVIDE(vocab, TOPK_THREADS * E);
     int num_rows = bsz * rows;
-    auto opts_f = at::TensorOptions().dtype(at::kFloat).device(logits.device());
-    auto opts_i = at::TensorOptions().dtype(at::kInt).device(logits.device());
-    at::Tensor part_v = at::empty({(int64_t) num_rows * splits * k}, opts_f);
-    at::Tensor part_ix = at::empty({(int64_t) num_rows * splits * k}, opts_i);
-    at::Tensor counters = at::zeros({num_rows}, opts_i);
+    int dev_idx = logits.device().index();
+    struct TopkScratch {
+        float* part_v = nullptr;
+        int* part_ix = nullptr;
+        int* counters = nullptr;
+        size_t cap_kv = 0;
+        size_t cap_rows = 0;
+    };
+    static TopkScratch scratch[16];
+    TopkScratch& sc = scratch[dev_idx & 15];
+    size_t need_kv = (size_t) num_rows * splits * k;
+    if (need_kv > sc.cap_kv)
+    {
+        if (sc.part_v) cudaFree(sc.part_v);
+        if (sc.part_ix) cudaFree(sc.part_ix);
+        sc.cap_kv = need_kv;
+        cuda_check(cudaMalloc(&sc.part_v, sc.cap_kv * sizeof(float)));
+        cuda_check(cudaMalloc(&sc.part_ix, sc.cap_kv * sizeof(int)));
+    }
+    if ((size_t) num_rows > sc.cap_rows)
+    {
+        if (sc.counters) cudaFree(sc.counters);
+        sc.cap_rows = (size_t) num_rows;
+        cuda_check(cudaMalloc(&sc.counters, sc.cap_rows * sizeof(int)));
+        cuda_check(cudaMemsetAsync(sc.counters, 0, sc.cap_rows * sizeof(int), stream));
+    }
 
     #define LAUNCH(T, K, E) \
         dflash2_topk_kernel<T, K, E><<<num_rows * splits, TOPK_THREADS, 0, stream>>> \
         ((const T*) logits.data_ptr(), logits.stride(0), logits.stride(1), rows, splits, (int) vocab, (float) scale, (float) softcap, \
-         (float*) part_v.data_ptr(), (int*) part_ix.data_ptr(), (int*) counters.data_ptr(), \
+         sc.part_v, sc.part_ix, sc.counters, \
          (float*) values.data_ptr(), (int64_t*) indices.data_ptr());
     #define LAUNCH_E(T, K) if (E == 16) { LAUNCH(T, K, 16) } else { LAUNCH(T, K, 32) }
     #define LAUNCH_K(T) \
@@ -548,5 +568,367 @@ void dflash2_topk
     #undef LAUNCH_K
     #undef LAUNCH_E
     #undef LAUNCH
+    cuda_check(cudaPeekAtLastError());
+}
+
+// =================================================================================================
+// Lossless 16-node DFlash-2 probability tree builder (zero extra draft pass!)
+// out_tree_meta has 2 * TREE_N int32 entries:
+//   [0 .. TREE_N-1]          = uint32 ancestor bitmask
+//   [TREE_N .. 2*TREE_N-1]   = node depth (0..rows)
+// =================================================================================================
+
+template <typename TG, typename TC, int TREE_N>
+__global__ __launch_bounds__(WALK_THREADS)
+void dflash2_selector_tree_kernel
+(
+    const float* __restrict__ unary,
+    const int64_t* __restrict__ cands,
+    const TG* __restrict__ gate,
+    const TC* __restrict__ pred_cb,
+    const TC* __restrict__ succ_cb,
+    const int64_t* __restrict__ anchor,
+    const float inv_temp,
+    const bool force_spine,
+    int64_t* __restrict__ out_ids,
+    int32_t* __restrict__ out_parent,
+    int32_t* __restrict__ out_depth,
+    int32_t* __restrict__ out_tree_meta,
+    const int rows,
+    const int k,
+    const int rank,
+    const int cache_slots
+)
+{
+    extern __shared__ unsigned char smem_raw[];
+    const int rank_pad = (rank + 3) & ~3;
+    const int k_pad = (k + 3) & ~3;
+    float* a_g = (float*) smem_raw;                                    // [rank_pad]
+    float* scores = a_g + rank_pad;                                    // [k_pad]
+    TC* succ_cache = (TC*) (scores + k_pad);                           // [cache_slots * k * rank]
+
+    __shared__ int64_t node_tok[TREE_N];
+    __shared__ int32_t node_par[TREE_N];
+    __shared__ int32_t node_dep[TREE_N];
+    __shared__ uint32_t node_mask[TREE_N];
+    __shared__ float node_prob[TREE_N];
+
+    constexpr int FMAX = 512;
+    __shared__ float f_prob[FMAX];
+    __shared__ int16_t f_par[FMAX];
+    __shared__ int16_t f_dep[FMAX];
+    __shared__ int64_t f_tok[FMAX];
+    __shared__ int f_count;
+    __shared__ int spine_best_fc;
+    __shared__ uint32_t cached_depths;
+
+    const int t = threadIdx.x;
+    const int warp = t / 32, lane = t % 32;
+    const bool vec_succ = ((rank & 7) == 0) && (((uintptr_t) succ_cb & 15) == 0);
+    const int rank_v8 = rank >> 3;
+
+    if (t == 0)
+    {
+        node_tok[0] = anchor[0];
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_mask[0] = 1u;
+        node_prob[0] = 1.0f;
+        f_count = 0;
+        cached_depths = 0u;
+    }
+    __syncthreads();
+
+    for (int exp_idx = 0; exp_idx < TREE_N - 1; ++exp_idx)
+    {
+        const int d = node_dep[exp_idx];
+        if (t == 0) spine_best_fc = -1;
+        if (d < rows)
+        {
+            const int64_t pred = node_tok[exp_idx];
+            const TC* a_row = pred_cb + pred * rank;
+            const TG* g_row = gate + (int64_t) d * rank;
+            for (int r = t; r < rank; r += WALK_THREADS)
+                a_g[r] = to_f(a_row[r]) * to_f(g_row[r]);
+
+            const int64_t* c_row = cands + (int64_t) d * k;
+            const float* u_row = unary + (int64_t) d * k;
+            const bool use_cache = (d < cache_slots);
+            if (use_cache && !(cached_depths & (1u << d)))
+            {
+                // First time expanding depth d: load all k succ_cb rows into SMEM via coalesced 16B loads
+                TC* dst_d = succ_cache + (size_t) d * k * rank;
+                if (vec_succ)
+                {
+                    const int total_v8 = k * rank_v8;
+                    for (int idx = t; idx < total_v8; idx += WALK_THREADS)
+                    {
+                        int c = idx / rank_v8;
+                        int v = idx - c * rank_v8;
+                        const int4* src4 = (const int4*) (succ_cb + c_row[c] * rank);
+                        ((int4*) (dst_d + c * rank))[v] = src4[v];
+                    }
+                }
+                else
+                {
+                    const int total_el = k * rank;
+                    for (int idx = t; idx < total_el; idx += WALK_THREADS)
+                    {
+                        int c = idx / rank;
+                        int r = idx - c * rank;
+                        dst_d[idx] = succ_cb[c_row[c] * rank + r];
+                    }
+                }
+                if (t == 0) cached_depths |= (1u << d);
+            }
+            __syncthreads();
+
+            for (int c = warp; c < k; c += WALK_THREADS / 32)
+            {
+                const TC* b_row = use_cache
+                    ? (succ_cache + ((size_t) d * k + c) * rank)
+                    : (succ_cb + c_row[c] * rank);
+                float dot = 0.0f;
+                if (vec_succ)
+                {
+                    const int4* b4 = (const int4*) b_row;
+                    for (int v = lane; v < rank_v8; v += 32)
+                    {
+                        int4 raw = b4[v];
+                        const TC* bs = (const TC*) &raw;
+                        const float* ag = a_g + (v << 3);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            dot += ag[j] * to_f(bs[j]);
+                    }
+                }
+                else
+                {
+                    for (int r = lane; r < rank; r += 32)
+                        dot += a_g[r] * to_f(b_row[r]);
+                }
+                for (int offset = 16; offset > 0; offset /= 2)
+                    dot += __shfl_xor_sync(0xffffffff, dot, offset);
+                if (lane == 0) scores[c] = u_row[c] + dot;
+            }
+            __syncthreads();
+
+            if (t == 0)
+            {
+                int top_c = 0;
+                float max_s = scores[0];
+                for (int c = 1; c < k; ++c)
+                {
+                    if (scores[c] > max_s) { max_s = scores[c]; top_c = c; }
+                }
+                float sum_e = 0.0f;
+                for (int c = 0; c < k; ++c)
+                {
+                    scores[c] = __expf((scores[c] - max_s) * inv_temp);
+                    sum_e += scores[c];
+                }
+                float inv_sum = (sum_e > 0.0f) ? (node_prob[exp_idx] / sum_e) : 0.0f;
+                int fc = f_count;
+                for (int c = 0; c < k; ++c)
+                {
+                    if (fc < FMAX)
+                    {
+                        if (c == top_c) spine_best_fc = fc;
+                        f_prob[fc] = scores[c] * inv_sum;
+                        f_par[fc] = (int16_t) exp_idx;
+                        f_dep[fc] = (int16_t) (d + 1);
+                        f_tok[fc] = c_row[c];
+                        fc++;
+                    }
+                }
+                f_count = fc;
+            }
+        }
+        __syncthreads();
+
+        if (t == 0)
+        {
+            const int n_new = exp_idx + 1;
+            int best = -1;
+            float best_p = -1.0f;
+            if (force_spine && exp_idx < rows && spine_best_fc >= 0)
+            {
+                best = spine_best_fc;
+                best_p = f_prob[best];
+            }
+            else
+            {
+                const int fc = f_count;
+                for (int i = 0; i < fc; ++i)
+                {
+                    float p = f_prob[i];
+                    if (p <= best_p) continue;
+                    int par = f_par[i];
+                    int64_t tok = f_tok[i];
+                    bool dup = false;
+                    for (int j = 1; j < n_new; ++j)
+                    {
+                        if (node_par[j] == par && node_tok[j] == tok) { dup = true; break; }
+                    }
+                    if (dup) { f_prob[i] = -1.0f; continue; }
+                    best_p = p;
+                    best = i;
+                }
+            }
+            if (best >= 0)
+            {
+                int par = f_par[best];
+                int dep = f_dep[best];
+                node_tok[n_new] = f_tok[best];
+                node_par[n_new] = par;
+                node_dep[n_new] = dep;
+                node_mask[n_new] = node_mask[par] | (1u << n_new);
+                node_prob[n_new] = best_p;
+                f_prob[best] = -1.0f;
+            }
+            else
+            {
+                node_tok[n_new] = node_tok[0];
+                node_par[n_new] = 0;
+                node_dep[n_new] = 1;
+                node_mask[n_new] = 1u | (1u << n_new);
+                node_prob[n_new] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (t < TREE_N)
+    {
+        out_ids[t] = node_tok[t];
+        out_parent[t] = node_par[t];
+        out_depth[t] = node_dep[t];
+        out_tree_meta[t] = (int32_t) node_mask[t];
+        out_tree_meta[TREE_N + t] = node_dep[t];
+    }
+}
+
+void dflash2_selector_tree
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& gate,
+    const at::Tensor& pred_cb,
+    const at::Tensor& succ_cb,
+    const at::Tensor& anchor,
+    double temp_scale,
+    int64_t tree_size,
+    bool force_spine,
+    at::Tensor& out_ids,
+    at::Tensor& out_parent,
+    at::Tensor& out_depth,
+    at::Tensor& out_tree_meta
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(unary.dim() == 3 && unary.size(0) == 1, "dflash2_selector_tree: bsz must be 1");
+    TORCH_CHECK(tree_size == 16, "dflash2_selector_tree: tree_size must be 16");
+    int rows = (int) unary.size(1);
+    int k = (int) unary.size(2);
+    int rank = (int) gate.size(2);
+    TORCH_CHECK(k >= 1 && k <= 32, "dflash2_selector_tree: k must be 1..32");
+    TORCH_CHECK(out_ids.numel() == tree_size && out_parent.numel() == tree_size &&
+                out_depth.numel() == tree_size && out_tree_meta.numel() == 2 * tree_size,
+                "dflash2_selector_tree: output size mismatch");
+
+    float inv_temp = (temp_scale > 1e-6) ? (float) (1.0 / temp_scale) : 1.0f;
+    int dev_idx = unary.device().index();
+    int max_smem_optin = 49152;
+    cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_idx);
+    size_t base_smem = (size_t) (((rank + 3) & ~3) + ((k + 3) & ~3)) * sizeof(float);
+    size_t per_depth_bytes = (size_t) k * rank * 2; // sizeof(half) == sizeof(__nv_bfloat16) == 2
+    // Reserve 16 KB for static __shared__ (node/frontier arrays ~9 KB)
+    size_t avail_cache = (max_smem_optin > (int) (base_smem + 16384)) ? ((size_t) max_smem_optin - base_smem - 16384) : 0;
+    if (avail_cache > 65536) avail_cache = 65536;
+    int cache_slots = (per_depth_bytes > 0) ? (int) (avail_cache / per_depth_bytes) : 0;
+    if (cache_slots > rows) cache_slots = rows;
+    if (cache_slots > 31) cache_slots = 31;
+    size_t smem = base_smem + (size_t) cache_slots * per_depth_bytes;
+
+    #define LAUNCH(TG, TC) \
+        if (smem > 48000) \
+            cudaFuncSetAttribute(dflash2_selector_tree_kernel<TG, TC, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem); \
+        dflash2_selector_tree_kernel<TG, TC, 16><<<1, WALK_THREADS, smem, stream>>> \
+        ( \
+            (const float*) unary.data_ptr(), (const int64_t*) cands.data_ptr(), (const TG*) gate.data_ptr(), \
+            (const TC*) pred_cb.data_ptr(), (const TC*) succ_cb.data_ptr(), (const int64_t*) anchor.data_ptr(), \
+            inv_temp, force_spine, \
+            (int64_t*) out_ids.data_ptr(), (int32_t*) out_parent.data_ptr(), \
+            (int32_t*) out_depth.data_ptr(), (int32_t*) out_tree_meta.data_ptr(), \
+            rows, k, rank, cache_slots \
+        );
+    if (gate.dtype() == at::kHalf) { if (pred_cb.dtype() == at::kHalf) { LAUNCH(half, half) } else { LAUNCH(half, __nv_bfloat16) } }
+    else                           { if (pred_cb.dtype() == at::kHalf) { LAUNCH(float, half) } else { LAUNCH(float, __nv_bfloat16) } }
+    #undef LAUNCH
+    cuda_check(cudaPeekAtLastError());
+}
+
+// =================================================================================================
+// Single-launch in-place KV cache row compaction (ordered per tensor, zero race condition)
+// =================================================================================================
+
+__global__ void compact_kv_rows_kernel
+(
+    const int64_t* __restrict__ ptrs,
+    const int32_t* __restrict__ row_bytes,
+    const int64_t* __restrict__ src_rows,
+    const int64_t* __restrict__ dst_rows,
+    const int num_moves
+)
+{
+    const int b = blockIdx.x;
+    uint8_t* base = (uint8_t*) (uintptr_t) ptrs[b];
+    const int rb = row_bytes[b];
+    const int tid = threadIdx.x;
+    const int nwords = rb >> 2;
+    const int rem_off = nwords << 2;
+
+    for (int m = 0; m < num_moves; ++m)
+    {
+        const int64_t s = src_rows[m];
+        const int64_t d = dst_rows[m];
+        if (s != d)
+        {
+            const uint32_t* sp = (const uint32_t*) (base + s * (int64_t) rb);
+            uint32_t* dp = (uint32_t*) (base + d * (int64_t) rb);
+            for (int i = tid; i < nwords; i += blockDim.x)
+                dp[i] = sp[i];
+            if (tid < (rb - rem_off))
+                base[d * (int64_t) rb + rem_off + tid] = base[s * (int64_t) rb + rem_off + tid];
+        }
+        __syncthreads();
+    }
+}
+
+void compact_kv_rows
+(
+    const at::Tensor& ptrs,
+    const at::Tensor& row_bytes,
+    const at::Tensor& src_rows,
+    const at::Tensor& dst_rows
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(ptrs.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    int num_tensors = (int) ptrs.numel();
+    int num_moves = (int) src_rows.numel();
+    if (!num_tensors || !num_moves) return;
+    TORCH_CHECK(row_bytes.numel() == num_tensors && dst_rows.numel() == num_moves, "compact_kv_rows: shape mismatch");
+
+    compact_kv_rows_kernel<<<num_tensors, 128, 0, stream>>>(
+        (const int64_t*) ptrs.data_ptr(),
+        (const int32_t*) row_bytes.data_ptr(),
+        (const int64_t*) src_rows.data_ptr(),
+        (const int64_t*) dst_rows.data_ptr(),
+        num_moves
+    );
     cuda_check(cudaPeekAtLastError());
 }

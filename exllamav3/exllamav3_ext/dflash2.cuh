@@ -33,3 +33,28 @@ void dflash2_topk
     at::Tensor& values,
     at::Tensor& indices
 );
+
+void dflash2_selector_tree
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& gate,
+    const at::Tensor& pred_cb,
+    const at::Tensor& succ_cb,
+    const at::Tensor& anchor,
+    double temp_scale,
+    int64_t tree_size,
+    bool force_spine,
+    at::Tensor& out_ids,
+    at::Tensor& out_parent,
+    at::Tensor& out_depth,
+    at::Tensor& out_tree_meta
+);
+
+void compact_kv_rows
+(
+    const at::Tensor& ptrs,
+    const at::Tensor& row_bytes,
+    const at::Tensor& src_rows,
+    const at::Tensor& dst_rows
+);

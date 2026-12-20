@@ -391,6 +391,10 @@ class DFlash2Model(Model):
 
         sh = getattr(lm, "sparse_head", None)
         flag = params.get("sparse_head") if sh is not None else None
+        tree_size = int(params.get("dflash2_tree_size", 0))
+        want_tree = tree_size == 16 and state.shape[0] == 1 and state.shape[1] == 16
+        tree_temp = float(params.get("dflash2_tree_temp", 1.65 if raw_unscaled else 0.35))
+        tree_spine = bool(params.get("dflash2_tree_spine", False))
         # A subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows
         if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
             # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
@@ -400,6 +404,16 @@ class DFlash2Model(Model):
                 head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
             )
             if cands.shape[-1] == self.selector.top_k:
+                if want_tree:
+                    out, t_parent, t_depth, t_meta = self.selector.tree16_candidates(
+                        to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                        temp_scale = tree_temp, tree_size = tree_size, force_spine = tree_spine,
+                    )
+                    params["dflash2_tree_parent"] = t_parent
+                    params["dflash2_tree_depth"] = t_depth
+                    params["dflash2_tree_meta"] = t_meta
+                    params["dflash2_tree_n"] = tree_size
+                    return out
                 out, confidence = self.selector.walk_candidates(
                     to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
                     return_confidence = export_conf,
@@ -414,6 +428,21 @@ class DFlash2Model(Model):
             full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
             sh.record_probe(full_ids, sparse_ids)
+        if want_tree:
+            out, t_parent, t_depth, t_meta = self.selector.tree16_block(
+                to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
+                temp_scale = tree_temp,
+                vocab_size = vocab_size,
+                scale = self.config.output_multiplier,
+                softcap = topk_cap,
+                tree_size = tree_size,
+                force_spine = tree_spine,
+            )
+            params["dflash2_tree_parent"] = t_parent
+            params["dflash2_tree_depth"] = t_depth
+            params["dflash2_tree_meta"] = t_meta
+            params["dflash2_tree_n"] = tree_size
+            return out
         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
         # the generator consumes. The head's padded width, the output multiplier and the
         # softcap (Gemma-class targets) are handled inside the selector's top-k. The state
