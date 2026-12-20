@@ -255,8 +255,12 @@ class Attention(Module):
         assert sink_proj is None or key_sinks is None, "Attn: learned and projected sinks are exclusive"
         for m in (k_conv, v_conv, rel_bias, sink_proj):
             self.register_submodule(m)
-        self.conv_tails = assign_conv_tails(conv_tails)
         self.recurrent_layers = []
+        self.tp_recurrent_lookup = {}
+        self.conv_tails = assign_conv_tails(conv_tails, self.tp_recurrent_lookup)
+        if self.conv_tails:
+            self.caps.update({"recurrent_cache": True})
+            self.layer_state_cls = TailLayerState
 
         # Runtime and TP bookkeeping; set before the zero-head early return below (forward(), unload()
         # and the TP import glue touch these on ranks that hold none of this layer's heads)
@@ -449,9 +453,6 @@ class Attention(Module):
         self.caps.update({
             "kv_cache": True
         })
-        if self.conv_tails:
-            self.caps.update({"recurrent_cache": True})
-            self.layer_state_cls = TailLayerState
 
 
     @override
@@ -467,14 +468,16 @@ class Attention(Module):
 
     def load_local(self, device, **kwargs):
 
+        # Conv tails (may exist on a 0-head TP rank via block-level site convs)
+        for rl in self.recurrent_layers:
+            rl.alloc(device)
+
         if self.num_kv_heads == 0:
             return
 
         # Cache
         for cl in self.cache_layers:
             cl.alloc(device)
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -682,6 +685,7 @@ class Attention(Module):
     ) -> torch.Tensor:
 
         if self.num_kv_heads == 0:
+            x = x[0] if isinstance(x, tuple) else x[:, :, 0] if x.dim() == 4 else x
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
@@ -1250,7 +1254,7 @@ class Attention(Module):
         # In TP child processes the cache param arrives as an opaque id; resolve it to the local split
         # CacheLayer before anything (like the BC-attn graph path) inspects it
         if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
+            cache = self.tp_cache_lookup[cache][params.get("layer_instance") or 0]
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
         position = params.get("position", 0)
@@ -1507,8 +1511,12 @@ class Attention(Module):
         storage += self.k_proj.storage_size()
         storage += self.v_proj.storage_size() if self.v_proj else 0
         storage += self.o_proj.storage_size()
+        if self.rel_bias is not None:
+            storage += self.rel_bias.proj.storage_size()
         for cl in self.cache_layers:
             storage += cl.storage_size()
+        for rl in self.recurrent_layers:
+            storage += rl.storage_size()
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
@@ -1607,6 +1615,10 @@ class Attention(Module):
                 "kv_proj",
                 "o_proj",
                 "g_proj",
+                "k_conv",
+                "v_conv",
+                "rel_bias",
+                "sink_proj",
             )},
             # QSA indexer (Qwen3.8): replicated whole on the owning rank
             "qsa_indexer": _export(self.qsa_indexer),
@@ -1615,6 +1627,9 @@ class Attention(Module):
             "device": self.device,
             "cache_layers": [
                 cl.tp_export(plan) for cl in self.cache_layers
+            ],
+            "recurrent_layers": [
+                rl.tp_export(plan) for rl in self.recurrent_layers
             ],
             "n_gqa": self.num_q_heads // self.num_kv_heads,
             # For TP-aware span_heads norm
@@ -1686,6 +1701,11 @@ class Attention(Module):
             assert num_kv_heads == exported["num_kv_heads"], "QSA attention layers run whole on one device"
             qsa_indexer = _import("qsa_indexer")
 
+        k_conv = _import_split("k_conv", (first, last) if num_kv_heads else None)
+        v_conv = _import_split("v_conv", (first, last) if num_kv_heads else None)
+        rel_split = (first * n_gqa, last * n_gqa) if num_kv_heads else None
+        sink_split = (True, first * n_gqa, last * n_gqa) if num_kv_heads else None
+
         module = Attention(
             config = None,
             **exported["kwargs"],
@@ -1702,6 +1722,11 @@ class Attention(Module):
             kv_proj = _import_split("kv_proj", kv_split),
             o_proj = _import_split("o_proj", o_split),
             g_proj = _import_split("g_proj", qh_split),
+            k_conv = k_conv,
+            v_conv = v_conv,
+            rel_bias = _import_split("rel_bias", rel_split),
+            sink_proj = _import_split("sink_proj", sink_split),
+            conv_tails = [k_conv, v_conv, *kwargs.get("conv_tails", ())],
         )
 
         # Attention sinks are one logit per query head; each rank keeps its local head range
@@ -1718,13 +1743,21 @@ class Attention(Module):
                 for cl in exported["cache_layers"]:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
+
+        if module.caps.get("recurrent_cache"):
+            for rl in exported.get("recurrent_layers", ()):
+                rli = module.layer_state_cls(module, **rl["args"])
+                module.recurrent_layers.append(rli)
+                module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         module.device = device
         # This rank's kv heads within the layer's full head range: what the CPU/disk cache tiers need to place
         # the shard of a cache page into the layout-independent (canonical) page image
         module.tp_kv_first = first
         module.tp_kv_total = exported["num_kv_heads"]
+        module.tp_has_k_conv = exported.get("k_conv") is not None
+        module.tp_has_v_conv = exported.get("v_conv") is not None
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True
             module.tp_owner = module.tp_single_owner(local_context, key)

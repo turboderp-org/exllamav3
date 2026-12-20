@@ -77,7 +77,7 @@ def build_tp(full_k, full_v, split, root, fingerprint = "tp"):
     for dev, (first, last) in enumerate(split):
         k = full_k[:, :, first:last].contiguous()
         v = full_v[:, :, first:last].contiguous()
-        module = FakeRankModule("layer0", {cache_id: FakeCacheLayer([k, v])}, first, last, HEADS)
+        module = FakeRankModule("layer0", {cache_id: [FakeCacheLayer([k, v])]}, first, last, HEADS)
         ranks.append({"device": dev, "kv_modules": [module], "cpu_page_cache": None})
     model = FakeTPModel(ranks)
     # Cache.layers is keyed by placement tuples; the layer object carries the attention module (its key)
@@ -135,7 +135,7 @@ def test_tp_page_round_trips_across_splits_and_into_a_non_tp_tier(device, tmp_pa
     tier2.fetch(phash(7), 0, serial = 3)
     torch.cuda.synchronize()
     for (first, last), r in zip([(0, 3), (3, 4)], ranks2):
-        k, v = r["kv_modules"][0].tp_cache_lookup[next(iter(r["kv_modules"][0].tp_cache_lookup))].get_tensors()
+        k, v = r["kv_modules"][0].tp_cache_lookup[next(iter(r["kv_modules"][0].tp_cache_lookup))][0].get_tensors()
         assert torch.equal(k[0], full_k[1, :, first:last]) and torch.equal(v[0], full_v[1, :, first:last])
     disk2.close()
     tier2.close()
@@ -174,7 +174,7 @@ def test_non_tp_page_restores_into_tp_ranks(device, tmp_path):
     torch.cuda.synchronize()
     for (first, last), r in zip([(0, 1), (1, 4)], ranks):
         module = r["kv_modules"][0]
-        k, v = module.tp_cache_lookup[next(iter(module.tp_cache_lookup))].get_tensors()
+        k, v = module.tp_cache_lookup[next(iter(module.tp_cache_lookup))][0].get_tensors()
         assert torch.equal(k[0], full_k[2, :, first:last]) and torch.equal(v[0], full_v[2, :, first:last])
     disk2.close()
     tier2.close()
@@ -231,7 +231,7 @@ def build_tp_states(full_k, full_v, split, root, handle = None, stash = None):
     cache_id = disk.cpu_tier.tp_groups[0][1][0]
     for r, (first, last) in zip(ranks, split):
         layer = FakeRecurrentLayer(first, last)
-        r["recurrent_modules"] = [SimpleNamespace(key = "layer0", tp_recurrent_lookup = {cache_id: layer})]
+        r["recurrent_modules"] = [SimpleNamespace(key = "layer0", tp_recurrent_lookup = {cache_id: [layer]})]
         r["recurrent_cache"] = {}
         if stash is not None:
             r["recurrent_cache"][handle] = [local_stash(*stash, first, last)]

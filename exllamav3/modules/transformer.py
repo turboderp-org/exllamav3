@@ -440,21 +440,25 @@ class TransformerBlock(Module):
         consumer = local_context["consumer"]
         device = local_context["device"]
 
-        def _import(name):
+        def _import(name, **kwargs):
             nonlocal exported, plan
-            return exported[name]["cls"].tp_import(local_context, exported[name], plan) \
+            return exported[name]["cls"].tp_import(local_context, exported[name], plan, **kwargs) \
                 if exported.get(name) else None
+
+        attn_hc = _import("attn_hc")
+        mlp_hc = _import("mlp_hc")
+        site_convs = [c for c in (getattr(attn_hc, "conv", None), getattr(mlp_hc, "conv", None)) if c is not None]
 
         module = TransformerBlock(
             config = None,
             **exported["kwargs"],
-            attn_hc = _import("attn_hc"),
+            attn_hc = attn_hc,
             attn_norm = _import("attn_norm"),
-            attn = _import("attn"),
+            attn = _import("attn", conv_tails = site_convs) if site_convs else _import("attn"),
             attn_post_norm = _import("attn_post_norm"),
             alt_mlp_hc = _import("alt_mlp_hc"),
             alt_mlp_norm = _import("alt_mlp_norm"),
-            mlp_hc = _import("mlp_hc"),
+            mlp_hc = mlp_hc,
             mlp_norm = _import("mlp_norm"),
             mlp = _import("mlp"),
             mlp_post_norm = _import("mlp_post_norm"),

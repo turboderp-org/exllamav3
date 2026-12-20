@@ -18,12 +18,13 @@ from ..cache import Cache
 from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
+    mp_cache_recurrent_clear,
     new_checkpoint_handle,
 )
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 from ..cache.recurrent import host_copy
-from .short_conv import assign_conv_tails, make_tail_bank
+from .short_conv import assign_conv_tails, make_tail_bank, tail_bank_tp_stash_spec, mp_cache_short_conv_recurrent_rewind
 
 # Sliced Q/K/V(/G) projection bundle at decode (see attn.py); EXL3_QKV_SLICE=0 disables it
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
@@ -193,19 +194,28 @@ class SWATailState(SWAState):
     def __init__(self, cache: Cache, slot: int, position: int, clear: bool = True, stashed: dict = None,
                  test_state: bool = False):
         if clear and stashed is None:
-            for l in cache.get_all_recurrent_layers().values():
-                l.clear(slot)
+            if not cache.model.loaded_tp:
+                for l in cache.get_all_recurrent_layers().values():
+                    l.clear(slot)
+            else:
+                cache.model.tp_dispatch_all(mp_cache_recurrent_clear, (id(cache), slot))
         super().__init__(cache, slot, position, clear = clear, stashed = stashed, test_state = test_state)
 
     def rewind(self, num_tokens: int):
-        # One launch per device for the tails of every layer (as GDNState does for its conv states)
-        jobs = {}
-        for l in self.cache.get_all_recurrent_layers().values():
-            job = l.tails.rewind_job(self.slot, self.last_history, num_tokens) if l.tails else None
-            if job is not None:
-                jobs.setdefault(torch.device(l.device).index, []).append(job)
-        for device_index, device_jobs in jobs.items():
-            ext.batched_conv_rewind(device_jobs, device_index)
+        if not self.cache.model.loaded_tp:
+            # One launch per device for the tails of every layer (as GDNState does for its conv states)
+            jobs = {}
+            for l in self.cache.get_all_recurrent_layers().values():
+                job = l.tails.rewind_job(self.slot, self.last_history, num_tokens) if l.tails else None
+                if job is not None:
+                    jobs.setdefault(torch.device(l.device).index, []).append(job)
+            for device_index, device_jobs in jobs.items():
+                ext.batched_conv_rewind(device_jobs, device_index)
+        else:
+            self.cache.model.tp_dispatch_all(
+                mp_cache_short_conv_recurrent_rewind,
+                (id(self.cache), self.slot, self.last_history, num_tokens)
+            )
         super().rewind(num_tokens)
 
     def rollback_capacity(self):
@@ -312,13 +322,20 @@ class SWALayerState:
 
 
     def tp_stash_pieces(self):
-        """Disk tier checkpoint layout: both window slices are split by kv head (dim 1 of the stashed rows)"""
+        """Disk tier checkpoint layout: both window slices are split by kv head (dim 1 of the stashed rows),
+        followed by the conv tail bank if present."""
         m = self.module
         first = getattr(m, "tp_kv_first", None)
         if first is None:
-            return [None, None]
-        spec = {"dim": 1, "total": m.tp_kv_total, "pieces": [(0, m.num_kv_heads, first)]}
-        return [spec, dict(spec)]
+            return [None, None] + ([None] if self.tails else [])
+        pieces = [(0, m.num_kv_heads, first)] if m.num_kv_heads else []
+        out = [
+            {"dim": 1, "total": m.tp_kv_total, "pieces": pieces},
+            {"dim": 1, "total": m.tp_kv_total, "pieces": list(pieces)},
+        ]
+        if self.tails:
+            out.append(tail_bank_tp_stash_spec(m))
+        return out
 
 
     def unstash(self, slot, stashed, cache_pos):
@@ -455,9 +472,12 @@ class SlidingAttention(Module):
         assert sink_proj is None or key_sinks is None, "SlidingAttention: learned and projected sinks are exclusive"
         for m in (k_conv, v_conv, rel_bias, sink_proj):
             self.register_submodule(m)
-        self.conv_tails = assign_conv_tails(conv_tails)
+        self.conv_tails = assign_conv_tails(conv_tails, self.tp_recurrent_lookup)
 
         if self.num_kv_heads == 0:
+            if self.conv_tails:
+                self.caps.update({"recurrent_cache": True})
+                self.layer_state_cls = SWALayerState
             return
 
         # Create q, k, v projections
@@ -624,12 +644,12 @@ class SlidingAttention(Module):
 
     def load_local(self, device, **kwargs):
 
-        if self.num_kv_heads == 0:
-            return
-
-        # Recurrent states
+        # Recurrent states (may exist on a 0-head TP rank via block-level site convs)
         for rl in self.recurrent_layers:
             rl.alloc(device)
+
+        if self.num_kv_heads == 0:
+            return
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -804,6 +824,7 @@ class SlidingAttention(Module):
     ) -> torch.Tensor:
 
         if self.num_kv_heads == 0:
+            x = x[0] if isinstance(x, tuple) else x[:, :, 0] if x.dim() == 4 else x
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
@@ -1158,7 +1179,7 @@ class SlidingAttention(Module):
             return None
         layer_instance = (self.layer_idx, params.get("layer_instance", 0))
         if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+            rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
         else:
             rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
         # One graph instance per state layer and input form
@@ -1272,7 +1293,7 @@ class SlidingAttention(Module):
         assert rsg is not None, "SlidingAttention.forward() called in flash_attn mode with no recurrent states"
         layer_instance = (self.layer_idx, params.get("layer_instance", 0))
         if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+            rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
         else:
             rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
         k_states, v_states = rsl.get_state_tensors()
@@ -1495,6 +1516,8 @@ class SlidingAttention(Module):
         storage += self.o_proj.storage_size()
         if self.g_proj is not None:
             storage += self.g_proj.storage_size()
+        if self.rel_bias is not None:
+            storage += self.rel_bias.proj.storage_size()
         for rl in self.recurrent_layers:
             storage += rl.storage_size()
         overhead_d = 0
@@ -1571,6 +1594,10 @@ class SlidingAttention(Module):
                 "v_proj",
                 "o_proj",
                 "g_proj",
+                "k_conv",
+                "v_conv",
+                "rel_bias",
+                "sink_proj",
             )},
             # Learned attention sinks (gpt-oss): one logit per query head, sliced to the local heads on import
             "sinks": producer.send(self.sinks) if self.sinks is not None else None,
@@ -1618,20 +1645,30 @@ class SlidingAttention(Module):
             return exported[name]["cls"].tp_import_split(local_context, exported[name], plan, split) \
                 if split and exported.get(name) else None
 
+        k_conv = _import_split("k_conv", (first, last) if num_kv_heads else None)
+        v_conv = _import_split("v_conv", (first, last) if num_kv_heads else None)
+        qh_split = (first * n_gqa, last * n_gqa) if num_kv_heads else None
+        sink_split = (True, first * n_gqa, last * n_gqa) if num_kv_heads else None
+
         module = SlidingAttention(
             config = None,
             **exported["kwargs"],
             num_q_heads = num_q_heads,
             num_kv_heads = num_kv_heads,
-            # Head-dim-wide norm weights are shared across heads; span_heads is rejected at export
-            q_norm = _import("q_norm"),
-            k_norm = _import("k_norm"),
-            v_norm = _import("v_norm"),
+            # Head-dim-wide norm weights import whole; per-head weights / scales (HeadClip) split by head
+            q_norm = _import_split("q_norm", qh_split),
+            k_norm = _import_split("k_norm", (first, last) if num_kv_heads else None),
+            v_norm = _import("v_norm") if num_kv_heads else None,
             q_proj = _import_split("q_proj", q_split),
             k_proj = _import_split("k_proj", kv_split),
             v_proj = _import_split("v_proj", kv_split),
             o_proj = _import_split("o_proj", o_split),
             g_proj = _import_split("g_proj", g_split),
+            k_conv = k_conv,
+            v_conv = v_conv,
+            rel_bias = _import_split("rel_bias", qh_split),
+            sink_proj = _import_split("sink_proj", sink_split),
+            conv_tails = [k_conv, v_conv, *kwargs.get("conv_tails", ())],
         )
 
         # Attention sinks are one logit per query head; each rank keeps its local head range
@@ -1641,18 +1678,20 @@ class SlidingAttention(Module):
                 exported["sinks"], cuda = True, slice_dim = 0, first = first * n_gqa, last = last * n_gqa
             )
 
-        if num_kv_heads:
+        if module.caps.get("recurrent_cache"):
             recurrent_layers = exported["recurrent_layers"]
             if len(recurrent_layers):
                 module.has_split_cache = True
                 for rl in recurrent_layers:
                     rli = rl["cls"](module, **rl["args"])
                     module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                    module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         # This rank's kv head range within the layer, for the disk tier's canonical checkpoint layout
         module.tp_kv_first = first
         module.tp_kv_total = exported["num_kv_heads"]
+        module.tp_has_k_conv = exported.get("k_conv") is not None
+        module.tp_has_v_conv = exported.get("v_conv") is not None
         module.device = device
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True

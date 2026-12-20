@@ -438,29 +438,32 @@ def new_checkpoint_handle() -> int:
 
 # Per-rank functions for tensor-parallel mode
 
+def mp_recurrent_layers(local_context: dict, cache_id: int) -> list:
+    """This rank's recurrent layer instances of a cache, in stash order (by module, then layer instance)"""
+    return [
+        l
+        for module in local_context["recurrent_modules"]
+        for l in module.tp_recurrent_lookup.get(cache_id, ())
+    ]
+
+
 def mp_cache_recurrent_clear(local_context: dict, cache_id: int, slot: int):
-    recurrent_modules = local_context["recurrent_modules"]
-    for module in recurrent_modules:
-        recurrent_layer = module.tp_recurrent_lookup[cache_id]
+    for recurrent_layer in mp_recurrent_layers(local_context, cache_id):
         recurrent_layer.clear(slot)
 
 
 def mp_cache_recurrent_stash(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int = 0):
-    recurrent_modules = local_context["recurrent_modules"]
     recurrent_cache = local_context["recurrent_cache"]
     stashed = []
-    for module in recurrent_modules:
-        l = module.tp_recurrent_lookup[cache_id]
+    for l in mp_recurrent_layers(local_context, cache_id):
         stashed.append(l.stash(slot, position))
     recurrent_cache[cp_handle] = stashed
 
 
 def mp_cache_recurrent_unstash(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int = 0):
-    recurrent_modules = local_context["recurrent_modules"]
     recurrent_cache = local_context["recurrent_cache"]
     stashed = recurrent_cache[cp_handle]
-    for module, s in zip(recurrent_modules, stashed):
-        l = module.tp_recurrent_lookup[cache_id]
+    for l, s in zip(mp_recurrent_layers(local_context, cache_id), stashed):
         l.unstash(slot, s, position)
 
 

@@ -119,7 +119,9 @@ class Inkling2DraftInput(Module):
         bsz, seqlen = x.shape
         assert seqlen == 1, "Inkling2 drafter: one anchor token per block"
         p = {}
-        for m in self.attached_model().modules[:self.embed_modules]:
+        target = self.attached_model()
+        modules = target.tp_output_rank_modules() if target.loaded_tp else target.modules
+        for m in modules[:self.embed_modules]:
             x = m.forward(m.prepare_for_device(x, p), p)
         x = to_device(x, self.device).to(self.out_dtype)
         mask = self.mask.to(x.dtype).view(1, 1, -1).expand(bsz, self.block_size - 1, -1)

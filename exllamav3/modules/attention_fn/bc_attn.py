@@ -1118,6 +1118,7 @@ def _inkling_stages_eligible(m, split_inputs: bool):
             getattr(m, "sinks", None) is None and getattr(m, "qsa_indexer", None) is None and
             rb.proj.quant_type == "exl3" and rb.proj.inner.bc is not None and rb.proj.inner.bias is None and
             rb.proj.in_features == m.hidden_size and rb.proj.out_features == m.num_q_heads * rb.d_rel and
+            getattr(rb, "proj_first", 0) == 0 and
             rb.d_rel <= 128 and rb.bank_rev is not None and
             sp.quant_type == "fp16" and sp.inner.weight.dtype == torch.half and sp.in_features == m.hidden_size
         )) and
@@ -1191,9 +1192,9 @@ def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
     a = {}
     if getattr(m, "k_conv", None) is not None:
         rsg = params.get("recurrent_states")
-        if not rsg or rsg[0].exported:
+        if not rsg:
             return None
-        a["conv_state"] = rsg[0].cache.get_recurrent_layer((m.layer_idx, params.get("layer_instance") or 0)).tails.buf
+        a["conv_state"] = m.k_conv.tails(params).buf
         a["conv_slots"] = get_for_device(params, "recurrent_slots", m.device)
         history = bool(params.get("recurrent_history"))
         a["conv_mode"] = 2 if history and params.get("recurrent_spec_step") else 1 if history else 0

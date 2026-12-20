@@ -81,9 +81,13 @@ def model_identity(config) -> str:
 
 
 def _layer_key(key, layer) -> str | None:
-    """The module key of a cache layer: Cache.layers is keyed by placement tuples, the layer holds its module"""
+    """The module key of a cache layer: Cache.layers is keyed by (layer_idx, instance) tuples, the layer holds
+    its module; later instances of a relayered layer carry '#instance' (matching _side_keymap and mp_disk_layout)"""
     module = getattr(layer, "attention", None)
-    return getattr(module, "key", None) or getattr(key, "key", None)
+    base = getattr(module, "key", None) or getattr(key, "key", None)
+    if base is not None and isinstance(key, tuple) and len(key) >= 2 and key[1]:
+        return f"{base}#{key[1]}"
+    return base
 
 
 def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> tuple[str, dict]:

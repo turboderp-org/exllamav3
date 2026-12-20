@@ -43,7 +43,7 @@ def make_rank(cache_ids, shards, num_pages = NUM_PAGES):
         lookup = {}
         for cache_id in cache_ids:
             t = torch.zeros((num_pages, width), dtype = torch.float16)
-            lookup[cache_id] = FakeCacheLayer([t, None])  # a None tensor must be skipped, as in a real layer
+            lookup[cache_id] = [FakeCacheLayer([t, None])]  # a None tensor must be skipped, as in a real layer
         kv_modules.append(FakeModule(lookup))
     return {"kv_modules": kv_modules, "cpu_page_cache": None}
 
@@ -79,7 +79,7 @@ class FakeTPModel:
 
 
 def rank_tensors(rank, cache_id):
-    return [m.tp_cache_lookup[cache_id].get_tensors()[0] for m in rank["kv_modules"]]
+    return [l.get_tensors()[0] for m in rank["kv_modules"] for l in m.tp_cache_lookup[cache_id]]
 
 
 def fill(ranks, cache_ids, page_index, value):

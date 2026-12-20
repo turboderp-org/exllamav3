@@ -39,6 +39,7 @@ from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
     mp_cache_recurrent_clear,
+    mp_recurrent_layers,
     new_checkpoint_handle,
 )
 from ..util import profile_opt
@@ -84,27 +85,22 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
 
 def mp_cache_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens,
                               spec_row, spec_shape, base_row, scratch_row):
-    recurrent_modules = local_context["recurrent_modules"]
-    layers = [module.tp_recurrent_lookup[cache_id] for module in recurrent_modules]
+    layers = mp_recurrent_layers(local_context, cache_id)
     _rewind_layers(layers, slot, last_history, num_tokens, spec_row, spec_shape, base_row, scratch_row)
 
 
 def mp_cache_recurrent_stash_gdn(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int, parity: int):
-    recurrent_modules = local_context["recurrent_modules"]
     recurrent_cache = local_context["recurrent_cache"]
     stashed = []
-    for module in recurrent_modules:
-        l = module.tp_recurrent_lookup[cache_id]
+    for l in mp_recurrent_layers(local_context, cache_id):
         stashed.append(l.stash(slot, position, parity) if isinstance(l, GDNLayerState) else l.stash(slot, position))
     recurrent_cache[cp_handle] = stashed
 
 
 def mp_cache_recurrent_unstash_gdn(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int, parity: int):
-    recurrent_modules = local_context["recurrent_modules"]
     recurrent_cache = local_context["recurrent_cache"]
     stashed = recurrent_cache[cp_handle]
-    for module, st in zip(recurrent_modules, stashed):
-        l = module.tp_recurrent_lookup[cache_id]
+    for l, st in zip(mp_recurrent_layers(local_context, cache_id), stashed):
         if isinstance(l, GDNLayerState):
             l.unstash(slot, st, position, parity)
         else:
@@ -1497,7 +1493,7 @@ class GatedDeltaNet(Module):
             slots_scan_in = get_for_device(params, "recurrent_slots_scan_in", self.device) if scan_history else None
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
             if rsg[0].exported:
-                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+                rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             conv_state, recurrent_state = rsl.get_state_tensors()
@@ -2086,7 +2082,7 @@ class GatedDeltaNet(Module):
                 for rl in exported["recurrent_layers"]:
                     rli = rl["cls"](module, **rl["args"])
                     module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                    module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         # This rank's k-head range within the layer, for the disk tier's canonical checkpoint layout
         module.tp_kv_first = first

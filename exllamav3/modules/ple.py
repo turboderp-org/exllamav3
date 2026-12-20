@@ -503,7 +503,7 @@ class PLELayer(Module):
             rli = rl["cls"](module, **rl["args"])
             rli.alloc(device)
             module.recurrent_layers.append(rli)
-            module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+            module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
         torch.cuda.synchronize()
         return module
 
@@ -686,7 +686,7 @@ class PLELayer(Module):
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
             if getattr(rsg[0], "exported", False):
                 # TP worker: the state handle names the cache by id
-                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+                rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             _, id_state = rsl.get_state_tensors()
@@ -723,7 +723,7 @@ class PLELayer(Module):
         if rsg:
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
             if getattr(rsg[0], "exported", False):
-                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+                rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             _, id_state = rsl.get_state_tensors()

@@ -417,7 +417,7 @@ class Mamba2(Module):
             slots_scan_in = get_for_device(params, "recurrent_slots_scan_in", self.device) if scan_history else None
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
             if rsg[0].exported:
-                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+                rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             conv_state, recurrent_state = rsl.get_state_tensors()
@@ -835,7 +835,7 @@ class Mamba2(Module):
                 for rl in exported["recurrent_layers"]:
                     rli = rl["cls"](module, **rl["args"])
                     module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                    module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         module.device = device
         if not kwargs.get("skip_reduction"):

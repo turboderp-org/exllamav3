@@ -1399,7 +1399,7 @@ class MLAttention(Module):
             return self.decode_ring(x, bsz, seqlen, params, cache_seqlens)
 
         if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
+            cache = self.tp_cache_lookup[cache][params.get("layer_instance") or 0]
 
         layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
         layer = cache if not hasattr(cache, "layers") else \
@@ -1607,7 +1607,7 @@ class MLAttention(Module):
         assert rsg is not None and len(rsg) == bsz, \
             "MLAttention: a window-ring layer attends over a cache through the recurrent states of its rows"
         if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+            rsl = self.tp_recurrent_lookup[rsg[0].cache][params.get("layer_instance") or 0]
         else:
             rsl = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0))
         host_seqlens = _host_seqlens(params, cache_seqlens)
@@ -2039,14 +2039,14 @@ class MLAttention(Module):
                 for cl in cache_layers:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
             recurrent_layers = exported.get("recurrent_layers", ())
             if len(recurrent_layers):
                 module.has_split_cache = True
                 for rl in recurrent_layers:
                     rli = rl["cls"](module, **rl["args"])
                     module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                    module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True

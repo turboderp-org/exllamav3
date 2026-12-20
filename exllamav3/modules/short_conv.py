@@ -13,6 +13,7 @@ from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
     mp_cache_recurrent_clear,
+    mp_recurrent_layers,
     new_checkpoint_handle,
     host_copy,
 )
@@ -23,9 +24,7 @@ _short_conv_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
 
 def mp_cache_short_conv_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens):
-    recurrent_modules = local_context["recurrent_modules"]
-    for module in recurrent_modules:
-        l = module.tp_recurrent_lookup[cache_id]
+    for l in mp_recurrent_layers(local_context, cache_id):
         l.rewind(slot, last_history, num_tokens)
 
 
@@ -359,7 +358,7 @@ class ShortConv(Module):
             recurrent_slots = get_for_device(params, "recurrent_slots", self.device)
             layer_instance = (self.layer_idx, params.get("layer_instance", 0))
             if rsg[0].exported:
-                rsl = self.tp_recurrent_lookup[rsg[0].cache]
+                rsl = self.tp_recurrent_lookup[rsg[0].cache][layer_instance[1]]
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             (conv_state,) = rsl.get_state_tensors()
@@ -534,6 +533,7 @@ class CausalConv(Module):
         self.out_dtype = out_dtype
         self.scale = (2 * kernel_size + 1 if dynamic else kernel_size + 1) ** -0.5
         self.tail_offset = 0
+        self.tp_recurrent_lookup = {}
         self.weight = None          # (channels, kernel) fp32 in conv1d order (the last tap is the current
                                     # token), residual and scale folded in
         self.dyn_proj = None        # (heads * kernel, dyn_features) fp32, scale folded in
@@ -578,6 +578,14 @@ class CausalConv(Module):
     @override
     def weights_numel(self):
         return self.kernel_size * self.channels + (self.num_heads * self.kernel_size * self.dyn_features if self.dynamic else 0)
+
+    def tails(self, params: dict) -> ConvTailBank:
+        """The layer's tail bank for the recurrent states and layer instance of a forward"""
+        rsg = params["recurrent_states"]
+        instance = params.get("layer_instance") or 0
+        if rsg[0].exported:
+            return self.tp_recurrent_lookup[rsg[0].cache][instance].tails
+        return rsg[0].cache.get_recurrent_layer((self.layer_idx, instance)).tails
 
     def _dyn_taps(self, dyn_input: torch.Tensor, bsz: int, seq_len: int) -> torch.Tensor:
         """(bsz, seq, heads, kernel) tap offsets by backward distance"""
@@ -625,7 +633,7 @@ class CausalConv(Module):
         dyn = self._dyn_taps(dyn_input, bsz, seq_len).contiguous() if self.dynamic else None
 
         if rsg:
-            state = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            state = self.tails(params).buf
             slots = get_for_device(params, "recurrent_slots", self.device)
             history = bool(params.get("recurrent_history"))
             incremental = history and bool(params.get("recurrent_spec_step"))
@@ -655,7 +663,7 @@ class CausalConv(Module):
             x = x.half()
         x = x.contiguous()
         if rsg:
-            state = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0)).tails.buf
+            state = self.tails(params).buf
             slots = get_for_device(params, "recurrent_slots", self.device)
             offset = self.tail_offset
         else:
@@ -664,16 +672,102 @@ class CausalConv(Module):
         ext.causal_conv1d_into_stack(x, state, slots, self.weight, stack, push_slot = push_slot, state_offset = offset)
         return True
 
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": CausalConv,
+            "kwargs": {
+                "key": self.key,
+                "layer_idx": self.layer_idx,
+                "channels": self.channels,
+                "kernel_size": self.kernel_size,
+                "dynamic": self.dynamic,
+                "dyn_features": self.dyn_features,
+                "num_heads": self.num_heads,
+                "out_dtype": self.out_dtype,
+            },
+            # Exported post-load (residual and scale already folded in)
+            "weight": producer.send(self.weight),
+            "dyn_proj": producer.send(self.dyn_proj),
+            "device": self.device,
+        }
 
-def assign_conv_tails(convs: list | None) -> list:
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        return CausalConv.tp_import_split(local_context, exported, plan, None)
+
+    @staticmethod
+    def tp_import_split(local_context, exported, plan, split):
+        """split: (first, last) heads for head-wise K/V convs, None for replicated hidden-state convs"""
+        consumer = local_context["consumer"]
+        kwargs = dict(exported["kwargs"])
+        if split is None:
+            rows = taps = {}
+        else:
+            first, last = split
+            width = kwargs["channels"] // kwargs["num_heads"]
+            kwargs.update(channels = (last - first) * width, num_heads = last - first)
+            rows = dict(slice_dim = 0, first = first * width, last = last * width)
+            taps = dict(slice_dim = 0, first = first * kwargs["kernel_size"], last = last * kwargs["kernel_size"])
+        module = CausalConv(config = None, **kwargs)
+        module.device = local_context["device"]
+        module.weight = consumer.recv(exported["weight"], cuda = True, **rows)
+        module.dyn_proj = consumer.recv(exported["dyn_proj"], cuda = True, **taps)
+        return module
+
+
+def assign_conv_tails(convs: list | None, tp_recurrent_lookup: dict | None = None) -> list:
     """Give every CausalConv of one layer its channel range in the layer's tail bank"""
     convs = [c for c in (convs or []) if c is not None]
     offset = 0
     for c in convs:
         c.tail_offset = offset
+        if tp_recurrent_lookup is not None:
+            c.tp_recurrent_lookup = tp_recurrent_lookup
         offset += c.channels
     assert len({c.kernel_size for c in convs}) <= 1, "the convolutions of a layer share one tail bank"
     return convs
+
+
+def tail_bank_tp_stash_spec(module) -> dict | None:
+    """Disk-tier canonical layout spec for a layer's ConvTailBank (shape (channels, kernel)): k_conv and
+    v_conv channels are split by kv head across ranks, while block-level site convs are replicated."""
+    total_kv = getattr(module, "tp_kv_total", None)
+    if total_kv is None:
+        return None
+    has_k = getattr(module, "tp_has_k_conv", False)
+    has_v = getattr(module, "tp_has_v_conv", False)
+    if not (has_k or has_v):
+        return None
+    first = module.tp_kv_first
+    k_conv = getattr(module, "k_conv", None)
+    v_conv = getattr(module, "v_conv", None)
+    pieces = []
+    canon = 0
+    local = 0
+    if has_k:
+        g = total_kv * module.head_dim
+        if k_conv is not None:
+            l = k_conv.channels
+            pieces.append((local, local + l, canon + first * module.head_dim))
+            local += l
+        canon += g
+    if has_v:
+        v_hd = getattr(module, "v_head_dim", module.head_dim)
+        g = total_kv * v_hd
+        if v_conv is not None:
+            l = v_conv.channels
+            pieces.append((local, local + l, canon + first * v_hd))
+            local += l
+        canon += g
+    for c in getattr(module, "conv_tails", ()):
+        if c is k_conv or c is v_conv:
+            continue
+        l = c.channels
+        pieces.append((local, local + l, canon))
+        local += l
+        canon += l
+    return {"dim": 0, "total": canon, "pieces": pieces}
 
 
 def make_tail_bank(module, max_batch_size: int, max_history: int) -> ConvTailBank | None:
@@ -725,7 +819,17 @@ class TailLayerState:
         return (self.tails.stash(slot),)
 
     def tp_stash_pieces(self):
-        return [None]
+        return [tail_bank_tp_stash_spec(self.module)]
 
     def unstash(self, slot, stashed, cache_pos = 0):
         self.tails.unstash(slot, stashed[0])
+
+    def tp_export(self, plan):
+        return {
+            "cls": TailLayerState,
+            "args": {
+                "cache_id": self.cache_id,
+                "max_history": self.max_history,
+                "max_batch_size": self.max_batch_size,
+            }
+        }

@@ -952,13 +952,13 @@ class DSV4Attention(Module):
             for rl in exported["recurrent_layers"]:
                 rli = rl["cls"](module, **rl["args"])
                 module.recurrent_layers.append(rli)
-                module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
             if len(exported["cache_layers"]):
                 module.has_split_cache = True
                 for cl in exported["cache_layers"]:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
 
         module.device = device
         if not kwargs.get("skip_reduction"):
@@ -1435,7 +1435,7 @@ class DSV4Attention(Module):
             # In TP workers rs.cache is an opaque id; resolve to this rank's replicated
             # pool layer before anything dereferences it (a V4.1 reader's pool is its owner's)
             owner = self.kv_owner if self.kv_owner is not None else self
-            kl = owner.tp_cache_lookup[rsg[0].cache] if self.tp_mode \
+            kl = owner.tp_cache_lookup[rsg[0].cache][layer_instance[1]] if self.tp_mode \
                 else rsg[0].cache.layers[(self.kv_source, layer_instance[1])]
             if "block_table" in params:
                 bt = get_for_device(params, "block_table", self.device)
@@ -1475,7 +1475,7 @@ class DSV4Attention(Module):
         """Per-slot layer state: direct on the parent, via the id-keyed lookup in TP
         workers (rs is a DSV4ExportedState there and rs.cache an opaque id)."""
         if self.tp_mode:
-            return self.tp_recurrent_lookup[rs.cache]
+            return self.tp_recurrent_lookup[rs.cache][layer_instance[1]]
         return rs.cache.get_recurrent_layer(layer_instance)
 
 

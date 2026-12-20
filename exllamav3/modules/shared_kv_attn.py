@@ -167,7 +167,7 @@ class SharedKVAttention(Module):
         """The target's window ring viewed as a paged cache, and each row's in-ring length"""
         tmod = self.source_module
         if self.source_shard is not None:
-            rsl = self.source_shard().tp_recurrent_lookup[id(rsg[0].cache)]
+            rsl = self.source_shard().tp_recurrent_lookup[id(rsg[0].cache)][instance]
         else:
             rsl = rsg[0].cache.get_recurrent_layer((self.source_layer_idx, instance))
         k_states, v_states = rsl.get_state_tensors()
@@ -211,7 +211,7 @@ class SharedKVAttention(Module):
             block_table = get_for_device(params, "block_table", self.device)
             cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
             if self.source_shard is not None:
-                layer = self.source_shard().tp_cache_lookup[id(cache)]
+                layer = self.source_shard().tp_cache_lookup[id(cache)][params.get("layer_instance") or 0]
             else:
                 layer = cache.layers[self.source_layer_idx, params.get("layer_instance") or 0]
             if getattr(layer, "qk", None) is not None and getattr(layer, "compand_a", 0.0) == 0.0 and self.head_dim % 32 == 0:
