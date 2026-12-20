@@ -13,6 +13,32 @@ from .index import prepare_chunk_indices
 from .op import exp2
 from .utils import autotune_cache_kwargs
 from .utils import autotune
+from .utils import device_configs
+
+
+def _cuda_configs():
+    # upstream candidate list, kept bit-for-bit for NVIDIA (and as the EXL3_ROCM_FLA_TUNE=0
+    # A/B baseline on AMD)
+    return [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [2, 4, 8]
+        for num_stages in [2, 3, 4]
+    ]
+
+
+# (num_warps, waves_per_eu); all num_stages=1 (wpe == 0 omits the hint; see chunk_o.py).
+# Matches or beats the 9-config num_stages=2..4 upstream list at half the compile cost.
+def _rocm_configs(dev):
+    return [
+        triton.Config({'waves_per_eu': wpe} if wpe else {}, num_warps=nw, num_stages=1)
+        for nw, wpe in [
+            (2, 0),
+            (2, 2),
+            (4, 0),
+            (4, 2),
+            (8, 2),
+        ]
+    ]
 
 
 @triton.heuristics({
@@ -20,11 +46,7 @@ from .utils import autotune
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=device_configs(lambda dev: _cuda_configs(), _rocm_configs),
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
     **autotune_cache_kwargs,
 )
