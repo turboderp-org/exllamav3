@@ -33,6 +33,7 @@ from exllamav3.generator.sampler.custom import (
     SS_Sort,
     SS_Temperature,
     SS_TopK,
+    SS_TopNSigma,
     SS_TopP,
     SS_XTC,
 )
@@ -160,6 +161,60 @@ custom_test_cases = [
         ]),
         "input": [[3, 3.5, 4, 4.5, 5, 5.5]] * 2,
         "expect_probs": [[0, 0, 0.10154, 0.16741, 0.27600, 0.45505]] * 2,
+    },
+    {
+        # mean 1, population std sqrt(2) = 1.4142: cutoff 3 - 1.8385 = 1.1615 (sample std 1.5811 would give 0.9445 and keep the 1)
+        "name": "top_n_sigma, sample",
+        "sampler": CustomSampler([
+            SS_TopNSigma(1.3),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[3, 2, ni, ni, ni]],
+    },
+    {
+        # Row 0: mean 0.8, std 1.6, cutoff 4 - 1.6 = 2.4. Row 1: mean 1, std sqrt(2), cutoff 1.5858
+        "name": "top_n_sigma, batch",
+        "sampler": CustomSampler([
+            SS_TopNSigma(1.0),
+            SS_Sample_mn()
+        ]),
+        "input": [[4, 0, 0, 0, 0], [3, 2, 1, 0, -1]],
+        "expect_logits": [[4, ni, ni, ni, ni], [3, 2, ni, ni, ni]],
+    },
+    {
+        # Banned tokens are left out of the statistics: mean 1.5, std sqrt(1.25), cutoff 3 - 1.6771 = 1.3229
+        "name": "top_n_sigma, after ban_tokens",
+        "sampler": CustomSampler([
+            SS_BanTokens([4]),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[3, 2, ni, ni, ni]],
+    },
+    {
+        # Statistics and cutoff do not depend on the order of the sorted logits
+        "name": "sort, top_n_sigma, sample",
+        "sampler": CustomSampler([
+            SS_Sort(),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[1, 3, 0, 2, -1]],
+        "expect_indices": [[1, 3, 0, 2, 4]],
+        "expect_logits": [[3, 2, 1, ni, ni]],
+    },
+    {
+        # The kept set does not depend on temperature (T > 0)
+        "name": "top_n_sigma, temperature",
+        "sampler": CustomSampler([
+            SS_Temperature(0.5),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[6, 4, 2, ni, ni]],
     },
     {
         "name": "sort, min_p, sample",
@@ -600,9 +655,11 @@ def test_fused_collapse(set_fused):
     # Reference/multinomial nodes and non-canonical filter orders stay on the eager path
     assert fused_mode(CustomSampler([SS_MinP(0.1), SS_Sample_mn()])) is None
     assert fused_mode(CustomSampler([SS_TopP(0.9), SS_MinP(0.1), SS_Temperature(0.8), SS_Sample()])) is None
+    # Top-n-sigma has no fused form
+    assert fused_mode(CustomSampler([SS_Temperature(0.8), SS_TopNSigma(1.0), SS_Sample()])) is None
     # XTC needs the sorted distribution, so it has no fused form
     assert fused_mode(CustomSampler([SS_Temperature(0.8), SS_XTC(0.5, 0.1), SS_Sample()])) is None
-    # An empty ban list, a zero XTC probability, an XTC threshold above half, a zero DRY
+    # An empty ban list, a zero top-n-sigma, a zero XTC probability, an XTC threshold above half, a zero DRY
     # multiplier and a DRY base below 1 are no-ops, and a no-op does not keep the tail off the
     # fused path
     for neutral in [
@@ -611,6 +668,7 @@ def test_fused_collapse(set_fused):
         SS_XTC(0.5, 0.6),
         SS_DRY(0.0),
         SS_DRY(0.5, 0.5),
+        SS_TopNSigma(0.0),
     ]:
         assert fused_mode(CustomSampler([
             neutral, SS_Temperature(0.8), SS_MinP(0.05), SS_Sample()

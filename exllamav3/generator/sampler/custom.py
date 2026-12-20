@@ -538,6 +538,40 @@ class SS_MinP(SS_Base):
         return None
 
 
+class SS_TopNSigma(SS_Base):
+    """
+    Top-n-sigma: mask out all tokens whose logit is more than n standard deviations below the top logit. Statistics
+    cover only the tokens still in play (finite logits), and the kept set does not depend on temperature (T > 0),
+    so the step gives the same result before or after SS_Temperature. Matches llama.cpp's top_n_sigma. Values of n <= 0
+    disable the step.
+    """
+    def __init__(self, n_sigma: float):
+        self.n_sigma = n_sigma
+
+    def run(self, state: SamplingState):
+        match state.state:
+            case SS.INIT:
+                state.logits = state.in_logits.to(torch.float, copy = True)
+                state.state = SS.LOGITS
+            case SS.LOGITS | SS.LOGITS_S:
+                pass
+            case _:
+                raise ValueError("Sampling logic error")
+
+        logits = state.logits
+        valid = logits.isfinite()
+        count = valid.sum(dim = -1, keepdim = True).clamp(min = 1)
+        mean = logits.masked_fill(~valid, 0.0).sum(dim = -1, keepdim = True) / count
+        var = (logits - mean).masked_fill(~valid, 0.0).square().sum(dim = -1, keepdim = True) / count
+        threshold = logits.amax(dim = -1, keepdim = True) - self.n_sigma * var.sqrt()
+        logits.masked_fill_(logits < threshold, -float("inf"))
+
+    def alt(self):
+        if self.n_sigma <= 0.0:
+            return SS_NoOp()
+        return None
+
+
 class TokenMask:
     """
     Boolean mask over the vocabulary selecting a fixed set of token IDs with per device and
