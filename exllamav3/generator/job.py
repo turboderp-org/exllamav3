@@ -1021,7 +1021,27 @@ class Job:
 
         # End on stop tokens
         if token in self.stop_tokens:
-            return emit(results, emit_eos = True, eos_reason = "stop_token", stop_token = token)
+            # The stop token itself is not output. Earlier text may have been held back by a possible
+            # banned-string (or stop-string) prefix, but no more tokens can resolve that prefix now.
+            # Remove the stop token from the held buffers before flushing so its piece and ID are not
+            # emitted when special tokens are decoded.
+            self.held_text = held_text_before
+            self.held_tokens.truncate(len(self.held_tokens) - 1)
+            if self.return_probs and next_prob is not None:
+                self.held_probs.truncate(len(self.held_probs) - 1)
+            if self.return_top_tokens > 0 and next_k_tokens is not None:
+                self.held_k_tokens.truncate(len(self.held_k_tokens) - 1)
+            if self.return_top_tokens > 0 and next_k_probs is not None:
+                self.held_k_probs.truncate(len(self.held_k_probs) - 1)
+            if self.return_logits and logits is not None:
+                self.held_logits.truncate(len(self.held_logits) - 1)
+            return emit(
+                results,
+                emit_eos = True,
+                emit_held = True,
+                eos_reason = "stop_token",
+                stop_token = token
+            )
 
         # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
         # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
