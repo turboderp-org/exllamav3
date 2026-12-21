@@ -10,6 +10,9 @@ Unit and parity tests for NemoChonk (Mistral 5) architecture components:
 
 import json
 import os
+import struct
+
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,9 +20,11 @@ from safetensors.torch import save_file
 
 from exllamav3 import Config, Model, Cache, CacheLayer_quant
 from exllamav3.architecture.nemochonk import parse_hybrid_layer_pattern, NemoChonkModel
+from exllamav3.modules.nemosand import NemoSandPreBlock
 from exllamav3.modules.attention_fn.qsa_triton import qsa_sparse_attend_rows
 from exllamav3.modules.attention_fn.mla_triton import _mla_plane_update_kernel
 from exllamav3.modules.quant import LinearFP16Packed
+from exllamav3.util.nemosand_manifest import NemoSandManifest
 
 
 _MXFP4_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -749,3 +754,123 @@ def test_nemochonk_dsa_sparse_prefill_union_parity(quant, sysmem, compand_a, dev
         torch.testing.assert_close(y_union.float(), y_rows.float(), rtol = 1e-2, atol = 1e-2)
     finally:
         layer.free()
+
+
+def _write_safetensors(path, entries):
+    header = {}
+    offset = 0
+    for name, dtype, shape, nbytes in entries:
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + nbytes]}
+        offset += nbytes
+    raw = json.dumps(header, separators = (",", ":")).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(raw)))
+        f.write(raw)
+        f.truncate(8 + len(raw) + offset)
+
+
+def _nemosand_manifest(tmp_path):
+    d = tmp_path / "nemosand_assets"
+    d.mkdir()
+    rows = 24
+    weight_key = NemoSandManifest.WEIGHT_KEY
+    scale_key = NemoSandManifest.SCALE_KEY
+    shard = d / "donor.safetensors"
+    _write_safetensors(shard, [
+        (weight_key, "F8_E4M3", [rows, 256], rows * 256),
+        (scale_key, "F8_E8M0", [rows, 8], rows * 8),
+    ])
+    tokenizer = d / "donor_tokenizer.json"
+    tokenizer.write_text("{}")
+    token_map = d / "token_map.bin"
+    arr = np.arange(NemoSandManifest.TOKEN_MAP_SIZE, dtype = np.int64) % rows
+    arr[NemoSandManifest.PAD_TOKEN_ID] = NemoSandManifest.PAD_MAPPED_ID
+    arr.tofile(token_map)
+    kv = d / "kv_f16.bin"
+    kv.touch()
+    with open(kv, "r+b") as f:
+        f.truncate(NemoSandManifest.KV_BYTES)
+    gate = d / "gate_f32.bin"
+    gate.touch()
+    with open(gate, "r+b") as f:
+        f.truncate(NemoSandManifest.GATE_BYTES)
+    manifest = {
+        "version": 1,
+        "source_revision": NemoSandManifest.SOURCE_REVISION,
+        "donor_shard": shard.name,
+        "donor_tokenizer": tokenizer.name,
+        "token_map": token_map.name,
+        "ngram_size": 4,
+        "heads_per_ngram": 8,
+        "head_vocab_sizes": [1] * 24,
+        "layer_multipliers": [76632096046245, 4839876093313, 35959672319349, 73987337458391],
+        "adapter": {
+            "kv_f16": kv.name,
+            "gate_f32": gate.name,
+            "alpha": 0.8,
+            "tau": 0.05,
+            "stream_mask": [0, 0, 1],
+        },
+    }
+    path = d / "nemosand.json"
+    path.write_text(json.dumps(manifest))
+    return str(path)
+
+
+@torch.inference_mode()
+def test_nemochonk_nemosand_disabled_has_no_donor_io(monkeypatch, tmp_path, device):
+    _build_synthetic_nemochonk(tmp_path, include_mtp = False, include_vision = False)
+
+    def fail_load(cls, path):
+        raise AssertionError("disabled NemoChonk must not load the NemoSand manifest")
+
+    monkeypatch.setattr(NemoSandManifest, "load", classmethod(fail_load))
+    cfg = Config.from_directory(str(tmp_path))
+    model = Model.from_config(cfg, nemo_sand_manifest = None)
+    assert not any(isinstance(m, NemoSandPreBlock) for m in model.modules)
+    assert "prev_ids" not in model.caps
+    assert not cfg.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    assert not cfg.stc.has_tensor(NemoSandManifest.SCALE_KEY)
+    model.load(device = device)
+    try:
+        ids = torch.randint(0, 256, (1, 12), generator = torch.Generator().manual_seed(7), dtype = torch.long)
+        out = model.forward(ids, params = {"attn_mode": "flash_attn_nc"}).float()
+        assert out.shape == (1, 12, 256) and torch.isfinite(out).all()
+    finally:
+        model.unload()
+
+
+@pytest.mark.nogpu
+def test_nemochonk_nemosand_construction_and_layer_maps(tmp_path):
+    _build_synthetic_nemochonk(tmp_path, include_mtp = False, include_vision = False)
+    manifest_path = _nemosand_manifest(tmp_path)
+
+    disabled_map = Model.from_config(
+        Config.from_directory(str(tmp_path), layer_map = [0, 1, 2])
+    )
+    assert not any(isinstance(m, NemoSandPreBlock) for m in disabled_map.modules)
+
+    with pytest.raises(ValueError, match = "layer maps"):
+        Model.from_config(
+            Config.from_directory(str(tmp_path), layer_map = [0, 1, 2]),
+            nemo_sand_manifest = manifest_path,
+        )
+    with pytest.raises(ValueError, match = "file path"):
+        Model.from_config(Config.from_directory(str(tmp_path)), nemo_sand_manifest = 123)
+
+    config = Config.from_directory(str(tmp_path))
+    assert not config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    model = Model.from_config(config, nemo_sand_manifest = manifest_path)
+    pre = [i for i, m in enumerate(model.modules) if isinstance(m, NemoSandPreBlock)]
+    assert pre == [3]
+    assert [type(m).__name__ for m in model.modules[:5]] == [
+        "Embedding", "ExpandStreams", "TransformerBlock", "NemoSandPreBlock", "TransformerBlock"
+    ]
+    assert model.first_block_idx == 2 and model.first_block_idx < pre[0]
+    assert model.caps["prev_ids"] == 7
+    assert model.nemosand_manifest is not None
+    assert config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    assert config.stc.has_tensor(NemoSandManifest.SCALE_KEY)
+    assert config.nemosand_identity is not None
+    with pytest.raises(ValueError, match = "prepared for a NemoSand manifest"):
+        Model.from_config(config)

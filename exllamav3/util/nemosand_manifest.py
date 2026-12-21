@@ -213,8 +213,6 @@ class NemoSandManifest:
                 f"Donor tensor {self.WEIGHT_KEY} has {rows} rows, fewer than the {required_rows} "
                 "rows required by head_vocab_sizes"
             )
-        self._donor_header = header
-        self._donor_rows = rows
         return rows
 
     def identity(self) -> dict:

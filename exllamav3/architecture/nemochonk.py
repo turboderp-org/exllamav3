@@ -30,10 +30,12 @@ from ..modules import (
     WideResidual,
 )
 from ..modules.attn import prepare_for_attn
+from ..modules.nemosand import NemoSandPreBlock
 from ..modules.qsa_indexer import DSAIndexer
 from ..modules.arch_specific.mistral3 import Mistral3PatchMerger
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..tokenizer import Tokenizer, MMEmbedding
+from ..util.nemosand_manifest import NemoSandManifest
 from .nemochonk_mtp import NemoChonkMTPModel
 
 
@@ -437,9 +439,25 @@ class NemoChonkModel(Model):
     def __init__(
         self,
         config: NemoChonkConfig,
+        nemo_sand_manifest: str | None = None,
         **kwargs,
     ):
         super().__init__(config, **kwargs)
+        manifest = None
+        if nemo_sand_manifest is not None:
+            if not isinstance(nemo_sand_manifest, (str, os.PathLike)):
+                raise ValueError("nemo_sand_manifest must be a file path")
+            if config.layer_map is not None or config.layer_map_str is not None:
+                raise ValueError("NemoSand sidecar does not support layer maps")
+            if len(config.layer_specs) < 2:
+                raise ValueError("NemoSand sidecar requires at least two decoder layers")
+            manifest = NemoSandManifest.load(os.fspath(nemo_sand_manifest))
+            manifest.prepare_config(config)
+        elif getattr(config, "nemosand_identity", None) is not None:
+            # prepare_config mutates the Config, so a sidecar-less model built from it would otherwise
+            # inherit the sidecar's cache fingerprint
+            raise ValueError("Config was prepared for a NemoSand manifest; pass the manifest or use a fresh Config")
+        self.nemosand_manifest = manifest
         lm = "model.language_model"
         head = "lm_head"
 
@@ -461,6 +479,8 @@ class NemoChonkModel(Model):
         self.first_block_idx = len(self.modules)
 
         for idx, spec in enumerate(config.layer_specs):
+            if manifest is not None and idx == 1:
+                self.modules.append(NemoSandPreBlock(config = config, manifest = manifest))
             self.modules.append(
                 nemochonk_block(
                     config = config,
@@ -510,10 +530,14 @@ class NemoChonkModel(Model):
             "supports_tp": False,
             "recurrent_states": has_gdp,
         })
+        if manifest is not None:
+            self.caps["prev_ids"] = 7
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         input_ids = prepare_for_attn(input_ids, params)
+        if self.nemosand_manifest is not None:
+            params["input_ids"] = input_ids
         if self.caps.get("recurrent_states"):
             prepare_for_recurrence(input_ids, params, self)
         return input_ids
