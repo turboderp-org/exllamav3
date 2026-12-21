@@ -269,3 +269,20 @@ def test_prepare_config_fails_closed_on_locked_ram(assets, tmp_path):
         manifest.prepare_config(config)
     assert isinstance(config.stc, SafetensorsCollection)
     assert not config.stc.has_tensor(WEIGHT_KEY)
+
+
+def test_manifest_identity_tracks_manifest_and_adapter_changes(assets):
+    original = NemoSandManifest.load(str(assets.path))
+    ident = original.identity()
+    assert NemoSandManifest.load(str(assets.path)).identity() == ident
+
+    changed = json.loads(json.dumps(assets.manifest))
+    changed["adapter"]["alpha"] = 0.9
+    assets.path.write_text(json.dumps(changed))
+    assert NemoSandManifest.load(str(assets.path)).identity() != ident
+
+    assets.path.write_text(json.dumps(assets.manifest))
+    with open(assets.kv, "r+b") as f:
+        f.seek(KV_BYTES - 1)
+        f.write(b"\x01")
+    assert NemoSandManifest.load(str(assets.path)).identity() != ident
