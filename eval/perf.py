@@ -178,7 +178,7 @@ def measure_generate(args, model, cache, warmup = False):
         variants = BATCH_SIZES
         label, unit, sep, width = "B", "", "  ", 9
     else:
-        variants = [1, 2, 3, 4] if args.spec_dec else [1]
+        variants = [1, 2, 4, 8, 16] if args.spec_dec else [1]
         label, unit, sep, width = "S", " it/s" if args.spec_dec else " tokens/s", ",   ", 10
     label_width = len(str(variants[-1]))
     max_progress = len(lengths)
@@ -302,7 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("-swu", "--skip_warmup", action = "store_true", help = "Skip warmup passes")
     parser.add_argument("-short", "--short_prefill", action = "store_true", help = "Test short-prefill/batch throughput")
     gen_mode = parser.add_mutually_exclusive_group()
-    gen_mode.add_argument("-sd", "--spec_dec", action = "store_true", help = "Test spec-decode seqlens 1..4")
+    gen_mode.add_argument("-sd", "--spec_dec", action = "store_true", help = "Test spec-decode seqlens 1, 2, 4, 8 and 16")
     gen_mode.add_argument("-batched", "--batched", action = "store_true", help = f"Test generation at batch sizes {', '.join(str(b) for b in BATCH_SIZES)}, with all rows sharing one context")
     _args = parser.parse_args()
     main(_args)
