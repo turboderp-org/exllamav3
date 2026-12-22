@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 from torch import nn
 from ..model.config import Config
@@ -117,6 +118,55 @@ class RMSNorm(Module):
             x.is_contiguous() and y.is_contiguous() and
             x.shape[-1] % 4 == 0
         )
+
+    def can_fuse_sandwich_post(self, x: torch.Tensor, y: torch.Tensor) -> bool:
+        """True if this norm can serve as the post-norm half of a fused sandwich norm."""
+        return (
+            os.environ.get("EXL3_SANDWICH_NORM", "1") != "0" and
+            not self.span_heads and self.groups == 1 and
+            not self.skip_mm_embeddings and
+            x.dtype in (torch.half, torch.float) and
+            y.dtype in (torch.half, torch.float) and
+            x.is_contiguous() and y.is_contiguous() and
+            x.shape[-1] % 4 == 0
+        )
+
+    def can_fuse_sandwich(self, x: torch.Tensor, y: torch.Tensor, post_norm: RMSNorm, params: dict) -> bool:
+        """True if post_norm(y) + residual_add(x) + self(x) can run as one fused kernel."""
+        if not self.can_fuse_sandwich_post(x, y) or not post_norm.can_fuse_sandwich_post(x, y):
+            return False
+        if self.key in params.get("export_state_norm_keys", ()) or post_norm.key in params.get("export_state_norm_keys", ()):
+            return False
+        if self.weight is not None and post_norm.weight is not None and self.weight.dtype != post_norm.weight.dtype:
+            return False
+        return True
+
+    def forward_sandwich(
+        self,
+        y_sub: torch.Tensor,
+        residual: torch.Tensor,
+        post_norm: RMSNorm,
+        params: dict,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        dtype = out_dtype or self.out_dtype or torch.half
+        y_2d = y_sub.view(-1, y_sub.shape[-1])
+        r_2d = residual.view(-1, residual.shape[-1])
+        out_2d = torch.empty_like(y_2d, dtype = dtype)
+        ext.rms_norm_sandwich(
+            y_2d,
+            post_norm.weight,
+            self.weight,
+            r_2d,
+            out_2d,
+            post_norm.rms_norm_eps,
+            post_norm.constant_bias,
+            post_norm.constant_scale,
+            self.rms_norm_eps,
+            self.constant_bias,
+            self.constant_scale,
+        )
+        return out_2d.view(y_sub.shape)
 
     @override
     def forward(
