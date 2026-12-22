@@ -5,8 +5,9 @@ from ...util.device_copy import to_device
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache
-from .bc_attn import bc_attn_enable, _trace_build, _compile_kernel, _get_sm_count, _is_pow2, BCKernelTooLarge, \
+from .bc_attn import bc_attn_enable, _trace_build, _compile_kernel, _compile_kernel_ladder, _get_sm_count, _is_pow2, BCKernelTooLarge, \
     signature_to_ast, MAX_BSZ, MAX_QLEN
+from .smem import halving_ladder
 
 
 def mla_absorb_signature() -> tuple[dict, bool]:
@@ -503,13 +504,14 @@ class BCMLA:
                 consts = dict(
                     H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                     S_stride = s_max, compress_rate = P if P else 1,
-                    scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+                    scale = Di ** -0.5 * Hi ** -0.5,
                     SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // P if P else PAGE_SIZE,
                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
                 )
-                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
-                                         pointer_range_32 = pr32)
-                fewq_gy = fewq_grid_y(dev, R, s_max // 128)
+                k_fewq, fewq_block_n = _compile_kernel_ladder(
+                    dev, _dsa_indexer_fewq_kernel, sig, consts,
+                    "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = pr32)
+                fewq_gy = fewq_grid_y(dev, R, s_max // fewq_block_n)
 
             # The indices static is deliberately SHARED between layers (one tag): layers run
             # in order on one stream, so a full layer's selection is in place when its shared

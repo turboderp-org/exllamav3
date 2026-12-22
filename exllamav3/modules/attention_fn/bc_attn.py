@@ -7,7 +7,7 @@ from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
-from .smem import smem_limit, pick_config, halving_ladder, NoFittingConfig
+from .smem import smem_limit, halving_ladder
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -70,6 +70,7 @@ def decode_slot_ok(bsz: int, q_len: int) -> bool:
 _CONV_MAX_K = 16    # taps of the conv update kernel (CONV1D_MAX_K)
 
 _kernel_cache = {}
+_ladder_cache = {}
 _sm_count = {}
 
 
@@ -116,7 +117,8 @@ def _compile_kernel(device: torch.device, fn, signature: dict, constexprs: dict,
                     num_warps: int, num_stages: int, pointer_range_32: bool = False):
     """pointer_range_32 (AMD backend): every pointer argument addresses an allocation under 2 GB, which lets
     the compiler use buffer loads/stores; the caller must have checked the allocations"""
-    key = (device.index, fn.__name__, tuple(sorted(constexprs.items())), num_warps, num_stages,
+    limit = smem_limit(device)
+    key = (device.index, limit, fn.__name__, tuple(sorted(constexprs.items())), num_warps, num_stages,
            tuple(sorted(signature.items())), pointer_range_32)
     k = _kernel_cache.get(key)
     if k is None:
@@ -126,7 +128,6 @@ def _compile_kernel(device: torch.device, fn, signature: dict, constexprs: dict,
         with torch.cuda.device(device):
             src = ASTSource(fn = fn, signature = sig, constexprs = constexprs, attrs = attrs)
             ck = triton.compile(src, options = {"num_warps": num_warps, "num_stages": num_stages})
-            limit = smem_limit(device)
             if ck.metadata.shared > limit:
                 if os.environ.get("EXL3_TRITON_SMEM_DEBUG"):
                     print(f" -- smem: BC {fn.__name__} {ck.metadata.shared} B over {limit} B, declining to eager", flush = True)
@@ -137,6 +138,38 @@ def _compile_kernel(device: torch.device, fn, signature: dict, constexprs: dict,
             k = ext.TritonKernel(image, ck.metadata.name, ck.metadata.num_warps, ck.metadata.shared)
         _kernel_cache[key] = k
     return k
+
+
+def _compile_kernel_ladder(device: torch.device, fn, signature: dict, constexprs: dict,
+                           param: str, candidates, num_warps: int, num_stages: int,
+                           pointer_range_32: bool = False):
+    """Compile `fn` for the first value of `constexprs[param]` in `candidates` that fits the
+    device's shared memory. Reuses `_compile_kernel`'s cache so each candidate compiles at most
+    once, and caches the chosen value (or miss) per device and launch shape. Returns
+    `(kernel, chosen_value)` or raises `BCKernelTooLarge` if no candidate fits."""
+    cands = tuple(candidates)
+    limit = smem_limit(device)
+    lkey = (device.index, limit, fn.__name__, param, cands,
+            tuple(sorted((k, v) for k, v in constexprs.items() if k != param)),
+            num_warps, num_stages, tuple(sorted(signature.items())), pointer_range_32)
+    chosen = _ladder_cache.get(lkey, ...)
+    if chosen is None:
+        raise BCKernelTooLarge(
+            f"{fn.__name__}: no {param} in {cands} fits the device's {limit} B of shared memory")
+    if chosen is not ...:
+        return _compile_kernel(device, fn, signature, {**constexprs, param: chosen},
+                               num_warps, num_stages, pointer_range_32 = pointer_range_32), chosen
+    for val in cands:
+        try:
+            k = _compile_kernel(device, fn, signature, {**constexprs, param: val},
+                                num_warps, num_stages, pointer_range_32 = pointer_range_32)
+            _ladder_cache[lkey] = val
+            return k, val
+        except BCKernelTooLarge:
+            continue
+    _ladder_cache[lkey] = None
+    raise BCKernelTooLarge(
+        f"{fn.__name__}: no {param} in {cands} fits the device's {limit} B of shared memory")
 
 
 def _get_sm_count(device: torch.device | int) -> int:
@@ -866,44 +899,22 @@ class BCAttn:
                 "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
-                "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
-            fewq_sig |= {n: "constexpr" for n in (
+                "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32",
+            } | {n: "constexpr" for n in (
                 "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
                 "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
-
-            def fewq_consts(bn):
-                return dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                            S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                            BLOCK_N = bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
-                            DEBUG_BOUNDS = 0, DEBUG_PAGES = 0)
-
-            # The key tile is the whole shared-memory footprint of this kernel, and sm75 stages
-            # more for the same tile than sm_80+ do, without cp.async (128 keys: 73728 B
-            # against a 65536 B grant, 64: 40960 B). Halve it until it fits; the kernel
-            # grid-strides its tiles, so a narrower tile only spreads the row over more
-            # programs. s_max stays rounded to 128, which bounds the tile count for every
-            # value in the ladder. The probe compiles
-            # through the same ASTSource path _compile_kernel uses -- the BC build has no live
-            # tensors to hand shared_bytes -- so the measured footprint is the launch's.
-            def fewq_probe(bn):
-                sig, attrs = signature_to_ast(_dsa_indexer_fewq_kernel, fewq_sig, pr32)
-                with torch.cuda.device(dev):
-                    import triton
-                    from triton.compiler import ASTSource
-                    src = ASTSource(fn = _dsa_indexer_fewq_kernel, signature = sig,
-                                    constexprs = fewq_consts(bn), attrs = attrs)
-                    return triton.compile(src, options = {"num_warps": 8, "num_stages": 2}).metadata.shared
-
-            try:
-                fewq_block_n = pick_config(dev, "bca_fewq",
-                                           (Hi, Di, s_max, cr, q_len, mr, pr32,
-                                            idx.SCORE_DTYPE == torch.float, 8, 2, 128),
-                                           halving_ladder(128, 32), fewq_probe)
-            except NoFittingConfig:
-                raise BCKernelTooLarge(
-                    "bca_fewq: no BLOCK_N in the ladder fits the device's shared memory")
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, fewq_sig, fewq_consts(fewq_block_n),
-                                     8, 2, pointer_range_32 = pr32)
+            fewq_consts = dict(
+                H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+            )
+            # Halve BLOCK_N until the key tile fits shared memory (e.g. Turing sm_75: 65536 B
+            # without cp.async needs 64 instead of 128). The kernel grid-strides its tiles and
+            # s_max is a multiple of 128, so every value in the ladder divides it evenly.
+            k_fewq, fewq_block_n = _compile_kernel_ladder(
+                dev, _dsa_indexer_fewq_kernel, fewq_sig, fewq_consts,
+                "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = pr32)
             fewq_gy = fewq_grid_y(dev, R, s_max // fewq_block_n)
 
             if not self.qsa_dsa:

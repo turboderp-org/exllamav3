@@ -6,7 +6,8 @@ from ...util.backend import ROCM, DSA_MQA, DSA_N_SPLITS, DSA_SPLIT_WARPS
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache
-from .bc_attn import _compile_kernel, BCKernelTooLarge
+from .bc_attn import _compile_kernel, _compile_kernel_ladder, BCKernelTooLarge
+from .smem import halving_ladder
 from . import dsa_mqa
 from .dsa_triton import _dsa_attn_split_kernel, _dsa_attn_combine_kernel, _dsa_indexer_fewq_kernel
 
@@ -257,11 +258,12 @@ class BCDsa:
             consts = dict(
                 H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                 S_stride = self.scores_max, compress_rate = self.m_rate,
-                scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+                scale = Di ** -0.5 * Hi ** -0.5,
                 SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
-                                     pointer_range_32 = self.pr32)
+            k_fewq, _ = _compile_kernel_ladder(
+                dev, _dsa_indexer_fewq_kernel, sig, consts,
+                "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = self.pr32)
 
         hb = -(-H // BLOCK_H)
         # Split-decode partials: one backing per device sized for the largest slot, viewed to
@@ -575,11 +577,12 @@ class BCDsaBatch:
             consts = dict(
                 H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                 S_stride = self.scores_max, compress_rate = self.m_rate,
-                scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+                scale = Di ** -0.5 * Hi ** -0.5,
                 SEQ = S, MULTIROW = 1, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
-                                     pointer_range_32 = self.pr32)
+            k_fewq, _ = _compile_kernel_ladder(
+                dev, _dsa_indexer_fewq_kernel, sig, consts,
+                "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = self.pr32)
 
         hb = -(-H // BLOCK_H)
         n_splits = 8
