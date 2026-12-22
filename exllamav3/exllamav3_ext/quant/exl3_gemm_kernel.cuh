@@ -361,14 +361,14 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
                 else
                 {
                     half* C___ = ((half*) C) + t * stride * size_m * size_n + col;
-                    half sum = {};
+                    float sum = 0.0f;
                     for (int j = 0; j < stride; ++j)
                     {
                         if (!B_indices || B_indices[t * stride + j] >= 0)
-                            sum = __hadd(sum, *C___);
+                            sum += __half2float(*C___);
                         C___ += size_m * size_n;
                     }
-                    ((half*) C)[t * size_m * size_n + col] = sum;
+                    ((half*) C)[t * size_m * size_n + col] = __float2half_rn(sum);
                 }
             }
         }
