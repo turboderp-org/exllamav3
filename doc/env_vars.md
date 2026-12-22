@@ -459,6 +459,10 @@ slices to bound the `int8` weight scratch buffer (and `int32` accumulator buffer
 Override the path of the on-disk autotune cache for the cooperative GEMM kernels (kernel shape
 selection results, persisted across runs).
 
+Ordinary EXL3 GEMM tunes exactly 96 rows separately on CUDA devices with compute capability
+8.9 or 12.0. Its first call can incur a tuning delay even if another row count in the same
+bucket has already tuned. Later calls reuse the cached result.
+
 ### `EXL3_RDNA_OCC_MAX` (ROCm; default: `1`)
 
 Upper bound on the blocks per WGP the EXL3 GEMM autotuner may schedule. On ROCm the GEMM kernels

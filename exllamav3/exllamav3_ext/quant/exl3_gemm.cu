@@ -368,6 +368,15 @@ int exl3_gemm_gr
         uint64_t autotune_key = gemm_autotune_hash(MAX(size_m, 2), size_k, size_n, K, c_fp32, device, cc, num_sms, cb, half_k);
 #if defined(USE_ROCM)
         autotune_key ^= 0x52444e4157313031ull;   // RDNA grid rules (below) tune separately
+#else
+        // M=96 benefits from its own launch on SM120 and has an extra tile on SM89.
+        // Keep the usual row buckets for all other cases.
+        if (size_m == 96)
+        {
+            const auto* props = at::cuda::getDeviceProperties(device);
+            if ((props->major == 8 && props->minor == 9) || (props->major == 12 && props->minor == 0))
+                autotune_key ^= 0x45584c334d393601ull;
+        }
 #endif
         CoopAutotuneLaunch tuned;
         if (CoopKernelAutotuner::launch_locked(autotune_key, kernelArgs, smem_max, stream, &tuned))
@@ -847,7 +856,7 @@ int exl3_mgemm_gr
         if (!graph)
         {
             std::vector<CoopAutotuneCandidate> candidates;
-            for (int candidate_shape_idx = 1; candidate_shape_idx <= EXL3_GEMM_NUM_SHAPES; ++candidate_shape_idx)
+            for (int candidate_shape_idx = 1; candidate_shape_idx <= EXL3_MGEMM_NUM_SHAPES; ++candidate_shape_idx)
             {
                 if (!exl3_gemm_shape_compat(candidate_shape_idx, size_m, size_k, size_n, K, half_k)) continue;
                 if (!tile_divides(candidate_shape_idx)) continue;
@@ -894,7 +903,7 @@ int exl3_mgemm_gr
             force_shape_idx, nullptr, &static_shape_idx,
             nullptr, cb, bszm_in, bszm_out, half_k
         );
-        for (int i = 1; i <= EXL3_GEMM_NUM_SHAPES && !tile_divides(static_shape_idx); ++i)
+        for (int i = 1; i <= EXL3_MGEMM_NUM_SHAPES && !tile_divides(static_shape_idx); ++i)
             if (tile_divides(i) && exl3_gemm_shape_compat(i, size_m, size_k, size_n, K, half_k)
                 && get_mgemm_kernel_ptr(K, i, c_fp32, cb, half_k))
                 static_shape_idx = i;

@@ -99,6 +99,8 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
 #define EXL3_GEMM_NUM_SHAPES 4
 #define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
     X(1, __VA_ARGS__) X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__)
+#define EXL3_MGEMM_NUM_SHAPES EXL3_GEMM_NUM_SHAPES
+#define EXL3_MGEMM_FOREACH_SHAPE EXL3_GEMM_FOREACH_SHAPE
 
 // Row stride, in halves, of the per-warp B staging tile the RDNA inner transposes dequantized
 // fragments through on the way to WMMA layout. 18 rather than 17: at 17 the adjacent active-lane
@@ -123,17 +125,22 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
 // TILESIZE_K = 16 (256 threads, zero threadblock_reduce, 255-reg cap)
 #define EXL3_GEMM_SHAPE_8     32,     32,    256,     3,     2
 #define EXL3_GEMM_SHAPE_9    128,     16,    128,     3,     2
+// Shape 10 is specific to ordinary GEMM on Ada.
+#define EXL3_GEMM_SHAPE_10    96,     32,    128,     3,     3
 
-#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 128
-#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 32, 16
-#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 256, 128
-#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 512, 256
+#define EXL3_GEMM_TILESIZE_M  0, 16, 16, 16, 16, 32, 48, 64, 32, 128, 96
+#define EXL3_GEMM_TILESIZE_K  0, 16, 32, 32, 16, 32, 32, 32, 32, 16, 32
+#define EXL3_GEMM_TILESIZE_N  0, 128, 128, 256, 512, 128, 128, 128, 256, 128, 128
+#define EXL3_GEMM_BLOCKDIM    0, 256, 512, 512, 256, 512, 512, 512, 512, 256, 512
 
-#define EXL3_GEMM_NUM_SHAPES 9
-#define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
+#define EXL3_MGEMM_NUM_SHAPES 9
+#define EXL3_MGEMM_FOREACH_SHAPE(X, ...) \
     X(1, __VA_ARGS__) X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__) \
     X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__) \
     X(8, __VA_ARGS__) X(9, __VA_ARGS__)
+#define EXL3_GEMM_NUM_SHAPES 10
+#define EXL3_GEMM_FOREACH_SHAPE(X, ...) \
+    EXL3_MGEMM_FOREACH_SHAPE(X, __VA_ARGS__) X(10, __VA_ARGS__)
 
 #endif
 
@@ -144,13 +151,13 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
 #define EXL3_GEMM_KERNEL_INSTANCES(_bits, _c_fp32, cb) \
     nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_GEMM_INST, _bits, false, _c_fp32, cb)
 #define EXL3_MGEMM_KERNEL_INSTANCES(_bits, _c_fp32, cb) \
-    nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_MGEMM_INST, _bits, false, _c_fp32, cb)
+    nullptr, EXL3_MGEMM_FOREACH_SHAPE(EXL3_MGEMM_INST, _bits, false, _c_fp32, cb)
 
 // Half-integer bitrates (bits + 0.5), mul1 codebook
 #define EXL3_GEMM_KERNEL_INSTANCES_H(_bits, _c_fp32) \
     nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_GEMM_INST, _bits, true, _c_fp32, 2)
 #define EXL3_MGEMM_KERNEL_INSTANCES_H(_bits, _c_fp32) \
-    nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_MGEMM_INST, _bits, true, _c_fp32, 2)
+    nullptr, EXL3_MGEMM_FOREACH_SHAPE(EXL3_MGEMM_INST, _bits, true, _c_fp32, 2)
 
 #define EXL3_KERNEL_INSTANCES_H(K) \
     fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp32_h##K[] = { EXL3_GEMM_KERNEL_INSTANCES_H(K, true) }; \

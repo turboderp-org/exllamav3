@@ -1042,11 +1042,20 @@ void exl3_gemm_kernel_inner
         advance2(); \
         if (!slice2_iters) break; \
 
+    #if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+        constexpr bool delay_wait_until_after_reduce =
+            shmem_out_had && TILESIZE_M == 64 && TILESIZE_K == 32 && TILESIZE_N == 128 &&
+            SH_STAGES == 3 && FRAG_STAGES == 3;
+    #else
+        constexpr bool delay_wait_until_after_reduce = false;
+    #endif
+
     #define FSTAGE(_load, _mul) \
         async_load_gl(); \
-        wait_stage(); \
+        if constexpr (!delay_wait_until_after_reduce) wait_stage(); \
         matmul(_mul); \
         if (slice2_k == tiles_k - 1 || slice2_iters == 1) { reduce(); slice2_k0 = slice2_k + 1; } \
+        if constexpr (delay_wait_until_after_reduce) wait_stage(); \
         advance2(); \
         if (!slice2_iters) break; \
         load_frags(_load); \
