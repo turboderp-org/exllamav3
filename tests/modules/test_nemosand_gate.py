@@ -15,11 +15,14 @@ from testlib.nemosand import make_adapter
 
 
 @pytest.fixture
-def block(tmp_path, device):
+def block(tmp_path, device, request):
     recipient = Tokenizer(models.BPE(vocab = {c: i for i, c in enumerate("abcd", 1001)}, merges = []))
     recipient.save(str(tmp_path / "tokenizer.json"))
     config = SimpleNamespace(directory = str(tmp_path), hidden_size = 256, wide_residual_num_streams = 3, infer_params = InferParams())
-    block = NemoSandPreBlock(config, NemoSandAdapter(make_adapter(tmp_path), config.hidden_size))
+    adapter = NemoSandAdapter.load(make_adapter(tmp_path), config.hidden_size)
+    if hasattr(request, "param"):
+        adapter.stream_mask = request.param
+    block = NemoSandPreBlock(config, adapter)
     block.load(device)
     assert block.ple_embedding.table.on_disk and block.ple_embedding.scale.on_disk
     yield block
@@ -33,12 +36,11 @@ def test_gate_dots_sign_floor_and_stream_mask(device):
     x = torch.ones((1, 1, 3, D), dtype = torch.float32, device = device)
     key = torch.ones_like(x)
     value = torch.ones((1, 1, D), dtype = torch.float32, device = device)
-    keep = torch.ones((1, 1), dtype = torch.float32, device = device)
     stream_mask = torch.tensor([0.0, 0.0, 1.0], dtype = torch.float32, device = device)
 
     for dot in dots:
         w = torch.full((3, D), dot * (1.0 + eps) / math.sqrt(D), dtype = torch.float32, device = device)
-        out = _nemosand_gate(x, key, value, w, 0.8, 0.05, stream_mask, keep)
+        out = _nemosand_gate(x, key, value, w, 0.8, 0.05, stream_mask)
         assert torch.equal(out[:, :, :2], x[:, :, :2])
         signed = math.copysign(1.0, dot if dot != 0 else 1.0) * math.sqrt(max(abs(dot), 1e-6))
         if dot == 0.0:
@@ -59,10 +61,9 @@ def test_gate_threshold_tau(device, tau):
     x = torch.ones((1, 1, 3, D), dtype = torch.float32, device = device)
     key = torch.ones_like(x)
     value = torch.full((1, 1, D), -2.0, dtype = torch.float32, device = device)
-    keep = torch.ones((1, 1), dtype = torch.float32, device = device)
     stream_mask = torch.tensor([0.0, 0.0, 1.0], dtype = torch.float32, device = device)
     w = torch.full((3, D), dot * (1.0 + eps) / math.sqrt(D), dtype = torch.float32, device = device)
-    out = _nemosand_gate(x, key, value, w, 0.8, tau, stream_mask, keep)
+    out = _nemosand_gate(x, key, value, w, 0.8, tau, stream_mask)
     pre = torch.sigmoid(torch.tensor(-math.log((1.0 - 0.05) / 0.05))).item()
     gate = max(pre - tau, 0.0) * 0.8
     expected = x + value.unsqueeze(-2) * gate * stream_mask.view(1, 1, 3, 1)
@@ -70,22 +71,21 @@ def test_gate_threshold_tau(device, tau):
     assert torch.equal(out[:, :, :2], x[:, :, :2])
 
 
-def test_gate_alpha_keep_and_negative_values(device):
-    D = 256
-    eps = 1e-5
-    x = torch.randn((2, 3, 3, D), dtype = torch.float32, device = device)
-    key = torch.randn((2, 3, 3, D), dtype = torch.float32, device = device)
-    value = torch.randn((2, 3, D), dtype = torch.float32, device = device)
-    w = torch.full((3, D), 0.1, dtype = torch.float32, device = device)
-    keep = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]], dtype = torch.float32, device = device)
-    stream_mask = torch.tensor([0.0, 0.0, 1.0], dtype = torch.float32, device = device)
-
-    zero = _nemosand_gate(x, key, value, w, 0.0, 0.05, stream_mask, keep)
-    assert torch.equal(zero, x)
-    out = _nemosand_gate(x, key, value, w, 0.8, 0.05, stream_mask, keep)
-    assert torch.equal(out[keep == 0], x[keep == 0])
-    assert torch.equal(out[:, :, :2], x[:, :, :2])
-    assert not torch.equal(out[:, :, 2], x[:, :, 2])
+@pytest.mark.parametrize("block", [[0, 0, 1], [0, 1, 1], [1, 0, 1]], indirect = True)
+def test_projection_matches_full_adapter(block, device):
+    ids = torch.tensor([[1001, 5, 1002], [1002, 1003, 5]])
+    prev = torch.full((2, 7), -1)
+    x = torch.randn((2, 3, 3, 256), generator = torch.Generator().manual_seed(7)).to(device)
+    windows, keep = block.bridge.build_windows(prev, ids)
+    emb = block.ple_embedding.forward(windows, {}).view(2, 3, -1)
+    kv = torch.from_file(block.adapter.kv, size = 4 * 256 * 6144, dtype = torch.float16).view(-1, 6144).to(device, torch.float32)
+    full = torch.nn.functional.linear(emb, kv).view(2, 3, 4, 256)
+    mask = torch.tensor(block.adapter.stream_mask, device = device)
+    expected = _nemosand_gate(x, full[:, :, :3], full[:, :, 3], torch.ones_like(x), 0.8, 0.05, mask)
+    expected[~keep] = x[~keep]
+    out = block.forward(x, {"input_ids": ids, "prev_ids": prev})
+    torch.testing.assert_close(out, expected, rtol = 0, atol = 0)
+    assert block.kv_w.numel() == (4 - block.adapter.stream_mask.index(1)) * 256 * 6144
 
 
 def test_preblock_disabled_mask_keep_and_zero_alpha(block, device):
@@ -102,8 +102,17 @@ def test_preblock_disabled_mask_keep_and_zero_alpha(block, device):
     assert not torch.equal(out[:, 3, 2], x[:, 3, 2])
 
     block.alpha = 0.0
-    zero = block.forward(x, params)
+    zero = block.forward(x, {})
     assert torch.equal(zero, x)
+
+
+def test_preblock_dead_suffix_skips_row_lookup(block, device):
+    block.adapter.token_map[10] = -1
+    x = torch.ones((1, 2, 3, 256), device = device)
+    misses = block.ple_embedding.prefetch_stats["miss"]
+    out = block.forward(x, {"input_ids": torch.tensor([[1001, 5]])})
+    assert torch.equal(out, x)
+    assert block.ple_embedding.prefetch_stats["miss"] == misses
 
 
 def test_preblock_chunks_singleton_batch_and_replay(block, device):
@@ -148,8 +157,28 @@ def test_preblock_prefetch_skips_decode_and_stages_prefill(block, device, monkey
     assert not block.bridge._piece_cache
     block.prefetch(ids, params)
     assert torch.equal(prev, before)
-    block.forward(torch.zeros((*ids.shape, 3, 256), device = device), params)
+    x = torch.zeros((*ids.shape, 3, 256), device = device)
+    with monkeypatch.context() as patch:
+        def unexpected_encode(*args):
+            raise AssertionError("prefetched suffixes were tokenized twice")
+        patch.setattr(block.bridge, "build_windows", unexpected_encode)
+        prefetched = block.forward(x, params)
     assert block.ple_embedding.prefetch_stats["hit"] == 1
+    assert torch.equal(prefetched, block.forward(x, params))
+
+
+@pytest.mark.parametrize("changed", ["input_ids", "prev_ids"])
+def test_preblock_prefetch_rejects_stale_history(block, device, changed, monkeypatch):
+    monkeypatch.setattr(rt, "PREFETCH_ENABLED", True)
+    ids = torch.full((1, rt.PREFETCH_MIN_TOKENS), 1001)
+    params = {"input_ids": ids, "prev_ids": torch.full((1, 7), 1002)}
+    x = torch.zeros((*ids.shape, 3, 256), device = device)
+    before = block.forward(x, params)
+    block.prefetch(ids, params)
+    params[changed][0, -1] = 5
+    out = block.forward(x, params)
+    assert not torch.equal(before, out)
+    assert torch.equal(out, block.forward(x, params))
 
 
 def test_preblock_requires_prev_ids_past_position_zero(block, device):

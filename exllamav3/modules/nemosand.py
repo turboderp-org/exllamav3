@@ -20,12 +20,8 @@ from ..loader.nemosand import EMBED_DIM, PAD, TABLE, NemoSandAdapter
 NemoSand M4-Sparse Engram support for NemoChonk: recipient-to-donor token bridge for an external
 layer-1 DeepSeek-V4.1 Engram table.
 
-Recipient token ids map to raw byte pieces through a byte-level HF tokenizer. Each position scans
-its last seven previous recipient tokens for the latest control token (id below the cutoff), then
-retokenizes the resulting eight-token suffix independently with the donor tokenizer and maps the
-donor ids through the pinned int64 token map. The latest four mapped donor ids are left-padded to
-four canonical ids; these windows feed the existing NGramEmbedding hash, row lookup and cache. Raw
-recipient history stays separate from donor state, and no recipient vocabulary is changed.
+Retokenize up to eight recipient tokens at each position, stopping at control tokens. The last
+four mapped donor IDs feed NGramEmbedding. An empty suffix or unmapped final ID skips injection.
 
 Limits: layer 1 only, no layer maps, no MTP, no vision and no tensor parallel.
 """
@@ -42,10 +38,6 @@ def _byte_decoder():
 
 _BYTE_DECODER = _byte_decoder()
 _INVALID_BYTES = dict.fromkeys(range(0xDC80, 0xDD00), "\ufffd")
-
-# llama.cpp tokenizes a window into a fixed 256-token buffer and reports a negative count past it, which the
-# reference treats as an empty window rather than a truncated one
-_MAX_WINDOW_TOKENS = 256
 
 
 class NemoSandBridge:
@@ -80,26 +72,24 @@ class NemoSandBridge:
         self._piece_cache[token_id] = raw
         return raw
 
-    def _window(self, raw: bytes) -> list[int]:
+    def _window(self, raw: bytes) -> tuple[list[int], bool]:
         win = [PAD] * 4
         if not raw:
-            return win
+            return win, False
         # Preserve one replacement per malformed byte, including an incomplete UTF-8 suffix.
         text = raw.decode("utf-8", "surrogateescape")
         if not text.isascii():
             text = text.translate(_INVALID_BYTES)
         ids = self._donor_tokenizer.encode(text, add_special_tokens = False).ids
-        if len(ids) > _MAX_WINDOW_TOKENS:
-            return win
+        # A real donor ID can map to PAD, so validity cannot be inferred from the padded window.
+        valid = False
         for offset in range(min(4, len(ids))):
             donor_id = ids[-1 - offset]
-            if donor_id < 0 or donor_id >= len(self._token_map):
+            if not 0 <= donor_id < len(self._token_map) or self._token_map[donor_id] < 0:
                 break
-            mapped = self._token_map[donor_id]
-            if mapped < 0:
-                break
-            win[3 - offset] = int(mapped)
-        return win
+            win[3 - offset] = int(self._token_map[donor_id])
+            valid = True
+        return win, valid
 
     def build_windows(
         self,
@@ -110,7 +100,7 @@ class NemoSandBridge:
 
         prev_ids: (batch, 7) CPU int64 preceding token ids (-1 padded at sequence start).
         input_ids: (batch, sequence) CPU int64 token ids.
-        Returns windows (batch * sequence, 4) CPU int64 and keep (batch, sequence) float32.
+        Returns windows (batch * sequence, 4) CPU int64 and keep (batch, sequence) bool.
         """
         if prev_ids.dim() != 2 or prev_ids.shape[1] != self.context_tokens:
             raise ValueError(
@@ -122,27 +112,22 @@ class NemoSandBridge:
             raise ValueError(
                 f"prev_ids batch {prev_ids.shape[0]} does not match input_ids batch {input_ids.shape[0]}"
             )
-        prev = prev_ids.to("cpu", torch.int64).contiguous().tolist()
-        inp = input_ids.to("cpu", torch.int64).contiguous().tolist()
-        batch = len(inp)
-        seq = len(inp[0]) if batch else input_ids.shape[1]
+        batch, seq = input_ids.shape
         windows_out = []
         keep_out = []
-        for b in range(batch):
+        for prev, inp in zip(prev_ids.tolist(), input_ids.tolist()):
             pieces = deque(maxlen = self.context_tokens + 1)
-            keep_row = []
-            for i, token in enumerate(prev[b] + inp[b]):
-                keep = token >= 1000
-                if keep:
+            for i, token in enumerate(prev + inp):
+                if token >= 1000:
                     pieces.append(self._piece(token))
                 else:
                     pieces.clear()
                 if i >= self.context_tokens:
-                    windows_out.append(self._window(b"".join(pieces)))
-                    keep_row.append(keep)
-            keep_out.append(keep_row)
+                    window, valid = self._window(b"".join(pieces))
+                    windows_out.append(window)
+                    keep_out.append(valid)
         windows = torch.tensor(windows_out, dtype = torch.int64).view(batch * seq, 4)
-        keep = torch.tensor(keep_out, dtype = torch.float32).view(batch, seq)
+        keep = torch.tensor(keep_out, dtype = torch.bool).view(batch, seq)
         return windows, keep
 
 
@@ -154,7 +139,6 @@ def _nemosand_gate(
     alpha: float,
     tau: float,
     stream_mask: torch.Tensor,
-    keep: torch.Tensor,
     eps: float = 1e-5,
 ) -> torch.Tensor:
     x_in = x.float()
@@ -164,10 +148,8 @@ def _nemosand_gate(
     key_norm = key * torch.rsqrt(key.pow(2).mean(dim = -1, keepdim = True) + eps)
     dot = ((x_norm * key_norm) * w_gate).sum(dim = -1) / math.sqrt(x_in.shape[-1])
     mag = torch.sqrt(torch.clamp(dot.abs(), min = 1e-6))
-    sign = torch.where(dot >= 0.0, torch.ones_like(dot), -torch.ones_like(dot))
-    gate = torch.sigmoid(mag * sign)
-    gate = torch.clamp(gate - tau, min = 0.0)
-    gate = gate * alpha * stream_mask * keep.unsqueeze(-1)
+    gate = torch.sigmoid(torch.where(dot < 0, -mag, mag))
+    gate = (gate - tau).clamp_min(0) * alpha * stream_mask
     return x_in + value.unsqueeze(-2) * gate.unsqueeze(-1)
 
 
@@ -179,6 +161,8 @@ class NemoSandPreBlock(Module):
         self.num_streams = config.wide_residual_num_streams
         if self.num_streams != len(adapter.stream_mask):
             raise ValueError(f"NemoSand expects three residual streams, got {self.num_streams}")
+        # M4 masks the first two keys. The remaining key and value are contiguous on disk.
+        self.first_stream = next(i for i, weight in enumerate(adapter.stream_mask) if weight)
         self.alpha = adapter.alpha
         self.tau = adapter.tau
         self.stream_mask = None
@@ -223,10 +207,11 @@ class NemoSandPreBlock(Module):
         super().load(device, **kwargs)
         kv_rows = (self.num_streams + 1) * self.hidden_size
         kv = torch.from_file(self.adapter.kv, size = kv_rows * EMBED_DIM, dtype = torch.float16)
-        self.kv_w = kv.view(kv_rows, EMBED_DIM).to(device = device, dtype = torch.float32)
+        start = self.first_stream * self.hidden_size
+        self.kv_w = kv.view(kv_rows, EMBED_DIM)[start:].to(device = device, dtype = torch.float32)
         gate = torch.from_file(self.adapter.gate, size = self.num_streams * self.hidden_size, dtype = torch.float32)
-        self.gate_w = gate.view(self.num_streams, self.hidden_size).to(device = device)
-        self.stream_mask = torch.tensor(self.adapter.stream_mask, dtype = torch.float32, device = device)
+        self.gate_w = gate[start:].view(-1, self.hidden_size).to(device = device)
+        self.stream_mask = torch.tensor(self.adapter.stream_mask[self.first_stream:], dtype = torch.float32, device = device)
 
     @override
     def unload(self):
@@ -243,7 +228,7 @@ class NemoSandPreBlock(Module):
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
-    def _windows(self, input_ids: torch.Tensor, params: dict):
+    def _windows(self, input_ids: torch.Tensor, params: dict, prefetch = False):
         if self.bridge is None:
             raise RuntimeError("NemoSandPreBlock is not loaded")
         if input_ids.dim() != 2:
@@ -258,18 +243,33 @@ class NemoSandPreBlock(Module):
             if not at_start:
                 raise ValueError("NemoSandPreBlock requires prev_ids for forwards past position 0")
             prev = torch.full((input_ids.shape[0], 7), -1, dtype = torch.long)
-        return self.bridge.build_windows(prev, input_ids)
+        staged = params.pop("nemosand_windows", None)
+        if staged is not None and not prefetch:
+            ids, history, result = staged
+            if torch.equal(ids, input_ids) and torch.equal(history, prev):
+                return result
+        windows, keep = self.bridge.build_windows(prev, input_ids)
+        indices = None
+        if not keep.all():
+            indices = keep.flatten().nonzero().flatten()
+            windows = windows.index_select(0, indices)
+        if prefetch:
+            # Generator ID buffers can be reused in place. Keep snapshots only for prefills.
+            params["nemosand_windows"] = (input_ids.clone(), prev.clone(), (windows, indices))
+        return windows, indices
 
     @override
     def prefetch(self, input_ids: torch.Tensor, params: dict):
-        if not row_table.PREFETCH_ENABLED or input_ids.numel() < row_table.PREFETCH_MIN_TOKENS:
+        if not self.alpha or not row_table.PREFETCH_ENABLED or input_ids.numel() < row_table.PREFETCH_MIN_TOKENS:
             return
-        windows, _ = self._windows(input_ids, params)
+        windows, _ = self._windows(input_ids, params, prefetch = True)
         self.ple_embedding.prefetch(windows)
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         hc_flush(params)
+        if not self.alpha or not x.numel():
+            return x.to(out_dtype or torch.float)
         if x.dim() != 4 or x.shape[2] != self.num_streams or x.shape[3] != self.hidden_size:
             raise ValueError(
                 f"NemoSandPreBlock expects stream stack [batch, sequence, {self.num_streams}, "
@@ -283,25 +283,19 @@ class NemoSandPreBlock(Module):
                 f"NemoSandPreBlock input_ids shape {tuple(input_ids.shape)} does not match "
                 f"stream stack {tuple(x.shape[:2])}"
             )
-        if x.shape[0] * x.shape[1] == 0:
-            return x.float()
-        windows, keep = self._windows(input_ids, params)
-        emb = self.ple_embedding.forward(windows, params, out_dtype = torch.float).view(
-            x.shape[0], x.shape[1], -1
-        )
-        kv = F.linear(emb, self.kv_w).view(
-            x.shape[0], x.shape[1], self.num_streams + 1, self.hidden_size
-        )
-        key = kv[:, :, :self.num_streams, :]
-        value = kv[:, :, self.num_streams, :]
-        out = _nemosand_gate(
-            x,
-            key,
-            value,
-            self.gate_w,
-            self.alpha,
-            self.tau,
-            self.stream_mask,
-            keep.to(device = x.device, dtype = torch.float32),
-        )
+        windows, indices = self._windows(input_ids, params)
+        if not windows.numel():
+            return x.to(out_dtype or torch.float)
+        emb = self.ple_embedding.forward(windows, params).view(-1, EMBED_DIM)
+        kv = F.linear(emb, self.kv_w).view(emb.shape[0], -1, self.hidden_size)
+        out = x.to(dtype = torch.float, copy = True, memory_format = torch.contiguous_format)
+        streams = out.view(-1, self.num_streams, self.hidden_size)[:, self.first_stream:]
+        if indices is not None:
+            indices = indices.to(x.device)
+        active = streams if indices is None else streams.index_select(0, indices)
+        updated = _nemosand_gate(active, kv[:, :-1], kv[:, -1], self.gate_w, self.alpha, self.tau, self.stream_mask)
+        if indices is None:
+            streams.copy_(updated)
+        else:
+            streams.index_copy_(0, indices, updated)
         return out if out_dtype is None else out.to(out_dtype)

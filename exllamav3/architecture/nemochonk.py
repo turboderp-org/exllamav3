@@ -445,15 +445,14 @@ class NemoChonkModel(Model):
     ):
         if "nemo_sand_manifest" in kwargs:
             raise TypeError("Pass the NemoSand adapter directory as nemosand_dir")
-        adapter = None
-        if nemosand_dir is not None:
+        adapter = NemoSandAdapter.load(nemosand_dir, config.hidden_size) if nemosand_dir is not None else None
+        if adapter is not None:
             if config.layer_map is not None or config.layer_map_str is not None:
                 raise ValueError("NemoSand sidecar does not support layer maps")
             if len(config.layer_specs) < 2:
                 raise ValueError("NemoSand sidecar requires at least two decoder layers")
             if config.infer_params.ngram_lock:
                 raise ValueError("NemoSand must stream from disk, disable EXL3_NGRAM_LOCK")
-            adapter = NemoSandAdapter(nemosand_dir, config.hidden_size)
             config = copy(config)
             config.nemosand_identity = adapter.identity
         elif getattr(config, "nemosand_identity", None) is not None:

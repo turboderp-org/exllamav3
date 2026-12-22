@@ -761,7 +761,7 @@ def test_nemochonk_nemosand_disabled_has_no_donor_io(monkeypatch, tmp_path, devi
     def fail_load(*args, **kwargs):
         raise AssertionError("disabled NemoChonk must not open the adapter")
 
-    monkeypatch.setattr("exllamav3.architecture.nemochonk.NemoSandAdapter", fail_load)
+    monkeypatch.setattr("exllamav3.architecture.nemochonk.NemoSandAdapter.load", fail_load)
     cfg = Config.from_directory(str(tmp_path))
     model = Model.from_config(cfg)
     assert not any(isinstance(m, NemoSandPreBlock) for m in model.modules)
@@ -775,6 +775,21 @@ def test_nemochonk_nemosand_disabled_has_no_donor_io(monkeypatch, tmp_path, devi
         assert out.shape == (1, 12, 256) and torch.isfinite(out).all()
     finally:
         model.unload()
+
+
+@pytest.mark.nogpu
+def test_zero_alpha_needs_no_donor_and_uses_baseline_cache(tmp_path):
+    from exllamav3.generator.disk_cache import model_identity
+
+    _build_synthetic_nemochonk(tmp_path, include_mtp = False, include_vision = False)
+    config = Config.from_directory(str(tmp_path))
+    directory = tmp_path / "disabled"
+    directory.mkdir()
+    (directory / "config.json").write_text('{"alpha": 0}')
+    model = Model.from_config(config, nemosand_dir = directory)
+    assert not any(isinstance(m, NemoSandPreBlock) for m in model.modules)
+    assert "prev_ids" not in model.caps
+    assert model_identity(model.config) == model_identity(config)
 
 
 @pytest.mark.nogpu

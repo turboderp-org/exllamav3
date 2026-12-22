@@ -215,7 +215,7 @@ def test_control_boundaries_and_keep_mask(tmp_path):
     ]]
     assert keep == [[1.0]]
 
-    # current control tokens keep mask 0; a normal token with an empty byte piece keeps mask 1
+    # Neither a control token nor an empty suffix has a donor row to inject.
     for control in (999, -1):
         windows, keep = _run(
             bridge,
@@ -232,7 +232,7 @@ def test_control_boundaries_and_keep_mask(tmp_path):
         [2, 2, 2, 2],
         [2, 2, 2, mapped_char("b")],
     ]
-    assert keep == [[1.0, 1.0, 0.0, 1.0]]
+    assert keep == [[0.0, 1.0, 0.0, 1.0]]
 
 
 def test_raw_piece_concatenation_and_malformed_utf8(tmp_path):
@@ -283,26 +283,14 @@ def test_invalid_bytes_replaced_individually(tmp_path):
     assert windows[4] == [2, 5000, 5000, 5000]
 
 
-def test_window_over_donor_token_cap_is_empty(tmp_path):
+@pytest.mark.parametrize("count", [255, 256, 257])
+def test_long_suffix_keeps_last_four_donor_ids(tmp_path, count):
     long_id = 1020
-    # llama.cpp reports a negative token count past its 256-token buffer and the reference treats that as an
-    # empty window, not a window built from the last four tokens of a longer suffix
-    bridge = NemoSandBridge(
-        FakeRecipient({**PIECES, long_id: b"a" * 257}),
-        make_donor_path(tmp_path, "cap"),
-        make_token_map(),
-    )
+    pieces = {long_id: b"a" * (count - 4) + b"bcde"}
+    bridge = NemoSandBridge(FakeRecipient(pieces), make_donor_path(tmp_path), make_token_map())
     windows, keep = _run(bridge, [long_id])
-    assert windows == [[2, 2, 2, 2]]
+    assert windows == [[mapped_char(c) for c in "bcde"]]
     assert keep == [[1.0]]
-
-    at_cap = NemoSandBridge(
-        FakeRecipient({**PIECES, long_id: b"a" * 256}),
-        make_donor_path(tmp_path, "cap256"),
-        make_token_map(),
-    )
-    windows, _ = _run(at_cap, [long_id])
-    assert windows == [[mapped_char("a")] * 4]
 
 
 def test_user_defined_tokens_and_no_automatic_bos_eos(tmp_path):
@@ -397,14 +385,14 @@ def test_dead_and_out_of_range_ids(tmp_path):
     bridge = make_bridge(tmp_path, overrides = {donor_char_id("b"): -1})
     windows, keep = _run(bridge, [ID["a"], ID["b"], ID["c"], ID["d"]])
     assert windows[-1] == [2, 2, mapped_char("c"), mapped_char("d")]
-    assert keep == [[1.0, 1.0, 1.0, 1.0]]
+    assert keep == [[1.0, 0.0, 1.0, 1.0]]
 
     bridge = make_bridge(tmp_path, overrides = {donor_char_id("a"): -1}, name = "dead_oldest")
     windows, keep = _run(bridge, [ID["a"], ID["b"], ID["c"], ID["d"], ID["e"]])
     assert windows[-1] == [
         mapped_char("b"), mapped_char("c"), mapped_char("d"), mapped_char("e")
     ]
-    assert keep == [[1.0] * 5]
+    assert keep == [[0.0, 1.0, 1.0, 1.0, 1.0]]
 
     out_vocab = {"a": 129280}
     out_tokenizer = Tokenizer(models.BPE(vocab = out_vocab, merges = []))
@@ -412,6 +400,11 @@ def test_dead_and_out_of_range_ids(tmp_path):
     out_tokenizer.save(str(out_path))
     out_bridge = NemoSandBridge(FakeRecipient(PIECES), str(out_path), make_token_map())
     windows, keep = _run(out_bridge, [ID["a"]])
+    assert windows == [[2, 2, 2, 2]]
+    assert keep == [[0.0]]
+
+    bridge = make_bridge(tmp_path, overrides = {donor_char_id("a"): 2}, name = "mapped_pad")
+    windows, keep = _run(bridge, [ID["a"]])
     assert windows == [[2, 2, 2, 2]]
     assert keep == [[1.0]]
 
@@ -454,7 +447,7 @@ def test_hash_goldens_with_canonical_parameters(tmp_path):
         [2, 13, 14, 99091],
     ]
     assert windows.tolist() == expected_windows
-    assert keep.tolist() == [[1.0] * 6]
+    assert keep.tolist() == [[0.0] + [1.0] * 5]
 
     module = NGramEmbedding(
         config = None,
