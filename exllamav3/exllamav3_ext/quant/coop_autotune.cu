@@ -25,7 +25,7 @@
 namespace
 {
 
-constexpr uint64_t COOP_AUTOTUNE_VERSION = 11;
+constexpr uint64_t COOP_AUTOTUNE_VERSION = 12;
 constexpr char DISK_CACHE_MAGIC[8] = { 'E', 'X', '3', 'A', 'T', 'U', 'N', 'E' };
 constexpr uint32_t DISK_CACHE_FORMAT = 1;
 
@@ -38,6 +38,8 @@ struct ExpandedCandidate
     int tag;
     int smem;
     bool non_coop;
+    void** kernel_args;
+    float latency_penalty;
     float latency;
     std::vector<float> samples;
 };
@@ -262,16 +264,17 @@ bool launch_from_disk_cache
         if (candidate.tag != record.tag) continue;
         if (candidate.block_dim != record.block_dim) continue;
 
-        if (candidate.non_coop)
+        if (candidate.fixed_grid)
+        {
+            int expected_grid = candidate.non_coop ? candidate.grid_x : candidate.max_num_sms;
+            if (record.num_sms != expected_grid) continue;
+            if (record.concurrency != 1) continue;
+        }
+        else if (candidate.non_coop)
         {
             int max_ks = MAX(candidate.max_ksplit, 1);
             if (record.num_sms != candidate.grid_x) continue;
             if (record.concurrency < 1 || record.concurrency > max_ks) continue;
-        }
-        else if (candidate.fixed_grid)
-        {
-            if (record.num_sms != candidate.max_num_sms) continue;
-            if (record.concurrency != 1) continue;
         }
         else
         {
@@ -568,6 +571,7 @@ void measure_candidate_sample
 )
 {
     size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
+    void** cargs = candidate.kernel_args ? candidate.kernel_args : kernel_args;
     thrash_l2(thrash_plan, stream);
     cuda_check(cudaEventRecord(start, stream));
     for (int i = 0; i < repeats; ++i)
@@ -578,7 +582,7 @@ void measure_candidate_sample
             candidate.num_sms,
             candidate.concurrency,
             candidate.block_dim,
-            kernel_args,
+            cargs,
             csmem,
             candidate.non_coop,
             stream
@@ -604,7 +608,7 @@ void measure_candidate_sample
 void keep_best(std::vector<ExpandedCandidate>& candidates, size_t limit)
 {
     for (ExpandedCandidate& candidate : candidates)
-        candidate.latency = trimmed_mean(candidate.samples);
+        candidate.latency = trimmed_mean(candidate.samples) * candidate.latency_penalty;
 
     std::sort
     (
@@ -642,6 +646,7 @@ void measure_stage
         if (probe)
         {
             size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
+            void** cargs = candidate.kernel_args ? candidate.kernel_args : kernel_args;
             CoopKernelAutotuner::raise_smem_limit(candidate.kernel, csmem);
 
             // One untimed launch avoids first-use effects from contaminating the first measured round.
@@ -651,7 +656,7 @@ void measure_stage
                 candidate.num_sms,
                 candidate.concurrency,
                 candidate.block_dim,
-                kernel_args,
+                cargs,
                 csmem,
                 candidate.non_coop,
                 stream
@@ -714,7 +719,7 @@ static void push_unique_sms
     {
         if (e.tag == base.tag && e.num_sms == num_sms && e.concurrency == concurrency) return;
     }
-    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base.smem, false, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base.smem, false, base.kernel_args, base.latency_penalty, 0.0f, {} });
 }
 
 static void push_unique_ksplit
@@ -732,7 +737,22 @@ static void push_unique_ksplit
     {
         if (e.tag == base.tag && e.num_sms == gx && e.concurrency == ksplit) return;
     }
-    out.push_back({ base.kernel, base.block_dim, gx, ksplit, base.tag, base.smem, true, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, gx, ksplit, base.tag, base.smem, true, base.kernel_args, base.latency_penalty, 0.0f, {} });
+}
+
+static void push_unique_fixed
+(
+    std::vector<ExpandedCandidate>& out,
+    const CoopAutotuneCandidate& base
+)
+{
+    int gx = base.non_coop ? base.grid_x : base.max_num_sms;
+    if (gx < 1) return;
+    for (const ExpandedCandidate& e : out)
+    {
+        if (e.tag == base.tag && e.num_sms == gx && e.concurrency == 1) return;
+    }
+    out.push_back({ base.kernel, base.block_dim, gx, 1, base.tag, base.smem, base.non_coop, base.kernel_args, base.latency_penalty, 0.0f, {} });
 }
 
 // Structural grid candidates for one shape: instead of stepping num_sms by 2 across the whole GPU,
@@ -746,6 +766,12 @@ static void expand_structural_candidates
     size_t numel_B
 )
 {
+    if (base.fixed_grid)
+    {
+        push_unique_fixed(out, base);
+        return;
+    }
+
     if (base.non_coop)
     {
         int tiles_n = base.grid_x;
@@ -762,12 +788,6 @@ static void expand_structural_candidates
         for (int ks : { 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 })
             if (ks <= ks_cap) push_unique_ksplit(out, base, ks);
         if (out.empty()) push_unique_ksplit(out, base, 1);
-        return;
-    }
-
-    if (base.fixed_grid)
-    {
-        push_unique_sms(out, base, base.max_num_sms);
         return;
     }
 
@@ -931,6 +951,11 @@ CoopAutotuneLaunch tune
         for (const CoopAutotuneCandidate& base : base_candidates)
         {
             int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+            if (base.fixed_grid)
+            {
+                push_unique_fixed(anchors, base);
+                continue;
+            }
             if (base.non_coop)
             {
                 int tiles_n = base.grid_x;
@@ -940,11 +965,6 @@ CoopAutotuneLaunch tune
                 // co-resident waves without spilling a small trailing partial wave.
                 for (int w : { 1, 2, 3, 4 })
                     push_unique_ksplit(anchors, base, MAX(1, MIN((w * total_sms) / tiles_n, max_ks)));
-                continue;
-            }
-            if (base.fixed_grid)
-            {
-                push_unique_sms(anchors, base, base.max_num_sms);
                 continue;
             }
             int max_concurrency = MAX(base.max_concurrency, 1);
@@ -1104,24 +1124,27 @@ void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem)
     smem_limit[key] = smem;
 }
 
-bool CoopKernelAutotuner::launch_locked
+bool CoopKernelAutotuner::lookup_locked
 (
     uint64_t hash,
-    void** kernel_args,
-    size_t smem,
-    cudaStream_t stream,
     CoopAutotuneLaunch* out_launch_config
 )
 {
-    CoopAutotuneLaunch launch_config;
     hash = salt_hash(hash);
+    auto lookup = launch_cache.find(hash);
+    if (lookup == launch_cache.end()) return false;
+    if (out_launch_config) *out_launch_config = lookup->second;
+    return true;
+}
 
-    {
-        auto lookup = launch_cache.find(hash);
-        if (lookup == launch_cache.end()) return false;
-        launch_config = lookup->second;
-    }
-
+void CoopKernelAutotuner::launch_selected
+(
+    const CoopAutotuneLaunch& launch_config,
+    void** kernel_args,
+    size_t smem,
+    cudaStream_t stream
+)
+{
     size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
     raise_smem_limit(launch_config.kernel, csmem);
     cuda_check(launch_autotune_kernel
@@ -1135,7 +1158,55 @@ bool CoopKernelAutotuner::launch_locked
         launch_config.non_coop,
         stream
     ));
+}
 
+CoopAutotuneLaunch CoopKernelAutotuner::select
+(
+    uint64_t hash,
+    const std::vector<CoopAutotuneCandidate>& candidates,
+    void** kernel_args,
+    size_t smem,
+    cudaStream_t stream,
+    size_t numel_B,
+    const void* exclude_ptr,
+    size_t exclude_bytes,
+    const void* warm_ptr,
+    size_t warm_bytes
+)
+{
+    CoopAutotuneLaunch launch_config;
+    uint64_t salted_hash = salt_hash(hash);
+
+    if (lookup_locked(hash, &launch_config))
+        return launch_config;
+
+    if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
+    {
+        launch_cache[salted_hash] = launch_config;
+        return launch_config;
+    }
+
+    {
+        launch_config = tune(candidates, kernel_args, smem, stream, numel_B, exclude_ptr, exclude_bytes, warm_ptr, warm_bytes);
+        auto inserted = launch_cache.emplace(salted_hash, launch_config);
+        launch_config = inserted.first->second;
+    }
+    store_disk_cache(salted_hash, launch_config);
+    return launch_config;
+}
+
+bool CoopKernelAutotuner::launch_locked
+(
+    uint64_t hash,
+    void** kernel_args,
+    size_t smem,
+    cudaStream_t stream,
+    CoopAutotuneLaunch* out_launch_config
+)
+{
+    CoopAutotuneLaunch launch_config;
+    if (!lookup_locked(hash, &launch_config)) return false;
+    launch_selected(launch_config, kernel_args, smem, stream);
     if (out_launch_config) *out_launch_config = launch_config;
     return true;
 }
@@ -1154,51 +1225,11 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     size_t warm_bytes
 )
 {
-    CoopAutotuneLaunch launch_config;
-    uint64_t salted_hash = salt_hash(hash);
-
-    if (launch_locked(hash, kernel_args, smem, stream, &launch_config))
-        return launch_config;
-
-    if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
-    {
-        launch_cache[salted_hash] = launch_config;
-        size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
-        raise_smem_limit(launch_config.kernel, csmem);
-        cuda_check(launch_autotune_kernel
-        (
-            launch_config.kernel,
-            launch_config.num_sms,
-            launch_config.concurrency,
-            launch_config.block_dim,
-            kernel_args,
-            csmem,
-            launch_config.non_coop,
-            stream
-        ));
-        return launch_config;
-    }
-
-    {
-        launch_config = tune(candidates, kernel_args, smem, stream, numel_B, exclude_ptr, exclude_bytes, warm_ptr, warm_bytes);
-        auto inserted = launch_cache.emplace(salted_hash, launch_config);
-        launch_config = inserted.first->second;
-    }
-    store_disk_cache(salted_hash, launch_config);
-
-    size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
-    raise_smem_limit(launch_config.kernel, csmem);
-    cuda_check(launch_autotune_kernel
+    CoopAutotuneLaunch launch_config = select
     (
-        launch_config.kernel,
-        launch_config.num_sms,
-        launch_config.concurrency,
-        launch_config.block_dim,
-        kernel_args,
-        csmem,
-        launch_config.non_coop,
-        stream
-    ));
-
+        hash, candidates, kernel_args, smem, stream, numel_B,
+        exclude_ptr, exclude_bytes, warm_ptr, warm_bytes
+    );
+    launch_selected(launch_config, kernel_args, smem, stream);
     return launch_config;
 }

@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include "exl3_gemv_int8.cuh"
+#include "coop_autotune.cuh"
 #include "exl3_gemv_int8_kernel.cuh"
 #include "comp_units/exl3_gemv_int8_instances.cuh"
 #include <c10/cuda/CUDAGuard.h>
@@ -17,11 +18,12 @@
 
 
 // Mode 0: disabled; 1: int8 + error-feedback residual pass (~15-16 bit effective activation
-// precision, KL at parity with fp16 or better); 2: plain int8 (cheaper, ~0.9% output RMS deviation).
+// precision, KL at parity with fp16 or better); 2: plain int8 (cheaper, ~0.9% output RMS deviation);
+// 3+: force plain int8 ahead of the autotuner at m == 1 (still gated by exl3_gemv_int8_max_k).
 static int _exl3_gemv_int8_mode = 0;
 bool _exl3_gemv_int8_mode_chk = false;
 
-static int exl3_gemv_int8_mode()
+int exl3_gemv_int8_mode()
 {
     if (_exl3_gemv_int8_mode_chk) return _exl3_gemv_int8_mode;
     const char* e = getenv("EXL3_INT8_GEMV");
@@ -38,6 +40,11 @@ static int exl3_gemv_int8_mode()
 bool exl3_gemv_int8_enabled()
 {
     return exl3_gemv_int8_mode() != 0;
+}
+
+bool exl3_gemv_int8_is_forced()
+{
+    return exl3_gemv_int8_mode() >= 3;
 }
 
 // Highest K the int8 path accepts; above it the regular kernel wins. The fp16 pipeline must be
@@ -64,7 +71,6 @@ struct GemvInt8Workspace
 };
 
 static GemvInt8Workspace gemv_ws[MAX_DEVICES];
-static std::set<void*> gemv_attr_set[MAX_DEVICES];
 static std::map<std::pair<void*, size_t>, int> gemv_occ_cache[MAX_DEVICES];
 
 typedef void (*gemv_int8_coop_fn)
@@ -171,17 +177,7 @@ static bool exl3_gemv_int8_sq
                + stage + (size_t) 2 * M * 128 * 4;
     };
 
-    if (gemv_attr_set[device].find(fn) == gemv_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_for(rows_max));
-        // Match the tensor-core kernels' shared-memory carveout: these kernels interleave with
-        // them (hundreds of launches per decoded token), and a smaller carveout would make the GPU
-        // drain and reconfigure the SMs on every transition - measured at ~4 us per launch in
-        // graph replay
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        gemv_attr_set[device].insert(fn);
-        cuda_check(cudaPeekAtLastError());
-    }
+    CoopKernelAutotuner::raise_smem_limit(fn, smem_for(rows_max));
 
     int ksplit, rows_per;
     decomp(6 * num_sms, ksplit, rows_per);
@@ -311,18 +307,7 @@ bool exl3_gemv_int8
         return MAX((size_t) rows_per * 16 * 4 * (residual ? 2 : 1) + stage, (size_t) 8 * 128 * 4);
     };
 
-    if (gemv_attr_set[device].find(fn) == gemv_attr_set[device].end())
-    {
-        // Upper bound over all shapes: smem_rows_max * 64 B
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 768 * 16 * 4 + GEMV_STAGE_MAX_BYTES);
-        // Match the tensor-core kernels' shared-memory carveout: these kernels interleave with
-        // them (hundreds of launches per decoded token), and a smaller carveout would make the GPU
-        // drain and reconfigure the SMs on every transition - measured at ~4 us per launch in
-        // graph replay
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        gemv_attr_set[device].insert(fn);
-        cuda_check(cudaPeekAtLastError());
-    }
+    CoopKernelAutotuner::raise_smem_limit(fn, 768 * 16 * 4 + GEMV_STAGE_MAX_BYTES);
 
     size_t smem_guess = smem_for_grid(6 * num_sms);
     int maxb;
@@ -389,4 +374,211 @@ bool exl3_gemv_int8
     }
     add_graph_args((void*) fn);
     return true;
+}
+
+bool exl3_gemv_int8_get_candidate
+(
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    bool mul1,
+    bool c_fp32,
+    bool has_had,
+    int device,
+    GemvInt8Candidate* out
+)
+{
+    if (!mul1 || !has_had || !exl3_gemv_int8_enabled()) return false;
+    if (size_m != 1) return false;
+    if (half_k && K > 3) return false;
+    if (size_n % 256) return false;
+    if (size_k % 128) return false;
+    if (K < 1 || K + (half_k ? 1 : 0) > exl3_gemv_int8_max_k(device)) return false;
+    if (DevCtx::instance().get_smem_max(device) < 80 * 1024) return false;
+
+    int num_sms = DevCtx::instance().get_num_sms(device);
+    int mode = exl3_gemv_int8_mode();
+    bool residual = (mode == 1);
+
+    // Prefer per-slice-scale non-coop kernel (sq, tag 95) when eligible
+    if (void* fn = select_gemv_int8_sq_kernel(K, half_k, 1, c_fp32, residual))
+    {
+        int rows_max = gemv_int8_sq_rows_max(1, residual);
+        auto decomp = [&] (int grid_, int& ksplit, int& rows_per)
+        {
+            int rows_total = size_k / 16;
+            int nb256 = size_n / 256;
+            int kmax = MAX(1, grid_ / nb256);
+            int r = CEIL_DIVIDE(rows_total, kmax);
+            rows_per = (MAX(r, MIN(2 * r, 32)) + 7) & ~7;
+            rows_per = MAX(rows_per, SQ_MINROWS);
+            rows_per = MIN(rows_per, rows_max);
+            rows_per = MIN(rows_per, (rows_total + 7) & ~7);
+            ksplit = CEIL_DIVIDE(rows_total, rows_per);
+        };
+        auto smem_for = [&] (int rows_per) -> size_t
+        {
+            size_t stage = (size_t) gemv_int8_stage_bytes(K, half_k);
+            return (size_t) rows_per * 16 * 2 + (size_t) rows_per * 16 * 4 * (residual ? 2 : 1)
+                   + stage + (size_t) 2 * 128 * 4;
+        };
+
+        CoopKernelAutotuner::raise_smem_limit(fn, smem_for(rows_max));
+
+        int ksplit, rows_per;
+        decomp(6 * num_sms, ksplit, rows_per);
+        size_t smem_guess = smem_for(rows_per);
+        int maxb;
+        auto occ_key = std::make_pair(fn, smem_guess);
+        auto occ_it = gemv_occ_cache[device].find(occ_key);
+        if (occ_it != gemv_occ_cache[device].end()) maxb = occ_it->second;
+        else
+        {
+            maxb = 1;
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxb, fn, NUM_THREADS, smem_guess);
+            gemv_occ_cache[device][occ_key] = maxb;
+        }
+        int grid = MIN(MAX(maxb, 1) * num_sms, 1024);
+        decomp(grid, ksplit, rows_per);
+        size_t smem = smem_for(rows_per);
+        if (ksplit <= SQ_KSPLIT_CAP && size_n / 256 <= SQ_COUNTERS_CAP)
+        {
+            int pstride = size_n * (residual ? 2 : 1);
+            int* ws_ptr = gemv_int8_get_ws(device, SQ_WS_RESERVED + (size_t) ksplit * pstride);
+            if (ws_ptr)
+            {
+                if (out)
+                {
+                    out->kernel = fn;
+                    out->grid = grid;
+                    out->block_dim = NUM_THREADS;
+                    out->smem = smem;
+                    out->ws_ptr = ws_ptr;
+                    out->tag = 95;
+                    out->non_coop = true;
+                    out->lossy = !residual;
+                }
+                return true;
+            }
+        }
+    }
+
+    // Fallback to cooperative int8 kernel (tag 96) when sq cannot cover the shape (e.g. K=7..8)
+    void* fn = select_gemv_int8_kernel(K, half_k, c_fp32, residual);
+    if (!fn) return false;
+
+    auto smem_for_grid = [&] (int grid_) -> size_t
+    {
+        int rows_total = size_k / 16;
+        int nb256 = size_n / 256;
+        int smem_rows_max = residual ? 384 : 768;
+        int ksplit = CEIL_DIVIDE(4 * grid_, nb256);
+        ksplit = MAX(ksplit, CEIL_DIVIDE(rows_total, smem_rows_max));
+        ksplit = MIN(ksplit, rows_total);
+        int rows_per = CEIL_DIVIDE(rows_total, ksplit);
+        size_t stage = (size_t) gemv_int8_stage_bytes(K, half_k);
+        return MAX((size_t) rows_per * 16 * 4 * (residual ? 2 : 1) + stage, (size_t) 8 * 128 * 4);
+    };
+
+    CoopKernelAutotuner::raise_smem_limit(fn, 768 * 16 * 4 + GEMV_STAGE_MAX_BYTES);
+
+    size_t smem_guess = smem_for_grid(6 * num_sms);
+    int maxb;
+    auto occ_key = std::make_pair(fn, smem_guess);
+    auto occ_it = gemv_occ_cache[device].find(occ_key);
+    if (occ_it != gemv_occ_cache[device].end()) maxb = occ_it->second;
+    else
+    {
+        maxb = 1;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxb, fn, NUM_THREADS, smem_guess);
+        gemv_occ_cache[device][occ_key] = maxb;
+    }
+    int grid = MIN(MAX(maxb, 1) * num_sms, 1024);
+    size_t smem = smem_for_grid(grid);
+
+    // Ensure cooperative co-residency at final smem so tuning cannot fail cudaLaunchCooperativeKernel
+    int maxb_final = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxb_final, fn, NUM_THREADS, smem);
+    if (maxb_final <= 0 || grid > maxb_final * num_sms) return false;
+
+    size_t ws_ints = SQ_WS_RESERVED + (size_t) 2 * size_n + 4 + 1024;
+    int* ws_base = gemv_int8_get_ws(device, ws_ints);
+    if (!ws_base) return false;
+
+    if (out)
+    {
+        out->kernel = fn;
+        out->grid = grid;
+        out->block_dim = NUM_THREADS;
+        out->smem = smem;
+        out->ws_ptr = ws_base + SQ_WS_RESERVED;
+        out->tag = 96;
+        out->non_coop = false;
+        out->lossy = !residual;
+    }
+    return true;
+}
+
+void exl3_gemv_int8_launch_tuned
+(
+    void* kernel,
+    int grid,
+    int block_dim,
+    size_t smem,
+    int tag,
+    bool non_coop,
+    const half* A_ptr,
+    const uint16_t* B_ptr,
+    void* C_ptr,
+    int size_m,
+    int size_k,
+    int size_n,
+    const half* suh_ptr,
+    half* A_had_ptr,
+    const half* svh_ptr,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+)
+{
+    int* ws_base = gemv_int8_get_ws(device, SQ_WS_RESERVED);
+    TORCH_CHECK(ws_base, "exl3_gemv_int8_launch_tuned: workspace allocation failed");
+    int* ws_ptr = (tag == 96) ? (ws_base + SQ_WS_RESERVED) : ws_base;
+
+    void* kernelArgs[] =
+    {
+        (void*) &A_ptr,
+        (void*) &B_ptr,
+        (void*) &C_ptr,
+        (void*) &size_m,
+        (void*) &size_k,
+        (void*) &size_n,
+        (void*) &ws_ptr,
+        (void*) &suh_ptr,
+        (void*) &A_had_ptr,
+        (void*) &svh_ptr
+    };
+
+    CoopKernelAutotuner::raise_smem_limit(kernel, smem);
+    if (non_coop)
+    {
+        cuda_check(cudaLaunchKernel(kernel, dim3(grid), dim3(block_dim), kernelArgs, smem, stream));
+    }
+    else
+    {
+        cuda_check(EXL3_COOP_LAUNCH(kernel, grid, block_dim, kernelArgs, smem, stream));
+    }
+
+    if (graph)
+    {
+        graph->record_param(kernel, GP_gemm_A, 0);
+        graph->record_param(kernel, GP_gemm_B_trellis, 1);
+        graph->record_param(kernel, GP_gemm_C, 2);
+        graph->record_param(kernel, GP_gemm_B_suh, 7);
+        graph->record_param(kernel, GP_gemm_A_had, 8);
+        graph->record_param(kernel, GP_gemm_B_svh, 9);
+        graph->record_param(kernel, GP_end, 0);
+    }
 }

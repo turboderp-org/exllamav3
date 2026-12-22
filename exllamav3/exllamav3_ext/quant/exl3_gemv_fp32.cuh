@@ -19,7 +19,52 @@
 // exl3_gemv_int8 at m = 1.
 
 bool exl3_gemv_fp32_enabled();
+bool exl3_gemv_fp32_is_forced();
 bool exl3_gemv_fp32_first(int device, int K, int size_k, int size_n);
+
+struct GemvFp32Candidate
+{
+    void* kernel = nullptr;
+    int grid = 0;
+    int block_dim = 0;
+    size_t smem = 0;
+    int* ws = nullptr;
+    int ksplit = 0;
+};
+
+bool exl3_gemv_fp32_get_candidate
+(
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    int cb,
+    bool c_fp32,
+    bool has_suh,
+    bool has_svh,
+    int device,
+    GemvFp32Candidate* out
+);
+
+void exl3_gemv_fp32_launch_tuned
+(
+    void* kernel,
+    int grid,
+    int block_dim,
+    size_t smem,
+    const half* A_ptr,
+    const uint16_t* B_ptr,
+    void* C_ptr,
+    const half* suh_ptr,
+    half* A_had_ptr,
+    const half* svh_ptr,
+    int size_k,
+    int size_n,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+);
 
 bool exl3_gemv_fp32_try_launch
 (

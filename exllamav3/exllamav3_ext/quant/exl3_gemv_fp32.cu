@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include "exl3_gemv_fp32.cuh"
+#include "coop_autotune.cuh"
 #include "exl3_devctx.cuh"
 #include "bits_k.cuh"
 #include "../util.h"
@@ -29,6 +30,11 @@ static int exl3_gemv_fp32_mode()
 bool exl3_gemv_fp32_enabled()
 {
     return exl3_gemv_fp32_mode() != 0;
+}
+
+bool exl3_gemv_fp32_is_forced()
+{
+    return exl3_gemv_fp32_mode() >= 2;
 }
 
 // Whether an m == 1 call tries the FP32-exact GEMV ahead of exl3_gemv_int8. Mode 2 always does.
@@ -2348,6 +2354,107 @@ static int pick_ksplit_wave(int device, void* fn, int kchunks, int nb128, int K,
 
 }  // namespace exl3_gemv_fp32_ns
 
+bool exl3_gemv_fp32_get_candidate
+(
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    int cb,
+    bool c_fp32,
+    bool has_suh,
+    bool has_svh,
+    int device,
+    GemvFp32Candidate* out
+)
+{
+    using namespace exl3_gemv_fp32_ns;
+    if (size_m != 1 || cb != 2 || half_k || K < 1 || K > 8) return false;
+    if (!has_suh || !has_svh) return false;
+    if ((size_k % 128) != 0 || (size_n % 128) != 0) return false;
+    if (!exl3_gemv_fp32_enabled()) return false;
+    if (DevCtx::instance().get_cc(device) < CC_AMPERE) return false;
+
+    const int nb128 = size_n >> 7;
+    const int kchunks = size_k >> 7;
+    if (nb128 <= 0 || kchunks <= 0 || nb128 > COUNTERS_CAP) return false;
+
+    void* fn = select_gemv_fp32_kernel(K, 1, c_fp32);
+    if (!fn) return false;
+
+    const int num_sms = DevCtx::instance().get_num_sms(device);
+    const size_t max_ks_ws = PARTIALS_CAP / (size_t) size_n;
+    const int ksplit = pick_ksplit_wave(device, fn, kchunks, nb128, K, num_sms, max_ks_ws, 1);
+    if (ksplit <= 0) return false;
+
+    const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
+    const size_t smem = gemv_fp32_smem(max_kc, K, 1);
+    CoopKernelAutotuner::raise_smem_limit(fn, smem);
+
+    if (out)
+    {
+        out->kernel = fn;
+        out->grid = nb128 * ksplit;
+        out->block_dim = THREADS;
+        out->smem = smem;
+        out->ws = get_ws(device);
+        out->ksplit = ksplit;
+    }
+    return true;
+}
+
+void exl3_gemv_fp32_launch_tuned
+(
+    void* kernel,
+    int grid,
+    int block_dim,
+    size_t smem,
+    const half* A_ptr,
+    const uint16_t* B_ptr,
+    void* C_ptr,
+    const half* suh_ptr,
+    half* A_had_ptr,
+    const half* svh_ptr,
+    int size_k,
+    int size_n,
+    int device,
+    cudaStream_t stream,
+    Graph* graph
+)
+{
+    using namespace exl3_gemv_fp32_ns;
+    int* ws = get_ws(device);
+    int nb128 = size_n >> 7;
+    int ksplit = MAX(1, grid / nb128);
+    CoopKernelAutotuner::raise_smem_limit(kernel, smem);
+    void* args[] =
+    {
+        (void*) &A_ptr,
+        (void*) &B_ptr,
+        (void*) &C_ptr,
+        (void*) &suh_ptr,
+        (void*) &A_had_ptr,
+        (void*) &svh_ptr,
+        (void*) &ws,
+        (void*) &size_k,
+        (void*) &size_n,
+        (void*) &ksplit
+    };
+    cuda_check(cudaLaunchKernel(kernel, dim3(grid), dim3(block_dim), args, smem, stream));
+
+    if (graph)
+    {
+        graph->record_param(kernel, GP_gemm_A, 0);
+        graph->record_param(kernel, GP_gemm_B_trellis, 1);
+        graph->record_param(kernel, GP_gemm_C, 2);
+        graph->record_param(kernel, GP_gemm_B_suh, 3);
+        graph->record_param(kernel, GP_gemm_A_had, 4);
+        graph->record_param(kernel, GP_gemm_B_svh, 5);
+        graph->record_param(kernel, GP_end, 0);
+    }
+}
+
 bool exl3_gemv_fp32_try_launch
 (
     const half* A_ptr,
@@ -2382,7 +2489,6 @@ bool exl3_gemv_fp32_try_launch
 
     void* fn = select_gemv_fp32_kernel(K, size_m, c_fp32);
     if (!fn) return false;
-    set_carveout(device, fn);
 
     const int num_sms = DevCtx::instance().get_num_sms(device);
     const size_t max_ks_ws = PARTIALS_CAP / ((size_t) size_m * size_n);
@@ -2391,6 +2497,7 @@ bool exl3_gemv_fp32_try_launch
 
     const int max_kc = CEIL_DIVIDE(kchunks, ksplit);
     const size_t smem = gemv_fp32_smem(max_kc, K, size_m);
+    CoopKernelAutotuner::raise_smem_limit(fn, smem);
 
     int* ws = get_ws(device);
     int grid = nb128 * ksplit;

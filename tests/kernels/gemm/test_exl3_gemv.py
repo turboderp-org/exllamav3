@@ -191,8 +191,9 @@ def test_int8_max_k_gates_int8_path(device):
         g = generator(K)
         w = rand_linear(k, n, K, g)
         A = (torch.randn(1, k, generator = g) * 0.5).half()
-        # EXL3_FP32_GEMV=0: the FP32-exact GEMV otherwise goes ahead of the int8 path at this shape
-        mk, C = run_isolated(_int8_gate_worker, A, w, K, env = {"EXL3_INT8_GEMV": "2", "EXL3_FP32_GEMV": "0"})
+        # EXL3_INT8_GEMV=3: force the int8 path ahead of the autotuner (still gated by max_k) so this
+        # test checks the max_k gate independently of which kernel wins autotuning on the current GPU
+        mk, C = run_isolated(_int8_gate_worker, A, w, K, env = {"EXL3_INT8_GEMV": "3", "EXL3_FP32_GEMV": "0"})
         assert mk == max_k
         ref = tref.linear(A, w["trellis"].numpy(), w["suh"], w["svh"], K, "mul1")
         e = C.double() - ref

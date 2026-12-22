@@ -246,38 +246,34 @@ int exl3_gemm_gr
             return 92;
         }
     }
-#endif
 
-#if !defined(USE_ROCM)
-    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
-        size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n) &&
-        exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
-                                  size_m, size_k, size_n, K, half_k, cb, c_fp32,
-                                  device, stream, graph))
-    {
-        cuda_check(cudaPeekAtLastError());
-        return 0;
-    }
-#endif
-
-    // Experimental fused int8-activation GEMV path (EXL3_INT8_GEMV=1) for mul1 tensors. Rows are
-    // processed as successive GEMV launches, so this is only sensible for small m (the reconstruct
-    // threshold keeps m <= 144 in practice). Not graph-capturable yet; graphed callers fall through
-    // to the regular kernel.
     if (force_shape_idx <= 0 && force_num_sms <= 0 && mul1 && exl3_gemv_int8_enabled())
     {
         if (exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
             return 0;
     }
-
-#if !defined(USE_ROCM)
-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
-        exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
-                                  size_m, size_k, size_n, K, half_k, cb, c_fp32,
-                                  device, stream, graph))
+#else
+    // Explicit env-var force overrides ahead of autotuning (testing / debugging):
+    //   EXL3_FP32_GEMV=2 forces the FP32-exact mul1 GEMV at m == 1
+    //   EXL3_INT8_GEMV=3 forces the int8-activation mul1 GEMV at m == 1 (still gated by max_k)
+    // Under default settings (EXL3_FP32_GEMV=1, EXL3_INT8_GEMV=2), both compete directly inside
+    // CoopKernelAutotuner below alongside Split-K, Marlin, and exl3_gemv.
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1)
     {
-        cuda_check(cudaPeekAtLastError());
-        return 0;
+        if (exl3_gemv_fp32_is_forced() &&
+            exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                      size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                      device, stream, graph))
+        {
+            cuda_check(cudaPeekAtLastError());
+            return 94;
+        }
+        if (mul1 && exl3_gemv_int8_is_forced() &&
+            exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
+        {
+            cuda_check(cudaPeekAtLastError());
+            return 95;
+        }
     }
 #endif
 
@@ -382,13 +378,59 @@ int exl3_gemm_gr
     if (autotune)
     {
         uint64_t autotune_key = gemm_autotune_hash(size_m, size_k, size_n, K, c_fp32, device, cc, num_sms, cb, half_k);
+        {
+            auto mix_key = [&] (uint64_t v) { autotune_key ^= v; autotune_key *= 1099511628211ull; };
+            // Distinguish calls with/without Hadamard factors (Split-K and GEMV require them)
+            uint64_t had_mask = (suh_ptr ? 1ull : 0ull) | (A_had_ptr ? 2ull : 0ull) | (svh_ptr ? 4ull : 0ull);
+            mix_key(had_mask);
+#if !defined(USE_ROCM)
+            if (size_m == 1)
+            {
+                uint64_t int8_k = (mul1 && exl3_gemv_int8_enabled() && (K + (half_k ? 1 : 0) <= exl3_gemv_int8_max_k(device)))
+                                ? (uint64_t) exl3_gemv_int8_mode() : 0ull;
+                uint64_t fp32_k = (mul1 && !half_k && exl3_gemv_fp32_enabled()) ? 1ull : 0ull;
+                mix_key((int8_k << 4) | fp32_k);
+            }
+#endif
+        }
 #if defined(USE_ROCM)
         autotune_key ^= 0x52444e4157313031ull;   // RDNA grid rules (below) tune separately
 #endif
-        CoopAutotuneLaunch tuned;
-        if (CoopKernelAutotuner::launch_locked(autotune_key, kernelArgs, smem_max, stream, &tuned))
+
+        auto launch_tuned = [&] (const CoopAutotuneLaunch& cfg)
         {
-            add_graph_args((void*) tuned.kernel);
+#if !defined(USE_ROCM)
+            if (cfg.tag == 94)
+            {
+                size_t csmem = cfg.smem >= 0 ? (size_t) cfg.smem : (size_t) smem_max;
+                exl3_gemv_fp32_launch_tuned
+                (
+                    cfg.kernel, cfg.num_sms, cfg.block_dim, csmem,
+                    A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                    size_k, size_n, device, stream, graph
+                );
+                return;
+            }
+            if (cfg.tag == 95 || cfg.tag == 96)
+            {
+                size_t csmem = cfg.smem >= 0 ? (size_t) cfg.smem : (size_t) smem_max;
+                exl3_gemv_int8_launch_tuned
+                (
+                    cfg.kernel, cfg.num_sms, cfg.block_dim, csmem, cfg.tag, cfg.non_coop,
+                    A_ptr, B_ptr, C_ptr, size_m, size_k, size_n,
+                    suh_ptr, A_had_ptr, svh_ptr, device, stream, graph
+                );
+                return;
+            }
+#endif
+            CoopKernelAutotuner::launch_selected(cfg, kernelArgs, smem_max, stream);
+            add_graph_args((void*) cfg.kernel);
+        };
+
+        CoopAutotuneLaunch tuned;
+        if (CoopKernelAutotuner::lookup_locked(autotune_key, &tuned))
+        {
+            launch_tuned(tuned);
             cuda_check(cudaPeekAtLastError());
             return tuned.tag;
         }
@@ -512,10 +554,84 @@ int exl3_gemm_gr
             }
         }
 #endif
+        // Keep per-candidate custom kernel_args arrays alive through CoopKernelAutotuner::select(...)
+#if !defined(USE_ROCM)
+        GemvFp32Candidate fp32_cand;
+        void* fp32_args[10];
+        if (size_m == 1 && exl3_gemv_fp32_get_candidate(
+            size_m, size_k, size_n, K, half_k, cb, c_fp32,
+            suh_ptr != nullptr, svh_ptr != nullptr, device, &fp32_cand))
+        {
+            fp32_args[0] = (void*) &A_ptr;
+            fp32_args[1] = (void*) &B_ptr;
+            fp32_args[2] = (void*) &C_ptr;
+            fp32_args[3] = (void*) &suh_ptr;
+            fp32_args[4] = (void*) &A_had_ptr;
+            fp32_args[5] = (void*) &svh_ptr;
+            fp32_args[6] = (void*) &fp32_cand.ws;
+            fp32_args[7] = (void*) &size_k;
+            fp32_args[8] = (void*) &size_n;
+            fp32_args[9] = (void*) &fp32_cand.ksplit;
+            candidates.push_back
+            ({
+                fp32_cand.kernel,
+                fp32_cand.block_dim,
+                fp32_cand.grid,
+                1,
+                num_sms,
+                94,
+                0,
+                (int) fp32_cand.smem,
+                true,
+                fp32_cand.grid,
+                1,
+                true,
+                fp32_args,
+                1.0f
+            });
+        }
+
+        GemvInt8Candidate int8_cand;
+        void* int8_args[10];
+        if (size_m == 1 && exl3_gemv_int8_get_candidate(
+            size_m, size_k, size_n, K, half_k, mul1, c_fp32,
+            suh_ptr && A_had_ptr && svh_ptr, device, &int8_cand))
+        {
+            int8_args[0] = (void*) &A_ptr;
+            int8_args[1] = (void*) &B_ptr;
+            int8_args[2] = (void*) &C_ptr;
+            int8_args[3] = (void*) &size_m;
+            int8_args[4] = (void*) &size_k;
+            int8_args[5] = (void*) &size_n;
+            int8_args[6] = (void*) &int8_cand.ws_ptr;
+            int8_args[7] = (void*) &suh_ptr;
+            int8_args[8] = (void*) &A_had_ptr;
+            int8_args[9] = (void*) &svh_ptr;
+            // Small precision tie-breaker (1%) for lossy plain int8 so exact fp16/fp32 kernels win
+            // measurement ties while faster int8 cases (e.g. Ampere) still get picked.
+            candidates.push_back
+            ({
+                int8_cand.kernel,
+                int8_cand.block_dim,
+                int8_cand.grid,
+                1,
+                num_sms,
+                int8_cand.tag,
+                0,
+                (int) int8_cand.smem,
+                int8_cand.non_coop,
+                int8_cand.grid,
+                1,
+                true,
+                int8_args,
+                int8_cand.lossy ? 1.01f : 1.0f
+            });
+        }
+#endif
         TORCH_CHECK(!candidates.empty(), "exl3_gemm autotune: no compatible kernel shapes");
 
         CoopKernelAutotuner::register_ro_tensor(B);
-        tuned = CoopKernelAutotuner::launch
+        tuned = CoopKernelAutotuner::select
         (
             autotune_key,
             candidates,
@@ -528,8 +644,7 @@ int exl3_gemm_gr
             (const void*) A_ptr,
             (size_t) A.nbytes()
         );
-        if (graph)
-        add_graph_args((void*) tuned.kernel);
+        launch_tuned(tuned);
         cuda_check(cudaPeekAtLastError());
         return tuned.tag;
     }
