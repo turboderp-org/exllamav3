@@ -8,6 +8,7 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models
 
+from exllamav3.modules import row_table as rt
 from exllamav3.modules.nemosand import NemoSandBridge, NemoSandPreBlock, _nemosand_gate
 from exllamav3.util.nemosand_manifest import NemoSandManifest
 from testlib.checkpoint import module_config
@@ -49,8 +50,8 @@ def _tokenizers(tmp_path):
 def _make_block(tmp_path, device, alpha = 0.8, tau = 0.05, stream_mask = [0.0, 0.0, 1.0]):
     donor_path = _tokenizers(tmp_path)
     token_map = _token_map()
-    torch.manual_seed(0)
-    weight = torch.ones((ROWS, EMBED_DIM), dtype = torch.float32).to(torch.float8_e4m3fn)
+    # Each selected row contributes to a distinct channel of the residual.
+    weight = torch.eye(ROWS, EMBED_DIM).to(torch.float8_e4m3fn)
     scale = torch.full((ROWS, 8), 127, dtype = torch.uint8)
     config = module_config({f"{KEY}.weight": weight, f"{KEY}.scale": scale}, str(tmp_path))
     config.directory = str(tmp_path)
@@ -58,7 +59,7 @@ def _make_block(tmp_path, device, alpha = 0.8, tau = 0.05, stream_mask = [0.0, 0
     config.wide_residual_num_streams = 3
 
     kv = np.zeros(((3 + 1) * 256, NUM_HEADS * EMBED_DIM), dtype = np.float16)
-    kv[3 * 256:, :] = np.float16(1.0 / (NUM_HEADS * EMBED_DIM))
+    kv[3 * 256:].reshape(EMBED_DIM, NUM_HEADS, EMBED_DIM)[:] = np.eye(EMBED_DIM, dtype = np.float16)[:, None, :]
     kv_path = tmp_path / "kv_f16.bin"
     kv.tofile(kv_path)
     gate = np.zeros((3, 256), dtype = np.float32)
@@ -170,7 +171,7 @@ def test_preblock_chunks_singleton_batch_and_replay(tmp_path, device):
     block = _make_block(tmp_path, device)
     ids = torch.tensor([[1001, 1002, 1003, 1004, 1001, 1002]], dtype = torch.int64)
     prev = torch.tensor([[-1, -1, -1, 1004, 1001, 1002, 1003]], dtype = torch.int64)
-    x = torch.randn((1, 6, 3, 256), dtype = torch.float32, device = device)
+    x = torch.zeros((1, 6, 3, 256), dtype = torch.float32, device = device)
 
     full_params = {"input_ids": ids, "prev_ids": prev}
     full = block.forward(x, full_params)
@@ -184,34 +185,34 @@ def test_preblock_chunks_singleton_batch_and_replay(tmp_path, device):
     singleton = torch.cat(outputs, dim = 1)
     torch.testing.assert_close(singleton, full, rtol = 0, atol = 0)
 
-    batch_x = torch.cat([x, x.flip(0)], dim = 0)
-    batch_ids = torch.cat([ids, ids], dim = 0)
-    batch_prev = torch.cat([prev, prev], dim = 0)
-    batch_out = block.forward(batch_x, {"input_ids": batch_ids, "prev_ids": batch_prev})
-    torch.testing.assert_close(batch_out, torch.cat([full, full], dim = 0), rtol = 1e-5, atol = 1e-5)
+    empty = torch.full_like(prev, -1)
+    fresh = block.forward(x, {"input_ids": ids, "prev_ids": empty})
+    assert not torch.equal(full[:, 0], fresh[:, 0])
+    assert torch.equal(full[:, 3:], fresh[:, 3:])
+    batch_params = {"input_ids": ids.repeat(2, 1), "prev_ids": torch.cat([prev, empty])}
+    batch_out = block.forward(x.repeat(2, 1, 1, 1), batch_params)
+    torch.testing.assert_close(batch_out, torch.cat([full, fresh]), rtol = 0, atol = 0)
 
     replay = block.forward(x, full_params)
     torch.testing.assert_close(replay, full, rtol = 0, atol = 0)
 
 
-def test_preblock_prefetch_does_not_mutate_history(tmp_path, device):
+def test_preblock_prefetch_skips_decode_and_stages_prefill(tmp_path, device, monkeypatch):
     block = _make_block(tmp_path, device)
-    ids = torch.tensor([[1001, 1002, 1003, 1004]], dtype = torch.int64)
-    prev = torch.tensor([[-1, -1, -1, -1, -1, -1, -1]], dtype = torch.int64)
+    ids = torch.full((2, rt.PREFETCH_MIN_TOKENS // 2), 1001, dtype = torch.int64)
+    prev = torch.full((2, 7), 1002, dtype = torch.int64)
     params = {"input_ids": ids, "prev_ids": prev}
-    seen = []
-    original = block.ple_embedding.prefetch
-
-    def spy(history):
-        seen.append(history.clone())
-        return original(history)
-
-    block.ple_embedding.prefetch = spy
     before = prev.clone()
+    monkeypatch.setattr(rt, "PREFETCH_ENABLED", False)
     block.prefetch(ids, params)
-    expected = block.bridge.build_windows(prev, ids)[0]
-    assert len(seen) == 1 and torch.equal(seen[0], expected)
+    monkeypatch.setattr(rt, "PREFETCH_ENABLED", True)
+    block.prefetch(ids[:, :1], params)
+    block.prefetch(ids[:, :-1], params)
+    assert not block.bridge._piece_cache
+    block.prefetch(ids, params)
     assert torch.equal(prev, before)
+    block.forward(torch.zeros((*ids.shape, 3, 256), device = device), params)
+    assert block.ple_embedding.prefetch_stats["hit"] == 1
 
 
 def test_preblock_requires_prev_ids_past_position_zero(tmp_path, device):

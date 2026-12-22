@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from typing_extensions import override
 from tokenizers import Tokenizer as HFTokenizer
 
+from . import row_table
 from .hyperconnections import hc_flush
 from .module import Module
 from .ngram_embedding import NGramEmbedding
@@ -400,6 +401,8 @@ class NemoSandPreBlock(Module):
 
     @override
     def prefetch(self, input_ids: torch.Tensor, params: dict):
+        if not row_table.PREFETCH_ENABLED or input_ids.numel() < row_table.PREFETCH_MIN_TOKENS:
+            return
         windows, _ = self._windows(input_ids, params)
         self.ple_embedding.prefetch(windows)
 

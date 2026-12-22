@@ -842,6 +842,8 @@ def test_nemochonk_nemosand_disabled_has_no_donor_io(monkeypatch, tmp_path, devi
 
 @pytest.mark.nogpu
 def test_nemochonk_nemosand_construction_and_layer_maps(tmp_path):
+    from exllamav3.generator.disk_cache import model_identity
+
     _build_synthetic_nemochonk(tmp_path, include_mtp = False, include_vision = False)
     manifest_path = _nemosand_manifest(tmp_path)
 
@@ -859,8 +861,14 @@ def test_nemochonk_nemosand_construction_and_layer_maps(tmp_path):
         Model.from_config(Config.from_directory(str(tmp_path)), nemo_sand_manifest = 123)
 
     config = Config.from_directory(str(tmp_path))
-    assert not config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    baseline = Model.from_config(config)
+    base_id = model_identity(baseline.config)
     model = Model.from_config(config, nemo_sand_manifest = manifest_path)
+    assert model_identity(baseline.config) == base_id
+    assert model_identity(model.config) != base_id
+    assert model_identity(Model.from_config(config).config) == base_id
+    assert not config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    assert not config.stc.has_tensor(NemoSandManifest.SCALE_KEY)
     pre = [i for i, m in enumerate(model.modules) if isinstance(m, NemoSandPreBlock)]
     assert pre == [3]
     assert [type(m).__name__ for m in model.modules[:5]] == [
@@ -869,8 +877,7 @@ def test_nemochonk_nemosand_construction_and_layer_maps(tmp_path):
     assert model.first_block_idx == 2 and model.first_block_idx < pre[0]
     assert model.caps["prev_ids"] == 7
     assert model.nemosand_manifest is not None
-    assert config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
-    assert config.stc.has_tensor(NemoSandManifest.SCALE_KEY)
-    assert config.nemosand_identity is not None
+    assert model.config.stc.has_tensor(NemoSandManifest.WEIGHT_KEY)
+    assert model.config.stc.has_tensor(NemoSandManifest.SCALE_KEY)
     with pytest.raises(ValueError, match = "prepared for a NemoSand manifest"):
-        Model.from_config(config)
+        Model.from_config(model.config)

@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from exllamav3.loader.safetensors import DiskTensorHandle, SafetensorsCollection
+from exllamav3.loader.safetensors import DiskTensorHandle, SafetensorsCollection, VariantSafetensorsCollection, read_header
 from exllamav3.util.nemosand_manifest import NemoSandManifest
 from testlib.checkpoint import make_stc
 
@@ -117,8 +117,7 @@ def config_for(tmp_path):
 
 def test_valid_manifest_and_exact_layer1_registration(assets, tmp_path):
     manifest = NemoSandManifest.load(str(assets.path))
-    config = config_for(tmp_path)
-    manifest.prepare_config(config)
+    config = manifest.prepare_config(config_for(tmp_path))
 
     assert config.stc.has_tensor(WEIGHT_KEY)
     assert config.stc.has_tensor(SCALE_KEY)
@@ -145,6 +144,17 @@ def test_valid_manifest_and_exact_layer1_registration(assets, tmp_path):
     assert ident["pad_mapped"] == 2
     assert manifest.identity() == ident
     assert manifest.token_map.shape == (TOKEN_MAP_SIZE,)
+
+
+def test_donor_registration_preserves_existing_overrides(assets, tmp_path):
+    config = config_for(tmp_path)
+    config.stc = VariantSafetensorsCollection(config.stc)
+    override = make_stc({"recipient.weight": torch.ones((4, 4), dtype = torch.half)}, tmp_path / "override")
+    config.stc.add_stc(["recipient.weight"], override)
+    prepared = NemoSandManifest.load(str(assets.path)).prepare_config(config)
+    assert not config.stc.has_tensor(WEIGHT_KEY)
+    assert prepared.stc.has_tensor(WEIGHT_KEY)
+    assert prepared.stc.find_stc("recipient.weight") is override
 
 
 def test_manifest_missing_file_fields(assets, tmp_path):
@@ -269,6 +279,24 @@ def test_prepare_config_fails_closed_on_locked_ram(assets, tmp_path):
         manifest.prepare_config(config)
     assert isinstance(config.stc, SafetensorsCollection)
     assert not config.stc.has_tensor(WEIGHT_KEY)
+
+
+@pytest.mark.parametrize("rows", [24, 65536])
+def test_manifest_identity_tracks_donor_weights_and_scales(assets, rows):
+    write_safetensors(assets.shard, [
+        (WEIGHT_KEY, "F8_E4M3", [rows, 256], rows * 256),
+        (SCALE_KEY, "F8_E8M0", [rows, 8], rows * 8),
+    ])
+    header = read_header(str(assets.shard), None)
+    identity = NemoSandManifest.load(str(assets.path)).identity()
+    for key in (WEIGHT_KEY, SCALE_KEY):
+        start, end = header[key]["data_offsets"]
+        with open(assets.shard, "r+b") as f:
+            f.seek(header["_header_offset"] + (start + end) // 2)
+            f.write(b"\x01")
+        changed = NemoSandManifest.load(str(assets.path)).identity()
+        assert changed != identity, key
+        identity = changed
 
 
 def test_manifest_identity_tracks_manifest_and_adapter_changes(assets):

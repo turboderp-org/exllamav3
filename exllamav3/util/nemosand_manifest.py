@@ -5,13 +5,12 @@ import hashlib
 import json
 import math
 import os
-import struct
 
 import numpy as np
 
 """
 External NemoSand Engram sidecar manifest for NemoChonk: validates the pinned DeepSeek-V4.1
-layer-1 source artifacts without reading or allocating the Engram table, then registers only
+layer-1 source artifacts without loading the full Engram table, then registers only
 `layers.1.engram.embed.weight` and `layers.1.engram.embed.scale` as disk-backed tensors on the
 recipient collection.
 
@@ -19,9 +18,9 @@ The manifest is a JSON object naming the donor safetensors shard, donor tokenize
 map, folded adapter `kv_f16` and `gate_f32` files, and the layer-1 n-gram hash parameters. Paths
 are relative to the manifest unless absolute. Assets are never discovered or downloaded.
 
-The cache identity hashes the manifest, tokenizer, token map and adapter payloads, and the donor
-shard header plus size, not the 101 GB tensor payload. Limits: layer 1 only, no slot 1, no layer
-maps, no MTP, no vision and no tensor parallel.
+The cache identity hashes the manifest, tokenizer, token map and adapter payloads. For the donor
+shard it includes the header, file size and samples of both layer-1 tensors. Limits: layer 1 only,
+no slot 1, no layer maps, no MTP, no vision and no tensor parallel.
 """
 
 
@@ -213,18 +212,28 @@ class NemoSandManifest:
                 f"Donor tensor {self.WEIGHT_KEY} has {rows} rows, fewer than the {required_rows} "
                 "rows required by head_vocab_sizes"
             )
+        self._data_offset = header["_header_offset"]
+        self._donor_ranges = (weight["data_offsets"], scale["data_offsets"])
         return rows
 
     def identity(self) -> dict:
         if self._identity is not None:
             return copy.deepcopy(self._identity)
+        # Sample each tensor separately so the much smaller scale table can't fall between samples.
+        donor_hash = hashlib.sha256()
+        chunk = 65536
         with open(self.donor_shard, "rb") as f:
-            prefix = f.read(8)
-            header_size = int(struct.unpack("<Q", prefix)[0])
-            header_raw = f.read(header_size)
-        donor_header_sha = hashlib.sha256(
-            prefix + header_raw + str(os.path.getsize(self.donor_shard)).encode("ascii")
-        ).hexdigest()
+            donor_hash.update(f.read(self._data_offset))
+            donor_hash.update(str(os.fstat(f.fileno()).st_size).encode("ascii"))
+            for start, end in self._donor_ranges:
+                size = end - start
+                if size <= 7 * chunk:
+                    f.seek(self._data_offset + start)
+                    donor_hash.update(f.read(size))
+                else:
+                    for i in range(7):
+                        f.seek(self._data_offset + start + (size - chunk) * i // 6)
+                        donor_hash.update(f.read(chunk))
         self._identity = {
             "version": 1,
             "manifest_sha256": self._manifest_sha256,
@@ -232,7 +241,7 @@ class NemoSandManifest:
             "layer": self.LAYER,
             "donor_shard": {
                 "rows": self.rows,
-                "header_sha256": donor_header_sha,
+                "sampled_sha256": donor_hash.hexdigest(),
             },
             "donor_tokenizer_sha256": self._sha256_file(self.donor_tokenizer),
             "token_map_sha256": self._sha256_file(self.token_map_path),
@@ -253,15 +262,16 @@ class NemoSandManifest:
         }
         return copy.deepcopy(self._identity)
 
-    def prepare_config(self, config) -> None:
+    def prepare_config(self, config):
+        """Keep donor tensors and the cache identity private to the enabled model."""
+        infer = getattr(config, "infer_params", None)
+        if infer is not None and getattr(infer, "ngram_lock", False):
+            raise ValueError("NemoSand Engram donor table must stream from disk; EXL3_NGRAM_LOCK is not supported")
         existing = getattr(config, "nemosand_identity", None)
         if existing is not None:
             if existing != self.identity():
                 raise ValueError("Config already has a different NemoSand manifest registered")
-            return
-        infer = getattr(config, "infer_params", None)
-        if infer is not None and getattr(infer, "ngram_lock", False):
-            raise ValueError("NemoSand Engram donor table must stream from disk; EXL3_NGRAM_LOCK is not supported")
+            return config
 
         from ..loader.safetensors import SafetensorsCollection, VariantSafetensorsCollection
         donor = SafetensorsCollection(self.donor_shard)
@@ -278,10 +288,13 @@ class NemoSandManifest:
             if os.path.abspath(handle.filename) != self.donor_shard:
                 raise ValueError(f"Donor tensor {key} is not backed by {self.donor_shard}")
 
-        if isinstance(config.stc, VariantSafetensorsCollection):
-            config.stc.add_stc(list(required), donor)
+        config = copy.copy(config)
+        stc = config.stc
+        if isinstance(stc, VariantSafetensorsCollection):
+            config.stc = VariantSafetensorsCollection(stc.main)
+            config.stc.stcs.extend(stc.stcs)
         else:
-            variant = VariantSafetensorsCollection(config.stc)
-            variant.add_stc(list(required), donor)
-            config.stc = variant
+            config.stc = VariantSafetensorsCollection(stc)
+        config.stc.add_stc(list(required), donor)
         config.nemosand_identity = self.identity()
+        return config

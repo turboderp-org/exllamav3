@@ -442,7 +442,6 @@ class NemoChonkModel(Model):
         nemo_sand_manifest: str | None = None,
         **kwargs,
     ):
-        super().__init__(config, **kwargs)
         manifest = None
         if nemo_sand_manifest is not None:
             if not isinstance(nemo_sand_manifest, (str, os.PathLike)):
@@ -452,11 +451,10 @@ class NemoChonkModel(Model):
             if len(config.layer_specs) < 2:
                 raise ValueError("NemoSand sidecar requires at least two decoder layers")
             manifest = NemoSandManifest.load(os.fspath(nemo_sand_manifest))
-            manifest.prepare_config(config)
+            config = manifest.prepare_config(config)
         elif getattr(config, "nemosand_identity", None) is not None:
-            # prepare_config mutates the Config, so a sidecar-less model built from it would otherwise
-            # inherit the sidecar's cache fingerprint
             raise ValueError("Config was prepared for a NemoSand manifest; pass the manifest or use a fresh Config")
+        super().__init__(config, **kwargs)
         self.nemosand_manifest = manifest
         lm = "model.language_model"
         head = "lm_head"
