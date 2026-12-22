@@ -431,6 +431,17 @@ class BCAttn:
             self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
         self.static_caps = {}
+        if ROCM and self.quant:
+            from .triton_paged import _normalize_window
+            wl, wr = _normalize_window(self.window_size)
+            self.bc.set_hip_qattn(
+                sm_scale = float(self.sm_scale),
+                k_bits = int(self.k_bits),
+                v_bits = int(self.v_bits),
+                window_left = int(wl),
+                window_right = int(wr),
+                softcap = float(self.softcap or 0.0),
+            )
 
     def autosplit_prepare(self):
         """Configure slots whose statics bound every served decode shape before autosplit measures."""
@@ -474,7 +485,17 @@ class BCAttn:
         if self.qsa and regime == 1:
             return self._qsa_partial_sizes(bsz * q_len)
         hd_pad, _, _, _, block_rows, programs, splits_cap = self._dense_geometry(bsz, q_len)
-        return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
+        pn_o = programs * splits_cap * block_rows * hd_pad
+        pn_ml = programs * splits_cap * block_rows * 2
+        if (ROCM and self.quant and self.head_dim == 128 and self.v_head_dim == 128
+                and 1 <= q_len <= 8 and self.k_bits == self.v_bits and self.k_bits in (4, 8)):
+            target = 2 * _get_sm_count(self.device)
+            hip_splits = max(1, min(target // (bsz * self.num_kv_heads), 96))
+            group_size = self.num_q_heads // self.num_kv_heads
+            hip_rows = bsz * self.num_kv_heads * hip_splits * q_len * group_size
+            pn_o = max(pn_o, hip_rows * 128)
+            pn_ml = max(pn_ml, hip_rows * 2)
+        return pn_o, pn_ml
 
     def _bucketed(self, tag: str, numel: int, dtype: torch.dtype) -> torch.Tensor:
         if self.hot is not None:

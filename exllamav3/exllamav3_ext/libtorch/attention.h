@@ -148,6 +148,15 @@ struct BC_Attention
     at::Tensor xh;
     at::Tensor h32;
 
+    // Native HIP RDNA3 quantized-KV WMMA decode attention (set_hip_qattn)
+    bool hip_qattn = false;
+    float hip_sm_scale = 0.0f;
+    int hip_k_bits = 0;
+    int hip_v_bits = 0;
+    int hip_window_left = -1;
+    int hip_window_right = 0;
+    float hip_softcap = 0.0f;
+
     // QSA indexer (set_qsa) / NoPE DSA Lightning Indexer (set_dsa): paged raw and pooled key
     // planes (flat views of CacheLayer_qsa side planes; aliased when compress_ratio == 1)
     bool qsa = false;
@@ -225,6 +234,7 @@ struct BC_Attention
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
                               // runtime argument patched per call, extra splits idle
+        int hip_splits_cap = 0;
         int programs = 0;
         dim3 upd_grid;
 
@@ -435,6 +445,18 @@ struct BC_Attention
         at::Tensor sink_weight,
         c10::optional<at::Tensor> sink_bias
     );
+
+    void set_hip_qattn
+    (
+        float sm_scale,
+        int k_bits,
+        int v_bits,
+        int window_left,
+        int window_right,
+        float softcap
+    );
+
+    bool use_hip_qattn(int q_len, int regime, const Slot& s) const;
 
     bool needs_configure(int bsz, int q_len, int regime);
 
