@@ -539,13 +539,13 @@ void exl3_mgemv_reduce_kernel
         else
         {
             half* C_ = ((half*) pb->C) + (int64_t) t * stride * size_n + col;
-            half sum = {};
+            float sum = 0.0f;
             for (int jj = 0; jj < stride; ++jj)
             {
-                sum = __hadd(sum, *C_);
+                sum += __half2float(*C_);
                 C_ += size_n;
             }
-            ((half*) pb->C)[(int64_t) t * size_n + col] = sum;
+            ((half*) pb->C)[(int64_t) t * size_n + col] = __float2half_rn(sum);
         }
     }
 }
