@@ -2205,14 +2205,44 @@ class Generator:
                     continue
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
-                staged = []
-                for i in range(W):
-                    sampled = job.receive_logits(job_logits[:, i:i + 1, :])
-                    is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
-                    if is_cuda:
-                        pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
-                        sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
-                    staged.append((sampled, False))
+                if (
+                    W > 1
+                    and getattr(job.sampler, "is_greedy", False)
+                    and job.new_tokens >= 1
+                    and job.device_logit_mask is None
+                    and not job.return_probs
+                    and job.return_top_tokens <= 0
+                ):
+                    # Pure greedy over independent draft positions: one batched argmax + one pinned
+                    # D2H copy over (1, W, V) instead of W separate launches and copies. Keep the
+                    # RNG draw count identical to the serial loop for downstream rewind equivalence.
+                    for _ in range(W):
+                        job.rng.randint(0, (1 << 32) - 1)
+                    tokens = job.sampler.forward(
+                        job_logits,
+                        None,
+                        0,
+                        self.tokenizer,
+                    )
+                    if tokens.is_cuda:
+                        dst = pinned_w[r:r + 1, :W]
+                        dst.copy_(tokens.view(1, W), non_blocking = True)
+                        tokens = dst
+                    else:
+                        tokens = tokens.view(1, W)
+                    staged = [
+                        ((tokens[:, i:i + 1], None, None, None), False)
+                        for i in range(W)
+                    ]
+                else:
+                    staged = []
+                    for i in range(W):
+                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
+                        if is_cuda:
+                            pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
+                            sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
+                        staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
