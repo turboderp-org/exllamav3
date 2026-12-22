@@ -33,6 +33,11 @@ static int exl3_gemv_env_mode()
     return atoi(env);
 }
 
+bool exl3_gemv_is_forced()
+{
+    return exl3_gemv_env_mode() >= 2;
+}
+
 // -1 = default per bits, 0 = force shuffle extraction, 1 = force smem staging (testing)
 static int exl3_gemv_env_smem()
 {
@@ -94,9 +99,8 @@ static void* exl3_gemv_select_kernel(int bits, int cb, bool c_fp32, int mmode, i
     return nullptr;
 }
 
-bool exl3_gemv_try_launch
+static bool exl3_gemv_resolve
 (
-    void** kernel_args,
     int size_m,
     int size_k,
     int size_n,
@@ -106,9 +110,11 @@ bool exl3_gemv_try_launch
     bool c_fp32,
     bool has_su_sv,
     int device,
-    cudaStream_t stream,
-    void** launched_kernel,
-    bool force
+    bool force,
+    bool ignore_heuristic,
+    void** out_kernel,
+    int* out_block_dim,
+    int* out_grid
 )
 {
     // Free integer checks first; the env read (~64 ns) and device queries only run for calls
@@ -129,7 +135,6 @@ bool exl3_gemv_try_launch
     int mode = force ? 2 : exl3_gemv_env_mode();
     if (mode == 0) return false;
     int cc = DevCtx::instance().get_cc(device);
-    // if (cc != CC_AMPERE) return false;
     int mmode = size_m == 1 ? 0 : 1;
     int num_sms = DevCtx::instance().get_num_sms(device);
 
@@ -159,9 +164,11 @@ bool exl3_gemv_try_launch
     if (!narrow_kernel) return false;
     int narrow_coresident = occupancy(narrow_kernel, 512) * num_sms;
 
-    // Shape heuristic: a half-integer rate K + 0.5 is handled like the integer rate above it (its tile is
-    // between the two in bytes; unmeasured, so it inherits the K + 1 envelope)
-    int cfg = exl3_gemv_cfg(cc, size_m, size_k, size_n, half_k ? K + 1 : K, cb, mode, narrow_coresident);
+    int cfg;
+    if (ignore_heuristic)
+        cfg = size_n <= 8192 ? 0 : 1;
+    else
+        cfg = exl3_gemv_cfg(cc, size_m, size_k, size_n, half_k ? K + 1 : K, cb, mode, narrow_coresident);
     if (cfg < 0) return false;
 
     void* kernel = cfg == 0 ? narrow_kernel : select(cfg, false);
@@ -180,6 +187,60 @@ bool exl3_gemv_try_launch
     int max_blocks = occupancy(kernel, block_dim) * num_sms;
     int grid = MIN(size_n / cols, max_blocks);
     if (grid < 1) return false;
+
+    *out_kernel = kernel;
+    *out_block_dim = block_dim;
+    *out_grid = grid;
+    return true;
+}
+
+bool exl3_gemv_get_candidate
+(
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    int cb,
+    bool c_fp32,
+    bool has_su_sv,
+    int device,
+    void** out_kernel,
+    int* out_block_dim,
+    int* out_grid
+)
+{
+    return exl3_gemv_resolve
+    (
+        size_m, size_k, size_n, K, half_k, cb, c_fp32, has_su_sv,
+        device, false, true, out_kernel, out_block_dim, out_grid
+    );
+}
+
+bool exl3_gemv_try_launch
+(
+    void** kernel_args,
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    int cb,
+    bool c_fp32,
+    bool has_su_sv,
+    int device,
+    cudaStream_t stream,
+    void** launched_kernel,
+    bool force
+)
+{
+    void* kernel = nullptr;
+    int block_dim = 0;
+    int grid = 0;
+    if (!exl3_gemv_resolve(
+        size_m, size_k, size_n, K, half_k, cb, c_fp32, has_su_sv,
+        device, force, false, &kernel, &block_dim, &grid))
+        return false;
 
     cuda_check(cudaLaunchCooperativeKernel
     (

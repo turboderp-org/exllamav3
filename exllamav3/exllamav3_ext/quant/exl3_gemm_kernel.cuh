@@ -9,6 +9,7 @@
     #include "../rocm/quant/exl3_gemm_inner_rdna.cuh"
 #else
     #include "exl3_gemm_inner.cuh"
+    #include "exl3_gemm_splitk.cuh"
 #endif
 #include "exl3_devctx.cuh"
 

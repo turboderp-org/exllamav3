@@ -10,6 +10,7 @@
     #define EXL3_COOP_LAUNCH cudaLaunchCooperativeKernel
 #endif
 
+#include <ATen/Tensor.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <vector>
@@ -23,6 +24,15 @@ struct CoopAutotuneCandidate
     int total_sms;
     int tag;
     int tiles_n = 0;
+    // Dynamic shared memory bytes: -1 uses the call's default smem; >= 0 overrides it (including 0)
+    int smem = -1;
+    // Non-cooperative Split-K mode: launched via cudaLaunchKernel with grid (grid_x, 1, ksplit),
+    // where ksplit is tuned over [1 .. max_ksplit] instead of num_sms.
+    bool non_coop = false;
+    int grid_x = 0;
+    int max_ksplit = 0;
+    // Fixed cooperative grid: evaluate only at max_num_sms without expanding sub-grids (e.g. exl3_gemv)
+    bool fixed_grid = false;
 };
 
 struct CoopAutotuneLaunch
@@ -32,11 +42,17 @@ struct CoopAutotuneLaunch
     int num_sms;
     int concurrency;
     int tag;
+    int smem = -1;
+    bool non_coop = false;
 };
 
 class CoopKernelAutotuner
 {
 public:
+    // Register a read-only CUDA tensor (e.g. model weights) via a non-owning weak reference so
+    // autotuning can cleanly evict L2 by reading existing VRAM without allocating large buffers.
+    static void register_ro_tensor(const at::Tensor& tensor);
+
     // Raise the kernel's dynamic shared memory limit on the current device to at least smem. Every launch of a
     // kernel the autotuner also launches has to set the limit through here, never directly
     static void raise_smem_limit(void* kernel, size_t smem);
@@ -57,6 +73,10 @@ public:
         void** kernel_args,
         size_t smem,
         cudaStream_t stream,
-        size_t numel_B = 1e9
+        size_t numel_B = 1e9,
+        const void* exclude_ptr = nullptr,
+        size_t exclude_bytes = 0,
+        const void* warm_ptr = nullptr,
+        size_t warm_bytes = 0
     );
 };

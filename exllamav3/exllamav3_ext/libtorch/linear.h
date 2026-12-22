@@ -6,6 +6,7 @@
 namespace py = pybind11;
 
 #include "../graph.cuh"
+#include "../quant/coop_autotune.cuh"
 
 // Runtime LoRA delta attached to a linear: y += (x @ A) @ B on top of the base product, emitted by
 // gr() right after the GEMM of a captured decode block (single-launch fused tensor-core kernel on
@@ -56,7 +57,9 @@ struct BC_LinearFP16
     ) :
         weight(std::move(_weight)),
         bias(std::move(_bias))
-    {}
+    {
+        CoopKernelAutotuner::register_ro_tensor(weight);
+    }
 
     void run_gr(const at::Tensor& x, at::Tensor& y, Graph* graph);
     void run(const at::Tensor& x, at::Tensor& y);
@@ -103,7 +106,9 @@ struct BC_LinearEXL3
         mcg(_mcg),
         mul1(_mul1),
         xh(std::move(_xh))
-    {}
+    {
+        CoopKernelAutotuner::register_ro_tensor(trellis);
+    }
 
     void run_gr(const at::Tensor& x, at::Tensor& y, Graph* graph);
     void run(const at::Tensor& x, at::Tensor& y);

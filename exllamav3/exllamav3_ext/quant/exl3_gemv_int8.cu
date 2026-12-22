@@ -283,11 +283,9 @@ bool exl3_gemv_int8
     bool c_fp32 = C.dtype() == at::kFloat;
     bool residual = exl3_gemv_int8_mode() == 1;
 
-    // Per-slice-scale kernel: m == 1, plus m == 2 in plain int8 mode (rows share the decoded
-    // weights and the B stream; measured on 3090, larger m and batched residual lose to the fp16
-    // tensor-core kernel). Falls through to the cooperative kernel on a constraint miss at m == 1;
-    // batched rows beyond the gate go straight to the regular kernel.
-    if (size_m <= (residual ? 1 : 2) && exl3_gemv_int8_sq(
+    // Per-slice-scale kernel: m == 1 only (m >= 2 routes to the autotuned fp16 Split-K/Marlin
+    // tensor-core kernels, which are both faster and exact fp16 without int8 activation noise).
+    if (size_m == 1 && exl3_gemv_int8_sq(
         (const half*) A.data_ptr(), (const uint16_t*) B.data_ptr(), C.data_ptr(),
         size_m, size_k, size_n, K, half_k, c_fp32, residual,
         (const half*) suh->data_ptr(), (half*) A_had->data_ptr(), (const half*) svh->data_ptr(),

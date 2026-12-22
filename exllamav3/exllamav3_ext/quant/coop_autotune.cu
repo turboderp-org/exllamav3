@@ -17,13 +17,15 @@
 
 #include "../util.cuh"
 #include "../util.h"
+#include "../compat.cuh"
+#include "exl3_devctx.cuh"
 
 //#define CACHEDEBUG 1
 
 namespace
 {
 
-constexpr uint64_t COOP_AUTOTUNE_VERSION = 7;
+constexpr uint64_t COOP_AUTOTUNE_VERSION = 11;
 constexpr char DISK_CACHE_MAGIC[8] = { 'E', 'X', '3', 'A', 'T', 'U', 'N', 'E' };
 constexpr uint32_t DISK_CACHE_FORMAT = 1;
 
@@ -34,9 +36,28 @@ struct ExpandedCandidate
     int num_sms;
     int concurrency;
     int tag;
+    int smem;
+    bool non_coop;
     float latency;
     std::vector<float> samples;
 };
+
+static inline cudaError_t launch_autotune_kernel
+(
+    void* kernel,
+    int gx,
+    int gz,
+    int block_dim,
+    void** kernel_args,
+    size_t csmem,
+    bool non_coop,
+    cudaStream_t stream
+)
+{
+    if (non_coop)
+        return cudaLaunchKernel(kernel, dim3(gx, 1, gz), dim3(block_dim), kernel_args, csmem, stream);
+    return EXL3_COOP_LAUNCH(kernel, dim3(gx, 1, gz), block_dim, kernel_args, csmem, stream);
+}
 
 struct DiskCacheHeader
 {
@@ -240,12 +261,27 @@ bool launch_from_disk_cache
     {
         if (candidate.tag != record.tag) continue;
         if (candidate.block_dim != record.block_dim) continue;
-        if (record.num_sms < 1 || record.num_sms > candidate.max_num_sms) continue;
 
-        int max_concurrency = MAX(candidate.max_concurrency, 1);
-        int total_sms = candidate.total_sms > 0 ? candidate.total_sms : candidate.max_num_sms;
-        int expected_concurrency = MAX(MIN(total_sms / record.num_sms, max_concurrency), 1);
-        if (record.concurrency != expected_concurrency) continue;
+        if (candidate.non_coop)
+        {
+            int max_ks = MAX(candidate.max_ksplit, 1);
+            if (record.num_sms != candidate.grid_x) continue;
+            if (record.concurrency < 1 || record.concurrency > max_ks) continue;
+        }
+        else if (candidate.fixed_grid)
+        {
+            if (record.num_sms != candidate.max_num_sms) continue;
+            if (record.concurrency != 1) continue;
+        }
+        else
+        {
+            if (record.num_sms < 1 || record.num_sms > candidate.max_num_sms) continue;
+
+            int max_concurrency = MAX(candidate.max_concurrency, 1);
+            int total_sms = candidate.total_sms > 0 ? candidate.total_sms : candidate.max_num_sms;
+            int expected_concurrency = MAX(MIN(total_sms / record.num_sms, max_concurrency), 1);
+            if (record.concurrency != expected_concurrency) continue;
+        }
 
         *launch_config =
         {
@@ -253,7 +289,9 @@ bool launch_from_disk_cache
             record.block_dim,
             record.num_sms,
             record.concurrency,
-            record.tag
+            record.tag,
+            candidate.smem,
+            candidate.non_coop
         };
         #ifdef CACHEDEBUG
         printf
@@ -314,58 +352,188 @@ void store_disk_cache(uint64_t hash, const CoopAutotuneLaunch& launch_config)
     #endif
 }
 
-// Candidates in one autotune session share the same input tensors, so back-to-back timed launches
-// keep each other's operands mutually warm in L2 regardless of production's actual scattered,
-// per-token-random expert access pattern. The buffer lives only for the duration of one tuning
-// session and is allocated through the Torch caching allocator: a raw cudaMalloc would fail
-// whenever Torch has the device's VRAM reserved in its pool, even with plenty of it free.
-struct ThrashBuffer
+// Clean read-only L2 eviction: reads existing read-only GPU tensors (registered via non-owning
+// weak references) to flush L2 with CLEAN lines and ZERO temporary VRAM allocation. Using
+// cudaMemsetAsync instead would fill large L2 caches (72-128 MB on Ada/Blackwell) with dirty
+// lines, causing subsequent cold reads to pay 2x DRAM traffic (read + writeback) and distorting
+// kernel selection. Only when too few existing read-only tensors are registered (e.g. standalone
+// single-tensor benchmarks) do we fall back to a temporary buffer, and only if cudaMemGetInfo
+// shows >= 512 MiB of free VRAM headroom so autotuning never causes OOM.
+
+std::mutex ro_pool_mutex;
+std::vector<c10::weak_intrusive_ptr<c10::TensorImpl>> ro_pool[MAX_DEVICES];
+
+__device__ uint32_t g_l2_thrash_sink;
+
+__global__ void thrash_l2_read_kernel(const uint4* __restrict__ ptr, size_t count_u4)
 {
-    at::Tensor tensor;
-    void* ptr = nullptr;
-    size_t size = 0;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint32_t acc = 0;
+    for (; idx < count_u4; idx += stride)
+    {
+#if defined(USE_ROCM)
+        uint4 v = ptr[idx];
+#else
+        uint4 v = __ldcg(ptr + idx);
+#endif
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc ^= __shfl_xor_sync(0xffffffffu, acc, off);
+    if ((threadIdx.x & 31) == 0 && acc == 0x13579bdfu)
+        g_l2_thrash_sink = acc;
+}
+
+struct ThrashRegion
+{
+    const void* ptr = nullptr;
+    size_t bytes = 0;
 };
 
-ThrashBuffer alloc_thrash_buffer()
+struct ThrashPlan
 {
-    int device;
+    std::vector<at::Tensor> pinned;     // keeps donor / fallback tensors alive through tune()
+    std::vector<ThrashRegion> regions;
+    const void* warm_ptr = nullptr;     // activation tensor A to re-warm in L2 after evicting B
+    size_t warm_bytes = 0;
+    size_t target_bytes = 0;
+    int num_sms = 1;
+    bool used_fallback_alloc = false;
+
+    bool active() const { return !regions.empty(); }
+};
+
+ThrashPlan acquire_thrash_plan
+(
+    const void* exclude_ptr,
+    size_t exclude_bytes,
+    const void* warm_ptr,
+    size_t warm_bytes
+)
+{
+    int device = 0;
     cuda_check(cudaGetDevice(&device));
 
     int l2_bytes = 0;
     cuda_check(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
+    int num_sms = 1;
+    cuda_check(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device));
     size_t base = (size_t) (l2_bytes > 0 ? l2_bytes : 64 * 1024 * 1024);
+    size_t target = base * 2;
 
-    // 2x the reported L2 capacity to reliably evict prior residents regardless of
-    // associativity/replacement-policy quirks; fall back to 1x, then to no thrashing at all,
-    // if the device is too full (a warm-cache-biased tune beats an OOM crash)
-    for (size_t size : { base * 2, base })
+    ThrashPlan plan;
+    plan.warm_ptr = warm_ptr;
+    plan.warm_bytes = warm_bytes;
+    plan.target_bytes = target;
+    plan.num_sms = MAX(num_sms, 1);
+
+    size_t collected = 0;
+    uintptr_t ex0 = (uintptr_t) exclude_ptr;
+    uintptr_t ex1 = ex0 + exclude_bytes;
+
+    if (device >= 0 && device < MAX_DEVICES)
     {
-        try
+        std::lock_guard<std::mutex> lock(ro_pool_mutex);
+        auto& pool = ro_pool[device];
+        size_t write_idx = 0;
+        for (size_t i = 0; i < pool.size(); ++i)
         {
-            ThrashBuffer buf;
-            buf.tensor = at::empty
-            (
-                { (int64_t) size },
-                at::TensorOptions().dtype(at::kByte).device(at::kCUDA, device)
-            );
-            buf.ptr = buf.tensor.data_ptr();
-            buf.size = size;
-            return buf;
+            auto impl = pool[i].lock();
+            if (!impl) continue;
+            pool[write_idx++] = pool[i];
+
+            if (collected >= target) continue;
+            at::Tensor t(std::move(impl));
+            if (!t.is_cuda() || t.get_device() != device || !t.is_contiguous()) continue;
+            size_t nb = (size_t) t.nbytes();
+            const void* ptr = t.data_ptr();
+            if (!ptr || nb < 16) continue;
+            uintptr_t a0 = (uintptr_t) ptr;
+            uintptr_t a1 = a0 + nb;
+            if (exclude_ptr && exclude_bytes && a0 < ex1 && ex0 < a1) continue;
+
+            plan.regions.push_back({ ptr, nb });
+            plan.pinned.push_back(std::move(t));
+            collected += nb;
         }
-        catch (const c10::Error&) {}
+        pool.erase(pool.begin() + write_idx, pool.end());
     }
-    TORCH_WARN
-    (
-        "CoopKernelAutotuner: could not allocate an L2 thrash buffer on device ", device,
-        "; timing candidates with warm cache"
-    );
-    return {};
+
+    // Only allocate a temporary buffer if existing read-only weights don't cover at least 1x L2,
+    // AND only when free VRAM comfortably exceeds the allocation + 512 MiB headroom.
+    if (collected < base)
+    {
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            free_bytes = 0;
+        }
+        constexpr size_t HEADROOM = 512ull * 1024 * 1024;
+        for (size_t want : { target - collected, base - collected })
+        {
+            if (want == 0 || free_bytes < want + HEADROOM) continue;
+            try
+            {
+                at::Tensor buf = at::empty
+                (
+                    { (int64_t) want },
+                    at::TensorOptions().dtype(at::kByte).device(at::kCUDA, device)
+                );
+                plan.regions.push_back({ buf.data_ptr(), want });
+                plan.pinned.push_back(std::move(buf));
+                plan.used_fallback_alloc = true;
+                collected += want;
+                break;
+            }
+            catch (const c10::Error&) {}
+        }
+    }
+
+    return plan;
 }
 
-void thrash_l2(const ThrashBuffer& buf, cudaStream_t stream)
+void thrash_l2(const ThrashPlan& plan, cudaStream_t stream)
 {
-    if (!buf.ptr) return;
-    cuda_check(cudaMemsetAsync(buf.ptr, 0, buf.size, stream));
+    if (plan.regions.empty()) return;
+    size_t remaining = plan.target_bytes;
+    constexpr int BLOCK = 256;
+    const int max_grid = plan.num_sms * 4;
+    for (const ThrashRegion& r : plan.regions)
+    {
+        if (remaining == 0) break;
+        uintptr_t p = (uintptr_t) r.ptr;
+        uintptr_t aligned = (p + 15u) & ~(uintptr_t) 15u;
+        size_t skip = (size_t) (aligned - p);
+        if (skip >= r.bytes) continue;
+        size_t avail = r.bytes - skip;
+        size_t take = MIN(avail, remaining);
+        size_t count_u4 = take >> 4;
+        if (count_u4 == 0) continue;
+        int grid = (int) MIN((size_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
+        thrash_l2_read_kernel<<<grid, BLOCK, 0, stream>>>((const uint4*) aligned, count_u4);
+        remaining -= count_u4 << 4;
+    }
+    // Re-warm the small activation tensor A in L2 so timing matches real inference (where A was
+    // just produced by the prior norm/activation op and sits hot in L2 while weights B are cold).
+    if (plan.warm_ptr && plan.warm_bytes >= 16)
+    {
+        uintptr_t p = (uintptr_t) plan.warm_ptr;
+        uintptr_t aligned = (p + 15u) & ~(uintptr_t) 15u;
+        size_t skip = (size_t) (aligned - p);
+        if (skip < plan.warm_bytes)
+        {
+            size_t count_u4 = (plan.warm_bytes - skip) >> 4;
+            if (count_u4 > 0)
+            {
+                int grid = (int) MIN((size_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
+                thrash_l2_read_kernel<<<grid, BLOCK, 0, stream>>>((const uint4*) aligned, count_u4);
+            }
+        }
+    }
+    cuda_check(cudaPeekAtLastError());
 }
 
 float trimmed_mean(std::vector<float>& samples)
@@ -396,26 +564,30 @@ void measure_candidate_sample
     int repeats,
     cudaEvent_t start,
     cudaEvent_t end,
-    const ThrashBuffer& thrash_buf
+    const ThrashPlan& thrash_plan
 )
 {
-    thrash_l2(thrash_buf, stream);
+    size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
+    thrash_l2(thrash_plan, stream);
     cuda_check(cudaEventRecord(start, stream));
     for (int i = 0; i < repeats; ++i)
     {
-        cuda_check(EXL3_COOP_LAUNCH
+        cuda_check(launch_autotune_kernel
         (
             candidate.kernel,
-            dim3(candidate.num_sms, 1, candidate.concurrency),
+            candidate.num_sms,
+            candidate.concurrency,
             candidate.block_dim,
             kernel_args,
-            smem,
+            csmem,
+            candidate.non_coop,
             stream
         ));
         if (debug_autotune())
         {
-            fprintf(stderr, "[measure] grid=%dx%d block=%d rep=%d/%d ... ",
-                    candidate.num_sms, candidate.concurrency, candidate.block_dim, i + 1, repeats);
+            fprintf(stderr, "[measure] tag=%d grid=%dx%d block=%d non_coop=%d rep=%d/%d ... ",
+                    candidate.tag, candidate.num_sms, candidate.concurrency, candidate.block_dim,
+                    (int) candidate.non_coop, i + 1, repeats);
             fflush(stderr);
             cuda_check(cudaStreamSynchronize(stream));
             fprintf(stderr, "ok\n");
@@ -457,7 +629,7 @@ void measure_stage
     size_t keep,
     cudaEvent_t start,
     cudaEvent_t end,
-    const ThrashBuffer& thrash_buf,
+    const ThrashPlan& thrash_plan,
     bool probe = true
 )
 {
@@ -469,22 +641,26 @@ void measure_stage
         candidate.samples.reserve(rounds);
         if (probe)
         {
-            CoopKernelAutotuner::raise_smem_limit(candidate.kernel, smem);
+            size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
+            CoopKernelAutotuner::raise_smem_limit(candidate.kernel, csmem);
 
             // One untimed launch avoids first-use effects from contaminating the first measured round.
-            cuda_check(EXL3_COOP_LAUNCH
+            cuda_check(launch_autotune_kernel
             (
                 candidate.kernel,
-                dim3(candidate.num_sms, 1, candidate.concurrency),
+                candidate.num_sms,
+                candidate.concurrency,
                 candidate.block_dim,
                 kernel_args,
-                smem,
+                csmem,
+                candidate.non_coop,
                 stream
             ));
             if (debug_autotune())
             {
-                fprintf(stderr, "[autotune probe] kernel=%p grid=%dx%dx%d block=%d smem=%zu ... ",
-                        candidate.kernel, candidate.num_sms, 1, candidate.concurrency, candidate.block_dim, smem);
+                fprintf(stderr, "[autotune probe] tag=%d kernel=%p grid=%dx%dx%d block=%d smem=%zu non_coop=%d ... ",
+                        candidate.tag, candidate.kernel, candidate.num_sms, 1, candidate.concurrency,
+                        candidate.block_dim, csmem, (int) candidate.non_coop);
                 fflush(stderr);
                 cuda_check(cudaStreamSynchronize(stream));
                 fprintf(stderr, "ok\n");
@@ -514,7 +690,7 @@ void measure_stage
                 repeats,
                 start,
                 end,
-                thrash_buf
+                thrash_plan
             );
             pos = (pos + step) % n;
         }
@@ -538,7 +714,25 @@ static void push_unique_sms
     {
         if (e.tag == base.tag && e.num_sms == num_sms && e.concurrency == concurrency) return;
     }
-    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base.smem, false, 0.0f, {} });
+}
+
+static void push_unique_ksplit
+(
+    std::vector<ExpandedCandidate>& out,
+    const CoopAutotuneCandidate& base,
+    int ksplit
+)
+{
+    int max_ks = MAX(base.max_ksplit, 1);
+    if (ksplit < 1 || ksplit > max_ks) return;
+    int gx = base.grid_x;
+    if (gx < 1) return;
+    for (const ExpandedCandidate& e : out)
+    {
+        if (e.tag == base.tag && e.num_sms == gx && e.concurrency == ksplit) return;
+    }
+    out.push_back({ base.kernel, base.block_dim, gx, ksplit, base.tag, base.smem, true, 0.0f, {} });
 }
 
 // Structural grid candidates for one shape: instead of stepping num_sms by 2 across the whole GPU,
@@ -552,6 +746,31 @@ static void expand_structural_candidates
     size_t numel_B
 )
 {
+    if (base.non_coop)
+    {
+        int tiles_n = base.grid_x;
+        int total_sms = base.total_sms > 0 ? base.total_sms : 1;
+        int max_ks = MAX(base.max_ksplit, 1);
+        for (int w : { 1, 2, 3, 4, 6, 8 })
+        {
+            int k_lo = (w * total_sms) / tiles_n;
+            int k_hi = (w * total_sms + tiles_n - 1) / tiles_n;
+            if (k_lo >= 1) push_unique_ksplit(out, base, k_lo);
+            if (k_hi >= 1) push_unique_ksplit(out, base, k_hi);
+        }
+        int ks_cap = MIN(max_ks, MAX(1, (8 * total_sms + tiles_n - 1) / tiles_n));
+        for (int ks : { 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 })
+            if (ks <= ks_cap) push_unique_ksplit(out, base, ks);
+        if (out.empty()) push_unique_ksplit(out, base, 1);
+        return;
+    }
+
+    if (base.fixed_grid)
+    {
+        push_unique_sms(out, base, base.max_num_sms);
+        return;
+    }
+
     int max_concurrency = MAX(base.max_concurrency, 1);
     int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
     int tiles_n = base.tiles_n;
@@ -649,7 +868,11 @@ CoopAutotuneLaunch tune
     void** kernel_args,
     size_t smem,
     cudaStream_t stream,
-    size_t numel_B
+    size_t numel_B,
+    const void* exclude_ptr,
+    size_t exclude_bytes,
+    const void* warm_ptr,
+    size_t warm_bytes
 )
 {
     TORCH_CHECK(!base_candidates.empty(), "CoopKernelAutotuner: no candidates");
@@ -660,27 +883,39 @@ CoopAutotuneLaunch tune
         TORCH_CHECK(base.max_num_sms > 0, "CoopKernelAutotuner: invalid max_num_sms");
     }
 
-    // One buffer for the whole session, freed (back to the Torch pool) when tune() returns
-    ThrashBuffer thrash_buf = alloc_thrash_buffer();
+    // Build a clean read-only L2 eviction plan from existing weight tensors (zero VRAM alloc
+    // during model inference; safe fallback only when plenty of free VRAM exists).
+    ThrashPlan thrash_plan = acquire_thrash_plan(exclude_ptr, exclude_bytes, warm_ptr, warm_bytes);
+    if (thrash_plan.used_fallback_alloc)
+    {
+        // Flush any dirty L2 lines left by prior caching-allocator reuse of the fallback buffer
+        thrash_l2(thrash_plan, stream);
+        cuda_check(cudaStreamSynchronize(stream));
+    }
 
     cudaEvent_t start;
     cudaEvent_t end;
     cuda_check(cudaEventCreate(&start));
     cuda_check(cudaEventCreate(&end));
 
-    int repeats = 8;
-    if (numel_B > 1e6) repeats = 5;
-    if (numel_B > 1e7) repeats = 4;
-    if (numel_B > 1e8) repeats = 3;
-    if (numel_B > 2e8) repeats = 2;
+    // When clean L2 eviction is active, time 1 launch per flush so every sample is 100% cold-L2
+    // (multiple back-to-back repeats after one flush would hit warm L2 on repeats 1..N-1).
+    int repeats = thrash_plan.active() ? 1 : 8;
+    if (!thrash_plan.active())
+    {
+        if (numel_B > 1e6) repeats = 5;
+        if (numel_B > 1e7) repeats = 4;
+        if (numel_B > 1e8) repeats = 3;
+        if (numel_B > 2e8) repeats = 2;
+    }
     int max_rounds = 16;
     if (numel_B > 1e6) max_rounds = 12;
     if (numel_B > 1e7) max_rounds = 8;
-    if (numel_B > 1e8) max_rounds = 5;
-    if (numel_B > 2e8) max_rounds = 2;
+    if (numel_B > 1e8) max_rounds = thrash_plan.active() ? 8 : 5;
+    if (numel_B > 2e8) max_rounds = thrash_plan.active() ? 4 : 2;
     int max_cands = 5;
     if (numel_B > 1e7) max_cands = 4;
-    if (numel_B > 1e8) max_cands = 3;
+    if (numel_B > 1e8) max_cands = thrash_plan.active() ? 4 : 3;
     if (numel_B > 2e8) max_cands = 2;
 
     // Phase 1: screen all compatible kernel shapes at 2 anchor grid sizes and keep the top 2-3 shapes
@@ -695,11 +930,29 @@ CoopAutotuneLaunch tune
         std::vector<ExpandedCandidate> anchors;
         for (const CoopAutotuneCandidate& base : base_candidates)
         {
-            int max_concurrency = MAX(base.max_concurrency, 1);
             int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+            if (base.non_coop)
+            {
+                int tiles_n = base.grid_x;
+                int max_ks = MAX(base.max_ksplit, 1);
+                if (tiles_n * 2 >= total_sms) push_unique_ksplit(anchors, base, 1);
+                // Use floor(w * total_sms / tiles_n) so anchor grids fit cleanly inside w
+                // co-resident waves without spilling a small trailing partial wave.
+                for (int w : { 1, 2, 3, 4 })
+                    push_unique_ksplit(anchors, base, MAX(1, MIN((w * total_sms) / tiles_n, max_ks)));
+                continue;
+            }
+            if (base.fixed_grid)
+            {
+                push_unique_sms(anchors, base, base.max_num_sms);
+                continue;
+            }
+            int max_concurrency = MAX(base.max_concurrency, 1);
             if (max_concurrency == 1)
             {
                 push_unique_sms(anchors, base, base.max_num_sms);
+                if (base.total_sms > 0 && base.max_num_sms > base.total_sms)
+                    push_unique_sms(anchors, base, base.total_sms);
                 int alt = 0;
                 if (base.tiles_n > 0)
                 {
@@ -724,7 +977,8 @@ CoopAutotuneLaunch tune
             }
         }
 
-        measure_stage(anchors, kernel_args, smem, stream, MIN(2, max_rounds), repeats, anchors.size(), start, end, thrash_buf, true);
+        int p1_rounds = thrash_plan.active() ? MIN(4, max_rounds) : MIN(3, max_rounds);
+        measure_stage(anchors, kernel_args, smem, stream, p1_rounds, repeats, anchors.size(), start, end, thrash_plan, true);
 
         float best_anchor = anchors[0].latency;
         for (const ExpandedCandidate& a : anchors)
@@ -751,17 +1005,17 @@ CoopAutotuneLaunch tune
         bool probed = (base_candidates.size() > 2);
         if (candidates.size() > (size_t) max_cands)
         {
-            measure_stage(candidates, kernel_args, smem, stream, MIN(3, max_rounds), repeats, (size_t) max_cands, start, end, thrash_buf, !probed);
+            measure_stage(candidates, kernel_args, smem, stream, MIN(4, max_rounds), repeats, (size_t) max_cands, start, end, thrash_plan, !probed);
             probed = true;
         }
         if (candidates.size() > 2 && max_cands > 2)
         {
-            measure_stage(candidates, kernel_args, smem, stream, MIN(6, max_rounds), repeats, 2, start, end, thrash_buf, !probed);
+            measure_stage(candidates, kernel_args, smem, stream, MIN(6, max_rounds), repeats, 2, start, end, thrash_plan, !probed);
             probed = true;
         }
         if (candidates.size() > 1)
         {
-            measure_stage(candidates, kernel_args, smem, stream, MIN(12, max_rounds), repeats, 1, start, end, thrash_buf, !probed);
+            measure_stage(candidates, kernel_args, smem, stream, MIN(12, max_rounds), repeats, 1, start, end, thrash_plan, !probed);
             probed = true;
         }
     }
@@ -770,24 +1024,84 @@ CoopAutotuneLaunch tune
     cuda_check(cudaEventDestroy(end));
 
     const ExpandedCandidate& best = candidates[0];
-    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag };
+    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag, best.smem, best.non_coop };
 }
 
 }  // namespace
+
+void CoopKernelAutotuner::register_ro_tensor(const at::Tensor& tensor)
+{
+    if (!tensor.defined() || !tensor.is_cuda() || !tensor.is_contiguous()) return;
+    size_t nb = (size_t) tensor.nbytes();
+    if (nb < (1ull << 20)) return;
+    int device = tensor.get_device();
+    if (device < 0 || device >= MAX_DEVICES) return;
+
+    c10::TensorImpl* raw = tensor.unsafeGetTensorImpl();
+    std::lock_guard<std::mutex> lock(ro_pool_mutex);
+    auto& pool = ro_pool[device];
+
+    constexpr size_t MAX_POOL = 64;
+    constexpr size_t POOL_ENOUGH_BYTES = 512ull * 1024 * 1024;
+
+    size_t write_idx = 0;
+    size_t live_bytes = 0;
+    size_t smallest_idx = 0;
+    size_t smallest_bytes = SIZE_MAX;
+    bool already = false;
+
+    for (size_t i = 0; i < pool.size(); ++i)
+    {
+        auto impl = pool[i].lock();
+        if (!impl) continue;
+        if (impl.get() == raw) already = true;
+        size_t ib = (size_t) impl->numel() * impl->itemsize();
+        live_bytes += ib;
+        if (ib < smallest_bytes)
+        {
+            smallest_bytes = ib;
+            smallest_idx = write_idx;
+        }
+        pool[write_idx++] = pool[i];
+    }
+    pool.erase(pool.begin() + write_idx, pool.end());
+
+    if (already) return;
+    if (pool.size() < MAX_POOL)
+    {
+        pool.emplace_back(tensor.getIntrusivePtr());
+    }
+    else if (live_bytes < POOL_ENOUGH_BYTES && nb > smallest_bytes)
+    {
+        pool[smallest_idx] = c10::weak_intrusive_ptr<c10::TensorImpl>(tensor.getIntrusivePtr());
+    }
+}
 
 // The attribute is a single value per kernel and the last write wins, while one kernel can launch with
 // different requests (ROCm sizes the request per call, exl3_gemm.cu). The limit is only ever raised, so
 // every size a kernel has launched with stays valid, also for launches replayed from a graph
 void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem)
 {
+    if (smem == 0) return;
+
     int device;
     cuda_check(cudaGetDevice(&device));
 
-    size_t& limit = smem_limit[{device, kernel}];
-    if (smem <= limit) return;
+    auto key = std::make_pair(device, kernel);
+    auto it = smem_limit.find(key);
+    bool first = (it == smem_limit.end());
+    if (!first && smem <= it->second) return;
 
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-    limit = smem;
+#if !defined(USE_ROCM)
+    if (first)
+    {
+        // Match the shared-memory carveout across Marlin, Split-K, and GEMV kernels so
+        // interleaving them in a CUDA graph does not trigger SM carveout reconfigurations.
+        cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    }
+#endif
+    smem_limit[key] = smem;
 }
 
 bool CoopKernelAutotuner::launch_locked
@@ -808,14 +1122,17 @@ bool CoopKernelAutotuner::launch_locked
         launch_config = lookup->second;
     }
 
-    raise_smem_limit(launch_config.kernel, smem);
-    cuda_check(EXL3_COOP_LAUNCH
+    size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
+    raise_smem_limit(launch_config.kernel, csmem);
+    cuda_check(launch_autotune_kernel
     (
         launch_config.kernel,
-        dim3(launch_config.num_sms, 1, launch_config.concurrency),
+        launch_config.num_sms,
+        launch_config.concurrency,
         launch_config.block_dim,
         kernel_args,
-        smem,
+        csmem,
+        launch_config.non_coop,
         stream
     ));
 
@@ -830,7 +1147,11 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     void** kernel_args,
     size_t smem,
     cudaStream_t stream,
-    size_t numel_B
+    size_t numel_B,
+    const void* exclude_ptr,
+    size_t exclude_bytes,
+    const void* warm_ptr,
+    size_t warm_bytes
 )
 {
     CoopAutotuneLaunch launch_config;
@@ -842,34 +1163,40 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
     {
         launch_cache[salted_hash] = launch_config;
-        raise_smem_limit(launch_config.kernel, smem);
-        cuda_check(EXL3_COOP_LAUNCH
+        size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
+        raise_smem_limit(launch_config.kernel, csmem);
+        cuda_check(launch_autotune_kernel
         (
             launch_config.kernel,
-            dim3(launch_config.num_sms, 1, launch_config.concurrency),
+            launch_config.num_sms,
+            launch_config.concurrency,
             launch_config.block_dim,
             kernel_args,
-            smem,
+            csmem,
+            launch_config.non_coop,
             stream
         ));
         return launch_config;
     }
 
     {
-        launch_config = tune(candidates, kernel_args, smem, stream, numel_B);
+        launch_config = tune(candidates, kernel_args, smem, stream, numel_B, exclude_ptr, exclude_bytes, warm_ptr, warm_bytes);
         auto inserted = launch_cache.emplace(salted_hash, launch_config);
         launch_config = inserted.first->second;
     }
     store_disk_cache(salted_hash, launch_config);
 
-    raise_smem_limit(launch_config.kernel, smem);
-    cuda_check(EXL3_COOP_LAUNCH
+    size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
+    raise_smem_limit(launch_config.kernel, csmem);
+    cuda_check(launch_autotune_kernel
     (
         launch_config.kernel,
-        dim3(launch_config.num_sms, 1, launch_config.concurrency),
+        launch_config.num_sms,
+        launch_config.concurrency,
         launch_config.block_dim,
         kernel_args,
-        smem,
+        csmem,
+        launch_config.non_coop,
         stream
     ));
 

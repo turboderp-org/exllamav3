@@ -135,6 +135,45 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
     X(5, __VA_ARGS__) X(6, __VA_ARGS__) X(7, __VA_ARGS__) \
     X(8, __VA_ARGS__) X(9, __VA_ARGS__)
 
+// Non-cooperative Split-K M <= 16 shapes (exl3_gemm_splitk.cuh). Tagged starting at
+// EXL3_SPLITK_TAG_BASE + 1 (101..103) in CoopKernelAutotuner and force_shape_idx.
+#define EXL3_SPLITK_TAG_BASE 100
+#define EXL3_SPLITK_NUM_SHAPES 3
+// TILESIZE_N, KSTEP, SH_STAGES (fn of bits), THREADS, MIN_BLKS
+#define EXL3_SPLITK_TILESIZE_N 0, 128, 256, 256
+#define EXL3_SPLITK_BLOCKDIM   0, 128, 128, 256
+
+__host__ __device__ constexpr int exl3_splitk_smem_bytes(
+    int tilesize_n, int kstep, int sh_stages, int bits, bool half_k)
+{
+    int tile_u16 = 16 * bits + (half_k ? 8 : 0);
+    int tile_int4 = tile_u16 / 8;
+    int tileblocks_n = tilesize_n / 16;
+    int stage_int4 = kstep * tileblocks_n * tile_int4;
+    int sh_a_bytes = 2 * 16 * 128 * (int) sizeof(half);   // 8,192 B (double-buffered 16x128 half)
+    int sh_b_bytes = sh_stages * stage_int4 * 16;
+    int main_bytes = sh_a_bytes + sh_b_bytes;
+    int epi_bytes = 16 * tilesize_n * (int) sizeof(float);
+    return main_bytes > epi_bytes ? main_bytes : epi_bytes;
+}
+
+__host__ __device__ constexpr int exl3_splitk_stages_for_shape(int sk_idx, int bits)
+{
+    return (sk_idx == 1) ? 3 : (bits <= 4 ? 3 : 2);
+}
+
+__host__ __device__ constexpr int exl3_splitk_smem_bytes_for_shape(int sk_idx, int bits, bool half_k)
+{
+    int tn = (sk_idx == 1) ? 128 : 256;
+    return exl3_splitk_smem_bytes(tn, 4, exl3_splitk_stages_for_shape(sk_idx, bits), bits, half_k);
+}
+
+#define EXL3_SPLITK_KERNEL_INSTANCES(_bits, _half, _c_fp32, cb) \
+    nullptr, \
+    exl3_gemm_splitk_kernel<_bits, _half, _c_fp32, cb, 128, 4, 3, 128, 4>, \
+    exl3_gemm_splitk_kernel<_bits, _half, _c_fp32, cb, 256, 4, (_bits <= 4 ? 3 : 2), 128, 3>, \
+    exl3_gemm_splitk_kernel<_bits, _half, _c_fp32, cb, 256, 4, (_bits <= 4 ? 3 : 2), 256, 2>,
+
 #endif
 
 // Instance lists, indexed by shape (slot 0 unused). Shape 1 is not currently selected anywhere
@@ -152,17 +191,39 @@ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
 #define EXL3_MGEMM_KERNEL_INSTANCES_H(_bits, _c_fp32) \
     nullptr, EXL3_GEMM_FOREACH_SHAPE(EXL3_MGEMM_INST, _bits, true, _c_fp32, 2)
 
+#if defined(USE_ROCM)
+#define EXL3_SPLITK_INSTANCES_H(K)
+#define EXL3_SPLITK_EXTERNS_H(K)
+#define EXL3_SPLITK_INSTANCES_CB(K, cb)
+#define EXL3_SPLITK_EXTERNS_CB(K, cb)
+#else
+#define EXL3_SPLITK_INSTANCES_H(K) \
+    fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp32_h##K[] = { EXL3_SPLITK_KERNEL_INSTANCES(K, true, true, 2) }; \
+    fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp16_h##K[] = { EXL3_SPLITK_KERNEL_INSTANCES(K, true, false, 2) };
+#define EXL3_SPLITK_EXTERNS_H(K) \
+    extern fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp32_h##K[]; \
+    extern fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp16_h##K[];
+#define EXL3_SPLITK_INSTANCES_CB(K, cb) \
+    fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp32_b##K##_cb##cb[] = { EXL3_SPLITK_KERNEL_INSTANCES(K, false, true, cb) }; \
+    fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp16_b##K##_cb##cb[] = { EXL3_SPLITK_KERNEL_INSTANCES(K, false, false, cb) };
+#define EXL3_SPLITK_EXTERNS_CB(K, cb) \
+    extern fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp32_b##K##_cb##cb[]; \
+    extern fp_exl3_gemm_kernel tfp_exl3_splitk_kernel_fp16_b##K##_cb##cb[];
+#endif
+
 #define EXL3_KERNEL_INSTANCES_H(K) \
     fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp32_h##K[] = { EXL3_GEMM_KERNEL_INSTANCES_H(K, true) }; \
     fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp16_h##K[] = { EXL3_GEMM_KERNEL_INSTANCES_H(K, false) }; \
     fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp32_h##K[] = { EXL3_MGEMM_KERNEL_INSTANCES_H(K, true) }; \
-    fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_h##K[] = { EXL3_MGEMM_KERNEL_INSTANCES_H(K, false) };
+    fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_h##K[] = { EXL3_MGEMM_KERNEL_INSTANCES_H(K, false) }; \
+    EXL3_SPLITK_INSTANCES_H(K)
 
 #define EXL3_KERNEL_EXTERNS_H(K) \
     extern fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp32_h##K[]; \
     extern fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp16_h##K[]; \
     extern fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp32_h##K[]; \
-    extern fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_h##K[];
+    extern fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_h##K[]; \
+    EXL3_SPLITK_EXTERNS_H(K)
 
 // Dynamic shared memory a (shape, bitrate) instantiation stages, as laid out by the backend's inner
 // kernel. Single definition, used both by that kernel's static_assert and by the host-side shape
@@ -182,7 +243,6 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
     int tileblocks_m = tilesize_m / 16;
     int tileblocks_k = tilesize_k / 16;
     int tileblocks_n = tilesize_n / 16;
-    int num_warps = EXL3_GEMM_BASE_THREADS / 32;
     int tile_u16 = 16 * bits + (half_k ? 8 : 0);
     int sh_b_stage_size = tileblocks_k * tileblocks_n * tile_u16;              // uint16s
     int sh_c_had = shmem_out_had ? tilesize_n * tilesize_m : 0;                // floats
@@ -190,14 +250,14 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
     // RDNA inner: A rows padded by one 8-half group in place of the CUDA XOR swizzle, a per-warp
     // B staging tile for the transpose into WMMA layout, and one WMMA N-block per fragment
     (void) tileblocks_m;
-    int frags_n_per_warp = tileblocks_n / num_warps;
+    int frags_n_per_warp = tileblocks_n / (EXL3_GEMM_BASE_THREADS / 32);
     int sh_a_stage_size = tilesize_m * (tilesize_k + 8);                       // halfs
-    int sh_b_dq_size = num_warps * tileblocks_k * 16 * EXL3_GEMM_SH_B_DQ_STRIDE;   // halfs
+    int sh_b_dq_size = (EXL3_GEMM_BASE_THREADS / 32) * tileblocks_k * 16 * EXL3_GEMM_SH_B_DQ_STRIDE;   // halfs
     int sh_c_reduce = tileblocks_k > 1 ? 8 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp : 0;
     int sh_c_size = sh_c_reduce > sh_c_had ? sh_c_reduce : sh_c_had;
     return sh_stages * (2 * sh_a_stage_size + 2 * sh_b_stage_size) + 2 * sh_b_dq_size + 4 * sh_c_size;
 #else
-    int frags_n_per_warp = 2 * tileblocks_n / num_warps;
+    int frags_n_per_warp = 2 * tileblocks_n / 8;
     int sh_a_stage_size = tilesize_m * tilesize_k;                             // halfs
     int sh_c_size = 4 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp * tileblocks_m;   // floats
     if (sh_c_had > sh_c_size) sh_c_size = sh_c_had;
@@ -231,6 +291,7 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes_for_shape(
     extern fp_exl3_gemm_kernel tfp_exl3_gemm_kernel_fp16_b##K##_cb##cb[]; \
     extern fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp32_b##K##_cb##cb[]; \
     extern fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_b##K##_cb##cb[]; \
+    EXL3_SPLITK_EXTERNS_CB(K, cb)
 
 #define ALL_EXL3_KERNEL_EXTERNS(K) \
     EXL3_KERNEL_EXTERNS_CB(K, 0) \
@@ -252,7 +313,8 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes_for_shape(
     \
     fp_exl3_mgemm_kernel tfp_exl3_mgemm_kernel_fp16_b##K##_cb##cb[] = { \
         EXL3_MGEMM_KERNEL_INSTANCES(K, false, cb) \
-    };
+    }; \
+    EXL3_SPLITK_INSTANCES_CB(K, cb)
 
 fp_exl3_gemm_kernel select_exl3_gemm_kernel
 (
@@ -290,3 +352,9 @@ fp_exl3_mgemm_kernel select_exl3_mgemm_kernel
 
 fp_exl3_gemm_kernel get_gemm_kernel_ptr(int K, int shape_idx, bool c_fp32, int cb, bool half_k = false);
 fp_exl3_mgemm_kernel get_mgemm_kernel_ptr(int K, int shape_idx, bool c_fp32, int cb, bool half_k = false);
+#if !defined(USE_ROCM)
+fp_exl3_gemm_kernel get_splitk_kernel_ptr(int K, int sk_idx, bool c_fp32, int cb, bool half_k = false);
+int exl3_splitk_shape_smem(int sk_idx, int K, bool half_k);
+extern int exl3_splitk_tilesize_n[];
+extern int exl3_splitk_blockdim[];
+#endif

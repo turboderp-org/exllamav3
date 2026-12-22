@@ -25,6 +25,10 @@ int exl3_gemm_tilesize_m[] = {EXL3_GEMM_TILESIZE_M};
 int exl3_gemm_tilesize_k[] = {EXL3_GEMM_TILESIZE_K};
 int exl3_gemm_tilesize_n[] = {EXL3_GEMM_TILESIZE_N};
 int exl3_gemm_blockdim[] = {EXL3_GEMM_BLOCKDIM};
+#if !defined(USE_ROCM)
+int exl3_splitk_tilesize_n[] = {EXL3_SPLITK_TILESIZE_N};
+int exl3_splitk_blockdim[] = {EXL3_SPLITK_BLOCKDIM};
+#endif
 
 #if defined(USE_ROCM)
 
@@ -272,6 +276,32 @@ static fp_exl3_mgemm_kernel* const tab_mgemm_fp16[9][3] =
     EXL3_MKERNEL_TABLE_ROW(fp16, 7), EXL3_MKERNEL_TABLE_ROW(fp16, 8)
 };
 
+#if !defined(USE_ROCM)
+#define EXL3_SPLITK_TABLE_ROW(fp, K) \
+    { tfp_exl3_splitk_kernel_##fp##_b##K##_cb0, tfp_exl3_splitk_kernel_##fp##_b##K##_cb1, tfp_exl3_splitk_kernel_##fp##_b##K##_cb2 }
+
+static fp_exl3_gemm_kernel* const tab_splitk_fp32[9][3] =
+{
+    { nullptr, nullptr, nullptr },
+    EXL3_SPLITK_TABLE_ROW(fp32, 1), EXL3_SPLITK_TABLE_ROW(fp32, 2), EXL3_SPLITK_TABLE_ROW(fp32, 3),
+    EXL3_SPLITK_TABLE_ROW(fp32, 4), EXL3_SPLITK_TABLE_ROW(fp32, 5), EXL3_SPLITK_TABLE_ROW(fp32, 6),
+    EXL3_SPLITK_TABLE_ROW(fp32, 7), EXL3_SPLITK_TABLE_ROW(fp32, 8)
+};
+
+static fp_exl3_gemm_kernel* const tab_splitk_fp16[9][3] =
+{
+    { nullptr, nullptr, nullptr },
+    EXL3_SPLITK_TABLE_ROW(fp16, 1), EXL3_SPLITK_TABLE_ROW(fp16, 2), EXL3_SPLITK_TABLE_ROW(fp16, 3),
+    EXL3_SPLITK_TABLE_ROW(fp16, 4), EXL3_SPLITK_TABLE_ROW(fp16, 5), EXL3_SPLITK_TABLE_ROW(fp16, 6),
+    EXL3_SPLITK_TABLE_ROW(fp16, 7), EXL3_SPLITK_TABLE_ROW(fp16, 8)
+};
+
+static fp_exl3_gemm_kernel* const tab_splitk_fp32_h[4] =
+    { nullptr, tfp_exl3_splitk_kernel_fp32_h1, tfp_exl3_splitk_kernel_fp32_h2, tfp_exl3_splitk_kernel_fp32_h3 };
+static fp_exl3_gemm_kernel* const tab_splitk_fp16_h[4] =
+    { nullptr, tfp_exl3_splitk_kernel_fp16_h1, tfp_exl3_splitk_kernel_fp16_h2, tfp_exl3_splitk_kernel_fp16_h3 };
+#endif
+
 fp_exl3_gemm_kernel select_exl3_gemm_kernel
 (
     int cc,
@@ -369,3 +399,22 @@ fp_exl3_mgemm_kernel get_mgemm_kernel_ptr(int K, int shape_idx, bool c_fp32, int
     TORCH_CHECK(K >= 1 && K <= 8 && cb >= 0 && cb <= 2, "No kernel for GEMM shape");
     return (c_fp32 ? tab_mgemm_fp32 : tab_mgemm_fp16)[K][cb][shape_idx];
 }
+
+#if !defined(USE_ROCM)
+int exl3_splitk_shape_smem(int sk_idx, int K, bool half_k)
+{
+    return exl3_splitk_smem_bytes_for_shape(sk_idx, K, half_k);
+}
+
+fp_exl3_gemm_kernel get_splitk_kernel_ptr(int K, int sk_idx, bool c_fp32, int cb, bool half_k)
+{
+    if (sk_idx < 1 || sk_idx > EXL3_SPLITK_NUM_SHAPES) return nullptr;
+    if (half_k)
+    {
+        if (K < 1 || K > 3 || cb != 2) return nullptr;
+        return (c_fp32 ? tab_splitk_fp32_h : tab_splitk_fp16_h)[K][sk_idx];
+    }
+    if (K < 1 || K > 8 || cb < 0 || cb > 2) return nullptr;
+    return (c_fp32 ? tab_splitk_fp32 : tab_splitk_fp16)[K][cb][sk_idx];
+}
+#endif

@@ -250,8 +250,7 @@ int exl3_gemm_gr
 
 #if !defined(USE_ROCM)
     if (force_shape_idx <= 0 && force_num_sms <= 0 &&
-        ((size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n)) ||
-         (size_m >= 2 && size_m <= 4 && K >= 5 && K <= 8)) &&
+        size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n) &&
         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
                                   size_m, size_k, size_n, K, half_k, cb, c_fp32,
                                   device, stream, graph))
@@ -272,7 +271,7 @@ int exl3_gemm_gr
     }
 
 #if !defined(USE_ROCM)
-    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m == 1 &&
         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
                                   size_m, size_k, size_n, K, half_k, cb, c_fp32,
                                   device, stream, graph))
@@ -314,8 +313,9 @@ int exl3_gemm_gr
         }
     };
 
-    // QTIP-style GEMV path for small m (exl3_gemv_kernel.cuh). Same kernel arguments, so graph
-    // recording is identical; falls through to the regular kernel when the heuristic declines
+    // QTIP-style GEMV path for small m (exl3_gemv_kernel.cuh). On CUDA under default EXL3_GEMV=1,
+    // it competes inside CoopKernelAutotuner below alongside Split-K and Marlin; explicit test modes
+    // (EXL3_GEMV >= 2) still force it immediately ahead of the autotuner.
     if (force_shape_idx <= 0 && force_num_sms <= 0)
     {
 #if defined(USE_ROCM)
@@ -333,7 +333,6 @@ int exl3_gemm_gr
             }
         }
         else
-#endif
         {
             void* gemv_kernel = nullptr;
             if (exl3_gemv_try_launch
@@ -348,6 +347,23 @@ int exl3_gemm_gr
                 return 90;
             }
         }
+#else
+        if (exl3_gemv_is_forced())
+        {
+            void* gemv_kernel = nullptr;
+            if (exl3_gemv_try_launch
+            (
+                kernelArgs, size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                suh_ptr && A_had_ptr && svh_ptr,
+                device, stream, &gemv_kernel, false
+            ))
+            {
+                add_graph_args(gemv_kernel);
+                cuda_check(cudaPeekAtLastError());
+                return 90;
+            }
+        }
+#endif
     }
 
 #if defined(USE_ROCM)
@@ -365,7 +381,7 @@ int exl3_gemm_gr
     bool autotune = force_shape_idx <= 0 && force_num_sms <= 0;
     if (autotune)
     {
-        uint64_t autotune_key = gemm_autotune_hash(MAX(size_m, 2), size_k, size_n, K, c_fp32, device, cc, num_sms, cb, half_k);
+        uint64_t autotune_key = gemm_autotune_hash(size_m, size_k, size_n, K, c_fp32, device, cc, num_sms, cb, half_k);
 #if defined(USE_ROCM)
         autotune_key ^= 0x52444e4157313031ull;   // RDNA grid rules (below) tune separately
 #endif
@@ -409,7 +425,11 @@ int exl3_gemm_gr
                 fprintf(stderr, "[exl3_gemm autotune cand] shape=%d block=%d smem=%zu occ_api=%d clamp=%d num_sms=%d -> max_sms=%d\n",
                         candidate_shape_idx, exl3_gemm_blockdim_g[candidate_shape_idx], (size_t) smem_max, occ_api, occ_clamp, num_sms, max_candidate_sms);
 #else
-            int max_candidate_sms = MAX(MIN(max_slices, num_sms), 1);
+            size_t cand_smem = (size_t) exl3_gemm_shape_smem(candidate_shape_idx, K, half_k);
+            CoopKernelAutotuner::raise_smem_limit((void*) candidate_kernel, cand_smem);
+            int occ = 1;
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) candidate_kernel, exl3_gemm_blockdim_g[candidate_shape_idx], cand_smem);
+            int max_candidate_sms = MAX(MIN(max_slices, num_sms * MAX(occ, 1)), 1);
 #endif
 
             candidates.push_back
@@ -418,19 +438,134 @@ int exl3_gemm_gr
                 exl3_gemm_blockdim_g[candidate_shape_idx],
                 max_candidate_sms,
                 1,
-                max_candidate_sms,
+                num_sms,
                 candidate_shape_idx,
-                size_n / tilesize_n
+                size_n / tilesize_n,
+#if defined(USE_ROCM)
+                -1
+#else
+                (int) cand_smem
+#endif
             });
         }
+#if !defined(USE_ROCM)
+        {
+            void* gemv_kernel = nullptr;
+            int gemv_block_dim = 0;
+            int gemv_grid = 0;
+            if (exl3_gemv_get_candidate(
+                size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                suh_ptr && A_had_ptr && svh_ptr, device,
+                &gemv_kernel, &gemv_block_dim, &gemv_grid))
+            {
+                candidates.push_back
+                ({
+                    gemv_kernel,
+                    gemv_block_dim,
+                    gemv_grid,
+                    1,
+                    num_sms,
+                    90,
+                    0,
+                    0,
+                    false,
+                    0,
+                    0,
+                    true
+                });
+            }
+        }
+        if (size_m <= 16 && (size_k % 128) == 0 && suh_ptr && svh_ptr)
+        {
+            int kchunks_total = size_k >> 7;
+            // Size the Split-K partial-sum slot bound against the autotune bucket's max M so a
+            // ksplit cached at e.g. M=9 never overflows EXL3_SLOT_FLOATS when reused at M=16.
+            int m_bucket = (int) roundup_pow2(size_m);
+            int max_ks_slot = (int) (EXL3_SLOT_FLOATS / ((size_t) m_bucket * (size_t) size_n));
+            int max_ksplit = MAX(1, MIN(MIN(kchunks_total, max_ks_slot), 32));
+            for (int sk_idx = 1; sk_idx <= EXL3_SPLITK_NUM_SHAPES; ++sk_idx)
+            {
+                int tn = exl3_splitk_tilesize_n[sk_idx];
+                if (size_n % tn != 0) continue;
+                int sk_smem = exl3_splitk_shape_smem(sk_idx, K, half_k);
+                if (sk_smem > smem_max) continue;
+                fp_exl3_gemm_kernel sk_kernel = get_splitk_kernel_ptr(K, sk_idx, c_fp32, cb, half_k);
+                if (!sk_kernel) continue;
+                int tiles_n = size_n / tn;
+                if (tiles_n > MAX_TILES_C) continue;
+                CoopKernelAutotuner::raise_smem_limit((void*) sk_kernel, (size_t) sk_smem);
+                candidates.push_back
+                ({
+                    (void*) sk_kernel,
+                    exl3_splitk_blockdim[sk_idx],
+                    tiles_n,
+                    max_ksplit,
+                    num_sms,
+                    EXL3_SPLITK_TAG_BASE + sk_idx,
+                    tiles_n,
+                    sk_smem,
+                    true,
+                    tiles_n,
+                    max_ksplit,
+                    false
+                });
+            }
+        }
+#endif
         TORCH_CHECK(!candidates.empty(), "exl3_gemm autotune: no compatible kernel shapes");
 
-        tuned = CoopKernelAutotuner::launch(autotune_key, candidates, kernelArgs, smem_max, stream, (size_t) size_k * size_n);
+        CoopKernelAutotuner::register_ro_tensor(B);
+        tuned = CoopKernelAutotuner::launch
+        (
+            autotune_key,
+            candidates,
+            kernelArgs,
+            smem_max,
+            stream,
+            (size_t) size_k * size_n,
+            (const void*) B_ptr,
+            (size_t) B.nbytes(),
+            (const void*) A_ptr,
+            (size_t) A.nbytes()
+        );
         if (graph)
         add_graph_args((void*) tuned.kernel);
         cuda_check(cudaPeekAtLastError());
         return tuned.tag;
     }
+
+#if !defined(USE_ROCM)
+    if (force_shape_idx > EXL3_SPLITK_TAG_BASE && force_shape_idx <= EXL3_SPLITK_TAG_BASE + EXL3_SPLITK_NUM_SHAPES)
+    {
+        int sk_idx = force_shape_idx - EXL3_SPLITK_TAG_BASE;
+        int tn = exl3_splitk_tilesize_n[sk_idx];
+        TORCH_CHECK(size_m <= 16 && (size_k % 128) == 0 && (size_n % tn) == 0 && suh_ptr && svh_ptr,
+                    "exl3_gemm: forced Split-K shape ", force_shape_idx, " requires M<=16, K%128==0, N%", tn, "==0, suh & svh");
+        int sk_smem = exl3_splitk_shape_smem(sk_idx, K, half_k);
+        TORCH_CHECK(sk_smem <= smem_max, "exl3_gemm: forced Split-K shape needs ", sk_smem, " B smem, device provides ", smem_max);
+        fp_exl3_gemm_kernel sk_kernel = get_splitk_kernel_ptr(K, sk_idx, c_fp32, cb, half_k);
+        TORCH_CHECK(sk_kernel, "exl3_gemm: no Split-K kernel for requested bitrate/codebook");
+        int tiles_n = size_n / tn;
+        int kchunks_total = size_k >> 7;
+        int max_ks_slot = (int) (EXL3_SLOT_FLOATS / ((size_t) size_m * (size_t) size_n));
+        int max_ksplit = MAX(1, MIN(MIN(kchunks_total, max_ks_slot), 32));
+        int ksplit = force_num_sms > 0 ? MIN(force_num_sms, max_ksplit)
+                                       : MAX(1, MIN(CEIL_DIVIDE(2 * num_sms, tiles_n), max_ksplit));
+        CoopKernelAutotuner::raise_smem_limit((void*) sk_kernel, (size_t) sk_smem);
+        cuda_check(cudaLaunchKernel
+        (
+            (void*) sk_kernel,
+            dim3(tiles_n, 1, ksplit),
+            dim3(exl3_splitk_blockdim[sk_idx]),
+            kernelArgs,
+            (size_t) sk_smem,
+            stream
+        ));
+        add_graph_args((void*) sk_kernel);
+        cuda_check(cudaPeekAtLastError());
+        return force_shape_idx;
+    }
+#endif
 
     kernel = select_exl3_gemm_kernel
     (

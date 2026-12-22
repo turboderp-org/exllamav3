@@ -7,13 +7,13 @@
 // shared memory footprint
 #include "exl3_kernel_map.cuh"
 
-// On GA10x, HMMA with fp32 accumulation runs at half rate and dominates the m=1 (decode-bound) case.
-// Accumulate MMA results in fp16 instead and fold into the fp32 accumulators once per k-slice: ~14%
-// faster at bsz 1 on RTX 3090 together with the codebook.cuh IMUL change (see benchmarks/exl3_m1_bench).
-// Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
-// Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
+// On consumer Ampere (sm_86) and Ada (sm_89), HMMA with fp32 accumulation runs at half rate vs
+// fp16 accumulation across all shapes. Accumulate MMA results in fp16 and fold into fp32 every
+// 16 K-tiles (and at slice end) so long K-slices never overflow fp16 while keeping full tensor-core
+// throughput. On sm_120 the Split-K kernel (exl3_gemm_splitk.cuh) uses fp16 accumulation while the
+// multi-stage cooperative Marlin shapes keep fp32 accumulators to avoid register pressure.
 #ifndef EXL3_GEMM_H_ACC
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
@@ -53,7 +53,7 @@ void exl3_gemm_kernel_inner
     const int TILEBLOCKS_K = TILESIZE_K / 16;
     const int TILEBLOCKS_N = TILESIZE_N / 16;
     // const int FRAGS_M = TILEBLOCKS_M;
-    const int FRAGS_N_PER_WARP = 2 * TILEBLOCKS_N / (EXL3_GEMM_BASE_THREADS / 32);
+    const int FRAGS_N_PER_WARP = 2 * TILEBLOCKS_N / 8;
 
     constexpr int TILE_U16 = 16 * bits + (half_k ? 8 : 0);                        // uint16 per 16x16 tile
     const int sh_a_stage_size = TILESIZE_M * TILESIZE_K;                         // in halfs
@@ -230,12 +230,11 @@ void exl3_gemm_kernel_inner
     // TILEBLOCKS_M == 1 (dense / decode): A fragments double-buffered across the fragment stages,
     // as before. TILEBLOCKS_M > 1 (fused MoE prefill tiles): one A fragment per 16-row block,
     // single-buffered, so the row fragments fit alongside the prefetched B fragments
+    constexpr bool USE_H_ACC = (EXL3_GEMM_H_ACC != 0);
     register FragA frag_a[TILEBLOCKS_M == 1 ? FRAG_STAGES : TILEBLOCKS_M];
     register FragB frag_b[FRAG_STAGES][FRAGS_N_PER_WARP];
     register FragC frag_c[TILEBLOCKS_M][FRAGS_N_PER_WARP];
-    #if EXL3_GEMM_H_ACC
-        register FragC_h frag_c_h[TILEBLOCKS_M][FRAGS_N_PER_WARP];
-    #endif
+    register FragC_h frag_c_h[USE_H_ACC ? TILEBLOCKS_M : 1][USE_H_ACC ? FRAGS_N_PER_WARP : 1];
 
     auto advance2 = [&] ()
     {
@@ -283,7 +282,6 @@ void exl3_gemm_kernel_inner
                 #pragma unroll
                 for (int i = 0; i < load_b_iters; ++i)
                 {
-                    // cp_async_pred(sh + EXL3_GEMM_BASE_THREADS * i + t, gl + load_b_gl[i], pred_b_gl[i]);
                     if (pred_b_gl[i]) cp_async(sh + EXL3_GEMM_BASE_THREADS * i + t, gl + load_b_gl[i]);
                 }
             }
@@ -339,11 +337,12 @@ void exl3_gemm_kernel_inner
             #pragma unroll
             for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                 frag_c[0][n] = {};
-            #if EXL3_GEMM_H_ACC
+            if constexpr (USE_H_ACC)
+            {
                 #pragma unroll
                 for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                     frag_c_h[0][n] = {};
-            #endif
+            }
         }
         else
         {
@@ -352,13 +351,14 @@ void exl3_gemm_kernel_inner
                 #pragma unroll
                 for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                     frag_c[m][n] = {};
-            #if EXL3_GEMM_H_ACC
+            if constexpr (USE_H_ACC)
+            {
                 #pragma unroll
                 for (int m = 0; m < TILEBLOCKS_M; ++m)
                     #pragma unroll
                     for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         frag_c_h[m][n] = {};
-            #endif
+            }
         }
     };
 
@@ -618,8 +618,7 @@ void exl3_gemm_kernel_inner
     auto output_had_sh_gl = [&]()
     {
         int sh_warp = warp_id;
-        constexpr int active_warps = EXL3_GEMM_BASE_THREADS / 32;
-        for (;; sh_warp += active_warps)
+        for (;; sh_warp += 8)
         {
             int col = sh_warp % (TILESIZE_N / 128);
             int row = sh_warp / (TILESIZE_N / 128);
@@ -872,11 +871,10 @@ void exl3_gemm_kernel_inner
         }
     };
 
-    // Output reduction
-    auto reduce = [&] ()
+    auto fold_h = [&] ()
     {
-        #if EXL3_GEMM_H_ACC
-            // Fold the fp16 MMA accumulators into the fp32 accumulators once per k-slice
+        if constexpr (USE_H_ACC)
+        {
             if constexpr (TILEBLOCKS_M == 1)
             {
                 #pragma unroll
@@ -886,6 +884,7 @@ void exl3_gemm_kernel_inner
                     float2 f1 = __half22float2(frag_c_h[0][n][1]);
                     frag_c[0][n][0] += f0.x; frag_c[0][n][1] += f0.y;
                     frag_c[0][n][2] += f1.x; frag_c[0][n][3] += f1.y;
+                    frag_c_h[0][n] = {};
                 }
             }
             else
@@ -899,9 +898,16 @@ void exl3_gemm_kernel_inner
                         float2 f1 = __half22float2(frag_c_h[m][n][1]);
                         frag_c[m][n][0] += f0.x; frag_c[m][n][1] += f0.y;
                         frag_c[m][n][2] += f1.x; frag_c[m][n][3] += f1.y;
+                        frag_c_h[m][n] = {};
                     }
             }
-        #endif
+        }
+    };
+
+    // Output reduction
+    auto reduce = [&] ()
+    {
+        if constexpr (USE_H_ACC) fold_h();
 
         // First reduce all partial sums along k for the current slice
         threadblock_reduce();
@@ -995,11 +1001,10 @@ void exl3_gemm_kernel_inner
             #pragma unroll
             for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
             {
-                #if EXL3_GEMM_H_ACC
+                if constexpr (USE_H_ACC)
                     ptx_mma_m16n8k16(frag_a[buf], frag_b[buf][n], frag_c_h[0][n]);
-                #else
+                else
                     ptx_mma_m16n8k16(frag_a[buf], frag_b[buf][n], frag_c[0][n]);
-                #endif
             }
         }
         else
@@ -1009,11 +1014,10 @@ void exl3_gemm_kernel_inner
                 #pragma unroll
                 for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                 {
-                    #if EXL3_GEMM_H_ACC
+                    if constexpr (USE_H_ACC)
                         ptx_mma_m16n8k16(frag_a[m], frag_b[buf][n], frag_c_h[m][n]);
-                    #else
+                    else
                         ptx_mma_m16n8k16(frag_a[m], frag_b[buf][n], frag_c[m][n]);
-                    #endif
                 }
         }
     };
@@ -1033,12 +1037,15 @@ void exl3_gemm_kernel_inner
     // dequantization overhead, but we need two different iterations of the main loop to avoid confusing the compiler
     // and making it (sometimes) place the fragment arrays in local memory
 
+    #define MAYBE_FOLD_H() if constexpr (USE_H_ACC) { if ((slice2_k & 15) == 15) fold_h(); }
+
     #define FSTAGE_OLD(_load, _mul) \
         async_load_gl(); \
         wait_stage(); \
         load_frags(_load); \
         matmul(_mul); \
         if (slice2_k == tiles_k - 1 || slice2_iters == 1) { reduce(); slice2_k0 = slice2_k + 1; } \
+        else { MAYBE_FOLD_H(); } \
         advance2(); \
         if (!slice2_iters) break; \
 
@@ -1047,6 +1054,7 @@ void exl3_gemm_kernel_inner
         wait_stage(); \
         matmul(_mul); \
         if (slice2_k == tiles_k - 1 || slice2_iters == 1) { reduce(); slice2_k0 = slice2_k + 1; } \
+        else { MAYBE_FOLD_H(); } \
         advance2(); \
         if (!slice2_iters) break; \
         load_frags(_load); \
