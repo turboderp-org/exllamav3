@@ -79,17 +79,28 @@ class BCSharedKVAttn:
     def _configure(self, bsz: int, q_len: int):
         import triton
         from .triton_paged import (
-            combine_subtiles, decode_row_layout, _paged_attn_decode_split_kernel,
+            combine_subtiles, decode_row_layout, decode_wide_config, _paged_attn_decode_split_kernel,
             _paged_attn_decode_combine_kernel, _normalize_window,
         )
         dev = self.device
         hd = self.head_dim
         hd_pad = triton.next_power_of_2(hd)
         qh, kvh = self.num_q_heads, self.num_kv_heads
-        block_n, split_warps, split_stages = attn_decode_config(dev, hd_pad)
-        block_rows, h_blocks = decode_row_layout(q_len, qh // kvh, hd_pad)
+        qck = self.qc[2] if self.qc else 0
+        qcv = self.qc[3] if self.qc else 0
+        sms = _get_sm_count(dev)
+
+        def _geom(ql):
+            wide = decode_wide_config(dev, ql, qh // kvh, hd_pad, qck, qcv, self.softcap or 0.0)
+            if wide is not None:
+                return wide
+            bn, sw, ss = attn_decode_config(dev, hd_pad)
+            br, hb = decode_row_layout(ql, qh // kvh, hd_pad)
+            return br, hb, bn, sw, ss, 2, False, False
+
+        block_rows, h_blocks, block_n, split_warps, split_stages, target_mult, fp16_qk, fp16_pv = _geom(q_len)
         programs = bsz * kvh * h_blocks
-        splits_cap = max(1, min(2 * _get_sm_count(dev) // programs, 128))
+        splits_cap = max(1, min(target_mult * sms // programs, 128))
         window_left, window_right = _normalize_window(self.window_size)
         sig = {
             "q": "*fp16:16", "k_cache": "*i32:16" if self.qc else "*fp16:16", "v_cache": "*i32:16" if self.qc else "*fp16:16",
@@ -101,15 +112,15 @@ class BCSharedKVAttn:
         } | {n: "constexpr" for n in (
             "QCK", "QCV", "q_len", "kv_append_len", "n_q_heads", "n_kv_heads",
             "page_size", "head_dim", "HD_PAD", "scale", "CAUSAL", "WINDOW_LEFT", "WINDOW_RIGHT",
-            "SOFTCAP", "FINAL", "HAS_SINKS", "BLOCK_ROWS", "BLOCK_N")}
+            "SOFTCAP", "FINAL", "HAS_SINKS", "BLOCK_ROWS", "BLOCK_N", "FP16_QK", "FP16_PV")}
         # kv_append_len 0: the query attends to the cached keys only, nothing of its own is appended
         consts = dict(
-            QCK = self.qc[2] if self.qc else 0, QCV = self.qc[3] if self.qc else 0,
+            QCK = qck, QCV = qcv,
             q_len = q_len, kv_append_len = 0, n_q_heads = qh, n_kv_heads = kvh,
             page_size = PAGE_SIZE, head_dim = hd, HD_PAD = hd_pad, scale = float(self.sm_scale),
             CAUSAL = True, WINDOW_LEFT = window_left, WINDOW_RIGHT = window_right,
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
-            BLOCK_ROWS = block_rows, BLOCK_N = block_n,
+            BLOCK_ROWS = block_rows, BLOCK_N = block_n, FP16_QK = fp16_qk, FP16_PV = fp16_pv,
         )
         k_split = _compile_kernel(dev, _paged_attn_decode_split_kernel, sig, consts, split_warps, split_stages,
                                   pointer_range_32 = self._pointer_range_32())
@@ -121,7 +132,7 @@ class BCSharedKVAttn:
             "BLOCK_ROWS", "ROWS_SUB", "D_SUB")}
         rows_sub, d_sub = combine_subtiles(block_rows, hd_pad)
         consts_c = dict(
-            QCV = self.qc[3] if self.qc else 0, HAS_SINKS = False, q_len = q_len,
+            QCV = qcv, HAS_SINKS = False, q_len = q_len,
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = hd,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
@@ -131,11 +142,10 @@ class BCSharedKVAttn:
         R = bsz * q_len
         q = g_tensor_cache.get(dev, (MAX_R, qh, hd), torch.half, "bcs_q")[:R].view(bsz, q_len, qh, hd)
         o = g_tensor_cache.get(dev, (MAX_R, qh, hd), torch.half, "bcs_o")[:R].view(bsz, q_len, qh, hd)
-        sms2 = 2 * _get_sm_count(dev)
         def _po_elems(b, ql):
-            br, hb = decode_row_layout(ql, qh // kvh, hd_pad)
+            br, hb, _, _, _, tm, _, _ = _geom(ql)
             pr = b * kvh * hb
-            return pr * max(1, min(sms2 // pr, 128)) * br
+            return pr * max(1, min(tm * sms // pr, 128)) * br
         p_cur = programs * splits_cap * block_rows
         p_cap = max(p_cur, *(_po_elems(b, ql) for b, ql in ((1, 1), (1, MAX_QLEN), (MAX_BSZ, 1), (MAX_BSZ, MAX_QLEN))))
         partial_o = g_tensor_cache.get(dev, (p_cap * hd_pad,), torch.float, "bcs_po")[:p_cur * hd_pad]

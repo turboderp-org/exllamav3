@@ -474,20 +474,29 @@ class BCAttn:
 
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
-        from .triton_paged import decode_row_layout
+        from .triton_paged import decode_row_layout, decode_wide_config
         hd_pad = triton.next_power_of_2(self.head_dim)
         kvh = self.num_kv_heads
-        block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
-        block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
+        wide = decode_wide_config(
+            self.device, q_len, self.num_q_heads // kvh, hd_pad,
+            self.k_bits, self.v_bits, self.softcap or 0.0,
+            per_query = self.per_query, hot = (self.hot is not None or self.qsa),
+        )
+        if wide is not None:
+            block_rows, h_blocks, block_n, split_warps, split_stages, target_mult, fp16_qk, fp16_pv = wide
+        else:
+            block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
+            block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
+            target_mult, fp16_qk, fp16_pv = 2, False, False
         programs = bsz * kvh * h_blocks
-        target = 2 * _get_sm_count(self.device)
+        target = target_mult * _get_sm_count(self.device)
         splits_cap = max(1, min(target // programs, 128))
-        return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
+        return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv
 
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
         if self.qsa and regime == 1:
             return self._qsa_partial_sizes(bsz * q_len)
-        hd_pad, _, _, _, block_rows, programs, splits_cap = self._dense_geometry(bsz, q_len)
+        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len)
         return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
 
     def _static_flat(self, tag: str, numel: int, cap: int, dtype: torch.dtype) -> torch.Tensor:
@@ -526,7 +535,7 @@ class BCAttn:
         dev = self.device
         hd = self.head_dim
         qh, kvh = self.num_q_heads, self.num_kv_heads
-        hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap = \
+        hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv = \
             self._dense_geometry(bsz, q_len)
         window_left, window_right = _normalize_window(self.window_size)
 
@@ -575,6 +584,9 @@ class BCAttn:
                 SINK_ROWS = True, REL_EXTENT = rb.extent,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
+        else:
+            sig = sig | {"FP16_QK": "constexpr", "FP16_PV": "constexpr"}
+            consts = consts | dict(FP16_QK = fp16_qk, FP16_PV = fp16_pv)
         k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
                                   pointer_range_32 = self._pointer_range_32())
 

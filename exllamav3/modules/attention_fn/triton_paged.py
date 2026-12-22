@@ -1159,6 +1159,8 @@ def _decode_split_body(
     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
+    FP16_QK: tl.constexpr = False,  # per-tile fp16 QK^T accum, immediately upcast to fp32 before softmax
+    FP16_PV: tl.constexpr = False,  # per-tile fp16 P@V accum (quantized V only), accumulated into fp32 acc
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1218,6 +1220,8 @@ def _decode_split_body(
     q_abs_0 = total_k_len - q_len
     q_abs = q_abs_0 + row_q
     qk_scale_log2e = scale * 1.4426950408889634
+    if FP16_QK:
+        q_tile = (q_tile.to(tl.float32) * qk_scale_log2e).to(tl.float16)
 
     if D_REL > 0:
         offs_rel = tl.arange(0, D_REL_PAD)
@@ -1241,7 +1245,60 @@ def _decode_split_body(
     # BLOCK_ROWS == 16 (q_len=1..2), HD_PAD <= 128, and CUDA benefit from it
     SCALAR_PAGE: tl.constexpr = (page_size % BLOCK_N == 0) and not (_ROCM and HD_PAD >= 256 and BLOCK_ROWS >= 32)
 
-    for n0 in range(n_start, n_end, BLOCK_N):
+    # Unmasked prefix fast-loop for global attention: tiles strictly before q_abs_0 need no
+    # causal mask, boundary checks, or -inf masking (only the trailing tile(s) enter the general loop).
+    FAST_PREFIX: tl.constexpr = (
+        WINDOW_LEFT < 0 and WINDOW_RIGHT < 0 and REL_EXTENT == 0 and
+        SCALAR_PAGE and HD_PAD == head_dim
+    )
+    if FAST_PREFIX:
+        unmasked_limit = tl.minimum(n_end, q_abs_0)
+        tail_start = n_start + ((tl.maximum(unmasked_limit - n_start, 0)) // BLOCK_N) * BLOCK_N
+        for n0 in range(n_start, tail_start, BLOCK_N):
+            phys = tl.load(block_table_b + n0 // page_size)
+            base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
+            if QCK > 0:
+                k_tile = _qc_load_kt(
+                    k_cache + base_row * (gpt * QCK),
+                    k_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n_base >= 0, QCK, n_kv_heads, head_dim, HD_PAD, False,
+                )
+            else:
+                k_base = k_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                k_ptrs = k_base + offs_n_base[None, :] * (n_kv_heads * head_dim) + offs_d[:, None]
+                k_tile = tl.load(k_ptrs)
+            if FP16_QK:
+                scores = tl.dot(q_tile, k_tile, out_dtype=tl.float16).to(tl.float32)
+            else:
+                scores = tl.dot(q_tile, k_tile)
+                if SOFTCAP > 0.0:
+                    scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+                else:
+                    scores = scores * qk_scale_log2e
+            m_new = tl.maximum(m, tl.max(scores, axis=1))
+            p = tl.exp2(scores - m_new[:, None])
+            alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_new))
+            l = l * alpha + tl.sum(p, axis=1)
+            if QCV > 0:
+                v_tile = _qc_load_v(
+                    v_cache + base_row * (gpt * QCV),
+                    v_scales + base_row * gpt,
+                    offs_n_base, kv_head, offs_d, offs_n_base >= 0, QCV, n_kv_heads, head_dim, HD_PAD, False,
+                )
+            else:
+                v_base = v_cache + (base_row * n_kv_heads + kv_head) * head_dim
+                v_ptrs = v_base + offs_n_base[:, None] * (n_kv_heads * head_dim) + offs_d[None, :]
+                v_tile = tl.load(v_ptrs)
+            acc *= alpha[:, None]
+            if FP16_PV:
+                acc += tl.dot(p.to(tl.float16), v_tile, out_dtype=tl.float16).to(tl.float32)
+            else:
+                acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+            m = m_new
+    else:
+        tail_start = n_start
+
+    for n0 in range(tail_start, n_end, BLOCK_N):
         offs_n = n0 + offs_n_base
         if SCALAR_PAGE:
             phys = tl.load(block_table_b + n0 // page_size)
@@ -1276,11 +1333,14 @@ def _decode_split_body(
                     k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
                 else:
                     k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
-        scores = tl.dot(q_tile, k_tile)
-        if SOFTCAP > 0.0:
-            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        if FP16_QK:
+            scores = tl.dot(q_tile, k_tile, out_dtype=tl.float16).to(tl.float32)
         else:
-            scores = scores * qk_scale_log2e
+            scores = tl.dot(q_tile, k_tile)
+            if SOFTCAP > 0.0:
+                scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+            else:
+                scores = scores * qk_scale_log2e
         if REL_EXTENT > 0:
             if D_REL > 0:
                 if n0 + BLOCK_N > q_abs_0 - REL_EXTENT:
@@ -1349,7 +1409,10 @@ def _decode_split_body(
                 else:
                     v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
         acc *= alpha[:, None]
-        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        if FP16_PV:
+            acc += tl.dot(p.to(tl.float16), v_tile, out_dtype=tl.float16).to(tl.float32)
+        else:
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
         l = l_new
 
@@ -1414,9 +1477,11 @@ def _paged_attn_decode_split_kernel(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FP16_QK: tl.constexpr = False,
+    FP16_PV: tl.constexpr = False,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, FP16_QK, FP16_PV,
     )
 
 
@@ -1641,6 +1706,56 @@ def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, in
     return block_rows, triton.cdiv(rows, block_rows)
 
 
+def decode_wide_config(
+    device,
+    q_len: int,
+    group_size: int,
+    hd_pad: int,
+    qck: int,
+    qcv: int,
+    softcap: float = 0.0,
+    per_query: bool = False,
+    hot: bool = False,
+) -> tuple[int, int, int, int, int, int, bool, bool] | None:
+    """Wide multi-row decode geometry for CUDA cc >= 8.0 (Ampere/Ada/Hopper/Blackwell),
+    where >= 99 KB opt-in SMEM and 255-reg threads let BLOCK_ROWS scale to 64 or 128 without
+    spilling heavily or breaking 64 KB limits on Turing (sm_75) and ROCm (gfx1100/gfx1201).
+
+    Returns (block_rows, h_blocks, block_n, num_warps, num_stages, target_mult, fp16_qk, fp16_pv),
+    or None to fall back to the default BLOCK_ROWS <= 32 layout.
+
+    FP16_QK does per-tile FP16 QK^T accumulation immediately upcast to FP32 before online softmax;
+    FP16_PV does per-tile FP16 P@V accumulation into FP32 acc and is reserved for quantized V
+    caches (where H32 Hadamard rotation spreads single-channel V outliers across 32 dims).
+    """
+    if ROCM or per_query or hot or hd_pad > 128:
+        return None
+    rows = q_len * group_size
+    if rows < 64:
+        return None
+    if device_capability(device) < (8, 0):
+        return None
+
+    quant_kv = (qck > 0 and qcv > 0)
+    allow_fp16 = (float(softcap or 0.0) == 0.0 and os.environ.get("EXL3_DECODE_FP16_ACC", "1") != "0")
+    fp16_qk = allow_fp16
+    fp16_pv = allow_fp16 and quant_kv
+
+    if rows >= 128:
+        block_rows = 128
+        h_blocks = triton.cdiv(rows, block_rows)
+        if quant_kv:
+            return block_rows, h_blocks, 128, 8, 3, 1, fp16_qk, fp16_pv
+        return block_rows, h_blocks, 64, 8, 2, 1, fp16_qk, False
+
+    if quant_kv:
+        block_rows = 64
+        h_blocks = triton.cdiv(rows, block_rows)
+        return block_rows, h_blocks, 64, 4, 2, 2, fp16_qk, fp16_pv
+
+    return None
+
+
 def combine_subtiles(block_rows: int, hd_pad: int) -> tuple[int, int]:
     """(ROWS_SUB, D_SUB) for the combine kernel: the smallest sub-tile whose h32 rotation still
     forms a >= 16-row tl.dot (ROWS_SUB * D_SUB >= 512), D_SUB a multiple of 32."""
@@ -1744,20 +1859,30 @@ def paged_attn_triton_decode(
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
 
-    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
-    # launch shape per backend / architecture (util/backend.py) unless the caller sets them
-    cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
-    if d_rel > 0 and q_len > 1 and not ROCM:
-        # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
-        cfg_warps, cfg_stages = 8, 1
-    if num_warps is None:
-        num_warps = cfg_warps
-    if num_stages is None:
-        num_stages = cfg_stages
-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
-
     group_size = n_q_heads // n_kv_heads
-    block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+    wide = decode_wide_config(q.device, q_len, group_size, hd_pad, qck, qcv, softcap or 0.0, per_query)
+    if wide is not None:
+        block_rows, h_blocks, w_bn, w_warps, w_stages, target_mult, fp16_qk, fp16_pv = wide
+        if num_warps is None:
+            num_warps = w_warps
+        if num_stages is None:
+            num_stages = w_stages
+        candidates = halving_ladder(w_bn) if block_n is None else [block_n]
+    else:
+        fp16_qk, fp16_pv = False, False
+        target_mult = 2
+        # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
+        # launch shape per backend / architecture (util/backend.py) unless the caller sets them
+        cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
+        if d_rel > 0 and q_len > 1 and not ROCM:
+            # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
+            cfg_warps, cfg_stages = 8, 1
+        if num_warps is None:
+            num_warps = cfg_warps
+        if num_stages is None:
+            num_stages = cfg_stages
+        candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+        block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
     num_pages_per_seq = block_table.shape[1]
 
     # Upper bound on kv length: caller-provided hint, else from the block table shape
@@ -1771,7 +1896,7 @@ def paged_attn_triton_decode(
     dev = q.device.index
     if dev not in _decode_sm_count:
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
-    target = 2 * _decode_sm_count[dev]
+    target = target_mult * _decode_sm_count[dev]
 
     def prepare(block_n):
         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
@@ -1795,12 +1920,12 @@ def paged_attn_triton_decode(
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
             splits == 1, has_sinks, block_rows, block_n,
-        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
+        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else (fp16_qk, fp16_pv))
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, fp16_qk, fp16_pv, num_warps, num_stages, candidates[0]) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
