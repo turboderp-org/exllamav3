@@ -64,7 +64,7 @@ def model_identity(config) -> str:
     h.update(json.dumps(getattr(config, "config_dict", {}), sort_keys = True, default = str).encode())
     nemosand_identity = getattr(config, "nemosand_identity", None)
     if nemosand_identity is not None:
-        h.update(json.dumps(nemosand_identity, sort_keys = True, default = str).encode())
+        h.update(nemosand_identity)
     directory = getattr(config, "directory", None)
     if directory and os.path.isdir(directory):
         for name in sorted(os.listdir(directory)):

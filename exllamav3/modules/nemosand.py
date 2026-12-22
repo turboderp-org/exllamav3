@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import os
+from collections import deque
+from copy import copy
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from typing_extensions import override
@@ -13,7 +14,7 @@ from . import row_table
 from .hyperconnections import hc_flush
 from .module import Module
 from .ngram_embedding import NGramEmbedding
-from ..util.nemosand_manifest import NemoSandManifest
+from ..loader.nemosand import EMBED_DIM, PAD, TABLE, NemoSandAdapter
 
 """
 NemoSand M4-Sparse Engram support for NemoChonk: recipient-to-donor token bridge for an external
@@ -30,153 +31,35 @@ Limits: layer 1 only, no layer maps, no MTP, no vision and no tensor parallel.
 """
 
 
-def _bytes_to_unicode() -> dict[int, str]:
-    # GPT-2 byte-level alphabet used by HF byte-level tokenizers
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, map(chr, cs)))
+def _byte_decoder():
+    # GPT-2 maps non-printing bytes to consecutive code points starting at U+0100.
+    decoder = {chr(b): b for b in range(256) if 33 <= b <= 126 or 161 <= b <= 172 or 174 <= b <= 255}
+    missing = (b for b in range(256) if chr(b) not in decoder)
+    for i, b in enumerate(missing, 256):
+        decoder[chr(i)] = b
+    return decoder
 
 
-_BYTE_ENCODER = _bytes_to_unicode()
-_BYTE_DECODER = {v: k for k, v in _BYTE_ENCODER.items()}
+_BYTE_DECODER = _byte_decoder()
+_INVALID_BYTES = dict.fromkeys(range(0xDC80, 0xDD00), "\ufffd")
 
 # llama.cpp tokenizes a window into a fixed 256-token buffer and reports a negative count past it, which the
 # reference treats as an empty window rather than a truncated one
 _MAX_WINDOW_TOKENS = 256
 
 
-def _llama_utf8_text(data: bytes) -> str:
-    # llama.cpp's lenient UTF-8 decoder yields one U+FFFD per malformed byte, while Python's
-    # bytes.decode("utf-8", "replace") collapses a broken sequence into one replacement character
-    out = []
-    i = 0
-    n = len(data)
-    while i < n:
-        b0 = data[i]
-        if b0 < 0x80:
-            out.append(chr(b0))
-            i += 1
-            continue
-        if 0xC2 <= b0 <= 0xDF:
-            need = 1
-        elif 0xE0 <= b0 <= 0xEF:
-            need = 2
-        elif 0xF0 <= b0 <= 0xF4:
-            need = 3
-        else:
-            out.append("\ufffd")
-            i += 1
-            continue
-        if i + need >= n:
-            out.append("\ufffd")
-            i += 1
-            continue
-        valid = True
-        for j in range(1, need + 1):
-            if (data[i + j] & 0xC0) != 0x80:
-                valid = False
-                break
-        if valid:
-            if need == 1:
-                cp = ((b0 & 0x1F) << 6) | (data[i + 1] & 0x3F)
-            elif need == 2:
-                cp = ((b0 & 0x0F) << 12) | ((data[i + 1] & 0x3F) << 6) | (data[i + 2] & 0x3F)
-                valid = cp >= 0x800 and not (0xD800 <= cp <= 0xDFFF)
-            else:
-                cp = (
-                    ((b0 & 0x07) << 18)
-                    | ((data[i + 1] & 0x3F) << 12)
-                    | ((data[i + 2] & 0x3F) << 6)
-                    | (data[i + 3] & 0x3F)
-                )
-                valid = 0x10000 <= cp <= 0x10FFFF
-        if valid:
-            out.append(chr(cp))
-            i += need + 1
-        else:
-            out.append("\ufffd")
-            i += 1
-    return "".join(out)
-
-
-def _recipient_hf_tokenizer(tokenizer):
-    hf = getattr(tokenizer, "tokenizer", None)
-    if hf is None:
-        hf = tokenizer
-    if not hasattr(hf, "id_to_token"):
-        raise ValueError("recipient_tokenizer must be an HF tokenizer or expose one as .tokenizer")
-    return hf
-
-
-def _donor_hf_tokenizer(tokenizer) -> HFTokenizer:
-    if isinstance(tokenizer, (str, os.PathLike)):
-        tokenizer = HFTokenizer.from_file(os.fspath(tokenizer))
-    if not isinstance(tokenizer, HFTokenizer):
-        raise ValueError("donor_tokenizer must be an HF Tokenizer or a tokenizer.json path")
-    tokenizer.no_truncation()
-    tokenizer.no_padding()
-    # parse_special = false in llama.cpp still recognizes added USER_DEFINED tokens; HF splits
-    # special tokens into their text pieces instead when encode_special_tokens is true
-    tokenizer.encode_special_tokens = True
-    return tokenizer
-
-
-def _load_token_map(token_map) -> tuple[list[int], int]:
-    if isinstance(token_map, (str, os.PathLike)):
-        arr = np.fromfile(os.fspath(token_map), dtype = np.int64)
-    elif isinstance(token_map, torch.Tensor):
-        arr = token_map.detach().cpu().to(torch.int64).numpy()
-    else:
-        try:
-            arr = np.asarray(token_map, dtype = np.int64)
-        except (TypeError, ValueError, OverflowError) as e:
-            raise ValueError("donor_token_map must be a 129280-entry int64 mapping") from e
-    size = NemoSandManifest.TOKEN_MAP_SIZE
-    if arr.shape != (size,):
-        raise ValueError(f"donor_token_map must have shape ({size},), got {arr.shape}")
-    if np.any(arr < -1):
-        raise ValueError("donor_token_map contains mapped ids below -1")
-    pad = int(arr[NemoSandManifest.PAD_TOKEN_ID])
-    if pad != NemoSandManifest.PAD_MAPPED_ID:
-        raise ValueError(
-            f"donor_token_map[{NemoSandManifest.PAD_TOKEN_ID}] is {pad}, "
-            f"expected {NemoSandManifest.PAD_MAPPED_ID}"
-        )
-    return arr.tolist(), pad
-
-
 class NemoSandBridge:
+    context_tokens = 7
 
-    def __init__(
-        self,
-        recipient_tokenizer,
-        donor_tokenizer,
-        donor_token_map,
-        control_cutoff: int = 1000,
-    ):
-        if not isinstance(control_cutoff, int) or isinstance(control_cutoff, bool) or control_cutoff < 0:
-            raise ValueError("control_cutoff must be a non-negative integer")
-        self.control_cutoff = control_cutoff
-        self.ngram_size = NemoSandManifest.NGRAM_SIZE
-        self.window_tokens = 8
-        self.context_tokens = self.window_tokens - 1
-        self._recipient_tokenizer = _recipient_hf_tokenizer(recipient_tokenizer)
-        self._donor_tokenizer = _donor_hf_tokenizer(donor_tokenizer)
-        self._token_map, self.pad_mapped = _load_token_map(donor_token_map)
+    def __init__(self, recipient_tokenizer, donor_tokenizer: str, donor_token_map):
+        self._recipient_tokenizer = recipient_tokenizer
+        self._donor_tokenizer = HFTokenizer.from_file(donor_tokenizer)
+        self._donor_tokenizer.no_truncation()
+        self._donor_tokenizer.no_padding()
+        # Match llama.cpp parse_special = false while retaining USER_DEFINED tokens.
+        self._donor_tokenizer.encode_special_tokens = True
+        self._token_map = donor_token_map
         self._piece_cache = {}
-
-    def _is_control(self, token_id: int) -> bool:
-        return token_id < 0 or token_id < self.control_cutoff
 
     def _piece(self, token_id: int) -> bytes:
         raw = self._piece_cache.get(token_id)
@@ -198,22 +81,24 @@ class NemoSandBridge:
         return raw
 
     def _window(self, raw: bytes) -> list[int]:
-        pad = self.pad_mapped
-        win = [pad, pad, pad, pad]
+        win = [PAD] * 4
         if not raw:
             return win
-        text = _llama_utf8_text(raw)
+        # Preserve one replacement per malformed byte, including an incomplete UTF-8 suffix.
+        text = raw.decode("utf-8", "surrogateescape")
+        if not text.isascii():
+            text = text.translate(_INVALID_BYTES)
         ids = self._donor_tokenizer.encode(text, add_special_tokens = False).ids
         if len(ids) > _MAX_WINDOW_TOKENS:
             return win
-        recent = ids[-4:] if len(ids) > 4 else ids
-        for offset, donor_id in enumerate(reversed(recent)):
+        for offset in range(min(4, len(ids))):
+            donor_id = ids[-1 - offset]
             if donor_id < 0 or donor_id >= len(self._token_map):
                 break
             mapped = self._token_map[donor_id]
             if mapped < 0:
                 break
-            win[3 - offset] = mapped
+            win[3 - offset] = int(mapped)
         return win
 
     def build_windows(
@@ -243,25 +128,18 @@ class NemoSandBridge:
         seq = len(inp[0]) if batch else input_ids.shape[1]
         windows_out = []
         keep_out = []
-        pad = self.pad_mapped
         for b in range(batch):
-            hist = prev[b] + inp[b]
+            pieces = deque(maxlen = self.context_tokens + 1)
             keep_row = []
-            for j in range(seq):
-                p = self.context_tokens + j
-                cur = hist[p]
-                if self._is_control(cur):
-                    windows_out.append([pad, pad, pad, pad])
-                    keep_row.append(0.0)
-                    continue
-                start = p - self.context_tokens
-                for k in range(p - 1, start - 1, -1):
-                    if self._is_control(hist[k]):
-                        start = k + 1
-                        break
-                raw = b"".join(self._piece(hist[k]) for k in range(start, p + 1))
-                windows_out.append(self._window(raw))
-                keep_row.append(1.0)
+            for i, token in enumerate(prev[b] + inp[b]):
+                keep = token >= 1000
+                if keep:
+                    pieces.append(self._piece(token))
+                else:
+                    pieces.clear()
+                if i >= self.context_tokens:
+                    windows_out.append(self._window(b"".join(pieces)))
+                    keep_row.append(keep)
             keep_out.append(keep_row)
         windows = torch.tensor(windows_out, dtype = torch.int64).view(batch * seq, 4)
         keep = torch.tensor(keep_out, dtype = torch.float32).view(batch, seq)
@@ -294,34 +172,33 @@ def _nemosand_gate(
 
 
 class NemoSandPreBlock(Module):
-    def __init__(self, config, manifest: NemoSandManifest):
+    def __init__(self, config, adapter: NemoSandAdapter):
         super().__init__(config = config, key = "nemosand", qmap = None)
-        self.manifest = manifest
+        self.adapter = adapter
         self.hidden_size = config.hidden_size
         self.num_streams = config.wide_residual_num_streams
-        if self.num_streams != len(manifest.stream_mask):
-            raise ValueError(
-                f"NemoSandPreBlock expects {len(manifest.stream_mask)} residual streams, "
-                f"config has {self.num_streams}"
-            )
-        self.alpha = float(manifest.alpha)
-        self.tau = float(manifest.tau)
+        if self.num_streams != len(adapter.stream_mask):
+            raise ValueError(f"NemoSand expects three residual streams, got {self.num_streams}")
+        self.alpha = adapter.alpha
+        self.tau = adapter.tau
         self.stream_mask = None
         self.bridge = None
         self.kv_w = None
         self.gate_w = None
-        table_key = NemoSandManifest.WEIGHT_KEY.rsplit(".", 1)[0]
+        # Only the n-gram lookup sees the donor shard. The recipient loader stays untouched.
+        donor = copy(config)
+        donor.stc = adapter.stc
         self.ple_embedding = NGramEmbedding(
-            config = config,
-            key = table_key,
-            ngram_size = manifest.ngram_size,
-            heads_per_ngram = manifest.heads_per_ngram,
-            ple_embed_dim = NemoSandManifest.NUM_HEADS * NemoSandManifest.EMBED_DIM,
-            eos_token_id = NemoSandManifest.PAD_TOKEN_ID,
+            config = donor,
+            key = TABLE,
+            ngram_size = 4,
+            heads_per_ngram = 8,
+            ple_embed_dim = EMBED_DIM,
+            eos_token_id = PAD,
             stream_from_disk = True,
             out_dtype = torch.float,
-            head_vocab_sizes = manifest.head_vocab_sizes,
-            layer_multipliers = manifest.layer_multipliers,
+            head_vocab_sizes = adapter.head_vocab_sizes,
+            layer_multipliers = adapter.layer_multipliers,
             segment = False,
         )
         self.register_submodule(self.ple_embedding)
@@ -335,38 +212,21 @@ class NemoSandPreBlock(Module):
     def weights_numel(self):
         return 0
 
-    def _init_bridge(self):
+    @override
+    def load(self, device: torch.device, **kwargs):
+        if self.config.infer_params.ngram_lock:
+            raise ValueError("NemoSand must stream from disk, disable EXL3_NGRAM_LOCK")
         tokenizer_path = os.path.join(self.config.directory, "tokenizer.json")
         if not os.path.isfile(tokenizer_path):
             raise ValueError(f"Recipient tokenizer not found for NemoSand bridge: {tokenizer_path}")
-        recipient_tokenizer = HFTokenizer.from_file(tokenizer_path)
-        self.bridge = NemoSandBridge(
-            recipient_tokenizer,
-            self.manifest.donor_tokenizer,
-            self.manifest.token_map,
-        )
-
-    @override
-    def load(self, device: torch.device, **kwargs):
+        self.bridge = NemoSandBridge(HFTokenizer.from_file(tokenizer_path), self.adapter.tokenizer, self.adapter.token_map)
         super().load(device, **kwargs)
-        self._init_bridge()
-        cols = NemoSandManifest.NUM_HEADS * NemoSandManifest.EMBED_DIM
         kv_rows = (self.num_streams + 1) * self.hidden_size
-        kv_path = os.path.abspath(self.manifest.kv_f16_path)
-        kv_bytes = kv_rows * cols * 2
-        if not os.path.isfile(kv_path) or os.path.getsize(kv_path) != kv_bytes:
-            raise ValueError(f"NemoSand adapter kv_f16 must be {kv_rows}x{cols} float16 at {kv_path}")
-        gate_path = os.path.abspath(self.manifest.gate_f32_path)
-        gate_bytes = self.num_streams * self.hidden_size * 4
-        if not os.path.isfile(gate_path) or os.path.getsize(gate_path) != gate_bytes:
-            raise ValueError(
-                f"NemoSand adapter gate_f32 must be {self.num_streams}x{self.hidden_size} float32 at {gate_path}"
-            )
-        kv = torch.from_file(kv_path, shared = False, size = kv_rows * cols, dtype = torch.float16)
-        self.kv_w = kv.view(kv_rows, cols).to(device = device, dtype = torch.float32).contiguous()
-        gate = torch.from_file(gate_path, shared = False, size = self.num_streams * self.hidden_size, dtype = torch.float32)
-        self.gate_w = gate.view(self.num_streams, self.hidden_size).to(device = device).contiguous()
-        self.stream_mask = torch.tensor(self.manifest.stream_mask, dtype = torch.float32, device = device)
+        kv = torch.from_file(self.adapter.kv, size = kv_rows * EMBED_DIM, dtype = torch.float16)
+        self.kv_w = kv.view(kv_rows, EMBED_DIM).to(device = device, dtype = torch.float32)
+        gate = torch.from_file(self.adapter.gate, size = self.num_streams * self.hidden_size, dtype = torch.float32)
+        self.gate_w = gate.view(self.num_streams, self.hidden_size).to(device = device)
+        self.stream_mask = torch.tensor(self.adapter.stream_mask, dtype = torch.float32, device = device)
 
     @override
     def unload(self):
@@ -375,6 +235,7 @@ class NemoSandPreBlock(Module):
         self.gate_w = None
         self.stream_mask = None
         super().unload()
+        self.adapter.stc.close()
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:

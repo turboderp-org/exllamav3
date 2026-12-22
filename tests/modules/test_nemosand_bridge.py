@@ -6,7 +6,6 @@ from tokenizers import models, processors
 
 from exllamav3.modules import NGramEmbedding
 from exllamav3.modules.nemosand import NemoSandBridge
-from exllamav3.util.nemosand_manifest import NemoSandManifest
 
 pytestmark = pytest.mark.nogpu
 
@@ -117,8 +116,8 @@ def mapped_char(ch: str) -> int:
 
 
 def make_token_map(overrides: dict[int, int] | None = None) -> np.ndarray:
-    arr = np.zeros(NemoSandManifest.TOKEN_MAP_SIZE, dtype = np.int64)
-    arr[NemoSandManifest.PAD_TOKEN_ID] = NemoSandManifest.PAD_MAPPED_ID
+    arr = np.zeros(129280, dtype = np.int64)
+    arr[2] = 2
     for code in range(32, 127):
         arr[CHAR_BASE + code] = 1000 + code
     arr[DONOR_BOS_ID] = 4600
@@ -274,6 +273,16 @@ def test_raw_piece_concatenation_and_malformed_utf8(tmp_path):
     assert keep == [[1.0, 1.0, 1.0]]
 
 
+def test_invalid_bytes_replaced_individually(tmp_path):
+    pieces = {1001: b"\xad", 1002: b"\xf0\x9f\x92", 1003: b"\xa9", 1004: b"\xed\xa0\x80"}
+    bridge = NemoSandBridge(FakeRecipient(pieces), make_donor_path(tmp_path), make_token_map())
+    windows, _ = _run(bridge, [1001, 1002, 1003, 5, 1004])
+    assert windows[0] == [2, 2, 2, 5000]
+    assert windows[1] == [5000] * 4
+    assert windows[2] == [2, 2, 2, 5000]
+    assert windows[4] == [2, 5000, 5000, 5000]
+
+
 def test_window_over_donor_token_cap_is_empty(tmp_path):
     long_id = 1020
     # llama.cpp reports a negative token count past its 256-token buffer and the reference treats that as an
@@ -384,21 +393,7 @@ def test_chunking_replay_and_batch_independence(tmp_path):
         assert torch.equal(batch_keep[row:row + 1], keep)
 
 
-def test_mapping_validation_dead_and_out_of_range_ids(tmp_path):
-    donor_path = make_donor_path(tmp_path, "map")
-    recipient = FakeRecipient(PIECES)
-    good = make_token_map()
-    with pytest.raises(ValueError):
-        NemoSandBridge(recipient, donor_path, good[:-1])
-    bad_value = good.copy()
-    bad_value[donor_char_id("a")] = -2
-    with pytest.raises(ValueError):
-        NemoSandBridge(recipient, donor_path, bad_value)
-    bad_pad = good.copy()
-    bad_pad[NemoSandManifest.PAD_TOKEN_ID] = 3
-    with pytest.raises(ValueError):
-        NemoSandBridge(recipient, donor_path, bad_pad)
-
+def test_dead_and_out_of_range_ids(tmp_path):
     bridge = make_bridge(tmp_path, overrides = {donor_char_id("b"): -1})
     windows, keep = _run(bridge, [ID["a"], ID["b"], ID["c"], ID["d"]])
     assert windows[-1] == [2, 2, mapped_char("c"), mapped_char("d")]
@@ -411,11 +406,11 @@ def test_mapping_validation_dead_and_out_of_range_ids(tmp_path):
     ]
     assert keep == [[1.0] * 5]
 
-    out_vocab = {"a": NemoSandManifest.TOKEN_MAP_SIZE}
+    out_vocab = {"a": 129280}
     out_tokenizer = Tokenizer(models.BPE(vocab = out_vocab, merges = []))
     out_path = tmp_path / "out_of_range.json"
     out_tokenizer.save(str(out_path))
-    out_bridge = NemoSandBridge(recipient, str(out_path), good)
+    out_bridge = NemoSandBridge(FakeRecipient(PIECES), str(out_path), make_token_map())
     windows, keep = _run(out_bridge, [ID["a"]])
     assert windows == [[2, 2, 2, 2]]
     assert keep == [[1.0]]
@@ -467,7 +462,7 @@ def test_hash_goldens_with_canonical_parameters(tmp_path):
         ngram_size = 4,
         heads_per_ngram = 8,
         ple_embed_dim = 24 * 256,
-        eos_token_id = NemoSandManifest.PAD_TOKEN_ID,
+        eos_token_id = 2,
         segment = False,
     )
     module.head_vocab_sizes = torch.tensor(CANONICAL_HEAD_SIZES, dtype = torch.int64)

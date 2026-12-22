@@ -559,31 +559,10 @@ def test_model_identity_sees_new_weights_with_the_same_header(tmp_path):
 
 def test_model_identity_includes_nemosand_identity():
     from exllamav3.generator.disk_cache import model_identity
-    identity = {
-        "version": 1,
-        "manifest_sha256": "manifest-a",
-        "source_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
-        "adapter": {"kv_f16_sha256": "kv-a", "gate_f32_sha256": "gate-a", "alpha": 0.8, "tau": 0.05, "stream_mask": [0.0, 0.0, 1.0]},
-    }
     base = SimpleNamespace(config_dict = {"a": 1}, directory = None)
-    sidecar = SimpleNamespace(config_dict = {"a": 1}, directory = None, nemosand_identity = identity)
-    same = SimpleNamespace(config_dict = {"a": 1}, directory = None, nemosand_identity = dict(identity))
-    changed_manifest = {
-        **identity,
-        "manifest_sha256": "manifest-b",
-    }
-    changed_adapter = {
-        **identity,
-        "adapter": {**identity["adapter"], "kv_f16_sha256": "kv-b"},
-    }
-    assert model_identity(base) != model_identity(sidecar)
-    assert model_identity(sidecar) == model_identity(same)
-    assert model_identity(sidecar) != model_identity(
-        SimpleNamespace(config_dict = {"a": 1}, directory = None, nemosand_identity = changed_manifest)
-    )
-    assert model_identity(sidecar) != model_identity(
-        SimpleNamespace(config_dict = {"a": 1}, directory = None, nemosand_identity = changed_adapter)
-    )
+    first = SimpleNamespace(**vars(base), nemosand_identity = b"adapter-a")
+    second = SimpleNamespace(**vars(base), nemosand_identity = b"adapter-b")
+    assert len({model_identity(config) for config in (base, first, second)}) == 3
 
 
 def test_a_damaged_page_file_fails_the_checksum(device, tmp_path):

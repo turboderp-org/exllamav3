@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing_extensions import override
 from types import SimpleNamespace
+from copy import copy
 import os
 import json
 import numpy as np
@@ -8,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from ..loader.nemosand import NemoSandAdapter
 from ..model.config import Config, no_default
 from ..model.model import Model
 from ..util.rope import RopeSettings, RopeStyle
@@ -35,7 +37,6 @@ from ..modules.qsa_indexer import DSAIndexer
 from ..modules.arch_specific.mistral3 import Mistral3PatchMerger
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..tokenizer import Tokenizer, MMEmbedding
-from ..util.nemosand_manifest import NemoSandManifest
 from .nemochonk_mtp import NemoChonkMTPModel
 
 
@@ -439,23 +440,25 @@ class NemoChonkModel(Model):
     def __init__(
         self,
         config: NemoChonkConfig,
-        nemo_sand_manifest: str | None = None,
+        nemosand_dir: str | os.PathLike | None = None,
         **kwargs,
     ):
-        manifest = None
-        if nemo_sand_manifest is not None:
-            if not isinstance(nemo_sand_manifest, (str, os.PathLike)):
-                raise ValueError("nemo_sand_manifest must be a file path")
+        if "nemo_sand_manifest" in kwargs:
+            raise TypeError("Pass the NemoSand adapter directory as nemosand_dir")
+        adapter = None
+        if nemosand_dir is not None:
             if config.layer_map is not None or config.layer_map_str is not None:
                 raise ValueError("NemoSand sidecar does not support layer maps")
             if len(config.layer_specs) < 2:
                 raise ValueError("NemoSand sidecar requires at least two decoder layers")
-            manifest = NemoSandManifest.load(os.fspath(nemo_sand_manifest))
-            config = manifest.prepare_config(config)
+            if config.infer_params.ngram_lock:
+                raise ValueError("NemoSand must stream from disk, disable EXL3_NGRAM_LOCK")
+            adapter = NemoSandAdapter(nemosand_dir, config.hidden_size)
+            config = copy(config)
+            config.nemosand_identity = adapter.identity
         elif getattr(config, "nemosand_identity", None) is not None:
-            raise ValueError("Config was prepared for a NemoSand manifest; pass the manifest or use a fresh Config")
+            raise ValueError("This config belongs to a NemoSand model, pass nemosand_dir or use a fresh config")
         super().__init__(config, **kwargs)
-        self.nemosand_manifest = manifest
         lm = "model.language_model"
         head = "lm_head"
 
@@ -477,8 +480,8 @@ class NemoChonkModel(Model):
         self.first_block_idx = len(self.modules)
 
         for idx, spec in enumerate(config.layer_specs):
-            if manifest is not None and idx == 1:
-                self.modules.append(NemoSandPreBlock(config = config, manifest = manifest))
+            if adapter is not None and idx == 1:
+                self.modules.append(NemoSandPreBlock(config, adapter))
             self.modules.append(
                 nemochonk_block(
                     config = config,
@@ -528,13 +531,13 @@ class NemoChonkModel(Model):
             "supports_tp": False,
             "recurrent_states": has_gdp,
         })
-        if manifest is not None:
+        if adapter is not None:
             self.caps["prev_ids"] = 7
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         input_ids = prepare_for_attn(input_ids, params)
-        if self.nemosand_manifest is not None:
+        if "prev_ids" in self.caps:
             params["input_ids"] = input_ids
         if self.caps.get("recurrent_states"):
             prepare_for_recurrence(input_ids, params, self)

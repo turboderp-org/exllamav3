@@ -3,87 +3,27 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from tokenizers import Tokenizer, models
 
+from exllamav3.loader.nemosand import NemoSandAdapter
+from exllamav3.model.config import InferParams
 from exllamav3.modules import row_table as rt
-from exllamav3.modules.nemosand import NemoSandBridge, NemoSandPreBlock, _nemosand_gate
-from exllamav3.util.nemosand_manifest import NemoSandManifest
-from testlib.checkpoint import module_config
-
-KEY = "layers.1.engram.embed"
-ROWS = 128
-EMBED_DIM = 256
-NUM_HEADS = 24
-HEAD_SIZES = [5] * 23 + [13]
-MULTIPLIERS = [76632096046245, 4839876093313, 35959672319349, 73987337458391]
-DONOR_IDS = {"a": 10, "b": 11, "c": 12, "d": 13}
-RECIPIENT_IDS = {1001: b"a", 1002: b"b", 1003: b"c", 1004: b"d"}
+from exllamav3.modules.nemosand import NemoSandPreBlock, _nemosand_gate
+from testlib.nemosand import make_adapter
 
 
-class FakeRecipient:
-
-    def id_to_token(self, token_id: int):
-        piece = RECIPIENT_IDS.get(token_id)
-        return piece.decode() if piece is not None else None
-
-
-def _token_map() -> np.ndarray:
-    arr = np.zeros(NemoSandManifest.TOKEN_MAP_SIZE, dtype = np.int64)
-    arr[2] = 2
-    for i, token_id in enumerate(DONOR_IDS.values()):
-        arr[token_id] = 100 + i
-    return arr
-
-
-def _tokenizers(tmp_path):
-    recipient = Tokenizer(models.BPE(vocab = {"a": 10}, merges = []))
+@pytest.fixture
+def block(tmp_path, device):
+    recipient = Tokenizer(models.BPE(vocab = {c: i for i, c in enumerate("abcd", 1001)}, merges = []))
     recipient.save(str(tmp_path / "tokenizer.json"))
-    donor = Tokenizer(models.BPE(vocab = {k: v for k, v in DONOR_IDS.items()}, merges = []))
-    donor_path = tmp_path / "donor_tokenizer.json"
-    donor.save(str(donor_path))
-    return donor_path
-
-
-def _make_block(tmp_path, device, alpha = 0.8, tau = 0.05, stream_mask = [0.0, 0.0, 1.0]):
-    donor_path = _tokenizers(tmp_path)
-    token_map = _token_map()
-    # Each selected row contributes to a distinct channel of the residual.
-    weight = torch.eye(ROWS, EMBED_DIM).to(torch.float8_e4m3fn)
-    scale = torch.full((ROWS, 8), 127, dtype = torch.uint8)
-    config = module_config({f"{KEY}.weight": weight, f"{KEY}.scale": scale}, str(tmp_path))
-    config.directory = str(tmp_path)
-    config.hidden_size = 256
-    config.wide_residual_num_streams = 3
-
-    kv = np.zeros(((3 + 1) * 256, NUM_HEADS * EMBED_DIM), dtype = np.float16)
-    kv[3 * 256:].reshape(EMBED_DIM, NUM_HEADS, EMBED_DIM)[:] = np.eye(EMBED_DIM, dtype = np.float16)[:, None, :]
-    kv_path = tmp_path / "kv_f16.bin"
-    kv.tofile(kv_path)
-    gate = np.zeros((3, 256), dtype = np.float32)
-    gate[:, :] = 1.0
-    gate_path = tmp_path / "gate_f32.bin"
-    gate.tofile(gate_path)
-
-    manifest = SimpleNamespace(
-        stream_mask = stream_mask,
-        alpha = alpha,
-        tau = tau,
-        ngram_size = 4,
-        heads_per_ngram = 8,
-        head_vocab_sizes = HEAD_SIZES,
-        layer_multipliers = MULTIPLIERS,
-        token_map = token_map,
-        donor_tokenizer = str(donor_path),
-        kv_f16_path = str(kv_path),
-        gate_f32_path = str(gate_path),
-    )
-    block = NemoSandPreBlock(config = config, manifest = manifest)
+    config = SimpleNamespace(directory = str(tmp_path), hidden_size = 256, wide_residual_num_streams = 3, infer_params = InferParams())
+    block = NemoSandPreBlock(config, NemoSandAdapter(make_adapter(tmp_path), config.hidden_size))
     block.load(device)
-    block.bridge = NemoSandBridge(FakeRecipient(), str(donor_path), token_map)
-    return block
+    assert block.ple_embedding.table.on_disk and block.ple_embedding.scale.on_disk
+    yield block
+    block.unload()
 
 
 def test_gate_dots_sign_floor_and_stream_mask(device):
@@ -148,8 +88,7 @@ def test_gate_alpha_keep_and_negative_values(device):
     assert not torch.equal(out[:, :, 2], x[:, :, 2])
 
 
-def test_preblock_disabled_mask_keep_and_zero_alpha(tmp_path, device):
-    block = _make_block(tmp_path, device)
+def test_preblock_disabled_mask_keep_and_zero_alpha(block, device):
     ids = torch.tensor([[1001, 1002, 5, 1003]], dtype = torch.int64)
     prev = torch.tensor([[-1, -1, -1, -1, -1, -1, -1]], dtype = torch.int64)
     x = torch.randn((1, 4, 3, 256), dtype = torch.float32, device = device)
@@ -167,8 +106,7 @@ def test_preblock_disabled_mask_keep_and_zero_alpha(tmp_path, device):
     assert torch.equal(zero, x)
 
 
-def test_preblock_chunks_singleton_batch_and_replay(tmp_path, device):
-    block = _make_block(tmp_path, device)
+def test_preblock_chunks_singleton_batch_and_replay(block, device):
     ids = torch.tensor([[1001, 1002, 1003, 1004, 1001, 1002]], dtype = torch.int64)
     prev = torch.tensor([[-1, -1, -1, 1004, 1001, 1002, 1003]], dtype = torch.int64)
     x = torch.zeros((1, 6, 3, 256), dtype = torch.float32, device = device)
@@ -197,8 +135,7 @@ def test_preblock_chunks_singleton_batch_and_replay(tmp_path, device):
     torch.testing.assert_close(replay, full, rtol = 0, atol = 0)
 
 
-def test_preblock_prefetch_skips_decode_and_stages_prefill(tmp_path, device, monkeypatch):
-    block = _make_block(tmp_path, device)
+def test_preblock_prefetch_skips_decode_and_stages_prefill(block, device, monkeypatch):
     ids = torch.full((2, rt.PREFETCH_MIN_TOKENS // 2), 1001, dtype = torch.int64)
     prev = torch.full((2, 7), 1002, dtype = torch.int64)
     params = {"input_ids": ids, "prev_ids": prev}
@@ -215,8 +152,7 @@ def test_preblock_prefetch_skips_decode_and_stages_prefill(tmp_path, device, mon
     assert block.ple_embedding.prefetch_stats["hit"] == 1
 
 
-def test_preblock_requires_prev_ids_past_position_zero(tmp_path, device):
-    block = _make_block(tmp_path, device)
+def test_preblock_requires_prev_ids_past_position_zero(block, device):
     ids = torch.tensor([[1001, 1002]], dtype = torch.int64)
     x = torch.randn((1, 2, 3, 256), dtype = torch.float32, device = device)
     with pytest.raises(ValueError, match = "prev_ids"):
@@ -228,8 +164,7 @@ def test_preblock_requires_prev_ids_past_position_zero(tmp_path, device):
 
 
 @pytest.mark.parametrize("seq_len", [1, 8, 9])
-def test_preblock_sequence_lengths_and_mixed_keep(tmp_path, device, seq_len):
-    block = _make_block(tmp_path, device)
+def test_preblock_sequence_lengths_and_mixed_keep(block, device, seq_len):
     ids = torch.tensor([[1001 + (i % 4) for i in range(seq_len)]], dtype = torch.int64)
     keep_zero = torch.zeros(seq_len, dtype = torch.bool)
     if seq_len > 1:
