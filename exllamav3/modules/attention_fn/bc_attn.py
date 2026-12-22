@@ -7,7 +7,7 @@ from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
-from .smem import smem_limit
+from .smem import smem_limit, pick_config, halving_ladder, NoFittingConfig
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -862,19 +862,49 @@ class BCAttn:
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = None if self.qsa_dsa else sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
-                {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
-                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
-                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
-                | {n: "constexpr" for n in (
-                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
-                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
-                dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                     S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
-                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = fewq_grid_y(dev, R, s_max // 128)
+            fewq_sig = {
+                "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
+                "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
+                "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
+                "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
+            fewq_sig |= {n: "constexpr" for n in (
+                "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+                "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
+
+            def fewq_consts(bn):
+                return dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                            S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                            BLOCK_N = bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                            DEBUG_BOUNDS = 0, DEBUG_PAGES = 0)
+
+            # The key tile is the whole shared-memory footprint of this kernel, and sm75 stages
+            # more for the same tile than sm_80+ do, without cp.async (128 keys: 73728 B
+            # against a 65536 B grant, 64: 40960 B). Halve it until it fits; the kernel
+            # grid-strides its tiles, so a narrower tile only spreads the row over more
+            # programs. s_max stays rounded to 128, which bounds the tile count for every
+            # value in the ladder. The probe compiles
+            # through the same ASTSource path _compile_kernel uses -- the BC build has no live
+            # tensors to hand shared_bytes -- so the measured footprint is the launch's.
+            def fewq_probe(bn):
+                sig, attrs = signature_to_ast(_dsa_indexer_fewq_kernel, fewq_sig, pr32)
+                with torch.cuda.device(dev):
+                    import triton
+                    from triton.compiler import ASTSource
+                    src = ASTSource(fn = _dsa_indexer_fewq_kernel, signature = sig,
+                                    constexprs = fewq_consts(bn), attrs = attrs)
+                    return triton.compile(src, options = {"num_warps": 8, "num_stages": 2}).metadata.shared
+
+            try:
+                fewq_block_n = pick_config(dev, "bca_fewq",
+                                           (Hi, Di, s_max, cr, q_len, mr, pr32,
+                                            idx.SCORE_DTYPE == torch.float, 8, 2, 128),
+                                           halving_ladder(128, 32), fewq_probe)
+            except NoFittingConfig:
+                raise BCKernelTooLarge(
+                    "bca_fewq: no BLOCK_N in the ladder fits the device's shared memory")
+            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, fewq_sig, fewq_consts(fewq_block_n),
+                                     8, 2, pointer_range_32 = pr32)
+            fewq_gy = fewq_grid_y(dev, R, s_max // fewq_block_n)
 
             if not self.qsa_dsa:
                 k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
