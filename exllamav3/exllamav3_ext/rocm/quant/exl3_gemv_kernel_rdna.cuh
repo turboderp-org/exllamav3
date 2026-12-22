@@ -376,6 +376,49 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_splitk_t
     const int kb0 = exl3_uni(warp_id) * chunk;
     const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
 
+    if constexpr (M == 16 && !A_LDS)
+    {
+        WmmaFragC acc_c[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) acc_c[t].clear();
+        if (kb0 < kb1)
+        {
+            if (T > 1 && tpb == T)
+                exl3_gemv_dot_tile_wmma16<bits, cb, T>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+            else
+                exl3_gemv_dot_tile_wmma16<bits, cb, 1>(A, lda, B, n_tiles, tile_n0, lane, kb0, kb1, acc_c, rows_valid);
+        }
+        const int row = lane & 15;
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+        {
+            if (t < tpb)
+            {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const int col = rdna_wmma::frag_c_col(lane, i);
+                    sh_red[(warp_id * T * 16 + t * 16 + row) * 16 + col] = acc_c[t][i];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0 && lane < 16)
+        {
+            #pragma unroll
+            for (int i = 0; i < T * 16; ++i)
+            {
+                if (i >= tpb * 16) break;
+                float total = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < WARPS_PER_BLOCK; ++w)
+                    total += sh_red[(w * T * 16 + i) * 16 + lane];
+                out[i] = total;
+            }
+        }
+        return;
+    }
+
     float acc[T * M];
     #pragma unroll
     for (int i = 0; i < T * M; ++i) acc[i] = 0.0f;
