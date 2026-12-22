@@ -167,16 +167,23 @@ class TransformerBlock(Module):
         )
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
+        y_resid_pn = None  # pending attn_post_norm for fused sandwich norm into mlp_norm
         y_resid_ar = None  # pending attn all_reduce contribution when fused with mlp_norm
         backend = params.get("backend")
 
-        # Previous block's MLP output whose residual add (and optionally TP all_reduce) is folded into
-        # this block's input norm (forward_ls / mp_model_forward sets resid_defer when the next module
-        # is a TransformerBlock on the same device)
+        # Previous block's MLP output whose residual add (and optionally post-norm or TP all_reduce)
+        # is folded into this block's input norm (forward_ls / mp_model_forward sets resid_defer when
+        # the next module is a TransformerBlock on the same device)
         pending = params.pop("resid_pending", None)
+        pending_pn = params.pop("resid_pending_post_norm", None)
         pending_ar = params.pop("resid_pending_ar", None)
+        fuse_sandwich_in = (
+            pending is not None and pending_pn is not None and pending_ar is None and
+            self.attn is not None and not self.attn_hc and
+            isinstance(self.attn_norm, RMSNorm) and self.attn_norm.can_fuse_sandwich(x, pending, pending_pn, params)
+        )
         fuse_in = (
-            pending is not None and self.attn is not None and not self.attn_hc and
+            pending is not None and pending_pn is None and self.attn is not None and not self.attn_hc and
             isinstance(self.attn_norm, RMSNorm) and self.attn_norm.can_fuse_residual(x, pending)
         )
         fuse_in_ar = (
@@ -186,10 +193,13 @@ class TransformerBlock(Module):
             self.attn_norm.key not in params.get("export_state_norm_keys", ()) and
             pending.shape == x.shape and backend.can_direct_all_reduce(pending)
         )
-        if pending is not None and not fuse_in:
+        if pending is not None and not fuse_in and not fuse_sandwich_in:
             if pending_ar is not None:
                 backend.all_reduce(pending, pending_ar)
-            x += pending
+            if pending_pn is not None:
+                pending_pn.forward(pending, params, residual = x)
+            else:
+                x += pending
         elif fuse_in and pending_ar is not None and not fuse_in_ar:
             backend.all_reduce(pending, pending_ar)
 
@@ -209,6 +219,8 @@ class TransformerBlock(Module):
                     y = y.half()
             elif fuse_in_ar:
                 y = backend.all_reduce_resid_rmsnorm(pending, x, self.attn_norm, pending_ar, out_dtype = torch.half)
+            elif fuse_sandwich_in:
+                y = self.attn_norm.forward_sandwich(pending, x, pending_pn, params, out_dtype = torch.half)
             elif fuse_in:
                 y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
             elif self.attn_norm:
@@ -267,7 +279,15 @@ class TransformerBlock(Module):
                         y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
                     x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
                 elif self.attn_post_norm:
-                    self.attn_post_norm.forward(y, params, residual = x)
+                    if (
+                        self.mlp is not None and not self.mlp_hc and
+                        isinstance(self.attn_post_norm, RMSNorm) and isinstance(self.mlp_norm, RMSNorm) and
+                        self.mlp_norm.can_fuse_sandwich(x, y, self.attn_post_norm, params)
+                    ):
+                        y_resid = y
+                        y_resid_pn = self.attn_post_norm
+                    else:
+                        self.attn_post_norm.forward(y, params, residual = x)
                 elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
                     y_resid = y
                 else:
@@ -288,6 +308,8 @@ class TransformerBlock(Module):
                 params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
                 if y_resid_ar is not None:
                     y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
+                elif y_resid is not None and y_resid_pn is not None:
+                    y = self.mlp_norm.forward_sandwich(y_resid, x, y_resid_pn, params, out_dtype = torch.half)
                 elif y_resid is not None:
                     y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
                 elif self.mlp_norm:
@@ -328,6 +350,16 @@ class TransformerBlock(Module):
                     y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
             elif self.mlp_post_norm:
+                if (
+                    params.get("resid_defer") and "forward" not in self.__dict__ and
+                    not export_state and self.layer_scalar_f is None and
+                    (out_dtype or self.out_dtype) in (None, x.dtype) and
+                    isinstance(self.mlp_post_norm, RMSNorm) and
+                    self.mlp_post_norm.can_fuse_sandwich_post(x, y)
+                ):
+                    params["resid_pending"] = y
+                    params["resid_pending_post_norm"] = self.mlp_post_norm
+                    return x
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
                 params.get("resid_defer") and "forward" not in self.__dict__ and

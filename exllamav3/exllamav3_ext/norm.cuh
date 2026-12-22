@@ -39,6 +39,21 @@ void rms_norm_res_in
     float constant_scale
 );
 
+void rms_norm_sandwich
+(
+    at::Tensor y_sub,
+    c10::optional<at::Tensor> w_post,
+    c10::optional<at::Tensor> w_pre,
+    at::Tensor r,
+    at::Tensor out,
+    float eps_post,
+    float bias_post,
+    float scale_post,
+    float eps_pre,
+    float bias_pre,
+    float scale_pre
+);
+
 void gated_rms_norm
 (
     at::Tensor x,

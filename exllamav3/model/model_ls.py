@@ -610,8 +610,12 @@ class Model_LSMixin(ABC):
                 patched = "forward" in module.__dict__
                 if patched:
                     pending = params.pop("resid_pending", None)
+                    pending_pn = params.pop("resid_pending_post_norm", None)
                     if pending is not None:
-                        x += pending
+                        if pending_pn is not None:
+                            pending_pn.forward(pending, params, residual = x)
+                        else:
+                            x += pending
                     if "hc_pending" in params:
                         hc_flush(params)
                 # Fold this block's MLP residual add into the next block's input norm (same section & device)
@@ -624,8 +628,12 @@ class Model_LSMixin(ABC):
                 x = module.forward(x, params)
             params.pop("resid_defer", None)
             pending = params.pop("resid_pending", None)
+            pending_pn = params.pop("resid_pending_post_norm", None)
             if pending is not None:
-                x += pending
+                if pending_pn is not None:
+                    pending_pn.forward(pending, params, residual = x)
+                else:
+                    x += pending
             return x
 
         for i in range(a, b):
@@ -637,8 +645,12 @@ class Model_LSMixin(ABC):
             patched = "forward" in module.__dict__
             if patched:
                 pending = params.pop("resid_pending", None)
+                pending_pn = params.pop("resid_pending_post_norm", None)
                 if pending is not None:
-                    x += pending
+                    if pending_pn is not None:
+                        pending_pn.forward(pending, params, residual = x)
+                    else:
+                        x += pending
                 if "hc_pending" in params:
                     hc_flush(params)
             # A block may leave its final residual add to the next block's input norm (same device)
@@ -684,7 +696,11 @@ class Model_LSMixin(ABC):
         params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
+        pending_pn = params.pop("resid_pending_post_norm", None)
         if pending is not None:
-            x += pending
+            if pending_pn is not None:
+                pending_pn.forward(pending, params, residual = x)
+            else:
+                x += pending
         return x
 
