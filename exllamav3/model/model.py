@@ -237,8 +237,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         of the graph-captured decode paths. Runs a short schedule of real forward passes through the loaded
         model (layer-split or tensor-parallel alike):
 
-          - single rows at 1, 2, 4, 8, 16, 32, 48 and 64 tokens: the GEMM autotuner keys on the row count only up
-            to the 64-row bucket, so these passes cover every tuned shape of every quantized projection
+          - single rows at 1, 2, 4, 8, 16, 32, 48 and 64 tokens warm the GEMM autotune buckets up to 64 rows.
+            On SM89 and SM120, ordinary EXL3 GEMM uses a dedicated bucket for exactly 96 rows
           - one full chunk (prefill kernels, MoE prefill paths)
           - a batched family (max_batch_size rows): a short prefill, a one-token decode step and a multi-token
             step with recurrent history (draft/MTP verification shapes), then the same at batch size 1

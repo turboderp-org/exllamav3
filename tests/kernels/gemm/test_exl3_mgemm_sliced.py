@@ -164,7 +164,7 @@ def test_sliced_bundle_fp32_out(device, bits, m):
 
 
 @pytest.mark.parametrize("bits", [4, 5])
-@pytest.mark.parametrize("m", [1, 16])
+@pytest.mark.parametrize("m", [1, 16, 96])
 @torch.inference_mode()
 def test_uniform_bundle_unchanged(device, bits, m):
     """The plain (unsliced) K/V-style bundle: same result as the single GEMMs"""
@@ -175,10 +175,15 @@ def test_uniform_bundle_unchanged(device, bits, m):
     ref = [_single(x, B, suh, svh, mcg) for B, suh, svh in mats]
     a_had = torch.empty((2, m, k), dtype = torch.half, device = device)
     out = torch.empty((2, m, n), dtype = torch.half, device = device)
-    ext.exl3_mgemm(
+    args = (
         x.view(1, m, k), _ptrs([B for B, _, _ in mats], device), out, _ptrs([s for _, s, _ in mats], device), a_had,
-        _ptrs([v for _, _, v in mats], device), None, None, bits, -1, mcg, False, -1, -1, 0, 1, None, None,
+        _ptrs([v for _, _, v in mats], device), None, None, bits,
     )
+    if m == 96 and not torch.version.hip:
+        with pytest.raises(RuntimeError, match = "invalid forced shape index"):
+            ext.exl3_mgemm(*args, 10, mcg, False, -1, -1, 0)
+    tag = ext.exl3_mgemm(*args, -1, mcg, False, -1, -1, 0)
+    assert tag != 10
     for o, r in zip(out, ref):
         _close(o, r)
 

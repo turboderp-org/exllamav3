@@ -179,8 +179,20 @@ int exl3_gemm_shape_smem(int shape_idx, int K, bool half_k)
     return exl3_gemm_smem_bytes_for_shape(shape_idx, K, half_k, true);
 }
 
+static bool supports_m96_tile(int size_m)
+{
+#if defined(USE_ROCM)
+    return false;
+#else
+    if (size_m != 96) return false;
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    return props->major == 8 && props->minor == 9;
+#endif
+}
+
 bool exl3_gemm_shape_compat(int shape_idx, int size_m, int size_k, int size_n, int K, bool half_k)
 {
+    if (shape_idx == 10 && !supports_m96_tile(size_m)) return false;
     int tilesize_m = exl3_gemm_tilesize_m[shape_idx];
     int tilesize_k = exl3_gemm_tilesize_k[shape_idx];
     int tilesize_n = exl3_gemm_tilesize_n[shape_idx];
@@ -291,6 +303,7 @@ fp_exl3_gemm_kernel select_exl3_gemm_kernel
     int shape_idx = force_shape_idx <= 0 ? select_gemm_shape(cc, size_m, size_k, size_n, K + (half_k ? 1 : 0), false, 1, 1) : force_shape_idx;
 
     TORCH_CHECK(shape_idx > 0 && shape_idx <= EXL3_GEMM_NUM_SHAPES, "exl3_gemm: no compatible kernel (or invalid forced shape index)");
+    TORCH_CHECK(shape_idx != 10 || supports_m96_tile(size_m), "exl3_gemm: shape 10 requires 96 rows on SM89");
     exl3_gemm_check_divides(shape_idx, size_k, size_n, "exl3_gemm");
     exl3_gemm_check_smem(shape_idx, K, half_k, "exl3_gemm");
     if (out_shape_idx) *out_shape_idx = shape_idx;
@@ -327,7 +340,7 @@ fp_exl3_mgemm_kernel select_exl3_mgemm_kernel
 )
 {
     int shape_idx = force_shape_idx <= 0 ? select_gemm_shape(cc, size_m, size_k, size_n, K + (half_k ? 1 : 0), true, bszm_in, bszm_out) : force_shape_idx;
-    TORCH_CHECK(shape_idx > 0 && shape_idx <= EXL3_GEMM_NUM_SHAPES, "exl3_mgemm: no compatible kernel (or invalid forced shape index)");
+    TORCH_CHECK(shape_idx > 0 && shape_idx <= EXL3_MGEMM_NUM_SHAPES, "exl3_mgemm: no compatible kernel (or invalid forced shape index)");
     // size_n is the max per-matrix width; mixed-width bundles are covered to the extent it is representative
     exl3_gemm_check_divides(shape_idx, size_k, size_n, "exl3_mgemm");
     exl3_gemm_check_smem(shape_idx, K, half_k, "exl3_mgemm");

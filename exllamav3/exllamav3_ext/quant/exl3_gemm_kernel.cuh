@@ -46,6 +46,28 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
         int warps_grid = gridDim.x * blockDim.x / 32;
         int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
 
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
+        if constexpr (TILESIZE_M == 96 && TILESIZE_K == 32 && TILESIZE_N == 128 &&
+                      SH_STAGES == 3 && FRAG_STAGES == 3)
+        {
+            if (size_m == TILESIZE_M)
+            {
+                // Preserve the first block-major round, then spread the tail across CTAs.
+                if (this_warp < total_warps)
+                    had_hf_r_128_inner<true, false>
+                    (
+                        A + this_warp * 128,
+                        A_had + this_warp * 128,
+                        suh + (this_warp * 128) % size_k,
+                        0.088388347648f  // 1/sqrt(128)
+                    );
+
+                int local_warp = threadIdx.x / 32;
+                this_warp = warps_grid + local_warp * gridDim.x + blockIdx.x;
+            }
+        }
+#endif
+
         for(; this_warp < total_warps; this_warp += warps_grid)
             had_hf_r_128_inner<true, false>
             (
@@ -74,6 +96,7 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
         else                  C_ = (void*) (((half*) C_) + TILESIZE_M * size_n);
         size_m_ -= TILESIZE_M;
 
+        // Slabs reuse the same split-K counters.
         if (size_m_ > 0)
             EXL3_GRID_SYNC();
     }

@@ -13,6 +13,7 @@ import torch
 
 from exllamav3.ext import exllamav3_ext as ext
 from testlib.exl3 import CODEBOOKS, codebook_flags, generator, linear_ref, rand_linear
+from testlib.isolated import device_env, run_isolated
 
 
 def _gemm(A, w, mcg = False, mul1 = False):
@@ -47,6 +48,34 @@ def test_gemm_matches_reconstruct(device, codebook, K, m):
     scale = ref.float().square().mean().sqrt()
     rel = (err / scale).item()
     assert rel < 0.02, f"K={K} m={m} {codebook}: relative RMS error {rel:.4f}"
+
+
+def _tune_rows(cache, rows):
+    gen = generator(7)
+    w = rand_linear(512, 512, 4, gen, "cuda:0")
+    A = torch.randn((max(rows), 512), generator = gen).half().cuda()
+    sizes = []
+    for m in rows:
+        _gemm(A[:m], w)
+        sizes.append(cache.stat().st_size)
+    return sizes
+
+
+@pytest.mark.parametrize("order", [(95, 96), (96, 95)])
+def test_gemm_m96_cache(device, tmp_path, order):
+    # Each new tuning result appends a record. Two keys may select the same kernel.
+    cache = tmp_path / "tune.bin"
+    env = dict(device_env(device), EXLLAMAV3_TUNE_CACHE = cache)
+    first, second, m81, m97, m112, m128, m256 = run_isolated(
+        _tune_rows, cache, (*order, 81, 97, 112, 128, 256), env = env
+    )
+    separate = not torch.version.hip and torch.cuda.get_device_capability(device) in ((8, 9), (12, 0))
+    assert (second > first) == separate
+    assert m81 == second
+    assert m97 > m81
+    assert m112 == m97
+    assert m128 > m112
+    assert m256 == m128
 
 
 @pytest.mark.parametrize("K", [2, 4])
