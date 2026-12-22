@@ -17,7 +17,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.6.0",
-    "tokenizers>=0.21.1",
+    "tokenizers>=0.21.1,<1",
     "numpy>=2.1.0",
     "rich",
     "typing_extensions",
