@@ -3868,6 +3868,39 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
     ):
         return None
     qk, sk, qv, sv, k_bits, v_bits = args.q_cache
+    if (
+        ROCM and
+        args.dim == 128 and
+        1 <= args.q_len <= 8 and
+        args.causal and
+        args.softcap == 0.0 and
+        args.sinks is None and
+        args.rel_bias is None and
+        args.window_right == 0 and
+        not args.sink_key0 and
+        k_bits == v_bits and k_bits in (4, 8) and
+        args.num_q_heads % args.num_kv_heads == 0 and
+        (args.num_q_heads // args.num_kv_heads) <= 16 and
+        qk.shape[1] % 64 == 0 and
+        args.q.is_contiguous()
+    ):
+        from ...ext import exllamav3_ext as ext
+        if ext.hip_q_attn_enabled():
+            wl, wr = _normalize_window(args.get_window_size())
+            if wr <= 0:
+                max_splits = 96 if args.q_len <= 4 else 48
+                group_size = args.num_q_heads // args.num_kv_heads
+                rows = args.bsz * args.num_kv_heads * max_splits * args.q_len * group_size
+                po = g_tensor_cache.get_bucketed(args.q.device, rows * 128, torch.float32, "hip_qa_po")
+                pml = g_tensor_cache.get_bucketed(args.q.device, rows * 2, torch.float32, "hip_qa_ml")
+                out = torch.empty_like(args.q)
+                ext.hip_q_attn_decode(
+                    args.q, qk, qv, sk, sv, args.block_table, args.cache_seqlens,
+                    out, None, po, pml,
+                    int(qk.shape[1]), int(k_bits), float(args.sm_scale),
+                    int(wl), 0, int(args.max_kv_len or 0),
+                )
+                return out
     return paged_attn_triton_decode(
         q=args.q, k=None, v=None,
         k_cache=qk, v_cache=qv,

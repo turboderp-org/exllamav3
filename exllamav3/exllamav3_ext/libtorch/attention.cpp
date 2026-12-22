@@ -16,6 +16,9 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+#if defined(USE_ROCM)
+#include "../rocm/q_attn_wmma_rdna.cuh"
+#endif
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -421,6 +424,15 @@ void BC_Attention::configure_slot
     s.k_update = k_update;
     s.block_n = block_n;
     s.splits_cap = splits_cap;
+    {
+        int group_size = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 0;
+        int64_t row_o  = (int64_t) bsz * num_kv_heads * q_len * group_size * 128;
+        int64_t row_ml = (int64_t) bsz * num_kv_heads * q_len * group_size * 2;
+        int max_sc = (row_o > 0 && row_ml > 0)
+            ? (int) MIN(s.partial_o.numel() / row_o, s.partial_ml.numel() / row_ml)
+            : 0;
+        s.hip_splits_cap = MIN(max_sc, (q_len <= 4) ? 96 : 48);
+    }
 
     if (hidden_size_padded != hidden_size || g_weight || qsa_dsa)
     {
@@ -786,6 +798,41 @@ void BC_Attention::configure_slot_extras
                 p[j] = (int64_t) ((half*) s.rel_st.data_ptr() + target[1][j]);
         s.qkv_c_ptrs = ptrs.to(s.q.device());
     }
+}
+
+void BC_Attention::set_hip_qattn
+(
+    float sm_scale,
+    int k_bits,
+    int v_bits,
+    int window_left,
+    int window_right,
+    float softcap
+)
+{
+    hip_qattn = true;
+    hip_sm_scale = sm_scale;
+    hip_k_bits = k_bits;
+    hip_v_bits = v_bits;
+    hip_window_left = window_left;
+    hip_window_right = window_right;
+    hip_softcap = softcap;
+}
+
+bool BC_Attention::use_hip_qattn(int q_len, int regime, const Slot& s) const
+{
+#if defined(USE_ROCM)
+    if (!hip_qattn || !quant_cache || regime != 0 || s.hip_splits_cap <= 0)
+        return false;
+    return hip_q_attn_eligible(
+        num_q_heads, num_kv_heads, head_dim, v_head_dim, page_size,
+        hip_k_bits, hip_v_bits, q_len, gate_mode, hip_window_right,
+        hip_softcap, sinks.has_value(), per_query, hot
+    );
+#else
+    (void)q_len; (void)regime; (void)s;
+    return false;
+#endif
 }
 
 // Live split configuration from the current block-table bound (same formula as the python
@@ -1424,6 +1471,44 @@ void BC_Attention::run_gr
     // Flash-decoding split kernel + combine, with the split configuration derived from the
     // current block-table bound per call. An offloaded layer faults the active blocks into the
     // VRAM hot pool and reads them through hot_vbt (static stride), keeping the same split geometry
+#if defined(USE_ROCM)
+    if (use_hip_qattn(q_len, regime, s))
+    {
+        int num_splits, split_len;
+        split_config((int) block_table.size(1), page_size, q_len, MAX(s.block_n, 64), s.hip_splits_cap, &num_splits, &split_len);
+        const bool has_gate = (gate_mode == 2 || gate_mode == 3);
+        const void* gate_ptr = has_gate ? s.g2.data_ptr() : nullptr;
+        hip_q_attn_launch(
+            s.q,
+            cache_k,
+            cache_v,
+            cache_k_scales.value(),
+            cache_v_scales.value(),
+            block_table,
+            cache_seqlens,
+            s.partial_o,
+            s.partial_ml,
+            s.o,
+            gate_ptr,
+            has_gate,
+            bsz,
+            q_len,
+            num_q_heads,
+            num_kv_heads,
+            page_size,
+            hip_k_bits,
+            hip_sm_scale,
+            hip_window_left,
+            s.hip_splits_cap,
+            num_splits,
+            split_len,
+            stream,
+            graph
+        );
+    }
+    else
+#endif
+    {
     if (hot)
         hot_stages(s, cache_seqlens, block_table, hot_state.data_ptr(), stream, graph);
     void* scales_k = quant_cache ? (hot ? hot_k_scales.value().data_ptr() : cache_k_scales.value().data_ptr()) : s.q.data_ptr();
@@ -1491,6 +1576,7 @@ void BC_Attention::run_gr
             graph->record_param(s.k_combine->handle(), GP_attn_num_splits, 4, 4);
             graph->record_param(s.k_combine->handle(), GP_end, 0);
         }
+    }
     }
 
     }   // regime == 0
@@ -1869,7 +1955,10 @@ void BC_Attention::run
     else
     {
         int num_splits, split_len;
-        split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
+        bool use_hip = use_hip_qattn(q_len, regime, s);
+        int sc = use_hip ? s.hip_splits_cap : s.splits_cap;
+        int bn = use_hip ? MAX(s.block_n, 64) : s.block_n;
+        split_config(bt_width, page_size, q_len, bn, sc, &num_splits, &split_len);
         if (hot)
             push_hot();
         else

@@ -170,6 +170,14 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("misses"),
     py::arg("vbt")
 )
+.def("set_hip_qattn", &BC_Attention::set_hip_qattn,
+    py::arg("sm_scale"),
+    py::arg("k_bits"),
+    py::arg("v_bits"),
+    py::arg("window_left"),
+    py::arg("window_right"),
+    py::arg("softcap")
+)
 .def("configure_slot", &BC_Attention::configure_slot,
     py::arg("bsz"),
     py::arg("q_len"),

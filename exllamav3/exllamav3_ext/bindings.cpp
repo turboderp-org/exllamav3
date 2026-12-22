@@ -50,6 +50,9 @@
 #include "generator/cache.cuh"
 
 #include "cache/q_cache.cuh"
+#if defined(USE_ROCM)
+#include "rocm/q_attn_wmma_rdna.cuh"
+#endif
 
 #include "histogram.cuh"
 
@@ -417,6 +420,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("count_match_tensor", &count_match_tensor, "count_match_tensor");
 
     m.def("quant_cache_cont", &quant_cache_cont, "quant_cache_cont");
+#if defined(USE_ROCM)
+    m.def("hip_q_attn_enabled", &hip_q_attn_enabled, "hip_q_attn_enabled");
+    m.def("hip_q_attn_decode", &hip_q_attn_decode, "hip_q_attn_decode",
+          py::arg("q"), py::arg("cache_k"), py::arg("cache_v"),
+          py::arg("cache_k_scales"), py::arg("cache_v_scales"),
+          py::arg("block_table"), py::arg("cache_seqlens"),
+          py::arg("out"), py::arg("gate") = c10::nullopt,
+          py::arg("partial_o") = c10::nullopt, py::arg("partial_ml") = c10::nullopt,
+          py::arg("page_size") = 256, py::arg("bits") = 4,
+          py::arg("sm_scale") = 0.08838834764831845f,
+          py::arg("window_left") = -1, py::arg("num_splits") = 0,
+          py::arg("max_kv_len") = 0);
+#endif
     m.def("dequant_cache_cont", &dequant_cache_cont, "dequant_cache_cont");
     m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");
     m.def("dequant_cache_paged", &dequant_cache_paged, "dequant_cache_paged");
