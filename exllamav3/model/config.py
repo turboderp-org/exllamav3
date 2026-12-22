@@ -355,9 +355,27 @@ class Config(ABC):
         # config = config_class(directory, arch_override = arch_override, **kwargs)
         config = config_class(directory, **kwargs)
 
-        resolved_engram_dir = engram_dir if engram_dir is not None else (os.environ.get("EXL3_ENGRAM_DIR") or None)
+        config_engram_dir = config_dict.get("engram_dir")
+        if config_engram_dir is not None:
+            if not isinstance(config_engram_dir, str) or not config_engram_dir.strip():
+                raise ValueError(f"Key 'engram_dir' in {config_filename} must be a non-empty string")
+            cfg_engram_path = Path(config_engram_dir)
+            if not cfg_engram_path.is_absolute():
+                cfg_engram_path = (Path(directory) / cfg_engram_path).resolve()
+            config_engram_dir = os.fspath(cfg_engram_path)
+
+        if engram_dir is not None:
+            resolved_engram_dir = engram_dir
+            explicit_engram_dir = True
+        elif config_engram_dir is not None:
+            resolved_engram_dir = config_engram_dir
+            explicit_engram_dir = True
+        else:
+            resolved_engram_dir = os.environ.get("EXL3_ENGRAM_DIR") or None
+            explicit_engram_dir = False
+
         if resolved_engram_dir is not None:
-            config.register_external_engram_dir(resolved_engram_dir, explicit = engram_dir is not None)
+            config.register_external_engram_dir(resolved_engram_dir, explicit = explicit_engram_dir)
 
         return config
 

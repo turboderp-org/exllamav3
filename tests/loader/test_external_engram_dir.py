@@ -290,6 +290,63 @@ class TestExternalEngramDir(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     Config.from_directory(str(dsv_dir), engram_dir = missing)
 
+    def test_config_json_engram_dir_relative_absolute_and_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "model"
+            rel_dir = root / "shared_engram"
+            abs_dir = root / "abs_engram"
+            env_dir = root / "env_engram"
+            for d in (model_dir, rel_dir, abs_dir, env_dir):
+                d.mkdir()
+
+            def write_engram(folder: Path, filename: str) -> Path:
+                p = folder / filename
+                write_synthetic_safetensors(
+                    p,
+                    {
+                        "layers.1.engram.embed.weight": ("F8_E4M3", [8, 8]),
+                        "layers.1.engram.embed.scale": ("F8_E8M0", [8, 1]),
+                        "layers.14.engram.embed.weight": ("F8_E4M3", [8, 8]),
+                        "layers.14.engram.embed.scale": ("F8_E8M0", [8, 1]),
+                        "layers.1.engram.wkv.scale": ("F8_E8M0", [8, 1]),
+                    },
+                )
+                return p
+
+            rel_shard = write_engram(rel_dir, "rel.safetensors")
+            abs_shard = write_engram(abs_dir, "abs.safetensors")
+            write_engram(env_dir, "env.safetensors")
+            write_synthetic_safetensors(
+                model_dir / "model-00001.safetensors",
+                {"layers.1.engram.wkv.weight": ("F16", [8, 8])},
+            )
+
+            # Relative path in config.json overrides EXL3_ENGRAM_DIR
+            cfg_data = make_deepseek_v41_config([1, 14])
+            cfg_data["engram_dir"] = "../shared_engram"
+            (model_dir / "config.json").write_text(json.dumps(cfg_data), encoding = "utf-8")
+            with patch.dict(os.environ, {"EXL3_ENGRAM_DIR": str(env_dir)}):
+                cfg = Config.from_directory(str(model_dir))
+            self.assertEqual(cfg.stc.tensor_file_map["layers.1.engram.embed.weight"], str(rel_shard))
+            self.assertNotIn("layers.1.engram.wkv.scale", cfg.stc.tensor_file_map)
+
+            # Explicit engram_dir argument overrides config.json
+            cfg_arg = Config.from_directory(str(model_dir), engram_dir = abs_dir)
+            self.assertEqual(cfg_arg.stc.tensor_file_map["layers.1.engram.embed.weight"], str(abs_shard))
+
+            # Absolute path in config.json works cleanly
+            cfg_data["engram_dir"] = str(abs_dir)
+            (model_dir / "config.json").write_text(json.dumps(cfg_data), encoding = "utf-8")
+            cfg_abs = Config.from_directory(str(model_dir))
+            self.assertEqual(cfg_abs.stc.tensor_file_map["layers.14.engram.embed.scale"], str(abs_shard))
+
+            # Missing config.json engram_dir raises explicitly
+            cfg_data["engram_dir"] = str(root / "missing")
+            (model_dir / "config.json").write_text(json.dumps(cfg_data), encoding = "utf-8")
+            with self.assertRaises(FileNotFoundError):
+                Config.from_directory(str(model_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
