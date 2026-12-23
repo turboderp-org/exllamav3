@@ -6,7 +6,6 @@ from exllamav3.util.file import disk_lru_cache
 from exllamav3.util.progress import ProgressBar
 from exllamav3.util.misc import prepend_hf_chat_context
 from exllamav3 import model_init, Tokenizer, Config
-from datasets import load_dataset
 from exllamav3.util.memory import free_mem
 from exllamav3.util.measures import compute_target_log_probs
 import torch
@@ -16,6 +15,8 @@ import json
 
 @disk_lru_cache("get_dataset_text")
 def get_dataset_text(spec: dict):
+    from datasets import load_dataset
+
     assert spec["dataset"] == "wiki2", "Only wiki2 implemented atm"
     dataset_text = "\n\n".join(
         load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split = "test")
@@ -122,11 +123,56 @@ def get_test_tokens_gguf(tokenizer) -> list[int]:
     return token_ids[0].tolist()
 
 
+_NO_BOS_DEFAULT_TOKENIZER_CLASSES = frozenset({
+    "GPT2Tokenizer",
+    "GPT2TokenizerFast",
+    "Qwen2Tokenizer",
+    "Qwen2TokenizerFast",
+})
+
+
+def gguf_bos_token_id(tokenizer) -> int | None:
+    """
+    Return the BOS token ID to place at position 0 of each GGUF perplexity chunk, or None when
+    the tokenizer should not prepend BOS (matching llama.cpp's add_bos_token handling).
+    """
+    bos_id = tokenizer.bos_token_id
+    if bos_id is None:
+        return None
+
+    tcfg = getattr(tokenizer, "tokenizer_config_dict", None)
+    tcfg = tcfg if isinstance(tcfg, dict) else {}
+
+    if "bos_token" in tcfg:
+        bt = tcfg["bos_token"]
+        bt = bt.get("content") if isinstance(bt, dict) else bt
+        if not isinstance(bt, str) or not bt:
+            return None
+    elif getattr(getattr(tokenizer, "config", None), "bos_token_id", None) is None:
+        # Tokenizer.__init__ falls back to bos_token_id = 1 when neither config defines one
+        return None
+
+    add_bos = tcfg.get("add_bos_token")
+    if isinstance(add_bos, bool):
+        return bos_id if add_bos else None
+
+    hf_tok = getattr(tokenizer, "tokenizer", None)
+    if hf_tok is not None and getattr(hf_tok, "post_processor", None) is not None:
+        with_special = hf_tok.encode("a", add_special_tokens = True).ids
+        without_special = hf_tok.encode("a", add_special_tokens = False).ids
+        return bos_id if (len(with_special) > len(without_special) and with_special[0] == bos_id) else None
+
+    if tcfg.get("tokenizer_class") in _NO_BOS_DEFAULT_TOKENIZER_CLASSES:
+        return None
+
+    return bos_id
+
+
 def eval_gguf(model, config, tokenizer, args, forward_fn):
 
     # Dataset
     tokens = get_test_tokens_gguf(tokenizer)
-    bos_id = tokenizer.bos_token_id
+    bos_id = gguf_bos_token_id(tokenizer)
     n_ctx = args.ctx_size
 
     if len(tokens) < 2 * n_ctx:
@@ -138,7 +184,7 @@ def eval_gguf(model, config, tokenizer, args, forward_fn):
     # Chunking (non-overlapping)
     n_chunks = len(tokens) // n_ctx
     first = n_ctx // 2
-    print(f"Perplexity: {len(tokens)} tokens, {n_chunks} chunks, n_ctx={n_ctx}, scoring positions [{first}, {n_ctx - 2}]")
+    print(f"Perplexity: {len(tokens)} tokens, {n_chunks} chunks, n_ctx={n_ctx}, bos_id={bos_id}, scoring positions [{first}, {n_ctx - 2}]")
 
     total_nll = 0.0
     total_nll2 = 0.0
