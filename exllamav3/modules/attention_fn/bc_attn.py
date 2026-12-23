@@ -61,8 +61,8 @@ def _trace_build(m, result, kind):
               f" layer {getattr(m, 'layer_idx', '?')} device {m.device}")
 
 MAX_BSZ = 8
-MAX_QLEN = 16
-MAX_R = MAX_BSZ * MAX_QLEN
+MAX_QLEN = 32
+MAX_R = 128
 
 def decode_slot_ok(bsz: int, q_len: int) -> bool:
     """Slots of BC_Attention and BC_GatedDeltaNetSplit: batches past MAX_BSZ at shorter queries, with the row
@@ -527,9 +527,9 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
-    def _rtc_decode_backend(self, q_len: int, causal: bool, block_rows: int = 16) -> str | None:
+    def _rtc_decode_backend(self, q_len: int, causal: bool, block_rows: int = 16, regime: int = 0) -> str | None:
         """Return 'cuda', 'rdna', or None for the runtime-compiled quantized decode split kernel."""
-        if not self.quant or self.qsa or self.per_query or self.hot is not None:
+        if not self.quant or self.qsa or self.per_query or self.hot is not None or regime == 3:
             return None
         from .triton_paged import _normalize_window
         wl, wr = _normalize_window(self.window_size)
@@ -549,7 +549,7 @@ class BCAttn:
             return "rdna"
         return None
 
-    def _dense_geometry(self, bsz: int, q_len: int, causal: bool = True):
+    def _dense_geometry(self, bsz: int, q_len: int, causal: bool = True, regime: int = 0):
         import triton
         from .triton_paged import decode_row_layout, decode_wide_config
         hd_pad = triton.next_power_of_2(self.head_dim)
@@ -565,7 +565,7 @@ class BCAttn:
             block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
             block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
             target_mult, fp16_qk, fp16_pv = 2, False, False
-        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows)
+        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows, regime)
         if rtc_backend == "cuda":
             rows = q_len * (self.num_q_heads // kvh)
             block_n, block_rows = cuda_paged.TILE, cuda_paged.decode_rows(rows, self.head_dim)
@@ -583,7 +583,7 @@ class BCAttn:
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
         if self.qsa and regime == 1:
             return self._qsa_partial_sizes(bsz * q_len)
-        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len, regime != 2)
+        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len, regime != 2, regime)
         return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
 
     def _static_flat(self, tag: str, numel: int, cap: int, dtype: torch.dtype) -> torch.Tensor:
@@ -612,6 +612,7 @@ class BCAttn:
             combine_subtiles,
             decode_row_layout,
             _paged_attn_decode_split_kernel,
+            _paged_attn_decode_split_kernel_tree,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
             _paged_attn_decode_combine_kernel_pq,
@@ -623,7 +624,7 @@ class BCAttn:
         hd = self.head_dim
         qh, kvh = self.num_q_heads, self.num_kv_heads
         hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv = \
-            self._dense_geometry(bsz, q_len, causal)
+            self._dense_geometry(bsz, q_len, causal, regime)
         window_left, window_right = _normalize_window(self.window_size)
 
         cache_t = "*i32" if self.quant else "*fp16"
@@ -651,7 +652,10 @@ class BCAttn:
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
-        if self.per_query:
+        if regime == 3:
+            split_kernel = _paged_attn_decode_split_kernel_tree
+            sig = sig | {"tree_mask": "*i32", "pos_offsets": "*i32"}
+        elif self.per_query:
             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
             rb = self.module.rel_bias
             d_rel = rb.d_rel
@@ -674,7 +678,7 @@ class BCAttn:
         else:
             sig = sig | {"FP16_QK": "constexpr", "FP16_PV": "constexpr"}
             consts = consts | dict(FP16_QK = fp16_qk, FP16_PV = fp16_pv)
-        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows)
+        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows, regime)
         if rtc_backend == "cuda":
             k_split = cuda_paged.compile_decode(dev, consts)
             if k_split is None:
@@ -1092,6 +1096,8 @@ class BCAttn:
         conv_mode: int = 0,
         clip_positions: torch.Tensor | None = None,
         use_lora: bool = True,
+        tree_mask: torch.Tensor | None = None,
+        pos_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
@@ -1103,14 +1109,20 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                if not causal or position_ids is not None:
+                if not causal or position_ids is not None or tree_mask is not None:
                     return None
                 regime = 1
                 if bsz == 1:
                     # The generator usually passes positions as a tensor and leaves the scalar at
                     # 0; the single-job scoring/expansion bounds consume the scalar
                     position = int(host_seqlens[0].item())
-        if self.kv_conv:
+        if tree_mask is not None:
+            if self.kv_conv or self.per_query or not causal:
+                return None
+            if pos_offsets is None:
+                pos_offsets = torch.arange(q_len, dtype = torch.int32, device = x.device).unsqueeze(0).expand(bsz, q_len).contiguous()
+            regime = 3
+        elif self.kv_conv:
             # The conv mode picks the convolution kernel, so each mode has its own slots
             regime = conv_mode
         elif not causal and regime == 0:
@@ -1146,7 +1158,7 @@ class BCAttn:
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
                     position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
-                    use_lora = use_lora, qsa_scores = qsa_scores)
+                    use_lora = use_lora, qsa_scores = qsa_scores, tree_mask = tree_mask, pos_offsets = pos_offsets)
         return y
 
 

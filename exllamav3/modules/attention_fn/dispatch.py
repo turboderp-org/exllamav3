@@ -46,6 +46,12 @@ _fns_per_query_qc: list[AttnFn] = [
     fn_triton_paged_attn_decode_qc,
     fn_triton_paged_attn_prefill_qc,
 ]
+_fns_tree: list[AttnFn] = [
+    fn_triton_paged_attn_decode,
+]
+_fns_tree_qc: list[AttnFn] = [
+    fn_triton_paged_attn_decode_qc,
+]
 
 # Quantized caches feed the attention kernels directly (online dequant or prefill staging by
 # EXL3_QC_STAGING level, see triton_paged); level 2 restores the dequantize-then-attend path
@@ -114,6 +120,8 @@ def attn_dispatch(
     max_kv_len: int | None = None,
     staging_pages: int | None = None,
     rel_bias: torch.Tensor | None = None,
+    tree_mask: torch.Tensor | None = None,
+    pos_offsets: torch.Tensor | None = None,
 ):
     """
     Select and run the first compatible attention implementation for the supplied tensors.
@@ -173,13 +181,17 @@ def attn_dispatch(
         sink_key0 = sink_key0,
         staging_pages = staging_pages,
         rel_bias = rel_bias,
+        tree_mask = tree_mask,
+        pos_offsets = pos_offsets,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
     # and would accept them as cache-less)
     candidates = _fns_qc if q_cache is not None else attn_fns
     hint_key = "fn_qc" if q_cache is not None else "fn"
-    if args.per_query():
+    if args.tree_mask is not None:
+        candidates, hint_key = (_fns_tree_qc, "fn_tree_qc") if q_cache is not None else (_fns_tree, "fn_tree")
+    elif args.per_query():
         candidates, hint_key = (_fns_per_query_qc, "fn_pq_qc") if q_cache is not None else (_fns_per_query, "fn_pq")
 
     # Retry the backend that matched last time for this caller before scanning the full list.

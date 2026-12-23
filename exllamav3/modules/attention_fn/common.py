@@ -34,6 +34,8 @@ class AttnArgs(NamedTuple):
     rel_bias: torch.Tensor | None = None    # (bsz, q_len, q_heads, extent) bias on the logit of the key
                                             # `distance` positions back, distance < extent (Inkling2). With it,
                                             # sinks may be per query: (bsz, q_len, q_heads)
+    tree_mask: torch.Tensor | None = None   # (bsz, q_len) int32 packed bitmask (bit j = ancestor j of node i)
+    pos_offsets: torch.Tensor | None = None # (bsz, q_len) int32 relative depth of each tree node from cache_seqlens
 
     def per_query(self) -> bool:
         """Logit terms that vary per query row; only the functions in dispatch._fns_per_query take them"""

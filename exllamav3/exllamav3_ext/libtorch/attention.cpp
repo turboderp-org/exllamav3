@@ -381,7 +381,8 @@ bool BC_Attention::needs_configure(int bsz, int q_len, int regime)
 {
     TORCH_CHECK(1 <= bsz && bsz <= MAX_BSZ && 1 <= q_len && q_len <= MAX_QLEN, "BC_Attention: shape out of range");
     TORCH_CHECK(0 <= regime && regime < MAX_REGIMES, "BC_Attention: bad regime");
-    return !slot(bsz, q_len, regime).configured;
+    const auto& p = slots[slot_idx(bsz, q_len, regime)];
+    return !p || !p->configured;
 }
 
 void BC_Attention::configure_slot
@@ -406,7 +407,7 @@ void BC_Attention::configure_slot
     c10::optional<at::Tensor> yp
 )
 {
-    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < MAX_REGIMES) || (!kv_conv && regime == 2), "BC_Attention: bad regime for this module");
+    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < 3) || (!kv_conv && (regime == 2 || regime == 3)), "BC_Attention: bad regime for this module");
     Slot& s = slot(bsz, q_len, regime);
     int R = bsz * q_len;
 
@@ -834,6 +835,8 @@ void BC_Attention::run_gr
     const c10::optional<at::Tensor>& clip_positions,
     const c10::optional<at::Tensor>& qsa_scores_override,
     bool active_lora,
+    const c10::optional<at::Tensor>& tree_mask,
+    const c10::optional<at::Tensor>& pos_offsets,
     Graph* graph
 )
 {
@@ -1498,8 +1501,14 @@ void BC_Attention::run_gr
             (void*) (intptr_t) num_splits,
             (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
         };
+        // Tree-masked dense slot (regime == 3): tree_mask and pos_offsets follow sinks
+        if (regime == 3)
+        {
+            args.push_back((void*) tree_mask.value().data_ptr());
+            args.push_back((void*) pos_offsets.value().data_ptr());
+        }
         // Per-query kernels take the clipped relative states and reversed fp16 bank
-        if (per_query)
+        else if (per_query)
         {
             args.push_back((void*) s.rel_st.data_ptr());
             args.push_back((void*) rel_bank.data_ptr());
@@ -1516,6 +1525,11 @@ void BC_Attention::run_gr
             if (!hot)
                 graph->record_param(s.k_split->handle(), GP_attn_num_pages, 12, 4);
             graph->record_param(s.k_split->handle(), GP_attn_num_splits, 13, 4);
+            if (regime == 3)
+            {
+                graph->record_param(s.k_split->handle(), GP_attn_tree_mask, 15);
+                graph->record_param(s.k_split->handle(), GP_attn_pos_offsets, 16);
+            }
             graph->record_param(s.k_split->handle(), GP_end, 0);
         }
     }
@@ -1590,17 +1604,23 @@ void BC_Attention::run
     const c10::optional<at::Tensor>& conv_slots,
     const c10::optional<at::Tensor>& clip_positions,
     bool use_lora,
-    const c10::optional<at::Tensor>& qsa_scores
+    const c10::optional<at::Tensor>& qsa_scores,
+    const c10::optional<at::Tensor>& tree_mask,
+    const c10::optional<at::Tensor>& pos_offsets
 )
 {
     py::gil_scoped_release release;
     Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    Slot& s = slot(bsz, q_len, regime);
-    TORCH_CHECK(s.configured, "BC_Attention: slot not configured");
+    const auto& sp = slots[slot_idx(bsz, q_len, regime)];
+    TORCH_CHECK(sp && sp->configured, "BC_Attention: slot not configured");
+    Slot& s = *sp;
     TORCH_CHECK(x.is_contiguous() && y.is_contiguous(), "BC_Attention: x and y must be contiguous");
-    TORCH_CHECK(regime == 0 || qsa || kv_conv || regime == 2, "BC_Attention: regime without a QSA indexer or convolutions");
+    TORCH_CHECK(regime == 0 || qsa || kv_conv || regime == 2 || regime == 3, "BC_Attention: regime without a QSA indexer or convolutions");
+    TORCH_CHECK(regime != 3 || (tree_mask.has_value() && pos_offsets.has_value() &&
+                tree_mask.value().is_contiguous() && pos_offsets.value().is_contiguous()),
+                "BC_Attention: regime 3 requires contiguous tree_mask and pos_offsets");
     TORCH_CHECK(!hot || bsz <= hot_vbt.size(0), "BC_Attention: batch exceeds hot block table rows");
     TORCH_CHECK(xk.has_value() == xv.has_value() && (!xk || (xk.value().is_contiguous() && xv.value().is_contiguous())),
                 "BC_Attention: xk and xv come together, contiguous");
@@ -1630,7 +1650,7 @@ void BC_Attention::run
     if (s.runs[gi] == 0 || g->disabled)
     {
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, nullptr);
+               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, tree_mask, pos_offsets, nullptr);
         s.runs[gi] = 1;
         return;
     }
@@ -1639,7 +1659,7 @@ void BC_Attention::run
     {
         GraphCapture capture(*g);
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, g);
+               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, tree_mask, pos_offsets, g);
         capture.finish();
         s.runs[gi] = 2;
     }
@@ -1959,6 +1979,11 @@ void BC_Attention::run
         if (!hot)
             params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);
+        if (regime == 3)
+        {
+            params.emplace_back(GP_attn_tree_mask, (void*) tree_mask.value().data_ptr());
+            params.emplace_back(GP_attn_pos_offsets, (void*) pos_offsets.value().data_ptr());
+        }
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);   // combine kernel
     }
     void* yptr = padded ? s.yp.data_ptr() : (void*) y.data_ptr();

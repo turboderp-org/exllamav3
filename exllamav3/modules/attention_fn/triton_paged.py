@@ -1137,6 +1137,8 @@ def _decode_split_body(
     sinks,
     rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) table if D_REL == 0, else clipped states (..., D_REL)
     rel_bank,            # (D_REL, REL_EXTENT) flipped fp16 bank if D_REL > 0, unused otherwise
+    tree_mask,           # (bsz, q_len) int32 bitmask: bit j == 1 iff node j is an ancestor of (or equal to) node i
+    pos_offsets,         # (bsz, q_len) int32 relative depth of each tree node from cache_seqlens
     QCK: tl.constexpr,
     QCV: tl.constexpr,
     q_len: tl.constexpr,
@@ -1162,6 +1164,7 @@ def _decode_split_body(
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
     FP16_QK: tl.constexpr = False,  # per-tile fp16 QK^T accum, immediately upcast to fp32 before softmax
     FP16_PV: tl.constexpr = False,  # per-tile fp16 P@V accum (quantized V only), accumulated into fp32 acc
+    HAS_TREE_MASK: tl.constexpr = False,
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1219,7 +1222,12 @@ def _decode_split_body(
         q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
 
     q_abs_0 = total_k_len - q_len
-    q_abs = q_abs_0 + row_q
+    if HAS_TREE_MASK:
+        pos_off_q = tl.load(pos_offsets + batch * q_len + row_q, mask=valid_row, other=0)
+        tm_q = tl.load(tree_mask + batch * q_len + row_q, mask=valid_row, other=0).to(tl.uint32)
+        q_abs = q_abs_0 + pos_off_q
+    else:
+        q_abs = q_abs_0 + row_q
     qk_scale_log2e = scale * 1.4426950408889634
     if FP16_QK:
         q_tile = (q_tile.to(tl.float32) * qk_scale_log2e).to(tl.float16)
@@ -1372,12 +1380,32 @@ def _decode_split_body(
                 scores += bias.to(tl.float32) * 1.4426950408889634
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
-        if CAUSAL and q_len > 1:
-            valid = valid & (offs_n[None, :] <= q_abs[:, None])
-        if WINDOW_LEFT >= 0:
-            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
-        if WINDOW_RIGHT >= 0 and not CAUSAL:
-            valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
+        if HAS_TREE_MASK:
+            is_prefix = offs_n[None, :] < q_abs_0
+            k_idx = tl.maximum(offs_n[None, :] - q_abs_0, 0).to(tl.uint32)
+            in_tree = ((tm_q[:, None] >> k_idx) & 1) != 0
+            valid = valid & tl.where(is_prefix, True, in_tree)
+            if WINDOW_LEFT >= 0:
+                if WINDOW_LEFT >= q_len:
+                    valid = valid & tl.where(is_prefix, offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT, True)
+                else:
+                    k_pos_off = tl.load(
+                        pos_offsets + batch * q_len + k_idx.to(tl.int32),
+                        mask=(~is_prefix) & (offs_n[None, :] < n_end),
+                        other=0,
+                    )
+                    valid = valid & tl.where(
+                        is_prefix,
+                        offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT,
+                        (pos_off_q[:, None] - k_pos_off) <= WINDOW_LEFT,
+                    )
+        else:
+            if CAUSAL and q_len > 1:
+                valid = valid & (offs_n[None, :] <= q_abs[:, None])
+            if WINDOW_LEFT >= 0:
+                valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+            if WINDOW_RIGHT >= 0 and not CAUSAL:
+                valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
         scores = tl.where(valid, scores, -float("inf"))
 
         m_new = tl.maximum(m, tl.max(scores, axis=1))
@@ -1482,7 +1510,52 @@ def _paged_attn_decode_split_kernel(
     FP16_PV: tl.constexpr = False,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, FP16_QK, FP16_PV,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, FP16_QK, FP16_PV, False,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_tree(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    tree_mask,
+    pos_offsets,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    FP16_QK: tl.constexpr = False,
+    FP16_PV: tl.constexpr = False,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, tree_mask, pos_offsets, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, FP16_QK, FP16_PV, True,
     )
 
 
@@ -1530,7 +1603,7 @@ def _paged_attn_decode_split_kernel_pq(
     T_W: tl.constexpr,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W, False, False, False,
     )
 
 
@@ -1795,6 +1868,8 @@ def paged_attn_triton_decode(
     num_stages: int | None = None,
     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
                                             # then also be per query, (bsz, q_len, q_heads)
+    tree_mask: torch.Tensor | None = None,  # (bsz, q_len) int32 bitmask for draft tree verification
+    pos_offsets: torch.Tensor | None = None,# (bsz, q_len) int32 relative depth of each tree node
 ) -> torch.Tensor:
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
@@ -1826,8 +1901,8 @@ def paged_attn_triton_decode(
     if qc is not None and head_dim % 32 != 0:
         raise ValueError("quantized caches need head_dim to be a multiple of 32")
     hd_pad = triton.next_power_of_2(head_dim)   # tile width; non-power-of-two dims are zero-padded
-    if q_len > 16:
-        raise ValueError("paged_attn_triton_decode supports q_len <= 16")
+    if q_len > 32:
+        raise ValueError("paged_attn_triton_decode supports q_len <= 32")
 
     kv_append_len = pre_appended_len
     if k is not None or v is not None:
@@ -1850,8 +1925,22 @@ def paged_attn_triton_decode(
         sinks, rel_bias, q, allow_factored = allow_factored, want_rev = True,
     )
     per_query = sink_rows or rel_extent > 0
+    has_tree_mask = tree_mask is not None
+    if has_tree_mask:
+        if per_query:
+            raise ValueError("paged_attn_triton_decode does not support tree_mask with per-query rel_bias/sinks")
+        if pos_offsets is None:
+            pos_offsets = torch.arange(q_len, dtype=torch.int32, device=q.device).unsqueeze(0).expand(bsz, q_len).contiguous()
+        else:
+            pos_offsets = pos_offsets.to(dtype=torch.int32, device=q.device).contiguous()
+        tree_mask = tree_mask.to(dtype=torch.int32, device=q.device).contiguous()
     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+    if has_tree_mask:
+        split_kernel = _paged_attn_decode_split_kernel_tree
+    elif per_query:
+        split_kernel = _paged_attn_decode_split_kernel_pq
+    else:
+        split_kernel = _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1954,7 +2043,7 @@ def paged_attn_triton_decode(
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
             split_len, num_pages_per_seq, splits, sinks,
-        ) + ((rel, rel_bank) if per_query else ()) + (
+        ) + ((rel, rel_bank) if per_query else ()) + ((tree_mask, pos_offsets) if has_tree_mask else ()) + (
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
@@ -1964,7 +2053,7 @@ def paged_attn_triton_decode(
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, fp16_qk, fp16_pv, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, fp16_qk, fp16_pv, has_tree_mask, num_warps, num_stages, candidates[0]) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
@@ -1997,7 +2086,7 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.is_varlen() or
         not args.has_kv_cache() or
-        args.q_len > 16 or
+        args.q_len > 32 or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
         args.k_cache.dtype != torch.float16
@@ -2005,7 +2094,7 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         return None
 
     if args.non_causal_spans:
-        if args.per_query():
+        if args.per_query() or args.tree_mask is not None:
             return None
         arglist = get_non_causal_span_arglist(args)
         return torch.cat([paged_attn_triton_decode(**a) for a in arglist], dim=1)
@@ -2025,6 +2114,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         sinks=args.sinks,
         max_kv_len=args.max_kv_len,
         rel_bias=args.rel_bias,
+        tree_mask=args.tree_mask,
+        pos_offsets=args.pos_offsets,
     )
 
 
@@ -3769,7 +3860,8 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.is_varlen() or
         not args.has_kv_cache() or
-        args.q_len <= 16 or
+        args.q_len <= 32 or
+        args.tree_mask is not None or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
         args.k_cache.dtype != torch.float16
@@ -4110,7 +4202,7 @@ def fn_triton_varlen_attn(args: AttnArgs) -> torch.Tensor | None:
 def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.q_cache is None or
-        args.q_len > 16 or
+        args.q_len > 32 or
         args.dim > 512 or
         args.dim % 32 != 0 or
         args.q.dtype != torch.float16 or
@@ -4129,6 +4221,8 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
         softcap=args.softcap,
         sinks=args.sinks,
         rel_bias=args.rel_bias,
+        tree_mask=args.tree_mask,
+        pos_offsets=args.pos_offsets,
         qc=(sk, sv, k_bits, v_bits),
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
@@ -4139,7 +4233,8 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
 def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.q_cache is None or
-        (args.q_len <= 16 and not args.non_causal_spans) or
+        (args.q_len <= 32 and not args.non_causal_spans) or
+        args.tree_mask is not None or
         args.dim > 512 or
         args.dim % 32 != 0 or
         args.q.dtype != torch.float16
