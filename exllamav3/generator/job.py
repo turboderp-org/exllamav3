@@ -1022,14 +1022,7 @@ class Job:
             # (a head's output can be wider than the generator's padded vocabulary)
             self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
-        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
-        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
-        if self.new_tokens >= self.max_new_tokens:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
-
-        # End on filter completed
-        if filter_eos_condition:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
+        ending = self.new_tokens >= self.max_new_tokens or filter_eos_condition
 
         # Hold text while it contains an incomplete character
         if "�" in self.held_text:
@@ -1037,12 +1030,12 @@ class Job:
                 self.held_tokens.torch(),
                 decode_special_tokens = self.decode_special_tokens
             )[0]
-            if test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
+            if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
                 # The trailing character may still be completed by upcoming tokens; keep holding, but not
                 # forever, in case a broken generation never completes the character
                 return emit(results)
-            # Tail is complete: adopt the full decode as the held text. Any remaining replacement characters
-            # are interior, representing invalid bytes that no later token can repair
+            # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
+            # remaining replacement characters are interior or at EOS and cannot be repaired later
             self.held_text = test_decode
 
         # Hold text as long as it contains part of a banned string
@@ -1168,7 +1161,7 @@ class Job:
                 self.checkpoint[k].clear()
             return off_tokens, off_text
 
-        if requeue_now:
+        if requeue_now and not ending:
             unset_checkpoint()
 
         # Banned-string matching is suspended for forced tokens (and while more remain queued), so a
@@ -1187,13 +1180,14 @@ class Job:
             if match >= 0:
                 set_checkpoint()
                 offending_tokens, offending_text = rewind_checkpoint()
+                requeue_now = self.requeue_due()
                 return emit(
                     results,
                     emit_held = True,
                     suppressed_text = offending_text,
                     suppressed_tokens = offending_tokens
                 )
-            elif match == -2:
+            elif match == -2 and not ending:
                 set_checkpoint()
                 return emit(results)
             else:
@@ -1220,8 +1214,17 @@ class Job:
                             rem_held_text = held
                         )
                 assert False, "Detected stop string but couldn't identify it (logic error)"
-            if match == -2:
+            if match == -2 and not ending:
                 return emit(results)
+
+        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
+        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
+        if self.new_tokens >= self.max_new_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
+
+        # End on filter completed
+        if filter_eos_condition:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
 
         # Stop if loop is detected
         if self.loop_detector:

@@ -31,16 +31,26 @@ class _Tokenizer:
         return ["".join(pieces[int(token)] for token in ids.flatten())]
 
 
-def _make_job(decode_special_tokens=False, return_probs=False, return_top_tokens=0, return_logits=False):
+def _make_job(
+    decode_special_tokens=False,
+    return_probs=False,
+    return_top_tokens=0,
+    return_logits=False,
+    max_new_tokens=10,
+    stop_conditions=(STOP_TOKEN,),
+    banned_strings=("abc",),
+    filters=None,
+):
     job = Job(
         input_ids=torch.tensor([[0]], dtype=torch.long),
-        max_new_tokens=10,
-        stop_conditions=[STOP_TOKEN],
-        banned_strings=["abc"],
+        max_new_tokens=max_new_tokens,
+        stop_conditions=list(stop_conditions) if stop_conditions is not None else None,
+        banned_strings=list(banned_strings) if banned_strings is not None else None,
         decode_special_tokens=decode_special_tokens,
         return_probs=return_probs,
         return_top_tokens=return_top_tokens,
         return_logits=return_logits,
+        filters=filters,
     )
     job.generator = SimpleNamespace(
         tokenizer=_Tokenizer(),
@@ -122,3 +132,89 @@ def test_complete_banned_string_is_still_suppressed():
     assert job.full_completion == ""
     assert len(job.sequences[0].sequence_ids) == 1
     assert job.new_tokens == 0
+
+
+def test_stop_string_completed_at_max_new_tokens():
+    job = _make_job(max_new_tokens=2, stop_conditions=["b"], banned_strings=None)
+    r1 = _sample(job, 0)
+    assert r1["text"] == "a"
+    assert r1["eos"] is False
+
+    final = _sample(job, 1)
+    assert final["eos"] is True
+    assert final["eos_reason"] == "stop_string"
+    assert final["eos_triggering_string"] == "b"
+    assert "text" not in final
+    assert final["full_completion"] == "a"
+    assert final["held"]["text"] == "b"
+
+    # Multi-token stop string completed on the last allowed token
+    job2 = _make_job(max_new_tokens=2, stop_conditions=["ab"], banned_strings=None)
+    assert "text" not in _sample(job2, 0)
+    final2 = _sample(job2, 1)
+    assert final2["eos"] is True
+    assert final2["eos_reason"] == "stop_string"
+    assert final2["eos_triggering_string"] == "ab"
+    assert "text" not in final2
+    assert final2["full_completion"] == ""
+    assert final2["held"]["text"] == "ab"
+
+
+def test_partial_stop_string_flushes_at_max_new_tokens():
+    job = _make_job(max_new_tokens=2, stop_conditions=["abc"], banned_strings=None)
+    assert "text" not in _sample(job, 0)
+    final = _sample(job, 1)
+
+    assert final["eos"] is True
+    assert final["eos_reason"] == "max_new_tokens"
+    assert final["text"] == "ab"
+    assert final["full_completion"] == "ab"
+    assert final["new_tokens"] == 2
+
+
+def test_banned_string_completed_at_max_new_tokens_rewinds():
+    job = _make_job(max_new_tokens=3, stop_conditions=None, banned_strings=["abc"])
+    assert "text" not in _sample(job, 0)
+    assert "text" not in _sample(job, 1)
+    rewound = _sample(job, 3)
+
+    assert rewound["eos"] is False
+    assert rewound["suppressed_text"] == "abc"
+    assert rewound["suppressed_tokens"].tolist() == [[0, 1, 3]]
+    assert job.new_tokens == 0
+    assert job.full_completion == ""
+
+    r = _sample(job, 4)
+    assert r["eos"] is False
+    assert r["text"] == "x"
+    assert job.new_tokens == 1
+
+
+def test_partial_banned_string_flushes_at_max_new_tokens():
+    job = _make_job(max_new_tokens=2, stop_conditions=None, banned_strings=["abc"])
+    assert "text" not in _sample(job, 0)
+    final = _sample(job, 1)
+
+    assert final["eos"] is True
+    assert final["eos_reason"] == "max_new_tokens"
+    assert final["text"] == "ab"
+    assert final["full_completion"] == "ab"
+    assert job.checkpoint is None
+
+
+def test_stop_string_completed_on_end_filter():
+    class _EndOnB:
+        def feed(self, token):
+            return token == 1
+        def rewind(self, n):
+            pass
+
+    job = _make_job(max_new_tokens=10, stop_conditions=["b"], banned_strings=None, filters=[_EndOnB()])
+    assert _sample(job, 0)["text"] == "a"
+    final = _sample(job, 1)
+
+    assert final["eos"] is True
+    assert final["eos_reason"] == "stop_string"
+    assert final["eos_triggering_string"] == "b"
+    assert "text" not in final
+    assert final["full_completion"] == "a"
