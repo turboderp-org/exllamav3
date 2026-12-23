@@ -537,6 +537,17 @@ samples from the same distribution. Stacks the collapse does not recognize fall 
 step-by-step path by design. Set to `0` to disable collapsing entirely, e.g. for A/B validation
 against the reference implementation.
 
+## Speculative decoding
+
+### `EXL3_SPEC_MODE` (default: `standard`)
+
+Sampling mode for speculative decoding (also settable via `spec_mode` on `Generator`/`Job`):
+
+- `standard`: sequential per-job RNG (default upstream behavior).
+- `ze`: exact Zero-Entropy Speculation (arXiv:2612.25280). Requires a fixed `seed`; each sampled
+  position derives its Gumbel-max seed from `(seed, absolute position)` via Philox 4x32-10, so
+  drafted runs reproduce taped plain decoding token for token.
+
 ## CPU MoE offload
 
 Experimental: `-mcl`/`--moe_cpu_offload` (main model) and `-dmcl`/`--draft_moe_cpu_layers`

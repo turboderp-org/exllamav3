@@ -290,3 +290,25 @@ def test_sparse_head_drafting_is_lossless(case, model_registry, device):
     assert st["lookups"] > 0 and st["rounds"] > 0 and st["probes"] > 0, st
     assert st["active"] > 0 and torch.equal(sh.member[sh.cols[:st["active"]]], torch.arange(st["active"], device = sh.device))
     assert_greedy_equivalent(ref_tokens, ref_logits, tokens, NEAR_TIE, tag = f"{case}-sparse-head")
+
+
+@pytest.mark.parametrize("case", ["dflash"])
+@torch.inference_mode()
+def test_ze_taped_sampling_is_exact_with_draft(case, model_registry, device):
+    from exllamav3.generator.sampler import ComboSampler
+
+    entry = model_registry.get("dense-8b")
+    if not entry.available or not entry.draft or not model_registry.get(entry.draft).available:
+        pytest.skip("dflash target/draft not available")
+    draft_dir = model_registry.get(entry.draft).path
+    with load_model(entry.path, device, "-dm", draft_dir) as lm:
+        ids = lm.tokenizer.encode(REFERENCE_TEXT, add_bos=True)[:, :PROMPT_TOKENS]
+        sampler = ComboSampler(temperature=1.0, top_k=64, top_p=0.95)
+        plain = lm.generator(draft_model=None, draft_cache=None, ngram_match_min=0,
+                             hybrid_draft_tokens=0, spec_mode="ze")
+        ref_tokens, _, _ = greedy(plain, ids, NEW_TOKENS, sampler=sampler, seed=1234, spec_mode="ze")
+        del plain
+        gen = lm.generator(spec_mode="ze")
+        tokens, _, events = greedy(gen, ids, NEW_TOKENS, sampler=sampler, seed=1234, spec_mode="ze")
+    assert tokens == ref_tokens, "ZE taped drafted run diverged from taped plain run"
+    assert events.get("eos", {}).get("accepted_draft_tokens", 0) > 0, "no draft tokens accepted"

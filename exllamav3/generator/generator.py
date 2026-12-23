@@ -82,6 +82,7 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
+        spec_mode: str | None = None,
         **kwargs
     ):
         """
@@ -312,6 +313,10 @@ class Generator:
         self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens)
         self.dynamic_draft = dynamic_draft_tokens and self.num_draft_tokens > 0
         self.draft_max_rows = max(0, draft_max_rows or 0)
+        # Speculative-decoding mode: "standard" (sequential RNG) or "ze" (exact taped sampling)
+        self.spec_mode = spec_mode or os.environ.get("EXL3_SPEC_MODE", "standard")
+        if self.spec_mode not in ("standard", "ze"):
+            raise ValueError(f"unknown spec_mode {self.spec_mode!r} (expected standard|ze)")
         self._draft_window_last = None
         self.record_draft_stats = record_draft_stats
         max_q_size = max(self.max_draft_tokens + 1, max_q_size)
@@ -2244,7 +2249,7 @@ class Generator:
                 else:
                     staged = []
                     for i in range(W):
-                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        sampled = job.receive_logits(job_logits[:, i:i + 1, :], position_offset = i)
                         is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                         if is_cuda:
                             pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
@@ -2278,8 +2283,12 @@ class Generator:
                     if staged is not None:
                         (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
                     else:
+                        # position_offset=0: receive_sample has already appended
+                        # each accepted token, so len(sequence_ids) already
+                        # includes position i. (Pass 1 uses offset i because
+                        # nothing has been appended there yet.)
                         next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
-                            token_logits,
+                            token_logits, position_offset = 0,
                         )
                     eos, sampled_token, rq = job.receive_sample(
                         token_logits,
@@ -2360,7 +2369,7 @@ class Generator:
                             job.prepare_logit_mask()
                             job.prepare_sampling_past_ids()
 
-                if staged is not None and positions_used < W:
+                if staged is not None and positions_used < W and not job.tape_enabled:
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
                     # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
                     # continues exactly as it would have on the serial loop
@@ -2830,6 +2839,7 @@ class Generator:
                 embeddings = embeddings[idx] or [],
                 max_rq_tokens = max_rq_tokens,
                 stop_on_loop = stop_on_loop,
+                spec_mode = getattr(self, "spec_mode", "standard"),
             )
 
             if seed is not None: seed += 1

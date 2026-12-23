@@ -8,11 +8,13 @@ import numpy as np
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
 import math
+import os
 import random
 import time
 from ..ext import exllamav3_ext as ext
 from .loop_detect import LoopDetector
 from .sampler import Sampler, DefaultSampler
+from .sampler.tape import tape_rand_u32
 from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
@@ -74,6 +76,7 @@ class Job:
         stop_on_loop: bool | dict | tuple = False,
         cache_salt: str | None = None,
         rq_state: dict | None = None,
+        spec_mode: str | None = None,
         **kwargs
     ):
         """
@@ -205,6 +208,11 @@ class Job:
         self.held_logits = rq_state.get("held_logits")
         self.full_completion = rq_state.get("full_completion", "")
         self.seed = seed
+        # Speculative-decoding mode: "standard" (sequential RNG) or "ze" (exact taped sampling).
+        self._spec_mode_explicit = spec_mode is not None
+        self.spec_mode = spec_mode or os.environ.get("EXL3_SPEC_MODE", "standard")
+        if self.spec_mode not in ("standard", "ze"):
+            raise ValueError(f"unknown spec_mode {self.spec_mode!r} (expected standard|ze)")
 
         # Prepare sequences
         if not isinstance(input_ids, list):
@@ -750,9 +758,15 @@ class Job:
         return next_token
 
 
+    @property
+    def tape_enabled(self) -> bool:
+        """Taped sampling is active: ZE mode with a fixed seed."""
+        return self.spec_mode == "ze" and self.seed is not None
+
     def receive_logits(
         self,
         logits: torch.Tensor,
+        position_offset: int = 0,
     ):
         # TODO: (cfg)
         # assert logits.shape[0] == len(self.sequences) == (2 if self.gen_settings.cfg_scale is not None else 1)
@@ -778,10 +792,18 @@ class Job:
         if self.forced_ids is not None and self.new_tokens >= 0:
             next_token = self._pop_forced_token(logits.device)
         else:
+            if self.tape_enabled:
+                # Position-derived noise: plain decode and M=k verification
+                # sample the same position with the same rand_u32, so the
+                # Gumbel-max race (and hence ZE verification) is exact.
+                position = len(self.sequences[0].sequence_ids) + position_offset
+                rand_u32 = tape_rand_u32(self.seed, position)
+            else:
+                rand_u32 = self.rng.randint(0, (1<<32)-1)
             next_token = self.sampler.forward(
                 logits,
                 self.current_device_ids,
-                self.rng.randint(0, (1<<32)-1),
+                rand_u32,
                 self.generator.tokenizer,
                 logit_mask = self.device_logit_mask
             )
@@ -1305,6 +1327,8 @@ class Job:
             max_rq_tokens = self.orig_max_rq_tokens,
             stop_on_loop = self.stop_on_loop,
             cache_salt = self.cache_salt,
+            seed = self.seed,
+            spec_mode = self.spec_mode,
             rq_state = rq_state,
         )
 
@@ -1323,6 +1347,8 @@ class Job:
         """
 
         # Attach to generator
+        if not getattr(self, "_spec_mode_explicit", False):
+            self.spec_mode = getattr(generator, "spec_mode", self.spec_mode)
         self.serial_number = serial_number
         self.generator = generator
         self.pagetable = generator.pagetable
