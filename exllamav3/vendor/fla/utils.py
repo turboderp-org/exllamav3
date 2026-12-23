@@ -32,6 +32,18 @@ SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).
 autotune_cache_kwargs = {"cache_results": True} if SUPPORTS_AUTOTUNE_CACHE else {}
 
 
+def rocm_fla_tune() -> bool:
+    """EXL3_ROCM_FLA_TUNE (ROCm only, default enabled): `0` restores the upstream CUDA
+    autotune candidate lists on AMD devices, for in-process A/B benchmarking against the
+    compact ROCm lists (see device_configs). Read per call so a benchmark can flip it
+    without a restart; the flag is part of the DeviceAutotune tuner key, so the two arms
+    keep separate winner tables in memory. Triton's on-disk autotune cache is keyed on the
+    kernel name and the key args only, not on this flag: benchmark one arm per process or
+    point TRITON_CACHE_DIR somewhere else per arm, so a persisted winner of one arm is not
+    served to the other."""
+    return os.environ.get("EXL3_ROCM_FLA_TUNE", "1").strip() != "0"
+
+
 class DeviceAutotune(triton.KernelInterface):
     """
     triton.autotune keeps one in-memory table of winning configs per kernel, keyed on the key
@@ -70,12 +82,15 @@ class DeviceAutotune(triton.KernelInterface):
         if idx is None:
             idx = torch.cuda.current_device()
         kind = device_kind(idx)
-        tuner = self._tuners.get(kind.key)
+        # on AMD the EXL3_ROCM_FLA_TUNE arm gets its own tuner, so toggling the A/B switch
+        # mid-process benches and keeps winners per arm instead of overwriting one table
+        key = (kind.key + (rocm_fla_tune(),)) if kind.amd else kind.key
+        tuner = self._tuners.get(key)
         if tuner is None:
             kw = self._kwargs
             if callable(kw["configs"]):
                 kw = {**kw, "configs": kw["configs"](kind)}
-            tuner = self._tuners[kind.key] = triton.autotune(**kw)(self.fn)
+            tuner = self._tuners[key] = triton.autotune(**kw)(self.fn)
         return tuner
 
     def run(self, *args, **kwargs):
@@ -86,6 +101,17 @@ def autotune(**kwargs):
     """Drop-in for triton.autotune (same keyword arguments) with a per-device-kind config table;
     configs may be a callable of the DeviceKind"""
     return lambda fn: DeviceAutotune(fn, kwargs)
+
+
+def device_configs(cuda, rocm):
+    """configs= callable for autotune(): the upstream CUDA candidate list on NVIDIA (and on
+    AMD with EXL3_ROCM_FLA_TUNE=0, the A/B baseline), the compact ROCm list on AMD with the
+    switch on. CUDA kernels keep their candidate lists bit-for-bit either way. Both
+    arguments may be a config list or a callable of the DeviceKind."""
+    def _configs(dev):
+        c = rocm if dev.amd and rocm_fla_tune() else cuda
+        return c(dev) if callable(c) else c
+    return _configs
 
 
 @functools.cache
@@ -157,6 +183,9 @@ class DeviceKind:
         self.key = (p.name, p.major, p.minor)
         self.major, self.minor = p.major, p.minor
         self.max_shared_mem = get_max_shared_mem(idx)
+        self.amd = IS_AMD
+        # RDNA (consumer/workstation: gfx11 major 11, gfx12 major 12) as opposed to CDNA
+        self.rdna = IS_AMD and p.major in (11, 12)
         self.hopper = IS_NVIDIA and p.major == 9
         self.blackwell = IS_NVIDIA and p.major in (10, 12)
         # Triton before 3.8 races at 8 warps on Blackwell (triton-lang/triton#10590,

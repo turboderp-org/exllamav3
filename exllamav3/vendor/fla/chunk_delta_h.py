@@ -14,6 +14,39 @@ from .index import prepare_chunk_offsets
 from .op import exp2
 from .utils import autotune_cache_kwargs
 from .utils import autotune
+from .utils import device_configs
+
+
+def _cuda_configs(dev):
+    # upstream candidate list, kept bit-for-bit for NVIDIA (and as the EXL3_ROCM_FLA_TUNE=0
+    # A/B baseline on AMD)
+    return [
+        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in ([2] if dev.blackwell else [2, 4, 8])
+        for num_stages in ([2, 3, 4] if dev.shared_mem('ampere') else [2, 1])
+        for BV in ([32, 64] if dev.shared_mem('ada') else [32])
+    ] + ([
+        # sm_75 (Turing): num_warps=8 is ~4x faster than 2/4 for the sequential chunk
+        # recurrence (measured 9.8 ms -> 2.5 ms per GDN layer at T=1792 on a 2080 Ti)
+        triton.Config({'BV': 64}, num_warps=8, num_stages=1),
+    ] if not dev.shared_mem('ada') else [])
+
+
+# (BV, num_warps, waves_per_eu); all num_stages=1 (wpe == 0 omits the hint; see chunk_o.py).
+# BV=32 / BV=64 with num_warps=4/8 and waves_per_eu=2 keep the [64, BV] fp32 state tiles
+# resident without spilling on RDNA4.
+def _rocm_configs(dev):
+    return [
+        triton.Config({'BV': BV, **({'waves_per_eu': wpe} if wpe else {})}, num_warps=nw, num_stages=1)
+        for BV, nw, wpe in [
+            (16, 2, 2),
+            (32, 4, 0),
+            (32, 4, 2),
+            (32, 8, 0),
+            (64, 4, 2),
+            (64, 8, 2),
+        ]
+    ]
 
 
 @triton.heuristics({
@@ -25,16 +58,7 @@ from .utils import autotune
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @autotune(
-    configs=lambda dev: [
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in ([2] if dev.blackwell else [2, 4, 8])
-        for num_stages in ([2, 3, 4] if dev.shared_mem('ampere') else [2, 1])
-        for BV in ([32, 64] if dev.shared_mem('ada') else [32])
-    ] + ([
-        # sm_75 (Turing): num_warps=8 is ~4x faster than 2/4 for the sequential chunk
-        # recurrence (measured 9.8 ms -> 2.5 ms per GDN layer at T=1792 on a 2080 Ti)
-        triton.Config({'BV': 64}, num_warps=8, num_stages=1),
-    ] if not dev.shared_mem('ada') else []),
+    configs=device_configs(_cuda_configs, _rocm_configs),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )

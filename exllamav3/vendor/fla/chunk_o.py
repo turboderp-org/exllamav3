@@ -13,15 +13,13 @@ from .index import prepare_chunk_indices
 from .op import exp2
 from .utils import autotune_cache_kwargs
 from .utils import autotune
+from .utils import device_configs
 
 
-@triton.heuristics({
-    'USE_G': lambda args: args['g'] is not None,
-    'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@autotune(
-    configs=lambda dev: ([] if dev.warp8_race else [
+def _cuda_configs(dev):
+    # upstream candidate list, kept bit-for-bit for NVIDIA (and as the EXL3_ROCM_FLA_TUNE=0
+    # A/B baseline on AMD)
+    return ([] if dev.warp8_race else [
         triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=3),
         triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=2),
         triton.Config({'BK': 64, 'BV': 64}, num_warps=8, num_stages=2),
@@ -36,7 +34,35 @@ from .utils import autotune
         triton.Config({'BK': 16, 'BV': 64}, num_warps=8, num_stages=3),
         triton.Config({'BK': 32, 'BV': 64}, num_warps=8, num_stages=3),
         triton.Config({'BK': 64, 'BV': 64}, num_warps=8, num_stages=1),
-    ] if not dev.shared_mem('ada') else []),
+    ] if not dev.shared_mem('ada') else [])
+
+
+# (BK, BV, num_warps, waves_per_eu); all num_stages=1 (wpe == 0 omits the hint so Triton uses its
+# default register allocation; waves_per_eu=1 was measured slower on RDNA4). RDNA4 (gfx12) has
+# 64 KB LDS per CU, where num_stages >= 2 inflates LDS and cold-compile time; (BK=64, BV=128,
+# num_warps=4, num_stages=1) beats the upstream CUDA winner by ~20% on gfx1201.
+def _rocm_configs(dev):
+    return [
+        triton.Config({'BK': BK, 'BV': BV, **({'waves_per_eu': wpe} if wpe else {})}, num_warps=nw, num_stages=1)
+        for BK, BV, nw, wpe in [
+            (64, 128, 4, 0),
+            (64, 128, 4, 2),
+            (64, 128, 8, 0),
+            (64, 64, 4, 0),
+            (64, 64, 4, 2),
+            (128, 64, 4, 0),
+            (32, 64, 4, 2),
+        ]
+    ]
+
+
+@triton.heuristics({
+    'USE_G': lambda args: args['g'] is not None,
+    'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@autotune(
+    configs=device_configs(_cuda_configs, _rocm_configs),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )

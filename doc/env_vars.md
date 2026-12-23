@@ -174,6 +174,19 @@ The prefill short convolution reads the projection output in place (token-major,
 dtype) instead of a transposed bf16 copy of it. Same kernel arithmetic; a bf16 projection is
 bit-identical to the copy, an fp16 one skips its bf16 rounding. Set to `0` for the copy.
 
+### `EXL3_ROCM_FLA_TUNE` (default: `1`, ROCm only)
+
+ROCm-only A/B switch for the compact Triton autotune candidate lists of the four vendored
+GDN chunked-prefill kernels (`exllamav3/vendor/fla/`: `chunk_fwd_kernel_o`,
+`chunk_gated_delta_rule_fwd_kernel_h_blockdim64`, `chunk_gated_delta_rule_fwd_kkt_solve_kernel`,
+`recompute_w_u_fwd_kernel`). On (default) AMD devices bench compact ROCm lists (24 configs
+total vs 45 upstream: `num_stages = 1` for `chunk_o` / `chunk_delta_h` / `recompute_w_u`,
+`num_stages = 1..2` for `kkt_solve`, default or `waves_per_eu = 2`, and RDNA4-tuned tiles).
+Set to `0` to restore the unmodified upstream CUDA candidate lists as the A/B baseline. The
+in-memory winner tables of the two arms are kept apart; Triton's on-disk autotune cache is
+not keyed on the switch, so benchmark one arm per process or give each arm its own
+`TRITON_CACHE_DIR`. No effect on NVIDIA.
+
 ### `EXL3_PLE_SUB_CHUNK` (default: `1024`)
 
 Prefill of the PLE (n-gram) layer runs its fused stream pass in row slabs of this many tokens,

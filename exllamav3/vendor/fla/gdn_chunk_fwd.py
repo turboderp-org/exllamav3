@@ -17,6 +17,7 @@ from .op import exp2
 from .utils import IS_TF32_SUPPORTED
 from .utils import autotune_cache_kwargs
 from .utils import autotune
+from .utils import device_configs
 
 if IS_TF32_SUPPORTED:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32')
@@ -24,18 +25,41 @@ else:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('ieee')
 
 
-@triton.heuristics({
-    'USE_G': lambda args: args['g'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@autotune(
-    configs=[
+def _cuda_configs():
+    # upstream candidate list, kept bit-for-bit for NVIDIA (and as the EXL3_ROCM_FLA_TUNE=0
+    # A/B baseline on AMD)
+    return [
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]
         for num_warps in [1, 2, 4]
         for num_stages in [2, 3]
         if not (BK == 128 and num_stages == 3)
-    ],
+    ]
+
+
+# (BK, num_warps, num_stages, waves_per_eu); wpe == 0 omits the hint. Unlike chunk_o /
+# chunk_delta_h, kkt_solve benefits from num_stages=2 at BK=64, num_warps=2 on RDNA4 while
+# keeping the candidate count small (6 vs 15 upstream).
+def _rocm_configs(dev):
+    return [
+        triton.Config({'BK': BK, **({'waves_per_eu': wpe} if wpe else {})}, num_warps=nw, num_stages=ns)
+        for BK, nw, ns, wpe in [
+            (32, 2, 1, 0),
+            (64, 2, 1, 2),
+            (64, 2, 2, 0),
+            (64, 2, 2, 2),
+            (64, 4, 1, 2),
+            (128, 4, 1, 2),
+        ]
+    ]
+
+
+@triton.heuristics({
+    'USE_G': lambda args: args['g'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@autotune(
+    configs=device_configs(lambda dev: _cuda_configs(), _rocm_configs),
     key=['H', 'HV', 'K', 'BC'],
     **autotune_cache_kwargs,
 )
