@@ -997,9 +997,14 @@ class Job:
             results_.append(r)
             return emit_eos, next_token, requeue_now
 
+        # End on stop tokens before buffering the stop token itself, so any held prefix
+        # (banned-string, stop-string, or incomplete UTF-8) flushes without emitting the stop token
+        if next_token_i in self.stop_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "stop_token", stop_token = next_token_i)
+
         # Decode and buffer output
         id_to_piece = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
-        new_text = id_to_piece[next_token.item()]
+        new_text = id_to_piece[next_token_i]
 
         if self.new_tokens == 0:
             unhealed = id_to_piece[self.prefix_token[0].item()]
@@ -1016,12 +1021,6 @@ class Job:
         if self.return_logits:
             # (a head's output can be wider than the generator's padded vocabulary)
             self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
-
-        token = next_token.item()
-
-        # End on stop tokens
-        if token in self.stop_tokens:
-            return emit(results, emit_eos = True, eos_reason = "stop_token", stop_token = token)
 
         # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
         # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
