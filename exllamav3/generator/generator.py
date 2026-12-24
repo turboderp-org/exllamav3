@@ -1401,6 +1401,14 @@ class Generator:
                     kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
             target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
+            step_seqlens = None
+        else:
+            # Pre-stage one pinned row per draft step so the host never mutates cache_seqlens in place
+            # while an async HtoD copy from the previous step is still in flight
+            n_steps = 1 if block else window
+            step_seqlens = self._staging("draft_step_seqlens", n_steps, batch_size)
+            for i in range(n_steps):
+                torch.add(cache_seqlens, i, out = step_seqlens[i])
         for idx in range(1 if block else window):
             params = {
                 "target_hidden": temp_hidden,
@@ -1408,7 +1416,7 @@ class Generator:
                 "attn_mode": "flash_attn",
                 "block_table": block_index,
                 "cache": self.cache if target_kv else self.draft_cache,
-                "cache_seqlens": kv_seqlens if target_kv else cache_seqlens,
+                "cache_seqlens": kv_seqlens if target_kv else step_seqlens[idx],
                 "draft_step": idx,   # heads specialized per depth pick their head from this
                 "sparse_head": self._sparse_flag,
             }
@@ -1433,7 +1441,6 @@ class Generator:
             # Without a row from the sparse head, the next step looks the token up in the embedding table,
             # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
             batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
-            cache_seqlens += 1
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
