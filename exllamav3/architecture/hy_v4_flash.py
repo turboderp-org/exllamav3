@@ -155,13 +155,23 @@ class HyV4FlashConfig(Config):
             return
         self.dfly_mask_token_id = self.read_cfg(int, "dfly_mask_token_id", no_default)
         self.dfly_local_window = self.read_cfg(int, "dfly_context_local_window", None)
-        self.dfly_block_size = self.read_cfg(int, "speculative_config->num_speculative_tokens", 5)
-        # Acceptance predictor for the dynamic draft length, when the directory carries it
-        self.dfly_confidence_head = self.stc.has_tensor(f"{dk}.confidence_head.proj.weight")
-        self.assert_cfg(str, "dfly_mtp_fusion", "slot0", True)
-        self.assert_cfg(bool, "dfly_enable_hidden_correction", True, True)
+        self.dfly_rms_norm_eps = self.read_cfg(float, "dfly_rms_norm_eps", self.rms_norm_eps)
+        self.dfly_mtp_fusion = self.read_cfg(str, "dfly_mtp_fusion", "slot0")
+        assert self.dfly_mtp_fusion in ("slot0", "fuse012"), \
+            f"HyV4Flash DFly: unsupported dfly_mtp_fusion={self.dfly_mtp_fusion!r}"
+        self.dfly_sample_from_anchor = self.read_cfg(bool, "dfly_sample_from_anchor", False)
+        self.dfly_enable_hidden_correction = self.read_cfg(bool, "dfly_enable_hidden_correction", True)
+        self.dfly_enable_logit_correction = self.read_cfg(bool, "dfly_enable_logit_correction", False)
+        assert self.dfly_enable_hidden_correction != self.dfly_enable_logit_correction, \
+            "HyV4Flash DFly: expected exactly one of dfly_enable_hidden_correction or dfly_enable_logit_correction"
         self.assert_cfg(bool, "dfly_enable_ihc", False, True)
         self.assert_cfg(str, "dfly_mlp_type", "dense", True)
+        # Acceptance predictor for the dynamic draft length, when the directory carries it
+        self.dfly_confidence_head = self.stc.has_tensor(f"{dk}.confidence_head.proj.weight")
+        self.dfly_confidence_head_with_lc = (
+            self.dfly_confidence_head and self.dfly_enable_logit_correction and
+            self.read_cfg(bool, "dfly_confidence_head_with_lc", False)
+        )
         # The MLP widths are not in the config; a projection's input side gives them, as the weight's
         # second dimension or the length of a quantized tensor's input scales
         def in_features(key: str, default: int) -> int:
@@ -174,6 +184,21 @@ class HyV4FlashConfig(Config):
             in_features(f"{dk}.0.mlp.down_proj", self.intermediate_size)
         self.dfly_correction_size = self.read_cfg(int, "dfly_hidden_correction_intermediate_size", None) or \
             in_features(f"{dk}.hidden_correction.down_proj", self.hidden_size)
+        self.dfly_logit_correction_size = self.read_cfg(int, "dfly_logit_correction_intermediate_size", None) or \
+            in_features(f"{dk}.logit_correction.down_proj", self.hidden_size)
+        self.dfly_logit_correction_rank = self.read_cfg(int, "dfly_logit_correction_rank", None) or \
+            in_features(f"{dk}.logit_correction.out_proj", 128)
+        self.dfly_logit_correction_num_slots = self.read_cfg(int, "dfly_logit_correction_num_slots", None)
+        if self.dfly_logit_correction_num_slots is None and self.dfly_enable_logit_correction:
+            meta = self.stc.get_tensor_meta(f"{dk}.logit_correction.slot_scale")
+            if meta is not None:
+                self.dfly_logit_correction_num_slots = meta[f"{dk}.logit_correction.slot_scale"]["shape"][0]
+        default_draft = (
+            self.dfly_logit_correction_num_slots
+            if self.dfly_enable_logit_correction and self.dfly_logit_correction_num_slots
+            else self.read_cfg(int, "dfly_block_size", 5)
+        )
+        self.dfly_block_size = self.read_cfg(int, "speculative_config->num_speculative_tokens", default_draft)
 
     def engram_multipliers(self, idx: int, compressed_vocab_size: int) -> list:
         """The odd multipliers a layer's n-grams are mixed with: numpy's default generator seeded per layer
