@@ -944,7 +944,10 @@ stall and the OOM killer picks a victim, and pinned pages cannot be reclaimed at
 that only take RAM for the pages actually written, so for those the guard runs on the bytes
 written, in 256 MiB steps, rather than on each whole 1 GiB chunk: a model whose experts fit no
 longer fails on its last, mostly empty chunk. Pinned (shared memfd, hugetlb) and Windows chunks
-are committed up front and keep the per-chunk check.
+are committed up front and keep the per-chunk check. When multi-NUMA offload
+(`EXL3_MOE_CPU_NUMA_NODES`) binds workers to individual Linux NUMA nodes, each node's chunk
+allocations are also checked against that node's `/sys/devices/system/node/node<N>/meminfo`
+free + reclaimable memory using this reserve (defaulting to `1024` MiB per node when unset).
 
 ### `EXL3_MOE_CPU_LOAD_BATCH` (default: `32`)
 
@@ -1099,6 +1102,37 @@ Comma-separated list of logical processor indices (e.g. `1,3,5`) to pin the host
 CPU MoE offload starts, overriding the automatic placement from `EXL3_MOE_HOST_CORES` (including
 when `EXL3_MOE_HOST_CORES=0` or on non-SMT hybrid CPUs). Invalid values print a notice and leave
 the host unpinned. On Windows, indices must fall within a single 64-LP processor group (`0..63`).
+
+### `EXL3_MOE_CPU_NUMA_NODES` (default: unset)
+
+Experimental (Linux). Default for `Config.infer_params.moe_cpu_numa_nodes` (`-mcn` /
+`--moe_cpu_numa_nodes` in `model_init`). Runs CPU-offloaded MoE experts tensor-parallel
+(N-split along the intermediate dimension) across `2..8` worker processes — one per NUMA node —
+so each worker loads, binds (`set_mempolicy(MPOL_BIND)`), and reads only its `1/W` weight slice
+from local DRAM while the GPU sums the partial outputs in `moe_split_collect_add` and reassembles
+slices via `moe_unswizzle_trellis_nsplit` during streamed prefill and dynamic promote/demote.
+Works with both whole-layer (`-mcl`) and per-layer split (`-mcs`) offload, staged or pinned arena
+(`-mcpa`); requires `intermediate_size % 128 == 0` and `intermediate_size >= 128 * W`.
+
+Accepted values:
+- unset / empty: disabled; keeps the single-worker path unchanged.
+- `all`: discovers available Linux NUMA nodes (honoring the process's CPU affinity mask) and uses
+  up to 8 of them; falls back to the single-worker path with a notice if fewer than 2 nodes are
+  available.
+- `0,1` (comma-separated node IDs, 2..8): uses those explicit NUMA nodes.
+- `faux:N` (`N` in `2..8`): simulates `N` virtual NUMA nodes on a single-node CPU by partitioning
+  its physical cores across `N` workers without `MPOL_BIND`, for testing the multi-worker path on
+  single-socket machines.
+
+The host process's reserved core (`EXL3_MOE_HOST_CORES`) is placed on the GPU's local NUMA node
+when it is among the active nodes. Explicit thread counts (`-mclt` / `EXL3_MOE_CPU_THREADS`) are
+divided across the `W` workers.
+
+### `EXL3_MOE_FAUX_NUMA` (default: unset)
+
+Integer `2..8`. When `EXL3_MOE_CPU_NUMA_NODES=all` (or `-mcn all`) is set, redirects node
+discovery to `faux:N` (simulating `N` virtual NUMA nodes on a single-node CPU). Ignored when
+`moe_cpu_numa_nodes` is unset, an explicit node list, or already `faux:N`.
 
 ### `EXL3_MOE_HANDOFF_PROF` (default: unset)
 
