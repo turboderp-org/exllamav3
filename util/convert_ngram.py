@@ -95,10 +95,7 @@ def main():
                 deq = reader.dequant(idx, dev, out_dtype = torch.float)
             finally:
                 reader.close()
-            src = torch.cat([source.read_rows(i, i + 1) for i in idx.tolist()]).to(dev)
-            if source.row_filter is not None:
-                src = source.row_filter(src)
-            src = src.float()
+            src = source.decode_rows(torch.cat([source.read_rows(i, i + 1) for i in idx.tolist()]).to(dev))
             err_sq = (deq - src).square().sum().item()
             src_sq = src.square().sum().item()
             total_err_sq += err_sq

@@ -264,8 +264,8 @@ class NgramSource:
         """
         model_dir: read the tensor locations from its model.safetensors.index.json; or
         file_map: tensor name -> file path. prefix: the embedding module's key, found by its shard
-        tensors when omitted. row_filter: applied to source rows (on the device, source dtype) before
-        they are encoded, for tables the model reads through a transform
+        tensors when omitted. row_filter: applied to float32 source rows (on the device, after any
+        weight_scale) before they are encoded, for tables the model reads through a transform
         """
         self.model_dir = model_dir
         if file_map is None:
@@ -298,6 +298,14 @@ class NgramSource:
         self.row_dim = row_dim
         assert shape[1] == row_dim, f"{prefix}: rows are {shape[1]} wide, expected {row_dim}"
         self.num_rows = self.rows_per_shard * len(self.shard_keys)
+        self.weight_scale = None
+        ws_key = f"{prefix}.weight_scale"
+        if ws_key in file_map:
+            with safe_open(file_map[ws_key], framework = "pt") as f:
+                ws = f.get_tensor(ws_key)
+            assert ws.is_floating_point() and ws.numel() == 1, \
+                f"{ws_key}: expected scalar float weight_scale, got shape {tuple(ws.shape)} dtype {ws.dtype}"
+            self.weight_scale = float(ws.float().item())
 
         if head_vocab_sizes is not None:
             self.head_vocab_sizes = torch.tensor(head_vocab_sizes, dtype = torch.long)
@@ -335,12 +343,18 @@ class NgramSource:
             start += hi - lo
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
-    def rows_on(self, start: int, end: int, device) -> torch.Tensor:
-        """The rows as the model reads them, float on the device"""
-        rows = self.read_rows(start, end).to(device)
+    def decode_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        """Decode raw stored rows to float, applying any per-tensor weight_scale and row_filter."""
+        rows = rows.float()
+        if self.weight_scale is not None:
+            rows = rows * self.weight_scale
         if self.row_filter is not None:
             rows = self.row_filter(rows)
         return rows.float()
+
+    def rows_on(self, start: int, end: int, device) -> torch.Tensor:
+        """The rows as the model reads them, float on the device"""
+        return self.decode_rows(self.read_rows(start, end).to(device))
 
     def head_of_rows(self, start: int, end: int, device) -> torch.Tensor:
         idx = torch.arange(start, end, device = device)
@@ -726,6 +740,22 @@ class NgramTableReader:
         return dequant_rows(packed, self.K, self._codebook(device), bias).to(out_dtype)
 
 
+def _is_fixed_width_ngram_table(stc, key: str) -> bool:
+    """
+    Fixed-width FP8 n-gram tables paired with a per-block E8M0 .scale table (DeepSeek-V4.1's
+    Engram layers) are copied unquantized. FP8 tables with a scalar .weight_scale (Qwen4-FP8)
+    dequantize to float and trellis-quantize normally.
+    """
+    name = f"{key}.shard_0.weight" if stc.has_tensor(f"{key}.shard_0.weight") else f"{key}.weight"
+    if not stc.has_tensor(name):
+        return False
+    name_stc = stc.find_stc(name)
+    dtype = name_stc.file_headers[name_stc.tensor_file_map[name]][name]["dtype"]
+    if dtype not in ("F8_E4M3", "F8_E5M2"):
+        return False
+    return stc.has_tensor(f"{key}.scale") or stc.has_tensor(f"{key}.shard_0.scale")
+
+
 def prepare_ngram_table_for_conversion(args: dict, config, model) -> str | None:
     """
     First conversion step for models with hashed n-gram embedding tables: produce the quantized
@@ -735,6 +765,7 @@ def prepare_ngram_table_for_conversion(args: dict, config, model) -> str | None:
     the model has no n-gram table.
     """
     from ..modules.ngram_embedding import NGramEmbedding
+    from ..modules.row_table import RowTable
 
     ngram_modules = [m for mod in model.modules for m in mod if isinstance(m, NGramEmbedding)]
     if not ngram_modules:
@@ -746,23 +777,6 @@ def prepare_ngram_table_for_conversion(args: dict, config, model) -> str | None:
     ngram_file = args.get("ngram_file")
     stc = config.stc
 
-    def source_dtype(m):
-        name = f"{m.key}.shard_0.weight" if stc.has_tensor(f"{m.key}.shard_0.weight") else f"{m.key}.weight"
-        return stc.file_headers[stc.tensor_file_map[name]][name]["dtype"]
-
-    fixed = [m.key for m in ngram_modules if source_dtype(m) in ("F8_E4M3", "F8_E5M2")]
-    if not ngram_file and fixed:
-        # Tables stored as one (fp8 + E8M0 scale) tensor each (DeepSeek-V4.1's Engram layers) have no
-        # trellis codec yet: they go into the output as they are, streamed file to file
-        assert len(fixed) == len(ngram_modules), "mixed n-gram table formats are not supported"
-        if args.get("ngram_bits"):
-            print(f" !! --ngram_bits ignored: {', '.join(fixed)} are fixed-width tables and are copied unquantized")
-        names = []
-        for prefix in fixed:
-            names += [f"{prefix}.weight"] + ([f"{prefix}.scale"] if stc.has_tensor(f"{prefix}.scale") else [])
-        copy_tensors_streamed(stc, names, out_path)
-        config.stc.add_tensor_files(out_path, warn_if_override = False)
-        return out_path
     if ngram_file:
         with open(ngram_file, "rb") as f:
             hlen = struct.unpack("<Q", f.read(8))[0]
@@ -777,6 +791,18 @@ def prepare_ngram_table_for_conversion(args: dict, config, model) -> str | None:
                 shutil.copyfile(ngram_file, out_path)
             else:
                 print(f" -- Pre-quantized n-gram table already in place")
+    elif fixed := [m.key for m in ngram_modules if _is_fixed_width_ngram_table(stc, m.key)]:
+        # Tables stored as (fp8 + per-block E8M0 scale) tensors (DeepSeek-V4.1's Engram layers)
+        # have no trellis codec yet: they go into the output as they are, streamed file to file
+        assert len(fixed) == len(ngram_modules), "mixed n-gram table formats are not supported"
+        if args.get("ngram_bits"):
+            print(f" !! --ngram_bits ignored: {', '.join(fixed)} are fixed-width tables and are copied unquantized")
+        names = []
+        for prefix in fixed:
+            w_table = RowTable.find(stc, prefix, "weight")
+            s_table = RowTable.find(stc, prefix, "scale")
+            names += w_table.keys + (s_table.keys if s_table is not None else [])
+        copy_tensors_streamed(stc, names, out_path)
     else:
         K = args.get("ngram_bits") or max(1, min(8, round(args["bits"])))
         devices = [int(d) for d in args["devices"].split(",")]
@@ -829,7 +855,7 @@ def ngram_sources_from_dir(model_dir: str) -> list[NgramSource]:
         name = f"{m.key}.shard_0.weight" if stc.has_tensor(f"{m.key}.shard_0.weight") else f"{m.key}.weight"
         if name not in stc.tensor_file_map:
             raise ValueError(f"Unquantized source tensor {name} not found in {model_dir}")
-        if stc.file_headers[stc.tensor_file_map[name]][name]["dtype"] in ("F8_E4M3", "F8_E5M2"):
+        if _is_fixed_width_ngram_table(stc, m.key):
             fixed.append(m.key)
     if fixed:
         raise ValueError(
