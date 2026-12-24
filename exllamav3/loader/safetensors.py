@@ -420,6 +420,7 @@ class SafetensorsCollection:
         self.metrics = STCMetrics()
         self.first_open_time = None
         self.disk_handles = []
+        self._slice_fds: dict[str, int] = {}
         self.checked_markers = set()
 
         self.tensor_files = []
@@ -633,6 +634,79 @@ class SafetensorsCollection:
         )
         self.disk_handles.append(handle)
         return handle
+
+
+    def read_tensor_slice(
+        self,
+        key: str,
+        dim: int,
+        start: int,
+        end: int,
+        optional: bool = False,
+        float2half: bool = False,
+    ) -> torch.Tensor | None:
+        """
+        Read slice [start:end] along axis `dim` (0 or 1) of a CPU tensor directly from disk,
+        without reading the rest of the tensor. Reuses one OS fd per safetensors file (closed
+        in close()) so loading thousands of sliced expert tensors never exhausts file descriptors.
+        """
+        if key not in self.tensor_file_map:
+            if not optional:
+                raise ValueError(f"Required tensor {key} not found in any *.safetensors file in {self.directory}")
+            return None
+        filename = self.tensor_file_map[key]
+        header = self.file_headers[filename]
+        h = header[key]
+        dtype, _, esize = convert_dtype(h["dtype"])
+        shape = list(h["shape"])
+        assert dim in (0, 1) and dim < len(shape), f"read_tensor_slice: invalid dim {dim} for shape {shape}"
+        assert 0 <= start <= end <= shape[dim], f"read_tensor_slice: slice [{start}:{end}] out of range for {shape}"
+
+        abs_offset = header["_header_offset"] + h["data_offsets"][0]
+        out_shape = list(shape)
+        out_shape[dim] = end - start
+        out = torch.empty(out_shape, dtype = dtype)
+        if out.numel() == 0:
+            return out.half() if (dtype == torch.bfloat16 or (float2half and dtype == torch.float)) else out
+
+        if os.name == "nt":
+            fd, transient = _win_open_ref(filename), True
+        else:
+            fd = self._slice_fds.get(filename)
+            if fd is None:
+                fd = os.open(filename, os.O_RDONLY)
+                self._slice_fds[filename] = fd
+            transient = False
+
+        def pread_exact(mv: memoryview, file_off: int):
+            pos = 0
+            n = len(mv)
+            while pos < n:
+                got = _win_pread_into(fd, mv[pos:], file_off + pos) if os.name == "nt" \
+                    else os.preadv(fd, [mv[pos:]], file_off + pos)
+                assert got > 0, f"short read from {filename}"
+                pos += got
+
+        mv_all = memoryview(out.view(torch.uint8).reshape(-1).numpy())
+        try:
+            if dim == 0:
+                row_bytes = math.prod(shape[1:]) * esize if len(shape) > 1 else esize
+                pread_exact(mv_all, abs_offset + start * row_bytes)
+            else:
+                inner_bytes = math.prod(shape[2:]) * esize if len(shape) > 2 else esize
+                full_row_bytes = shape[1] * inner_bytes
+                slice_bytes = (end - start) * inner_bytes
+                col_off = start * inner_bytes
+                for r in range(shape[0]):
+                    dst_off = r * slice_bytes
+                    pread_exact(mv_all[dst_off : dst_off + slice_bytes], abs_offset + r * full_row_bytes + col_off)
+        finally:
+            if transient:
+                _k32.CloseHandle(fd)
+
+        if dtype == torch.bfloat16 or (float2half and dtype == torch.float):
+            out = out.half()
+        return out
 
 
     def get_codebook_marker(self, key: str, value: int) -> torch.Tensor | None:
@@ -981,6 +1055,12 @@ class SafetensorsCollection:
         for h in self.disk_handles:
             h.close()
         self.disk_handles = []
+        for fd in self._slice_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._slice_fds = {}
         self.arena_snapshot = None
 
 
@@ -1266,6 +1346,16 @@ class VariantSafetensorsCollection(SafetensorsCollection):
     ) -> DiskTensorHandle | None:
         stc = self.find_stc(key)
         return stc.get_tensor_handle(key, *args, **kwargs)
+
+
+    def read_tensor_slice(
+        self,
+        key: str,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor | None:
+        stc = self.find_stc(key)
+        return stc.read_tensor_slice(key, *args, **kwargs)
 
 
     def get_codebook_marker(self, key: str, value: int) -> torch.Tensor | None:
