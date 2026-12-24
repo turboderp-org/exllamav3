@@ -86,9 +86,12 @@ void moe_split_collect_add
 (
     at::Tensor final_out,
     int64_t h_out_ptr,
-    const at::Tensor& dev_count,
+    const c10::optional<at::Tensor>& dev_count,
     const int64_t slot_idx,
-    const int64_t ho
+    const int64_t ho,
+    const int64_t num_workers = 1,
+    const int64_t worker_stride_b = 0,
+    const bool accumulate = true
 );
 
 void routing_sel_norm

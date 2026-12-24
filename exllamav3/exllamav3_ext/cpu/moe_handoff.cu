@@ -141,6 +141,25 @@ inline void store_release_u32(uint32_t* p, uint32_t v)
 #endif
 }
 
+inline uint32_t fetch_add_acq_rel_u32(uint32_t* p, uint32_t v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return static_cast<uint32_t>(
+        _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(p), static_cast<long>(v)));
+#else
+    return __atomic_fetch_add(p, v, __ATOMIC_ACQ_REL);
+#endif
+}
+
+inline void store_relaxed_u32(uint32_t* p, uint32_t v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
+}
+
 } // namespace
 
 void exl3_moe_cpu_set_memops(bool enabled)
@@ -264,25 +283,54 @@ bool exl3_moe_split_issue_fused
     int64_t first_cpu,
     uintptr_t data_ready_flag,
     uintptr_t consumed_flag,
-    uintptr_t abort_flag
+    uintptr_t abort_flag,
+    int64_t num_workers,
+    int64_t ext_offset
 )
 {
     uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
-    uint32_t* jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
-    uint32_t* jobs_head = reinterpret_cast<uint32_t*>(base + 320);
-    MoeJob* jobs = reinterpret_cast<MoeJob*>(base + MOE_CTRL_JOBS_OFFSET);
-    const uint32_t tail = *jobs_tail;
-    if (tail - load_acquire_u32(jobs_head) >= MOE_JOB_RING - 4) return false;
+    auto worker_ring = [&](int64_t wi, uint32_t*& tail_p, uint32_t*& head_p, MoeJob*& jobs_p)
+    {
+        if (wi == 0)
+        {
+            tail_p = reinterpret_cast<uint32_t*>(base + 256);
+            head_p = reinterpret_cast<uint32_t*>(base + 320);
+            jobs_p = reinterpret_cast<MoeJob*>(base + MOE_CTRL_JOBS_OFFSET);
+        }
+        else
+        {
+            uint8_t* eb = base + ext_offset + size_t(wi - 1) * MOE_EXT_CTRL_SIZE;
+            tail_p = reinterpret_cast<uint32_t*>(eb + MOE_EXT_JOBS_TAIL_OFFSET);
+            head_p = reinterpret_cast<uint32_t*>(eb + MOE_EXT_JOBS_HEAD_OFFSET);
+            jobs_p = reinterpret_cast<MoeJob*>(eb + MOE_EXT_JOBS_OFFSET);
+        }
+    };
+
+    // Check every worker's ring first so we either publish to all workers or touch none
+    for (int64_t wi = 0; wi < num_workers; ++wi)
+    {
+        uint32_t *tail_p, *head_p;
+        MoeJob* jobs_p;
+        worker_ring(wi, tail_p, head_p, jobs_p);
+        if (*tail_p - load_acquire_u32(head_p) >= MOE_JOB_RING - 4) return false;
+    }
     // Descriptor first: host-visible before the GPU can publish the data flag
-    MoeJob& job = jobs[tail % MOE_JOB_RING];
-    job.seq = (uint32_t) (seq & 0xFFFFFFFFull);
-    job.seq_hi = (uint32_t) ((uint64_t) seq >> 32);
-    job.layer = (uint32_t) layer;
-    job.rows = (uint32_t) rows;
-    job.topk = (uint32_t) topk;
-    job.slot = (uint32_t) slot;
-    job.kind = MOE_JOB_KIND_COMPUTE_GATED;
-    store_release_u32(jobs_tail, tail + 1);
+    for (int64_t wi = 0; wi < num_workers; ++wi)
+    {
+        uint32_t *tail_p, *head_p;
+        MoeJob* jobs_p;
+        worker_ring(wi, tail_p, head_p, jobs_p);
+        const uint32_t tail = *tail_p;
+        MoeJob& job = jobs_p[tail % MOE_JOB_RING];
+        job.seq = (uint32_t) (seq & 0xFFFFFFFFull);
+        job.seq_hi = (uint32_t) ((uint64_t) seq >> 32);
+        job.layer = (uint32_t) layer;
+        job.rows = (uint32_t) rows;
+        job.topk = (uint32_t) topk;
+        job.slot = (uint32_t) slot;
+        job.kind = MOE_JOB_KIND_COMPUTE_GATED;
+        store_release_u32(tail_p, tail + 1);
+    }
 
     const at::cuda::OptionalCUDAGuard device_guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
@@ -302,13 +350,15 @@ void exl3_moe_split_collect_fused
     uintptr_t done_flag,
     int64_t seq,
     uintptr_t consumed_flag,
-    uintptr_t abort_flag
+    uintptr_t abort_flag,
+    int64_t num_workers,
+    int64_t worker_stride_b
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
     flag_wait_on(stream, done_flag, seq, abort_flag);
-    moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho);
+    moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho, num_workers, worker_stride_b, true);
     // Consumption is published AFTER the readback on this same stream: the slot's next tenant
     // (possibly issuing from another device) gates on it
     flag_write_on(stream, consumed_flag, seq);
@@ -402,7 +452,10 @@ void exl3_moe_cpu_worker_run
     int64_t num_wslots,
     int64_t wslot_size,
     int64_t threads,
-    int64_t stage_threads
+    int64_t stage_threads,
+    int64_t worker_idx,
+    int64_t num_workers,
+    int64_t ext_offset
 )
 {
     // GIL is released by the binding's call_guard; do not release it again here
@@ -410,17 +463,45 @@ void exl3_moe_cpu_worker_run
     uint32_t* quit = reinterpret_cast<uint32_t*>(base + 0);
     uint32_t* pass_wake = reinterpret_cast<uint32_t*>(base + 64);
     uint32_t* hot = reinterpret_cast<uint32_t*>(base + 68);
-    uint32_t* ready = reinterpret_cast<uint32_t*>(base + 192);
-    uint32_t* jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
-    uint32_t* jobs_head = reinterpret_cast<uint32_t*>(base + 320);
-    MoeJob* jobs = reinterpret_cast<MoeJob*>(base + MOE_CTRL_JOBS_OFFSET);
     uint32_t* data_ready = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET);
     uint32_t* done = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS);
-    uint32_t* stage_done = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS);
-    uint32_t* pinned_free = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS + 64 * MOE_MAX_WSLOTS);
-    uint32_t* stage_tail = reinterpret_cast<uint32_t*>(base + MOE_STAGE_TAIL_OFFSET);
-    uint32_t* stage_head = reinterpret_cast<uint32_t*>(base + MOE_STAGE_HEAD_OFFSET);
-    MoeJob* stage_jobs = reinterpret_cast<MoeJob*>(base + MOE_STAGE_JOBS_OFFSET);
+    uint32_t* ready;
+    uint32_t* jobs_tail;
+    uint32_t* jobs_head;
+    MoeJob* jobs;
+    uint32_t* stage_done;
+    uint32_t* pinned_free;
+    uint32_t* stage_tail;
+    uint32_t* stage_head;
+    MoeJob* stage_jobs;
+    if (worker_idx == 0)
+    {
+        ready = reinterpret_cast<uint32_t*>(base + 192);
+        jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
+        jobs_head = reinterpret_cast<uint32_t*>(base + 320);
+        jobs = reinterpret_cast<MoeJob*>(base + MOE_CTRL_JOBS_OFFSET);
+        stage_done = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS);
+        pinned_free = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS + 64 * MOE_MAX_WSLOTS);
+        stage_tail = reinterpret_cast<uint32_t*>(base + MOE_STAGE_TAIL_OFFSET);
+        stage_head = reinterpret_cast<uint32_t*>(base + MOE_STAGE_HEAD_OFFSET);
+        stage_jobs = reinterpret_cast<MoeJob*>(base + MOE_STAGE_JOBS_OFFSET);
+    }
+    else
+    {
+        uint8_t* eb = base + ext_offset + size_t(worker_idx - 1) * MOE_EXT_CTRL_SIZE;
+        ready = reinterpret_cast<uint32_t*>(eb + MOE_EXT_READY_OFFSET);
+        jobs_tail = reinterpret_cast<uint32_t*>(eb + MOE_EXT_JOBS_TAIL_OFFSET);
+        jobs_head = reinterpret_cast<uint32_t*>(eb + MOE_EXT_JOBS_HEAD_OFFSET);
+        jobs = reinterpret_cast<MoeJob*>(eb + MOE_EXT_JOBS_OFFSET);
+        stage_done = reinterpret_cast<uint32_t*>(eb + MOE_EXT_STAGE_DONE_OFFSET);
+        pinned_free = reinterpret_cast<uint32_t*>(eb + MOE_EXT_PINNED_FREE_OFFSET);
+        stage_tail = reinterpret_cast<uint32_t*>(eb + MOE_EXT_STAGE_TAIL_OFFSET);
+        stage_head = reinterpret_cast<uint32_t*>(eb + MOE_EXT_STAGE_HEAD_OFFSET);
+        stage_jobs = reinterpret_cast<MoeJob*>(eb + MOE_EXT_STAGE_JOBS_OFFSET);
+    }
+    uint32_t* arrived = num_workers > 1
+        ? reinterpret_cast<uint32_t*>(base + ext_offset + size_t(num_workers - 1) * MOE_EXT_CTRL_SIZE)
+        : nullptr;
     uint8_t* data = base + MOE_CTRL_SIZE;
     uint8_t* wstage = base + wstage_offset;
 
@@ -483,6 +564,8 @@ void exl3_moe_cpu_worker_run
     const size_t off_sel = align64(off_x + size_t(cap_rows) * max_hi * 2);
     const size_t off_w = align64(off_sel + size_t(cap_rows) * max_topk * 4);
     const size_t off_out = align64(off_w + size_t(cap_rows) * max_topk * 2);
+    const size_t out_stride = align64(size_t(cap_rows) * max_ho * 4);
+    const size_t my_off_out = off_out + size_t(worker_idx) * out_stride;
 
     // Handoff profiling (EXL3_MOE_HANDOFF_PROF): per-job wall times for the three segments the
     // worker can observe -- idle gap since the previous job, spin-on-data_ready, and compute
@@ -610,14 +693,27 @@ void exl3_moe_cpu_worker_run
                     reinterpret_cast<const at::Half*>(slot + off_x),
                     reinterpret_cast<const int32_t*>(slot + off_sel),
                     reinterpret_cast<const at::Half*>(slot + off_w),
-                    reinterpret_cast<float*>(slot + off_out),
+                    reinterpret_cast<float*>(slot + my_off_out),
                     static_cast<int>(job.rows),
                     static_cast<int>(job.topk),
                     static_cast<int>(threads)
                 );
         }
 
-        store_release_flag(done + size_t(job.slot) * 16, job);
+        if (num_workers == 1)
+        {
+            store_release_flag(done + size_t(job.slot) * 16, job);
+        }
+        else
+        {
+            uint32_t* arr = arrived + size_t(job.slot) * 16;
+            const uint32_t prev = fetch_add_acq_rel_u32(arr, 1u);
+            if (prev + 1u == static_cast<uint32_t>(num_workers))
+            {
+                store_relaxed_u32(arr, 0u);
+                store_release_flag(done + size_t(job.slot) * 16, job);
+            }
+        }
         last_job = std::chrono::steady_clock::now();
 
         if (hprof)

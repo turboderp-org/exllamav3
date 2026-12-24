@@ -139,8 +139,9 @@ def run_pending_swap_sweeps(infer_params):
         torch.cuda.synchronize(d)
     if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
         for h in {m.cpu_host for m in reg}:
-            assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
-                "swap sweep: job ring not drained after all-device sync"
+            for w in h._all_workers():
+                assert int(w.v_jobs_head[0]) == int(w.v_jobs_tail[0]), \
+                    "swap sweep: job ring not drained after all-device sync"
     budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 64))
     total = 0
     for m in reg:
@@ -443,30 +444,65 @@ def _split_promote_verify(m, t):
         return
     spec = host.specs[m.cpu_layer_idx]
     layout, _ = host._stream_layout(spec)
-    eb = spec["expert_bytes"]
-    ci, off = host.layer_blocks[m.cpu_layer_idx][t["cpu"]]
-    arena = host.arena_views[ci][off // 2 : (off + eb) // 2]
     aux = host.aux[m.cpu_layer_idx]
-    locs = host.layer_auxloc[m.cpu_layer_idx][t["cpu"]]
-    for li, name, lin, o, nb in host._promo_parts(m.cpu_layer_idx, _split_slot_linears(m, t["gpu"])):
-        key = dict(projs)[name][0][r].key if False else [f for n_, f, _ in projs if n_ == name][0][r].key
-        fresh = stc.get_tensor(key + ".trellis", "cpu").view(torch.int16)
-        packed = torch.empty_like(fresh)
-        group, planar = layout[("g", "u", "d").index(name)]
-        _copy_repacked(packed, fresh, group, planar)
-        got = arena[o // 2 : (o + nb) // 2].view(fresh.shape)
-        assert torch.equal(got, packed), f"demote verify failed: {key}.trellis (arena)"
-        for j, an in enumerate(("suh", "svh", "bias")):
-            lst = aux.get(f"{an}_{name}")
-            if lst is None or lst[t["cpu"]] is None:
-                continue
-            fr = stc.get_tensor(key + "." + an, "cpu", optional = an == "bias", float2half = True)
-            if fr is None:
-                continue
-            assert torch.equal(lst[t["cpu"]].cpu(), fr), f"demote verify failed: {key}.{an} (aux)"
-            lc, lo, ln = locs[li][j]
-            assert torch.equal(host.arena_views[lc][lo // 2 : (lo + ln) // 2], fr.view(torch.int16).view(-1)), \
-                f"demote verify failed: {key}.{an} (arena)"
+    if host.num_workers == 1:
+        eb = spec["expert_bytes"]
+        ci, off = host.layer_blocks[m.cpu_layer_idx][t["cpu"]]
+        arena = host.arena_views[ci][off // 2 : (off + eb) // 2]
+        locs = host.layer_auxloc[m.cpu_layer_idx][t["cpu"]]
+        for li, name, lin, o, nb in host._promo_parts(m.cpu_layer_idx, _split_slot_linears(m, t["gpu"])):
+            key = [f for n_, f, _ in projs if n_ == name][0][r].key
+            fresh = stc.get_tensor(key + ".trellis", "cpu").view(torch.int16)
+            packed = torch.empty_like(fresh)
+            group, planar = layout[("g", "u", "d").index(name)]
+            _copy_repacked(packed, fresh, group, planar)
+            got = arena[o // 2 : (o + nb) // 2].view(fresh.shape)
+            assert torch.equal(got, packed), f"demote verify failed: {key}.trellis (arena)"
+            for j, an in enumerate(("suh", "svh", "bias")):
+                lst = aux.get(f"{an}_{name}")
+                if lst is None or lst[t["cpu"]] is None:
+                    continue
+                fr = stc.get_tensor(key + "." + an, "cpu", optional = an == "bias", float2half = True)
+                if fr is None:
+                    continue
+                assert torch.equal(lst[t["cpu"]].cpu(), fr), f"demote verify failed: {key}.{an} (aux)"
+                lc, lo, ln = locs[li][j]
+                assert torch.equal(host.arena_views[lc][lo // 2 : (lo + ln) // 2], fr.view(torch.int16).view(-1)), \
+                    f"demote verify failed: {key}.{an} (arena)"
+    else:
+        ns = spec["nsplit"]
+        for wi, w in enumerate(host._all_workers()):
+            c0, c1 = ns["slices"][wi]
+            t0, t1 = c0 // 16, c1 // 16
+            eb_w = ns["w_expert_bytes"][wi]
+            pb_w = ns["w_proj_bytes"][wi]
+            ci, off = w.layer_blocks[m.cpu_layer_idx][t["cpu"]]
+            arena = w.arena_views[ci][off // 2 : (off + eb_w) // 2]
+            locs = w.layer_auxloc[m.cpu_layer_idx][t["cpu"]]
+            for li, name, lin, _, _ in host._promo_parts(m.cpu_layer_idx, _split_slot_linears(m, t["gpu"])):
+                pi = ("g", "u", "d").index(name)
+                po_w = 0 if name == "g" else (pb_w[0] if name == "u" else pb_w[0] + pb_w[1])
+                nb_w = pb_w[pi]
+                key = [f for n_, f, _ in projs if n_ == name][0][r].key
+                fresh_full = stc.get_tensor(key + ".trellis", "cpu").view(torch.int16)
+                fresh = fresh_full[t0:t1, :, :] if name == "d" else fresh_full[:, t0:t1, :].contiguous()
+                packed = torch.empty_like(fresh)
+                group, planar = layout[pi]
+                _copy_repacked(packed, fresh, group, planar)
+                got = arena[po_w // 2 : (po_w + nb_w) // 2].view(fresh.shape)
+                assert torch.equal(got, packed), f"demote verify failed: {key}.trellis (worker {wi})"
+                for j, an in enumerate(("suh", "svh", "bias")):
+                    loc = locs[li][j]
+                    if loc is None:
+                        continue
+                    fr = stc.get_tensor(key + "." + an, "cpu", optional = an == "bias", float2half = True)
+                    if fr is None:
+                        continue
+                    if (name != "d" and an in ("svh", "bias")) or (name == "d" and an == "suh"):
+                        fr = fr[c0:c1].contiguous()
+                    lc, lo, ln = loc
+                    assert torch.equal(w.arena_views[lc][lo // 2 : (lo + ln) // 2], fr.view(torch.int16).view(-1)), \
+                        f"demote verify failed: {key}.{an} (worker {wi})"
 
 
 def cpu_budget(infer_params) -> tuple[int, int]:
@@ -904,6 +940,10 @@ class BlockSparseMLP_CPU:
         ud = dims_of(self.ups[0])
         dd = dims_of(self.downs[0])
         hi, ho = ud[0], dd[1]
+        interm = ud[1]
+        if host.num_workers > 1 and (interm % 128 != 0 or interm < 128 * host.num_workers):
+            print(f" !! {self.key}: intermediate_size {interm} incompatible with {host.num_workers}-worker NUMA N-split, CPU offload skipped")
+            return False
 
         # Small per-expert tensors resident on the GPU for the streamed-prefill dequant path
         # (lists, not stacks: the fetches may be deferred and fill in place)
@@ -1046,6 +1086,10 @@ class BlockSparseMLP_CPU:
         ud = dims_of(self.ups[first])
         dd = dims_of(self.downs[first])
         hi, ho = ud[0], dd[1]
+        interm = ud[1]
+        if host.num_workers > 1 and (interm % 128 != 0 or interm < 128 * host.num_workers):
+            print(f" !! {self.key}: intermediate_size {interm} incompatible with {host.num_workers}-worker NUMA N-split, CPU split skipped")
+            return False
 
         def fetch_aux(ls, suffix, optional = False):
             out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,

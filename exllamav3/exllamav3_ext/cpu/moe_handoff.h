@@ -56,6 +56,7 @@ typedef uint32_t moe_flag_t;
 #define MOE_JOB_RING 256
 #define MOE_MAX_SLOTS 8
 #define MOE_MAX_WSLOTS 8
+#define MOE_MAX_WORKERS 8
 #define MOE_JOB_KIND_COMPUTE 0
 #define MOE_JOB_KIND_STAGE 1
 // GATED: issued by the fused-issue kernel, whose collect side reads the output only when at
@@ -105,6 +106,22 @@ struct MoeJob
 #define MOE_STAGE_JOBS_OFFSET (MOE_STAGE_TAIL_OFFSET + 128)
 #define MOE_CTRL_SIZE (MOE_STAGE_JOBS_OFFSET + MOE_STAGE_RING * sizeof(MoeJob))
 
+// Multi-NUMA extension control block (present only when num_workers > 1, placed at ext_offset
+// after weight-staging slots). Worker 0 keeps the single-worker control block at offset 0;
+// workers 1..W-1 each get one MOE_EXT_CTRL_SIZE block with their own ready flag, compute ring,
+// and stage ring/flags, followed by a shared arrival-counter bank (MOE_MAX_SLOTS * 64 bytes)
+// where the last worker to finish a slot publishes the single done[] flag for the GPU.
+#define MOE_EXT_READY_OFFSET 0
+#define MOE_EXT_JOBS_TAIL_OFFSET 64
+#define MOE_EXT_JOBS_HEAD_OFFSET 128
+#define MOE_EXT_JOBS_OFFSET 192
+#define MOE_EXT_STAGE_DONE_OFFSET (MOE_EXT_JOBS_OFFSET + MOE_JOB_RING * sizeof(MoeJob))
+#define MOE_EXT_PINNED_FREE_OFFSET (MOE_EXT_STAGE_DONE_OFFSET + 64 * MOE_MAX_WSLOTS)
+#define MOE_EXT_STAGE_TAIL_OFFSET (MOE_EXT_PINNED_FREE_OFFSET + 64 * MOE_MAX_WSLOTS)
+#define MOE_EXT_STAGE_HEAD_OFFSET (MOE_EXT_STAGE_TAIL_OFFSET + 64)
+#define MOE_EXT_STAGE_JOBS_OFFSET (MOE_EXT_STAGE_HEAD_OFFSET + 64)
+#define MOE_EXT_CTRL_SIZE (MOE_EXT_STAGE_JOBS_OFFSET + MOE_STAGE_RING * sizeof(MoeJob))
+
 // GPU-side flag ops on the current torch CUDA stream (addresses inside the registered region).
 // Prefer stream memory operations (front-end executed, no SM occupancy, no launch cost) over the
 // kernel fallback; exl3_moe_cpu_set_memops toggles this process-wide (called once, parent-side
@@ -121,12 +138,14 @@ bool exl3_moe_split_issue_fused
     at::Tensor sel, const c10::optional<at::Tensor>& map, const c10::optional<at::Tensor>& hist,
     const at::Tensor& y, const at::Tensor& w, int64_t h_sel_ptr, int64_t h_x_ptr, int64_t h_w_ptr,
     at::Tensor dev_count, int64_t hi, int64_t first_cpu,
-    uintptr_t data_ready_flag, uintptr_t consumed_flag, uintptr_t abort_flag
+    uintptr_t data_ready_flag, uintptr_t consumed_flag, uintptr_t abort_flag,
+    int64_t num_workers = 1, int64_t ext_offset = 0
 );
 void exl3_moe_split_collect_fused
 (
     at::Tensor final_out, int64_t h_out_ptr, const at::Tensor& dev_count, int64_t slot, int64_t ho,
-    uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
+    uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag,
+    int64_t num_workers = 1, int64_t worker_stride_b = 0
 );
 void exl3_moe_cpu_set_memops(bool enabled);
 
@@ -145,5 +164,8 @@ void exl3_moe_cpu_worker_run
     int64_t num_wslots,
     int64_t wslot_size,
     int64_t threads,
-    int64_t stage_threads
+    int64_t stage_threads,
+    int64_t worker_idx = 0,
+    int64_t num_workers = 1,
+    int64_t ext_offset = 0
 );

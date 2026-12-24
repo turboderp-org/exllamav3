@@ -1671,74 +1671,112 @@ void moe_split_issue
 __global__ void moe_split_collect_add_vec4_kernel
 (
     float4* __restrict__ final_out,      // (rows, h_/4) device, contiguous
-    const float4* __restrict__ h_out,    // slot out, mapped host (rows, ho/4)
+    const float4* __restrict__ h_out,    // slot out, mapped host (W, cap_rows, ho/4)
     const int32_t* __restrict__ dev_count,
     const int total4,                    // rows * (h_ / 4)
     const int h4,
     const int ho4,
-    const int slot_idx
+    const int slot_idx,
+    const int num_workers,
+    const size_t worker_stride4,
+    const bool accumulate
 )
 {
-    if (dev_count[slot_idx] == 0) return;
+    if (dev_count && dev_count[slot_idx] == 0) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total4) return;
     const int row = i / h4;
     const int c = i - row * h4;
-    const float4* src = h_out + (size_t) row * ho4 + c;
-    float4 v;
+    const size_t elem_off = (size_t) row * ho4 + c;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int w = 0; w < num_workers; ++w)
+    {
+        const float4* src = h_out + (size_t) w * worker_stride4 + elem_off;
+        float4 v;
 #if defined(__CUDA_ARCH__)
-    asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(src));
+        asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                     : "l"(src));
 #else
-    const volatile float* vf = reinterpret_cast<const volatile float*>(src);
-    v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
+        const volatile float* vf = reinterpret_cast<const volatile float*>(src);
+        v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
 #endif
-    float4 dst = final_out[i];
-    dst.x += v.x; dst.y += v.y; dst.z += v.z; dst.w += v.w;
-    final_out[i] = dst;
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    if (accumulate)
+    {
+        float4 dst = final_out[i];
+        dst.x += acc.x; dst.y += acc.y; dst.z += acc.z; dst.w += acc.w;
+        final_out[i] = dst;
+    }
+    else
+    {
+        final_out[i] = acc;
+    }
 }
 
 __global__ void moe_split_collect_add_kernel
 (
     float* __restrict__ final_out,       // (rows, h_) device, contiguous
-    const float* __restrict__ h_out,     // slot out, mapped host (rows, ho)
+    const float* __restrict__ h_out,     // slot out, mapped host (W, cap_rows, ho)
     const int32_t* __restrict__ dev_count,
     const int total,                     // rows * h_
     const int h_,
     const int ho,
-    const int slot_idx
+    const int slot_idx,
+    const int num_workers,
+    const size_t worker_stride_f,
+    const bool accumulate
 )
 {
-    if (dev_count[slot_idx] == 0) return;
+    if (dev_count && dev_count[slot_idx] == 0) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int row = i / h_;
     const int c = i - row * h_;
-    const volatile float* vo = h_out;
-    final_out[i] += vo[row * ho + c];
+    const size_t elem_off = (size_t) row * ho + c;
+    float acc = 0.0f;
+    for (int w = 0; w < num_workers; ++w)
+    {
+        const volatile float* vo = h_out + (size_t) w * worker_stride_f;
+        acc += vo[elem_off];
+    }
+    if (accumulate) final_out[i] += acc;
+    else final_out[i] = acc;
 }
 
 void moe_split_collect_add
 (
     at::Tensor final_out,
     int64_t h_out_ptr,
-    const at::Tensor& dev_count,
+    const c10::optional<at::Tensor>& dev_count,
     const int64_t slot_idx,
-    const int64_t ho
+    const int64_t ho,
+    const int64_t num_workers,
+    const int64_t worker_stride_b,
+    const bool accumulate
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(final_out, kFloat);
-    TORCH_CHECK_DTYPE(dev_count, kInt);
     TORCH_CHECK(final_out.is_contiguous(), "moe_split_collect_add: output must be contiguous");
+    TORCH_CHECK(num_workers >= 1, "moe_split_collect_add: num_workers must be >= 1");
+    TORCH_CHECK(num_workers == 1 || (worker_stride_b > 0 && (worker_stride_b & 3) == 0),
+                "moe_split_collect_add: worker_stride_b must be positive and 4-byte aligned");
+    const int32_t* dc_ptr = nullptr;
+    if (dev_count.has_value() && dev_count->defined())
+    {
+        TORCH_CHECK_DTYPE(*dev_count, kInt);
+        dc_ptr = (const int32_t*) dev_count->data_ptr();
+    }
     int rows = (int) final_out.size(0);
     int h_ = (int) final_out.size(1);
     int total = rows * h_;
     if (total == 0) return;
     void* out_p = final_out.data_ptr();
     const bool can_vec4 = ((h_ & 3) == 0) && ((ho & 3) == 0) &&
+                          (num_workers == 1 || (worker_stride_b & 15) == 0) &&
                           (((reinterpret_cast<uintptr_t>(out_p) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0);
     if (can_vec4)
     {
@@ -1749,8 +1787,9 @@ void moe_split_collect_add
         (
             reinterpret_cast<float4*>(out_p),
             reinterpret_cast<const float4*>(h_out_ptr),
-            (const int32_t*) dev_count.data_ptr(),
-            total4, h_ >> 2, (int) (ho >> 2), (int) slot_idx
+            dc_ptr,
+            total4, h_ >> 2, (int) (ho >> 2), (int) slot_idx,
+            (int) num_workers, (size_t) (worker_stride_b >> 4), accumulate
         );
     }
     else
@@ -1761,8 +1800,9 @@ void moe_split_collect_add
         (
             (float*) out_p,
             reinterpret_cast<const float*>(h_out_ptr),
-            (const int32_t*) dev_count.data_ptr(),
-            total, h_, (int) ho, (int) slot_idx
+            dc_ptr,
+            total, h_, (int) ho, (int) slot_idx,
+            (int) num_workers, (size_t) (worker_stride_b >> 2), accumulate
         );
     }
     cuda_check(cudaPeekAtLastError());

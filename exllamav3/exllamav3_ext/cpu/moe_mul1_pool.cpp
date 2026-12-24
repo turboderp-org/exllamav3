@@ -379,6 +379,15 @@ std::pair<std::vector<int64_t>, int64_t> exl3_moe_cpu_core_order()
     return { std::vector<int64_t>(co.order.begin(), co.order.end()), co.n_phys };
 }
 
+void exl3_moe_cpu_set_core_order(const std::vector<int64_t>& order)
+{
+    std::lock_guard<std::mutex> lock(exl3_moe_cpu::g_pool_mutex);
+    TORCH_CHECK(exl3_moe_cpu::g_pool.spawned == 0, "exl3_moe_cpu_set_core_order: pool threads already spawned");
+    TORCH_CHECK(!order.empty(), "exl3_moe_cpu_set_core_order: order must be non-empty");
+    exl3_moe_cpu::g_pool.core_order.assign(order.begin(), order.end());
+    exl3_moe_cpu::g_pool.pin_base = 0;
+}
+
 // Pin this process's pool threads from the first SMT sibling on: a second worker process (an MTP head's) then shares
 // the main model's physical cores instead of time-slicing the same LPs. Short of siblings (no SMT, hybrid E-cores) the
 // order wraps onto the main pool's LPs, and set_moe_cpu_hot keeps only one pool hot. Call before the pool's first use
