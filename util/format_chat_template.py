@@ -11,16 +11,10 @@ def add_bool_template_arg(parser, name, help_true, help_false):
 def main(args):
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir)
 
-    messages = [
-        {
-            "role": "system",
-            "content": "SYSTEM_MESSAGE_HERE",
-        },
-        {
-            "role": "user",
-            "content": "USER_MESSAGE_HERE",
-        },
-    ]
+    messages = []
+    if not args.no_system:
+        messages.append({"role": "system", "content": "SYSTEM_MESSAGE_HERE"})
+    messages.append({"role": "user", "content": "USER_MESSAGE_HERE"})
 
     template_args = {}
     if args.enable_thinking is not None:
@@ -46,6 +40,10 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(allow_abbrev = False)
     parser.add_argument("model_dir", type = str, help = "Path to model directory")
+    parser.add_argument(
+        "--no-system", action = "store_true",
+        help = "Omit the example system message for templates that require a user turn first",
+    )
     add_bool_template_arg(
         parser,
         "enable_thinking",
