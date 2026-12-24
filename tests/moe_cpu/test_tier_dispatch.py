@@ -20,6 +20,12 @@ from testlib.moe_cpu import cpu_runtime, swizzle  # noqa: F401
 pytestmark = [pytest.mark.nogpu]
 
 
+def _heuristic_tier(supported):
+    # The static ranking only considers the baseline kernels: split-K variants (listed after their baseline, so last on
+    # CPUs without AVX-512) are left to the startup benchmark
+    return [t for t in supported if not t.endswith("_sk")][-1]
+
+
 def _query_startup_state():
     from exllamav3.ext import exllamav3_ext as ext
     from exllamav3.model.moe_cpu_host import MoeCpuTuning
@@ -65,7 +71,7 @@ def _select_and_lock_check():
 
     # Reset to heuristic
     ext.exl3_moe_cpu_select_tier("heuristic")
-    assert ext.exl3_moe_cpu_active_tier() == supported[-1]
+    assert ext.exl3_moe_cpu_active_tier() == _heuristic_tier(supported)
 
     # Live-layer guard: registering a layer blocks tier changes and benchmarking until freed
     hid, inter = 256, 256
@@ -121,12 +127,12 @@ def test_env_tier_modes():
     # Default: tier_mode == "auto", active starts at heuristic
     base = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "", "EXL3_MOE_CPU_MAX_ISA": ""})
     assert base["tier_mode"] == "auto"
-    assert base["active"] == base["supported"][-1]
+    assert base["active"] == _heuristic_tier(base["supported"])
 
     # EXL3_MOE_CPU_TIER=heuristic
     heur = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "heuristic", "EXL3_MOE_CPU_MAX_ISA": ""})
     assert heur["tier_mode"] == "heuristic"
-    assert heur["active"] == base["supported"][-1]
+    assert heur["active"] == _heuristic_tier(base["supported"])
 
     # EXL3_MOE_CPU_TIER=scalar pins scalar
     sc = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "scalar", "EXL3_MOE_CPU_MAX_ISA": ""})
