@@ -72,9 +72,9 @@
 int exl3_gemv_max_m()
 {
     const char* env = std::getenv("EXL3_GEMV_MAX_M");
-    if (!env) return 8;
+    if (!env) return 16;
     int v = atoi(env);
-    return v < 1 ? 1 : (v > 8 ? 8 : v);
+    return v < 1 ? 1 : (v > 16 ? 16 : v);
 }
 
 // m == 1 goes through this structure too, with a row tile of 1 -- rows read
@@ -895,7 +895,8 @@ __device__ __forceinline__ void exl3_gemv_mr_body
     float* sh_red = (float*) shared_mem;
 
     // tpb adjacent N-tiles per block with the tiles core (1 otherwise); each
-    // tile's rows keep the one-tile chain and reduction order
+    // tile's rows keep the one-tile chain and reduction order. M == 16 uses
+    // native WMMA with T = 2 (16 VGPRs for C, shared A loads).
     constexpr int T = EXL3_GEMV_TILES_TMAX;
     float acc[T * M];
     exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>
@@ -1128,9 +1129,26 @@ void exl3_gemv_mr_dot_conv1d
 // Host dispatch
 // =============================================================================
 
-static inline int exl3_gemv_mr_row_tile(int size_m)
+static inline bool exl3_gemv_mr_k_has_ext_m(int K, int cb)
 {
-    return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
+    if (cb != 2) return false;
+    return (K >= 2 && K <= 6) || K == EXL3_HALF_BITS(2) || K == EXL3_HALF_BITS(3);
+}
+
+static inline int exl3_gemv_mr_row_tile(int size_m, int K = 4, int cb = 2)
+{
+    if (size_m <= 1) return 1;
+    if (size_m <= 2) return 2;
+    if (size_m <= 4) return 4;
+    if (exl3_gemv_mr_k_has_ext_m(K, cb))
+    {
+        if (size_m == 5) return 5;
+        if (size_m == 6) return 6;
+        if (size_m <= 8) return 8;
+        if (size_m <= 16) return 16;
+        return 0;
+    }
+    return size_m <= 8 ? 8 : 0;
 }
 
 // Split-K wave count: the m == 1 rule (shape-aware; EXL3_GEMV_SPLITK_WARPS
@@ -1138,8 +1156,10 @@ static inline int exl3_gemv_mr_row_tile(int size_m)
 // split-K result for the same shape. Above the m == 1 single-warp threshold
 // (lm_head-scale outputs) the m == 1 path uses one warp per tile; here the
 // block count alone saturates the device, so the narrowest split is used.
-static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+// M == 16 (WMMA, T = 2) pins warps = 8 (16 KB LDS, 1 instantiation instead of 3).
+static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm, int m_tile = 1)
 {
+    if (m_tile == 16) return 8;
     if (n_tiles > EXL3_GEMV_SPLITK_MAX_TILES) return 4;
     return exl3_gemv_splitk_warps(size_k / 16, n_tiles, bszm);
 }
@@ -1159,11 +1179,30 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
         case 4: LAUNCH_MR_M(bits_val, codebook, warps_val, 4, kernel_name, __VA_ARGS__) break; \
         case 8: LAUNCH_MR_M(bits_val, codebook, warps_val, 8, kernel_name, __VA_ARGS__) break; \
     }
+#define LAUNCH_MR_W_MUL1_EXT(bits_val, warps_val, kernel_name, ...) \
+    switch (m_tile) { \
+        case 1:  LAUNCH_MR_M(bits_val, 2, warps_val, 1,  kernel_name, __VA_ARGS__) break; \
+        case 2:  LAUNCH_MR_M(bits_val, 2, warps_val, 2,  kernel_name, __VA_ARGS__) break; \
+        case 4:  LAUNCH_MR_M(bits_val, 2, warps_val, 4,  kernel_name, __VA_ARGS__) break; \
+        case 5:  LAUNCH_MR_M(bits_val, 2, warps_val, 5,  kernel_name, __VA_ARGS__) break; \
+        case 6:  LAUNCH_MR_M(bits_val, 2, warps_val, 6,  kernel_name, __VA_ARGS__) break; \
+        case 8:  LAUNCH_MR_M(bits_val, 2, warps_val, 8,  kernel_name, __VA_ARGS__) break; \
+    }
 #define LAUNCH_MR_CB(bits_val, codebook, kernel_name, ...) \
     switch (warps) { \
         case 4:  LAUNCH_MR_W(bits_val, codebook, 4,  kernel_name, __VA_ARGS__) break; \
         case 8:  LAUNCH_MR_W(bits_val, codebook, 8,  kernel_name, __VA_ARGS__) break; \
         case 16: LAUNCH_MR_W(bits_val, codebook, 16, kernel_name, __VA_ARGS__) break; \
+    }
+#define LAUNCH_MR_CB_MUL1_EXT(bits_val, kernel_name, ...) \
+    if (m_tile == 16) { \
+        LAUNCH_MR_M(bits_val, 2, 8, 16, kernel_name, __VA_ARGS__) \
+    } else { \
+        switch (warps) { \
+            case 4:  LAUNCH_MR_W_MUL1_EXT(bits_val, 4,  kernel_name, __VA_ARGS__) break; \
+            case 8:  LAUNCH_MR_W_MUL1_EXT(bits_val, 8,  kernel_name, __VA_ARGS__) break; \
+            case 16: LAUNCH_MR_W_MUL1_EXT(bits_val, 16, kernel_name, __VA_ARGS__) break; \
+        } \
     }
 #define LAUNCH_MR_K(bits_val, kernel_name, ...) \
     switch (cb) { \
@@ -1171,19 +1210,25 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
         case 1: LAUNCH_MR_CB(bits_val, 1, kernel_name, __VA_ARGS__); break; \
         case 2: LAUNCH_MR_CB(bits_val, 2, kernel_name, __VA_ARGS__); break; \
     }
+#define LAUNCH_MR_K_EXT(bits_val, kernel_name, ...) \
+    switch (cb) { \
+        case 0: LAUNCH_MR_CB(bits_val, 0, kernel_name, __VA_ARGS__); break; \
+        case 1: LAUNCH_MR_CB(bits_val, 1, kernel_name, __VA_ARGS__); break; \
+        case 2: LAUNCH_MR_CB_MUL1_EXT(bits_val, kernel_name, __VA_ARGS__); break; \
+    }
 #define LAUNCH_MR(kernel_name, ...) \
     switch (K) { \
         case 1: LAUNCH_MR_K(1, kernel_name, __VA_ARGS__); break; \
-        case 2: LAUNCH_MR_K(2, kernel_name, __VA_ARGS__); break; \
-        case 3: LAUNCH_MR_K(3, kernel_name, __VA_ARGS__); break; \
-        case 4: LAUNCH_MR_K(4, kernel_name, __VA_ARGS__); break; \
-        case 5: LAUNCH_MR_K(5, kernel_name, __VA_ARGS__); break; \
-        case 6: LAUNCH_MR_K(6, kernel_name, __VA_ARGS__); break; \
+        case 2: LAUNCH_MR_K_EXT(2, kernel_name, __VA_ARGS__); break; \
+        case 3: LAUNCH_MR_K_EXT(3, kernel_name, __VA_ARGS__); break; \
+        case 4: LAUNCH_MR_K_EXT(4, kernel_name, __VA_ARGS__); break; \
+        case 5: LAUNCH_MR_K_EXT(5, kernel_name, __VA_ARGS__); break; \
+        case 6: LAUNCH_MR_K_EXT(6, kernel_name, __VA_ARGS__); break; \
         case 7: LAUNCH_MR_K(7, kernel_name, __VA_ARGS__); break; \
         case 8: LAUNCH_MR_K(8, kernel_name, __VA_ARGS__); break; \
         case EXL3_HALF_BITS(1): LAUNCH_MR_CB(EXL3_HALF_BITS(1), 2, kernel_name, __VA_ARGS__); break; \
-        case EXL3_HALF_BITS(2): LAUNCH_MR_CB(EXL3_HALF_BITS(2), 2, kernel_name, __VA_ARGS__); break; \
-        case EXL3_HALF_BITS(3): LAUNCH_MR_CB(EXL3_HALF_BITS(3), 2, kernel_name, __VA_ARGS__); break; \
+        case EXL3_HALF_BITS(2): LAUNCH_MR_CB_MUL1_EXT(EXL3_HALF_BITS(2), kernel_name, __VA_ARGS__); break; \
+        case EXL3_HALF_BITS(3): LAUNCH_MR_CB_MUL1_EXT(EXL3_HALF_BITS(3), kernel_name, __VA_ARGS__); break; \
     }
 
 bool exl3_gemv_multirow_try_launch
@@ -1206,6 +1251,8 @@ bool exl3_gemv_multirow_try_launch
 )
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
+    if (m_tile == 0) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
@@ -1238,8 +1285,7 @@ bool exl3_gemv_multirow_try_launch
     // 2. GEMV, M rows per warp, fused output epilogue
     {
         const int n_tiles = size_n / 16;
-        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
-        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1, m_tile);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
         dim3 grid(n_tiles / tpb, 1);
@@ -1282,6 +1328,8 @@ bool exl3_mgemv_multirow_try_launch
 )
 {
     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    const int m_tile = exl3_gemv_mr_row_tile(size_m, K, cb);
+    if (m_tile == 0) return false;
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
@@ -1337,8 +1385,7 @@ bool exl3_mgemv_multirow_try_launch
         // the split-K from one token's slot count, so every slot keeps the reduction
         // order of a single-token call on the same experts (bit-identical rows)
         const int bszm_rule = (num_tokens > 1 && bszm % num_tokens == 0) ? bszm / num_tokens : bszm;
-        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_rule);
-        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm_rule, m_tile);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, bszm, warps);
         dim3 grid(n_tiles / tpb, bszm);
@@ -1476,8 +1523,11 @@ bool exl3_mgemv_multirow_conv1d_try_launch
 
 #undef LAUNCH_MR
 #undef LAUNCH_MR_K
+#undef LAUNCH_MR_K_EXT
 #undef LAUNCH_MR_CB
+#undef LAUNCH_MR_CB_MUL1_EXT
 #undef LAUNCH_MR_W
+#undef LAUNCH_MR_W_MUL1_EXT
 #undef LAUNCH_MR_M
 
 // =============================================================================

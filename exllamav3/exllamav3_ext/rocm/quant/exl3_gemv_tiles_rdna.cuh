@@ -62,6 +62,7 @@
 #include <hip/hip_fp16.h>
 #include "../../ptx.cuh"
 #include "../../quant/exl3_dq.cuh"
+#include "../rdna_wmma.cuh"
 
 #define EXL3_GEMV_CORE_DIRECT 0     // barrier-free direct core
 #define EXL3_GEMV_CORE_LDS    1     // LDS unswizzle core (EXL3_GEMV_LDS=1)
@@ -348,22 +349,23 @@ __device__ __forceinline__ void exl3_dq8_4bits_fast(uint32_t a, uint32_t b, OutT
     o3 = PairDec::template decode<false, false>(b >> 4,  b);
 }
 
-// K = 3: dq8<3, cb, 4> bit arithmetic verbatim (fshift is the 64-bit funnel
-// there: s2 + bits * k can exceed 31). K = 5..8 no longer need a generic form,
-// see exl3_dq_tile_decode_impl.
+// K = 3: 32-bit aligned funnel shifts (0 <= s2 <= 31 by exl3_dq8_idx<3>).
+// ((uint64_t)a << 32 | b) >> s2 has low 32 bits w7 = funnelshift_r(b, a, s2)
+// and high 32 bits hi = a >> s2, so shifting by another 12 bits is a single
+// full-rate v_alignbit_b32 instead of two half-rate 64-bit shifts.
 
 template <int bits, typename PairDec, typename OutT>
 __device__ __forceinline__ void exl3_dq8_3bits_fast(uint32_t a, uint32_t b, int s2, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b, a, s2);
-    w6 = w7 >> bits;
-    w5 = w6 >> bits;
-    w4 = w5 >> bits;
-    w3 = fshift(b, a, s2 + bits * 4);
-    w2 = w3 >> bits;
-    w1 = w2 >> bits;
-    w0 = w1 >> bits;
+    uint32_t w7 = __funnelshift_r(b, a, s2);
+    uint32_t hi = a >> s2;
+    uint32_t w6 = w7 >> bits;
+    uint32_t w5 = w6 >> bits;
+    uint32_t w4 = w5 >> bits;
+    uint32_t w3 = __funnelshift_r(w7, hi, bits * 4);
+    uint32_t w2 = w3 >> bits;
+    uint32_t w1 = w2 >> bits;
+    uint32_t w0 = w1 >> bits;
     o0 = PairDec::template decode<false, false>(w0, w1);
     o1 = PairDec::template decode<false, false>(w2, w3);
     o2 = PairDec::template decode<false, false>(w4, w5);
@@ -544,7 +546,6 @@ __device__ __forceinline__ void exl3_tiles_step
     exl3_opaque(a_off);
 
     uint32_t raw[U][T][R];
-    uint32_t w01[U][M], w89[U][M];
     #pragma unroll
     for (int u = 0; u < U; ++u)
         #pragma unroll
@@ -552,35 +553,88 @@ __device__ __forceinline__ void exl3_tiles_step
             #pragma unroll
             for (int i = 0; i < R; ++i)
                 raw[u][t][i] = exl3_ld_g(b_c + (size_t) u * b_stride + t * tile_bytes, off[i]);
-    #pragma unroll
-    for (int u = 0; u < U; ++u)
+
+    if constexpr (M > 4)
+    {
+        // Stream A in 4-row chunks after decoding each tile so M=5,6,8,16
+        // hold only 8 VGPRs of A live instead of 2*M (avoids VGPR spills).
         #pragma unroll
-        for (int r = 0; r < M; ++r)
+        for (int u = 0; u < U; ++u)
         {
-            const char* a = A_c + a_row[r] + u * 32;
-            if constexpr (A_LDS) { w01[u][r] = exl3_ld_l(a, a_off); w89[u][r] = exl3_ld_l(a + 16, a_off); }
-            else                 { w01[u][r] = exl3_ld_g((exl3_g_char*) a, a_off); w89[u][r] = exl3_ld_g((exl3_g_char*) a + 16, a_off); }
+            FragB f0[T], f1[T];
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+                exl3_dq_tile_decode<bits, cb>(raw[u][t], lp, f0[t], f1[t]);
+
+            #pragma unroll
+            for (int rb = 0; rb < M; rb += 4)
+            {
+                uint32_t w01[4], w89[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    if (rb + j < M)
+                    {
+                        const char* a = A_c + a_row[rb + j] + u * 32;
+                        if constexpr (A_LDS) { w01[j] = exl3_ld_l(a, a_off); w89[j] = exl3_ld_l(a + 16, a_off); }
+                        else                 { w01[j] = exl3_ld_g((exl3_g_char*) a, a_off); w89[j] = exl3_ld_g((exl3_g_char*) a + 16, a_off); }
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < T; ++t)
+                {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        if (rb + j < M)
+                        {
+                            half2_uint32 a01(w01[j]);
+                            half2_uint32 a89(w89[j]);
+                            float& aA = accA[t * M + rb + j];
+                            float& aB = accB[t * M + rb + j];
+                            aA = exl3_fdot2(a01.as_half2, f0[t][0], aA);
+                            aA = exl3_fdot2(a89.as_half2, f0[t][1], aA);
+                            aB = exl3_fdot2(a01.as_half2, f1[t][0], aB);
+                            aB = exl3_fdot2(a89.as_half2, f1[t][1], aB);
+                        }
+                    }
+                }
+            }
         }
-    #pragma unroll
-    for (int u = 0; u < U; ++u)
+    }
+    else
+    {
+        uint32_t w01[U][M], w89[U][M];
         #pragma unroll
-        for (int t = 0; t < T; ++t)
-        {
-            FragB frag0, frag1;
-            exl3_dq_tile_decode<bits, cb>(raw[u][t], lp, frag0, frag1);
+        for (int u = 0; u < U; ++u)
             #pragma unroll
             for (int r = 0; r < M; ++r)
             {
-                half2_uint32 a01(w01[u][r]);
-                half2_uint32 a89(w89[u][r]);
-                float& aA = accA[t * M + r];
-                float& aB = accB[t * M + r];
-                aA = exl3_fdot2(a01.as_half2, frag0[0], aA);
-                aA = exl3_fdot2(a89.as_half2, frag0[1], aA);
-                aB = exl3_fdot2(a01.as_half2, frag1[0], aB);
-                aB = exl3_fdot2(a89.as_half2, frag1[1], aB);
+                const char* a = A_c + a_row[r] + u * 32;
+                if constexpr (A_LDS) { w01[u][r] = exl3_ld_l(a, a_off); w89[u][r] = exl3_ld_l(a + 16, a_off); }
+                else                 { w01[u][r] = exl3_ld_g((exl3_g_char*) a, a_off); w89[u][r] = exl3_ld_g((exl3_g_char*) a + 16, a_off); }
             }
-        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u)
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+            {
+                FragB frag0, frag1;
+                exl3_dq_tile_decode<bits, cb>(raw[u][t], lp, frag0, frag1);
+                #pragma unroll
+                for (int r = 0; r < M; ++r)
+                {
+                    half2_uint32 a01(w01[u][r]);
+                    half2_uint32 a89(w89[u][r]);
+                    float& aA = accA[t * M + r];
+                    float& aB = accB[t * M + r];
+                    aA = exl3_fdot2(a01.as_half2, frag0[0], aA);
+                    aA = exl3_fdot2(a89.as_half2, frag0[1], aA);
+                    aB = exl3_fdot2(a01.as_half2, frag1[0], aB);
+                    aB = exl3_fdot2(a89.as_half2, frag1[1], aB);
+                }
+            }
+    }
 }
 
 // T adjacent N-tiles [tile_n, tile_n + T) per wave, sharing the A loads and
@@ -707,10 +761,136 @@ __device__ __forceinline__ constexpr int exl3_tiles_u_splitk()
 {
 #if defined(__gfx1151__) || defined(__gfx1150__) || 1   /* all RDNA */
     if constexpr (Exl3Width<bits>::half) return exl3_tiles_u_half_splitk<Exl3Width<bits>::ka, M, T>();
-    if constexpr (M >= 8) return 1;
-    if constexpr (T >= 2) return (bits <= 3) ? 2 : 1;
+    if constexpr (M >= 5) return 1;
+    if constexpr (T >= 2) return (bits <= 4) ? 2 : 1;
     return (bits <= 3) ? 4 : (bits <= 6 ? 2 : 1);
 #endif
+}
+
+// =============================================================================
+// Native RDNA WMMA M=16 dot core (m = 9..16, e.g. DFlash-2 block_size = 16)
+// =============================================================================
+// Uses the same fast exl3_dq_tile_decode as the tiles core, transposes the
+// decoded 16x16 B tile in-register via warp shuffles into WmmaFragB (zero LDS,
+// zero barriers), loads A via a single 32B vector load per lane (shared across
+// T adjacent N-tiles), and executes native wmma_f32_16x16x16_f16_w32.
+// Accumulators stay at 8*T VGPRs (16 VGPRs at T=2) vs 32 VGPRs for fdot2 T=1.
+template <int bits, int cb, int T = 2>
+__device__ __forceinline__ void exl3_gemv_dot_tile_wmma16
+(
+    const half* __restrict__ A,
+    const int lda,
+    const uint16_t* __restrict__ B,
+    const int n_tiles,
+    const int tile_n,
+    const int lane,
+    const int kb_begin,
+    const int kb_end,
+    WmmaFragC* acc_c,
+    const int rows_valid = 16
+)
+{
+    A = exl3_uni_ptr(A);
+    B = exl3_uni_ptr(B);
+    const int n_tiles_u = exl3_uni(n_tiles);
+    const int tile_n_u = exl3_uni(tile_n);
+    const int kb_begin_u = exl3_uni(kb_begin);
+    const int kb_end_u = exl3_uni(kb_end);
+    const int lda_u = exl3_uni(lda);
+    const int row_last = exl3_uni(rows_valid) - 1;
+
+    constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
+    constexpr int R = Exl3LanePlan<bits>::R;
+    const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>(lane);
+    uint32_t off[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) off[i] = lp.off[i];
+
+    const int a_row_idx = (lane & 15) < row_last ? (lane & 15) : row_last;
+    const int col = lane & 15;
+    const int base_lane = (col & 7) * 4;
+    const bool is_hi = (col >= 8);
+
+    #pragma unroll
+    for (int t = 0; t < T; ++t) acc_c[t].clear();
+
+    const uint32_t b_stride = (uint32_t) n_tiles_u * tile_bytes;
+    exl3_g_char* b_c = (exl3_g_char*) (const char*) B + ((size_t) kb_begin_u * n_tiles_u + tile_n_u) * tile_bytes;
+    const half* a_row_ptr = A + (size_t) a_row_idx * lda_u + kb_begin_u * 16;
+
+    for (int k = kb_begin_u; k < kb_end_u; ++k)
+    {
+        #pragma unroll
+        for (int i = 0; i < R; ++i) exl3_opaque(off[i]);
+
+        uint32_t raw[T][R];
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+            #pragma unroll
+            for (int i = 0; i < R; ++i)
+                raw[t][i] = exl3_ld_g(b_c + t * tile_bytes, off[i]);
+
+        WmmaFragA frag_a;
+#if RDNA_WMMA_GFX12
+        frag_a.data = *((const half8_t*) (a_row_ptr + ((lane & 16) >> 1)));
+#else
+        frag_a.data = *((const half16_t*) a_row_ptr);
+#endif
+
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+        {
+            FragB frag0, frag1;
+            exl3_dq_tile_decode<bits, cb>(raw[t], lp, frag0, frag1);
+            const uint32_t f00 = *reinterpret_cast<const uint32_t*>(&frag0[0]);
+            const uint32_t f01 = *reinterpret_cast<const uint32_t*>(&frag0[1]);
+            const uint32_t f10 = *reinterpret_cast<const uint32_t*>(&frag1[0]);
+            const uint32_t f11 = *reinterpret_cast<const uint32_t*>(&frag1[1]);
+
+            WmmaFragB frag_b;
+            uint32_t* bp = reinterpret_cast<uint32_t*>(&frag_b.data);
+#if RDNA_WMMA_GFX12
+            if (!(lane & 16))
+            {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                {
+                    int sl = base_lane + q;
+                    uint32_t v0 = __shfl(f00, sl, 32);
+                    uint32_t v1 = __shfl(f10, sl, 32);
+                    bp[q] = is_hi ? v1 : v0;
+                }
+            }
+            else
+            {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                {
+                    int sl = base_lane + q;
+                    uint32_t v0 = __shfl(f01, sl, 32);
+                    uint32_t v1 = __shfl(f11, sl, 32);
+                    bp[q] = is_hi ? v1 : v0;
+                }
+            }
+#else
+            #pragma unroll
+            for (int q = 0; q < 4; ++q)
+            {
+                int sl = base_lane + q;
+                uint32_t v0_lo = __shfl(f00, sl, 32);
+                uint32_t v1_lo = __shfl(f10, sl, 32);
+                uint32_t v0_hi = __shfl(f01, sl, 32);
+                uint32_t v1_hi = __shfl(f11, sl, 32);
+                bp[q]     = is_hi ? v1_lo : v0_lo;
+                bp[q + 4] = is_hi ? v1_hi : v0_hi;
+            }
+#endif
+            rdna_wmma::mma_sync(acc_c[t], frag_a, frag_b);
+        }
+
+        b_c += b_stride;
+        a_row_ptr += 16;
+    }
 }
 
 template <int bits>

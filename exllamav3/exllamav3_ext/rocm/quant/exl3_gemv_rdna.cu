@@ -129,7 +129,7 @@ int exl3_gemv_tiles_tpb(int core, int device, int n_tiles, int bszm, int warps)
         sms = mpc[device];
     }
     const long waves_t2 = (long) (n_tiles / 2) * bszm * warps;
-    return waves_t2 >= 1024L * sms / 20 ? 2 : 1;
+    return waves_t2 >= 16L * sms ? 2 : 1;
 }
 
 // -----------------------------------------------------------------------------
@@ -198,7 +198,7 @@ int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm)
     }
     int blocks = n_tiles * (bszm > 0 ? bszm : 1);
     if (k_tiles <= 128) return 4;
-    if (blocks >= 1024) return 4;
+    if (blocks >= 4096) return 4;
     if (blocks < 128 || k_tiles >= 1024) return 16;
     return 8;
 }
