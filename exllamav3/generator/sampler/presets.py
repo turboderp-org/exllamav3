@@ -44,7 +44,8 @@ class TopKSampler(CustomSampler):
     Truncates distribution to top_k values before sampling
     """
     def __init__(self, top_k: int, temperature: float = 1.0):
-        assert top_k >= 1
+        if top_k < 1:
+            raise ValueError(f"TopKSampler: top_k must be >= 1, got {top_k}")
         if top_k == 1 or temperature == 0:
             super().__init__([
                 SS_Argmax()
@@ -61,6 +62,8 @@ class TopPSampler(CustomSampler):
     Truncates distribution to the smallest set of top tokens with cumulative probability >= top_p before sampling
     """
     def __init__(self, top_p: float, temperature: float = 1.0, temperature_last = False):
+        if top_p < 0:
+            raise ValueError(f"TopPSampler: top_p must be >= 0, got {top_p}")
         if top_p == 0 or temperature == 0:
             super().__init__([
                 SS_Argmax()
@@ -104,6 +107,8 @@ class ComboSampler(CustomSampler):
         adaptive_decay: float = 0.9,
         logit_bias: dict[int, float] | None = None,
     ):
+        if top_p < 0:
+            raise ValueError(f"ComboSampler: top_p must be >= 0, got {top_p}")
         # Steps with default parameters become no-ops. dry_sequence_breakers takes token IDs
         # (see dry_sequence_breaker_tokens); left as None, the default set is derived from the
         # tokenizer at sampling time
@@ -114,7 +119,7 @@ class ComboSampler(CustomSampler):
             SS_DRY(dry_multiplier, dry_base, dry_allowed_length, dry_range, dry_sequence_breakers),
         ]
 
-        if temperature == 0.0 or top_k == 1:
+        if temperature == 0.0 or top_k == 1 or top_p == 0.0:
             stack += [
                 SS_Argmax()
             ]
