@@ -361,14 +361,16 @@ void exl3_gemm_splitk_kernel(EXL3_GEMM_ARGS)
         __syncthreads();
         if (!is_last_sh) return;
 
-        // Last CTA sums the other ksplit - 1 slices directly from L2 into sh_c
+        // Last CTA sums all slices into sh_c, in fixed slice order so that the result does not depend on
+        // which CTA finishes last. Its own slice is still in sh_c; the others are read from L2
         for (int idx = tid; idx < total_f4; idx += THREADS)
         {
-            float4 acc = sh_c4[idx];
+            const float4 own = sh_c4[idx];
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (int s = 0; s < ksplit; ++s)
             {
-                if (s == slice) continue;
-                float4 v = __ldcg(&tile_partials4[(size_t) s * slice_stride_f4 + idx]);
+                float4 v = own;
+                if (s != slice) v = __ldcg(&tile_partials4[(size_t) s * slice_stride_f4 + idx]);
                 acc.x += v.x;
                 acc.y += v.y;
                 acc.z += v.z;
