@@ -65,6 +65,14 @@ def _expert_stats_path(config, num_experts):
     return os.path.join(root, key + ".json")
 
 
+# Weight of the current session's recent hits against the long-run profile in the placement sweep, and what a sweep
+# (128 or more decode steps) leaves of the long-run counts. The profile is what makes the GPU slice fit text it has
+# not seen this session: on 36 prompts over six topics it left half as many hits on the CPU as counts that only
+# remember the last few replies, and the recent share covers a topic the profile lacks
+_RECENT_WEIGHT = 0.3
+_LONG_DECAY = 0.99
+
+
 def _expert_stats_load(config, num_experts):
     import json
     try:
@@ -91,7 +99,9 @@ def save_expert_stats(infer_params):
     for m in reg:
         if m._split_hist is None or getattr(m, "tid2eid_key", None):
             continue
-        hist = m._split_hist.tolist()
+        # Swap sweeps keep a long-run profile next to the decayed counts, promote-on-miss has only the latter
+        long = getattr(m, "_split_long", None)
+        hist = m._split_hist.tolist() if long is None else (long + m._split_hist.cpu() - m._split_folded).tolist()
         if sum(hist) <= 0.0:
             continue
         E = m.num_experts
@@ -141,14 +151,16 @@ def run_pending_swap_sweeps(infer_params):
         for h in {m.cpu_host for m in reg}:
             assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
                 "swap sweep: job ring not drained after all-device sync"
-    budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 64))
-    total = 0
-    for m in reg:
-        if budget <= 0:
-            break
-        n = m._split_sweep_layer(budget)
-        budget -= n
-        total += n
+    # The budget bounds the time a sweep takes (two checkpoint reads per swap). It goes to the swaps that
+    # move the most hits off the CPU, whatever layer they are in
+    budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 128))
+    swaps = [(gain, i, r_cold, r_hot) for i, m in enumerate(reg)
+             for gain, r_cold, r_hot in m._split_sweep_candidates()]
+    swaps.sort(key = lambda s: -s[0])
+    chosen = {}
+    for _, i, r_cold, r_hot in swaps[:budget]:
+        chosen.setdefault(i, []).append((r_cold, r_hot))
+    total = sum(m._split_sweep_layer(chosen.get(i, [])) for i, m in enumerate(reg))
     if total and os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
         print(f" -- expert swap sweep: {total} swaps", flush = True)
 
@@ -617,6 +629,13 @@ class BlockSparseMLP_CPU:
             mp = [r if r < first - spares else first + (r - (first - spares)) for r in range(self.num_experts)]
             self._split_map = torch.tensor(mp, dtype = torch.long, device = dev)
             self._split_hist = torch.zeros(self.num_experts, dtype = torch.float, device = dev)
+            # Long-run counts in router order, from the saved profile on, and the part of _split_hist they
+            # already hold (see _split_sweep_candidates)
+            self._split_long = self._split_folded = None
+            if not spares:
+                profile = self._split_profile or [0.0] * self.num_experts
+                self._split_long = torch.tensor(profile, dtype = torch.float)
+                self._split_folded = torch.zeros(self.num_experts, dtype = torch.float)
             self._split_selcpu_t = None
             self._swap_tick_count = 0      # steps since the last placement sweep (the sweep zeroes it)
             self._split_step_count = 0     # steps since load: the profile save gates on this one
@@ -652,6 +671,7 @@ class BlockSparseMLP_CPU:
                     reg.remove(self)
                 self._split_map = None
                 self._split_hist = None
+                self._split_long = self._split_folded = None
                 self._split_pending = None
                 self.config.infer_params.moe_cpu_promote_state = None
         if self.cpu_offload:
@@ -984,6 +1004,7 @@ class BlockSparseMLP_CPU:
         # space. Measured on lfm2.5: the coldest 12/32 experts draw ~8% of selections vs
         # 37.5% uniform, cutting the CPU share per layer ~4.5x
         self._split_perm = None
+        self._split_profile = None
         self._split_seeded = False
         self._split_saved_lists = (self.gates, self.ups, self.downs)
         # Dynamic placement (default; EXL3_MOE_CPU_SWAP=0 disables): both the GPU's E - k
@@ -1025,6 +1046,7 @@ class BlockSparseMLP_CPU:
         if counts is not None and len(counts) == self.num_experts:
             perm = sorted(range(self.num_experts), key = lambda e: -counts[e])
             self._split_perm = perm
+            self._split_profile = [float(counts[e]) for e in perm]
             if self.gated:
                 self.gates = [self.gates[e] for e in perm]
             self.ups = [self.ups[e] for e in perm]
@@ -1140,35 +1162,47 @@ class BlockSparseMLP_CPU:
     def _split_sweep_layer_reset(self):
         self._swap_tick_count = 0
 
-    def _split_sweep_layer(self, budget):
-        """One placement sweep for this layer: repeatedly swap the hottest CPU-resident
-        expert with the coldest GPU-resident one while the hit-count ratio clears the
-        hysteresis threshold. The promoted expert's tensors are re-read from the checkpoint
+    def _split_sweep_candidates(self):
+        """Swaps worth making in this layer, as (hits gained, cold expert, hot expert): the hottest
+        CPU-resident expert against the coldest GPU-resident one and so on, while the pair clears the
+        hysteresis ratio, the floor and the noise margin. Experts are ranked by their share of the
+        long-run hits mixed with their share of the recent ones, in units of recent hits."""
+        first = self.cpu_split_first
+        hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.2))
+        mp = self._split_map.tolist()
+        recent = self._split_hist.to("cpu", copy = True)
+        self._split_long = self._split_long * _LONG_DECAY + (recent - self._split_folded)
+        self._split_folded = recent
+        total = float(recent.sum())
+        if total <= 0.0:
+            return []
+        hist = (self._split_long * ((1.0 - _RECENT_WEIGHT) * total / float(self._split_long.sum()))
+                + recent * _RECENT_WEIGHT).tolist()
+        # Multiple of the uniform expectation an expert needs for a GPU slot
+        floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 1.0)) * sum(hist) / self.num_experts
+        head = sorted((hist[r], r) for r in range(self.num_experts) if mp[r] < first)
+        tail = sorted(((hist[r], r) for r in range(self.num_experts) if mp[r] >= first), reverse = True)
+        out = []
+        for (c_cold, r_cold), (c_hot, r_hot) in zip(head, tail):
+            # With short accumulation windows the counts are only a few hits, and 5 against 1 clears any
+            # ratio: without a margin of three standard deviations of the difference the sweep would churn
+            # on noise forever (each churn a checkpoint read)
+            if c_hot < max(hyst * c_cold, floor) or c_hot - c_cold < 3.0 * (c_hot + c_cold) ** 0.5:
+                break
+            out.append((c_hot - c_cold, r_cold, r_hot))
+        return out
+
+    def _split_sweep_layer(self, swaps):
+        """One placement sweep for this layer: make the given (cold expert, hot expert) swaps.
+        The promoted expert's tensors are re-read from the checkpoint
         into the demoted expert's slot IN PLACE, so every baked pointer (multilinear tables,
         captured graphs, fused stacks) stays valid; the demoted expert becomes CPU-resident
         by map update alone, since the worker holds every expert. Skips shape-mismatched
         pairs (per-expert quant width differences). Decays the counts afterwards so the
         stats track recent routing."""
-        first = self.cpu_split_first
-        hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 2.0))
         mp = self._split_map.cpu()
-        hist = self._split_hist.cpu()
-        # Absolute mass floor on top of the ratio test: with short accumulation windows the
-        # per-expert counts are only a few hits, and a tail expert with 3 vs a head expert
-        # with 1 clears any pure ratio -- the sweep then churns on noise forever (each churn
-        # a checkpoint read). Requiring several multiples of the uniform expectation makes
-        # the settled state a fixed point: post-settling tail experts sit far below the
-        # floor, so sweeps become no-ops
-        floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 8.0)) \
-            * float(hist.sum()) / self.num_experts
-        head = [(float(hist[r]), r) for r in range(self.num_experts) if int(mp[r]) < first]
-        tail = [(float(hist[r]), r) for r in range(self.num_experts) if int(mp[r]) >= first]
-        head.sort()
-        tail.sort(reverse = True)
         nswaps = 0
-        for (c_cold, r_cold), (c_hot, r_hot) in zip(head, tail):
-            if nswaps >= budget or c_hot < max(hyst * max(c_cold, 1.0), floor):
-                break
+        for r_cold, r_hot in swaps:
             if self._split_swap_experts(r_cold, r_hot, mp):
                 nswaps += 1
         if nswaps:
@@ -1177,6 +1211,7 @@ class BlockSparseMLP_CPU:
                     f"{self.key}: placement map is not a permutation after sweep"
             self._split_map.copy_(mp.to(self._split_map.device))
         self._split_hist.mul_(0.5)
+        self._split_folded = self._split_folded * 0.5
         return nswaps
 
     def _split_swap_experts(self, r_cold, r_hot, mp):

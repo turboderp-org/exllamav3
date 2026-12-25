@@ -890,6 +890,22 @@ pinned KV tiers): when registering a chunk fails for lack of it, the chunks alre
 keep the DMA path and the experts in the rest of the arena stream through the staged path, with
 one notice at load.
 
+### `EXL3_MOE_CPU_SWAP` (default: `1`)
+
+Dynamic expert placement in `--moe_cpu_split` mode: between generations, after at least
+`EXL3_MOE_CPU_SWAP_INTERVAL` (default `128`) decode steps, experts the CPU worker computed often trade places
+with experts the GPU rarely needed. They are ranked by their share of the long-run hits (the saved profile, see
+below) mixed with their share of the recent ones, so the placement fits the user's usual mix of topics and still
+follows a new one. `0` keeps the placement of the load.
+
+- `EXL3_MOE_CPU_SWAP_MAX` (default `128`): swaps per sweep over all layers, largest gain first. A swap reads two
+  experts from the checkpoint (1.5-3 ms), and the end of the reply waits for the sweep.
+- `EXL3_MOE_CPU_SWAP_HYST` (default `1.2`): how many times the hits of the expert it replaces an expert needs.
+- `EXL3_MOE_CPU_SWAP_FLOOR` (default `1.0`): hits an expert needs, in multiples of the layer's average.
+
+Differences within three standard deviations of the counts never cause a swap. `EXL3_MOE_CPU_SWAP_DEBUG=1` prints
+the number of swaps of each sweep.
+
 ### `EXL3_MOE_CPU_PROMOTE` (default: `4`)
 
 Spare GPU expert slots per layer for promote-on-miss in `--moe_cpu_split` mode with the pinned
@@ -904,7 +920,8 @@ process DMAs the expert bytes straight between the GPU slots and the worker's me
 demotions; the spares' own experts start in the worker. `EXL3_MOE_CPU_SWAP_DEBUG=1` prints the
 transfer counts, the hit rate and the step's bookkeeping cost every 128 steps.
 
-Both dynamic modes save each layer's decayed expert selection counts to
+Both dynamic modes save each layer's expert selection counts (the swap sweep's long-run ones, promote-on-miss's
+decayed ones) to
 `~/.cache/exllamav3/expert_stats/<hash>.json` (`$XDG_CACHE_HOME` if set; the hash covers the model
 directory and the expert count) every 4096 decode steps and on unload, and the next load of the same
 model permutes the experts hottest first from that profile, so the GPU slice starts with the frequent

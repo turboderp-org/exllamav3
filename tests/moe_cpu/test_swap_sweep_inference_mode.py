@@ -28,7 +28,10 @@ class FakeSplitModule:
     def _split_sweep_layer_reset(self):
         pass
 
-    def _split_sweep_layer(self, budget):
+    def _split_sweep_candidates(self):
+        return []
+
+    def _split_sweep_layer(self, swaps):
         # the real sweep's kind of updates: map rewrite, histogram decay
         self._split_map.copy_(self._split_map.flip(0))
         self._split_hist.mul_(0.5)
