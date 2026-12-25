@@ -726,10 +726,46 @@ def _tile_split_devices(numel, devices, device_ratios):
     return devices[:max_dev], None
 
 
+def _qmap_refcounts(linears, capture_H):
+    """Count how many linears in this pass reference each entry of capture_H."""
+    if capture_H is None:
+        return {}
+    counts = {}
+    for l in linears:
+        if l.qmap and l.qmap in capture_H:
+            counts[l.qmap] = counts.get(l.qmap, 0) + 1
+    return counts
+
+
+def _release_qmaps(group, qmap_remaining, capture_H, lock = None):
+    """Drop capture_H entries once their last consumer finishes quantizing.
+
+    Each block-sparse down projection unpacks its packed upper triangle into a full
+    square fp32 Hessian in finalize_capture_H; holding hundreds of dead unpacked
+    Hessians until the end of the module doubles host memory across the layer.
+    """
+    if capture_H is None or not qmap_remaining:
+        return
+    def _drop():
+        for l in group:
+            qmap = l.qmap
+            if qmap and qmap in qmap_remaining:
+                qmap_remaining[qmap] -= 1
+                if qmap_remaining[qmap] == 0:
+                    del qmap_remaining[qmap]
+                    capture_H.pop(qmap, None)
+    if lock is not None:
+        with lock:
+            _drop()
+    else:
+        _drop()
+
+
 def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state,
                             out_sens = None):
     out_sens = out_sens or {}
     out_hess = get_out_hessian_diags(args, linears)
+    qmap_remaining = _qmap_refcounts(linears, capture_H)
 
     # Batched group quantization has no two-sided LDLQ: per-tensor path when precomputed Hessians are in play
     allow_grouping = state is not None and not args["image_dump"] and not args["verbose"] and not args.get("hessians_two_sided")
@@ -760,6 +796,7 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
             time_str = f"  [{t.interval / len(group):4.2f} s]"
             for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
                 print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
+            _release_qmaps(group, qmap_remaining, capture_H)
             malloc_trim()
             continue
 
@@ -770,6 +807,7 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                 f"  bpw: {16:5.2f}",
                 flush = True
             )
+            _release_qmaps(group, qmap_remaining, capture_H)
         else:
             quant_args = make_quant_args(
                 args,
@@ -792,9 +830,11 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     verbose = args["verbose"],
                     save_reg = sr,
                 )
+                H_data_ = None
                 assert isinstance(linear.inner, LinearEXL3)
                 if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
             print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
+            _release_qmaps(group, qmap_remaining, capture_H)
             malloc_trim()
 
 
@@ -826,6 +866,7 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     work_groups = sorted(groups, key = lambda g: -sum(l.weights_numel() for l in g))
     work_idx = [0]
     work_lock = threading.Lock()
+    qmap_remaining = _qmap_refcounts(linears, capture_H)
 
     with progress_lock:
         curr_progress = 0
@@ -878,6 +919,7 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                         print_quantized_linear(config, linear, quant_args_local, proxy_err)
                         with progress_lock:
                             curr_progress += 1
+                    _release_qmaps(group, qmap_remaining, capture_H, work_lock)
                     # The originals the group consumed are freed, but the host heap only hands them back
                     # from its top: return what can be returned now rather than at the end of the module
                     malloc_trim()
@@ -897,12 +939,14 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     save_reg = False,
                     override_swap_device = device_idx
                 )
+                H_data_ = None
                 assert isinstance(linear.inner, LinearEXL3)
                 if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
                 print_quantized_linear(config, linear, quant_args_local, proxy_err)
                 with progress_lock:
                     curr_progress += 1
+                _release_qmaps(group, qmap_remaining, capture_H, work_lock)
                 malloc_trim()
 
             if work_numel:
@@ -1042,18 +1086,28 @@ def run_row_workers(title, num_rows, workers, progress_count):
         raise errors[0]
 
 
-def capture_passes(module, devices, headroom_min = 1536 << 20, headroom_frac = 0.06):
+def capture_passes(module, devices, headroom_min = 1536 << 20, headroom_frac = 0.06, moe_affinity = False):
     """
     Split a module's Hessian capture into passes whose block-packed fp32 Hessians fit beside the loaded weights on
     every device: a block-sparse layer captures one Hessian per expert down projection, which for hundreds of wide
-    experts is several times the weights. Returns one qmap set per pass, or [None] for a single
-    unrestricted pass. Measured after the module (and its replicas) are loaded; the headroom covers the
+    experts is several times the weights (and twice that with moe_affinity, which keeps a weighted Hessian beside
+    the plain one until combine_down runs at the end of the pass). Returns one qmap set per pass, or [None] for a
+    single unrestricted pass. Measured after the module (and its replicas) are loaded; the headroom covers the
     activations of the forward pass and the allocator's rounding of the Hessians.
     """
+    aff_down_qmaps = set()
+    if moe_affinity:
+        from ..modules import BlockSparseMLP
+        for m in module:
+            if isinstance(m, BlockSparseMLP):
+                for d in m.downs:
+                    if d.qmap:
+                        aff_down_qmaps.add(d.qmap)
     sizes = {}
     for m in module:
         if isinstance(m, Linear) and m.qmap and m.qmap not in sizes:
-            sizes[m.qmap] = packed_numel(m.in_features) * 4
+            mult = 2 if m.qmap in aff_down_qmaps else 1
+            sizes[m.qmap] = packed_numel(m.in_features) * 4 * mult
     total = sum(sizes.values())
     budget = None
     for dev in devices:
@@ -1694,7 +1748,11 @@ def main(args, job_state):
                     # Hessians that will not fit beside the weights are captured in passes, each
                     # swapped to system RAM before the next (see capture_passes)
                     free_mem()
-                    passes = capture_passes(module, calib_devices if capture_replicas is not None else [module.device])
+                    passes = capture_passes(
+                        module,
+                        calib_devices if capture_replicas is not None else [module.device],
+                        moe_affinity = moe_aff_eps is not None,
+                    )
                     capture_H = {}
                     capture_sens = {}
                     ref_states = {}
