@@ -1,4 +1,4 @@
-"""CPU-only tests for banned-string buffering at generation termination.
+"""CPU-only tests for banned-string buffering at generation termination and at cache page boundaries.
 
 The job is driven directly with a small tokenizer and no model/cache. This exercises
 ``Job.receive_sample`` without requiring a GPU.
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from exllamav3.constants import PAGE_SIZE
 from exllamav3.generator.job import Job
 from exllamav3.util.tensor import SeqTensor
 
@@ -19,7 +20,7 @@ STOP_TOKEN = 2
 
 
 class _Tokenizer:
-    pieces = {0: "a", 1: "b", 2: "<eos>", 3: "c", 4: "x"}
+    pieces = {0: "a", 1: "b", 2: "<eos>", 3: "c", 4: "x", 5: "\ufffd"}
 
     def get_id_to_piece_list(self, decode_special_tokens):
         if decode_special_tokens:
@@ -218,3 +219,54 @@ def test_stop_string_completed_on_end_filter():
     assert final["eos_triggering_string"] == "b"
     assert "text" not in final
     assert final["full_completion"] == "a"
+
+
+def _page_boundary_job():
+    # One full page of context, whose last token has been fed: the next sample completes the page
+    job = _make_job()
+    seq = job.sequences[0]
+    seq.sequence_ids.append(torch.full((1, PAGE_SIZE - 1), 4, dtype=torch.long))
+    seq.kv_position = PAGE_SIZE - 1
+    seq.allocated_pages = [
+        SimpleNamespace(kv_position=PAGE_SIZE, phash=b"0", prev_hash=None, can_revert=False, update_hash=lambda h: None),
+        SimpleNamespace(kv_position=0, phash=b"1", prev_hash=None, can_revert=False),
+    ]
+    hashed = []
+    job.hash_completed_page = lambda seq, page_idx: hashed.append(page_idx)
+    return job, hashed
+
+
+def test_page_completed_as_hold_starts_is_not_hashed_before_rewind():
+    # Hashing the page can merge it with another job's identical page, which a rewind may not truncate
+    job, hashed = _page_boundary_job()
+    for token in (0, 1, 3):
+        r = _sample(job, token)
+        assert hashed == []
+    assert r["suppressed_text"] == "abc"
+    seq = job.sequences[0]
+    assert seq.kv_position == seq.allocated_pages[0].kv_position == PAGE_SIZE - 1
+
+    # The page completes again with the next token, which holds nothing
+    seq.allocated_pages[0].kv_position = PAGE_SIZE
+    _sample(job, 4)
+    assert hashed == [0]
+
+
+def test_page_completed_by_incomplete_character_is_hashed_after_rewind():
+    # A rewind keeps the checkpoint with offset 0. Nothing is held then, so the page must not stay deferred
+    job, hashed = _page_boundary_job()
+    for token in (0, 1, 3):
+        _sample(job, token)
+    job.sequences[0].allocated_pages[0].kv_position = PAGE_SIZE
+    assert "text" not in _sample(job, 5)
+    assert job.checkpoint["offset"] == 0
+    assert hashed == [0]
+
+
+@pytest.mark.parametrize("tokens", [(4,), (0, 4), (0, STOP_TOKEN)])
+def test_completed_page_is_hashed_once_nothing_is_held(tokens):
+    job, hashed = _page_boundary_job()
+    for token in tokens:
+        assert hashed == []
+        _sample(job, token)
+    assert hashed == [0]
