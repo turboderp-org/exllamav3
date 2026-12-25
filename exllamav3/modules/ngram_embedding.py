@@ -83,6 +83,7 @@ class NGramEmbedding(Module):
 
         self.table = None
         self.scale = None
+        self.weight_scale = None
         self.K = None               # None for an unquantized table
         self.num_rows = 0
         self.head_bias = None
@@ -168,6 +169,8 @@ class NGramEmbedding(Module):
                 "multipliers": f"{self.key}.layer_multipliers",
                 "bias": f"{self.key}.head_bias",
             })
+            self.scale = None
+            self.weight_scale = None
             self.codebook = mul1_codebook(device)
         else:
             # unquantized source table
@@ -186,6 +189,17 @@ class NGramEmbedding(Module):
                 self.head_offsets = self.head_vocab_sizes.cumsum(0) - self.head_vocab_sizes
                 self._check_disjoint_heads()
             self.scale = RowTable.find(stc, self.key, "scale")
+            ws_key = f"{self.key}.weight_scale"
+            ws = stc.get_tensor(ws_key, "cpu", optional = True, allow_bf16 = True, no_defer = True)
+            if ws is not None:
+                assert ws.is_floating_point() and ws.numel() == 1, \
+                    f"{ws_key}: expected scalar float weight_scale, got shape {tuple(ws.shape)} dtype {ws.dtype}"
+                self.weight_scale = float(ws.float().item())
+                ws_stc = stc.find_stc(ws_key)
+                if ws_key in ws_stc.tensor_file_map:
+                    stc.release_file(ws_stc.tensor_file_map[ws_key])
+            else:
+                self.weight_scale = None
 
         infer_params = getattr(self.config, "infer_params", None)
         lock = infer_params is not None and infer_params.ngram_lock
@@ -243,6 +257,7 @@ class NGramEmbedding(Module):
             self.scale.close()
         self.table = None
         self.scale = None
+        self.weight_scale = None
         self.device = None
         self.K = None
         self.head_bias = None
@@ -288,6 +303,7 @@ class NGramEmbedding(Module):
             "cache_mb": self.tp_cache_mb,
             # DeepSeek-V4.1: FP8 rows with an E8M0 scale table beside them, streamed the same way
             "scale": self.scale.export(self.config.stc) if self.scale is not None else None,
+            "weight_scale": self.weight_scale,
             "quantized": self.K is not None,
             "head_offsets": producer.send(self.head_offsets),
             "head_vocab_sizes": producer.send(self.head_vocab_sizes),
@@ -306,6 +322,7 @@ class NGramEmbedding(Module):
         cache_mb = exported.get("cache_mb", 0)
         module._set_table(RowTable.from_export(exported["table"], ram, lock), exported["quantized"])
         module.scale = RowTable.from_export(exported["scale"], ram, lock) if exported.get("scale") is not None else None
+        module.weight_scale = exported.get("weight_scale")
         if not (ram or lock) and cache_mb > 0:
             module._enable_ram_cache(cache_mb)
         module.head_offsets = consumer.recv(exported["head_offsets"], cuda = False).long().contiguous()
@@ -317,17 +334,31 @@ class NGramEmbedding(Module):
             module.codebook = mul1_codebook(device)
         return module
 
+    def _decode_raw(self, raw: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+        rows = raw.float()
+        if self.weight_scale is not None:
+            rows = rows * self.weight_scale
+        if self.fp8_rows:
+            rows = self._fp8_round_trip(rows)
+        if scale is not None:
+            rows = (rows.view(rows.shape[0], scale.shape[1], -1) * scale.unsqueeze(-1)).view(rows.shape[0], -1)
+        return rows
+
     def fetch_rows(self, uids: torch.Tensor, out_dtype: torch.dtype = torch.half) -> torch.Tensor:
         """Unique row indices (any device) -> decoded (N, head_dim) rows on the module's device.
         Reference form of the row pipeline (torch codec); forward() runs the fast path."""
-        raw = self.table.fetch(uids.to("cpu", torch.int64)).to(self.device)
+        uids_cpu = uids.to("cpu", torch.int64)
+        raw = self.table.fetch(uids_cpu).to(self.device)
         if self.K:
             heads = (torch.searchsorted(self.head_offsets.to(self.device),
                                         uids.to(self.device, torch.int64),
                                         right = True) - 1).clamp(0, self.num_heads - 1)
             rows = dequant_rows(raw, self.K, self.codebook, self.head_bias.float()[heads])
         else:
-            rows = self._fp8_round_trip(raw).float() if self.fp8_rows else raw.float()
+            scale = None
+            if self.scale is not None:
+                scale = (self.scale.fetch(uids_cpu).to(self.device).float() - 127.0).exp2()
+            rows = self._decode_raw(raw, scale)
         return rows.to(out_dtype)
 
     @staticmethod
@@ -415,12 +446,11 @@ class NGramEmbedding(Module):
 
     def _decode(self, packed: torch.Tensor, pin, U: int) -> torch.Tensor:
         if not self.K:
-            rows = self._fp8_round_trip(packed).float() if self.fp8_rows else packed.float()
+            scale = None
             if self.scale is not None:
-                s = self.scale.lookup(pin.uids[:U], U, lambda ids, _: (ids, True),
-                                      lambda r, *_: (r.float() - 127.0).exp2(), packed.device)
-                rows = (rows.view(U, s.shape[1], -1) * s.unsqueeze(-1)).view(U, -1)
-            return rows
+                scale = self.scale.lookup(pin.uids[:U], U, lambda ids, _: (ids, True),
+                                          lambda r, *_: (r.float() - 127.0).exp2(), packed.device)
+            return self._decode_raw(packed, scale)
         heads = None if pin.identity_heads else pin.heads[:U].to(packed.device, non_blocking = True)
         rows = torch.empty((U, self.head_dim), dtype = torch.half, device = packed.device)
         ext.ngram_dequant(packed, self.K, heads, self.head_bias, rows, False)
