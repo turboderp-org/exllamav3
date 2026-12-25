@@ -198,26 +198,28 @@ __device__ __forceinline__ void dequant_block_x4
 
     float s = active ? __half2float(in_scales[sg]) : 0.0f;
     constexpr float r32 = 0.17677669529663688110f;  // 1/sqrt(32)
-    s *= r32;
+    s = __fmul_rn(s, r32);
 
+    // Use __fmul_rn so the compiler cannot contract the scale multiply with the following
+    // had_4_inreg sums differently across single-call (dequant_cache_cont) vs unrolled
+    // dual-call (dequant_cache_paged_window) kernels under hipcc's default -ffp-contract=fast.
     float v0, v1, v2, v3;
     if (compand_a > 0.0f)
     {
         LMCubic<num_bits> lm(compand_a);
-        v0 = lm.decode(q0) * s;
-        v1 = lm.decode(q1) * s;
-        v2 = lm.decode(q2) * s;
-        v3 = lm.decode(q3) * s;
+        v0 = __fmul_rn(lm.decode(q0), s);
+        v1 = __fmul_rn(lm.decode(q1), s);
+        v2 = __fmul_rn(lm.decode(q2), s);
+        v3 = __fmul_rn(lm.decode(q3), s);
     }
     else
     {
         constexpr float mh = (float) m - 0.5f;
-        v0 = ((float) (int) q0 - mh);
-        v1 = ((float) (int) q1 - mh);
-        v2 = ((float) (int) q2 - mh);
-        v3 = ((float) (int) q3 - mh);
-        float sm = s * inv_mf;
-        v0 *= sm; v1 *= sm; v2 *= sm; v3 *= sm;
+        float sm = __fmul_rn(s, inv_mf);
+        v0 = __fmul_rn((float) (int) q0 - mh, sm);
+        v1 = __fmul_rn((float) (int) q1 - mh, sm);
+        v2 = __fmul_rn((float) (int) q2 - mh, sm);
+        v3 = __fmul_rn((float) (int) q3 - mh, sm);
     }
 
     // Rotate back

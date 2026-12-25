@@ -279,3 +279,36 @@ def test_empty_block_table_rejected(device):
     with pytest.raises(RuntimeError, match = "quant_cache_paged: .*no pages"):
         ext.quant_cache_paged(x, q, sc, x, q, sc, sl, bt, page_size, 1, 0.0, False)
     _device_still_works(device)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("compand_a", [0.0, 2.0])
+@torch.inference_mode()
+def test_dequant_paged_window_matches_cont_bit_identical(device, bits, compand_a):
+    """dequant_cache_paged_window and dequant_cache_cont share dequant_block_x4 and must produce
+    bit-identical FP16 output (no divergent FMA contraction across single- vs unrolled-call kernels)."""
+    torch.manual_seed(301 + bits)
+    dim = 512
+    groups = dim // 32
+    k_src = torch.randn((page_size, dim), dtype = torch.half, device = device) * 0.5
+    v_src = torch.randn((page_size, dim), dtype = torch.half, device = device) * 0.5
+    qk = torch.empty((1, page_size, groups * bits), dtype = torch.int32, device = device)
+    sk = torch.empty((1, page_size, groups), dtype = torch.half, device = device)
+    qv = torch.empty_like(qk)
+    sv = torch.empty_like(sk)
+    ext.quant_cache_cont(k_src, qk.view(page_size, -1), sk.view(page_size, -1), compand_a)
+    ext.quant_cache_cont(v_src, qv.view(page_size, -1), sv.view(page_size, -1), compand_a)
+
+    kd_win = torch.empty((1, page_size, dim), dtype = torch.half, device = device)
+    vd_win = torch.empty_like(kd_win)
+    bt = torch.zeros((1, 1), dtype = torch.int32, device = device)
+    sl = torch.zeros((1,), dtype = torch.int32, device = device)
+    ext.dequant_cache_paged_window(qk, sk, kd_win, qv, sv, vd_win, sl, bt, page_size, page_size, compand_a)
+
+    kd_cont = torch.empty((1, page_size, dim), dtype = torch.half, device = device)
+    vd_cont = torch.empty_like(kd_cont)
+    ext.dequant_cache_cont(qk, sk, kd_cont, compand_a)
+    ext.dequant_cache_cont(qv, sv, vd_cont, compand_a)
+
+    assert torch.equal(kd_win, kd_cont), f"K mismatch at bits={bits} compand_a={compand_a}"
+    assert torch.equal(vd_win, vd_cont), f"V mismatch at bits={bits} compand_a={compand_a}"
