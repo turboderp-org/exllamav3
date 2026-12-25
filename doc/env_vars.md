@@ -138,6 +138,19 @@ Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R
 without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
 for A/B testing.
 
+### `EXL3_GR_DECODE_MMA` (default: auto)
+
+Tensor-core / WMMA decode path for `GatedResidual` (`gr_mix` in `hc_mix.cu`, `R <= 8`, `D % 64 == 0`,
+`LR % 16 == 0`). Pre-normalizes the streams to fp16 (`gr_norm_decode_kernel`) and computes both
+`gr_dots` and `gr_finalize` with native 16x16x16 fp16-to-fp32 matrix instructions (PTX
+`mma.sync.aligned.m16n8k16` on CUDA `sm_80+`; RDNA `wmma_f32_16x16x16_f16` on ROCm wave32
+`gfx11+`). Auto-enables at `R >= 2` on CUDA `sm_80..sm_99` and ROCm RDNA4 (`gfx12+`), and at
+`R >= 3` on CUDA `sm_100+`; off by default on RDNA3 (`gfx11`) and older architectures. Set to `0`
+to force the scalar fp32 decode kernels, or to `2..8` to override the minimum row count (on
+supported architectures). Because inputs to the matrix multiplies are rounded to fp16, outputs
+match the scalar path within fp16 MMA tolerance (`rel ~3e-4`) and remain deterministic across runs
+while keeping the `streams` update bit-identical.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
