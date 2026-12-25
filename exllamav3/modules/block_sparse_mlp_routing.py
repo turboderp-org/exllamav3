@@ -21,6 +21,10 @@ ROUTING_CACHE_ROWS = 128
 # Decode/MTP-class row counts (<= 64) keep the fixed-order scalar kernel (fast and bit-identical to bsz 1).
 _routing_f32_fast_enable = os.environ.get("EXL3_ROUTING_FAST", "1") != "0"
 _ROUTING_F32_FAST_MIN_R = 64
+# EXL3_TP_ROUTING_FAST=1: the same fast path on tensor-parallel ranks. Every rank routes locally from the same
+# replicated residual through the same deterministic kernels, so the ranks still select the same experts
+# (EXL3_TP_ROUTING_CHECK=1 compares them against the routing rank's broadcast)
+_routing_f32_fast_tp = os.environ.get("EXL3_TP_ROUTING_FAST", "0") == "1"
 
 
 def _use_fast_f32(bsz, cfg, y, params) -> bool:
@@ -28,7 +32,7 @@ def _use_fast_f32(bsz, cfg, y, params) -> bool:
         _routing_f32_fast_enable
         and cfg.logits_dtype == torch.float
         and bsz > _ROUTING_F32_FAST_MIN_R
-        and "backend" not in params
+        and ("backend" not in params or _routing_f32_fast_tp)
         and y.dtype == torch.half
         and cfg.gate_tensor.dtype == torch.half
         and cfg.gate_tensor.is_contiguous()
