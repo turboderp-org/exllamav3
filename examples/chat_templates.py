@@ -795,9 +795,15 @@ class PromptFormat_exaone(PromptFormat):
             context += "[|endofturn|]\n"
             context += "[|assistant|]\n"
             if a is not None:
+                context += "<think>\n\n</think>\n\n"
                 context += a
                 context += "[|endofturn|]\n"
+            elif not think:
+                context += "<think>\n\n</think>\n\n"
         return context
+
+    def thinktag(self):
+        return "<think>\n", "</think>"
 
     def add_bos(self):
         return False  # HF template uses double BOS token

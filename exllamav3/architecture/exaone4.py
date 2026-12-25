@@ -204,5 +204,5 @@ class Exaone4Model(Model):
             p += f"{system_prompt}[|endofturn|]\n"
         p += f"[|user|]\n"
         p += f"{prompt}[|endofturn|]\n"
-        p += f"[|assistant|]\n"
+        p += f"[|assistant|]\n<think>\n\n</think>\n\n"
         return p
