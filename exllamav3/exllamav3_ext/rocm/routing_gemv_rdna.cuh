@@ -1,25 +1,35 @@
 #pragma once
 
-// RDNA router GEMV for m = 1..8 rows, taken by routing_gemv (routing.cu) on ROCm. Same arithmetic as
-// routing_gemv_kernel (lane l owns the half2 columns j = l mod 32, accumulated in increasing j with the same
-// two fmaf per column, then the same shfl_down tree), so the scores are bit-identical to it; what changes is
-// the scheduling: several column loads in flight per lane, two-wave blocks spread over every CU, and, at
-// m == 1, 16-byte weight loads staged through LDS. Rows m = 2..8 (speculative verify steps) read the weights
-// once for all rows.
+// RDNA router GEMV for m = 1..8 rows, taken by routing_gemv and routing_proj_f32 (routing.cu) on ROCm.
+// Same arithmetic as routing_gemv_kernel / routing_gemv_f32_kernel (lane l owns the half2 columns
+// j = l mod 32, accumulated in increasing j with the same two fmaf per column, then the same
+// shfl_down tree), so the scores are bit-identical to it for both half and float outputs; what changes
+// is the scheduling: 16-byte weight loads staged through LDS at m == 1, several column loads in
+// flight per lane, and two-wave blocks spread over every CU.
 
 #include <cuda_fp16.h>
+#include <type_traits>
 #include "../util.cuh"
 
 #define RG_WARPS 2
 #define RG_U 16
 
-template <int M>
+template <typename OutT>
+__device__ __forceinline__ OutT routing_store_val(float s)
+{
+    if constexpr (std::is_same_v<OutT, float>)
+        return s;
+    else
+        return __float2half_rn(s);
+}
+
+template <int M, typename OutT = half>
 __global__ __launch_bounds__(RG_WARPS * 32)
 void routing_gemv_rdna_kernel
 (
     const half* __restrict__ x,         // (m, k)
     const half* __restrict__ gate_t,    // (E, k)
-    half* __restrict__ scores,          // (m, E)
+    OutT* __restrict__ scores,          // (m, E)
     const int k,
     const int E,
     const int m
@@ -79,7 +89,7 @@ void routing_gemv_rdna_kernel
         for (int offset = 16; offset > 0; offset >>= 1)
             s += __shfl_down_sync(0xffffffffu, s, offset);
         if (lane == 0)
-            scores[(size_t) r * E + row] = __float2half_rn(s);
+            scores[(size_t) r * E + row] = routing_store_val<OutT>(s);
     }
 }
 
@@ -173,13 +183,13 @@ __device__ __forceinline__ float routing_gemv_rdna_w16_row
     return sum;
 }
 
-template <int U>
+template <int U, typename OutT = half>
 __global__ __launch_bounds__(RGW_WARPS * 32)
 void routing_gemv_rdna_w16_kernel
 (
     const half* __restrict__ x,         // (k)
     const half* __restrict__ gate_t,    // (E, k)
-    half* __restrict__ scores,          // (E)
+    OutT* __restrict__ scores,          // (E)
     const int k,
     const int E
 )
@@ -188,14 +198,13 @@ void routing_gemv_rdna_w16_kernel
     const int row = blockIdx.x * RGW_WARPS + threadIdx.x / 32;
     float sum = routing_gemv_rdna_w16_row<U>(x, gate_t, k, row, row < E, rg_sh);
     if (row < E && threadIdx.x % 32 == 0)
-        scores[row] = __float2half_rn(sum);
+        scores[row] = routing_store_val<OutT>(sum);
 }
 
 #define RGW_U 8
 
-// Launches the router GEMV for hidden (m, k) against gate_t (E, k) into scores (m, E); false when the call is
-// outside its bounds (nothing launched)
-static inline bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Tensor& gate_t, at::Tensor& scores, cudaStream_t stream)
+template <typename OutT>
+static inline bool routing_gemv_rdna_try_typed(const at::Tensor& hidden, const at::Tensor& gate_t, at::Tensor& scores, cudaStream_t stream)
 {
     const int k = (int) hidden.size(-1);
     const int E = (int) scores.size(-1);
@@ -205,18 +214,31 @@ static inline bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Ten
 
     const half* xp = (const half*) hidden.data_ptr();
     const half* wp = (const half*) gate_t.data_ptr();
-    half* sp = (half*) scores.data_ptr();
-    const size_t smem_w = (size_t) (k / 2 + RGW_WARPS * RGW_U * 128) * 4;
-    if (m == 1 && !(k & 7) && !(((uintptr_t) xp | (uintptr_t) wp) & 15) && smem_w <= 48 * 1024)
+    OutT* sp = (OutT*) scores.data_ptr();
+    const bool w16_aligned = !(k & 7) && !(((uintptr_t) wp) & 15);
+    if (m == 1 && w16_aligned && !(((uintptr_t) xp) & 15))
     {
-        routing_gemv_rdna_w16_kernel<RGW_U><<<CEIL_DIVIDE(E, RGW_WARPS), RGW_WARPS * 32, smem_w, stream>>>(xp, wp, sp, k, E);
-        return true;
+        const size_t smem_w = (size_t) (k / 2 + RGW_WARPS * RGW_U * 128) * 4;
+        if (smem_w <= 48 * 1024)
+        {
+            routing_gemv_rdna_w16_kernel<RGW_U, OutT><<<CEIL_DIVIDE(E, RGW_WARPS), RGW_WARPS * 32, smem_w, stream>>>(xp, wp, sp, k, E);
+            return true;
+        }
     }
     const dim3 grid(CEIL_DIVIDE(E, RG_WARPS));
     const dim3 block(RG_WARPS * 32);
-    if (m == 1)      routing_gemv_rdna_kernel<1><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
-    else if (m <= 2) routing_gemv_rdna_kernel<2><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
-    else if (m <= 4) routing_gemv_rdna_kernel<4><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
-    else             routing_gemv_rdna_kernel<8><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
+    if (m == 1)      routing_gemv_rdna_kernel<1, OutT><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
+    else if (m <= 2) routing_gemv_rdna_kernel<2, OutT><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
+    else if (m <= 4) routing_gemv_rdna_kernel<4, OutT><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
+    else             routing_gemv_rdna_kernel<8, OutT><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);
     return true;
+}
+
+// Launches the router GEMV for hidden (m, k) against gate_t (E, k) into scores (m, E) (half or float);
+// returns false when the call is outside its bounds (nothing launched)
+static inline bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Tensor& gate_t, at::Tensor& scores, cudaStream_t stream)
+{
+    if (scores.scalar_type() == at::kFloat)
+        return routing_gemv_rdna_try_typed<float>(hidden, gate_t, scores, stream);
+    return routing_gemv_rdna_try_typed<half>(hidden, gate_t, scores, stream);
 }
