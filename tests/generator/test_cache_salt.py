@@ -719,18 +719,16 @@ class TestCacheSalt(unittest.TestCase):
         job_a = gen.start_job(ids, cache_salt = "org-a", max_new_tokens = 32)
         gen.prefill_all(job_a)
 
-        # Activate a banned-string checkpoint hold right before page 0 completes
-        job_a.checkpoint = {
-            "offset": 1,
-            "deferred_pages": [],
-        }
-        for k in range(6):
-            gen.decode_one_token(job_a, 200 + PAGE_SIZE - 4 + k)
+        # Start a banned-string hold right before page 0 completes: the text so far is always its prefix
+        new_ids = [200 + PAGE_SIZE - 4 + k for k in range(6)]
+        job_a.set_banned_strings(["".join(f"t{i}" for i in new_ids) + "!"])
+        for i in new_ids:
+            gen.decode_one_token(job_a, i)
 
         # Page 0 completed while deferred: random hash, kv_position == PAGE_SIZE, salt_hash == org-a
         p0 = job_a.sequences[0].allocated_pages[0]
         p1 = job_a.sequences[0].allocated_pages[1]
-        self.assertEqual(len(job_a.checkpoint["deferred_pages"]), 1)
+        self.assertEqual(len(job_a.deferred_pages), 1)
         self.assertEqual(p0.kv_position, PAGE_SIZE)
         self.assertEqual(p0.salt_hash, cache_salt_hash("org-a"))
         self.assertIsNone(p0.prev_hash)

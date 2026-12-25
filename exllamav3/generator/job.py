@@ -275,6 +275,7 @@ class Job:
 
         self.checkpoint = None
         self.checkpoint_rewound = False
+        self.deferred_pages = []
 
         # Metrics
         self.time_enqueue = None
@@ -724,15 +725,13 @@ class Job:
 
     def hash_deferred_pages(self):
         """
-        Hash the pages that completed while a banned-string checkpoint was holding tokens. Called when the
-        held tokens become final: the hold is released, or the job ends or requeues with the checkpoint in
-        place. A rewind discards the deferred pages instead, since it truncates them.
+        Hash the pages that completed with a token that started a banned-string hold, or during one. Called
+        when no hold starts or the held tokens become final: the hold is released, or the job ends or requeues
+        with the checkpoint in place. A rewind discards the deferred pages instead, since it truncates them.
         """
-        if self.checkpoint is None:
-            return
-        for seq, page_idx in self.checkpoint["deferred_pages"]:
+        for seq, page_idx in self.deferred_pages:
             self.hash_completed_page(seq, page_idx)
-        self.checkpoint["deferred_pages"].clear()
+        self.deferred_pages.clear()
 
 
     def _pop_forced_token(self, device) -> torch.Tensor:
@@ -844,6 +843,15 @@ class Job:
         self.new_tokens += 1
         requeue_now = self.requeue_due()
 
+        # Banned-string matching is suspended for forced tokens (and while more remain queued), so a
+        # rewind can never truncate an injection
+        match_banned = (
+            self.banned_strings_utf32_offsets is not None
+            and self.new_tokens > 0
+            and not forced_sample
+            and self.forced_ids is None
+        )
+
         for seq in self.sequences:
 
             # Accept new token
@@ -855,12 +863,14 @@ class Job:
             # Hash completed page
             if page_after > page_before:
 
-                # A page that completes while a banned-string checkpoint holds tokens contains tokens that
-                # may still be rewound, so it can't be published under its content hash yet. Defer it until
-                # the hold resolves. The next page starts filling right away: link it to the completed
-                # page's current (unique) hash in the meantime, so it never reads as the root of a sequence
-                if self.checkpoint and self.checkpoint["offset"] > 0:
-                    self.checkpoint["deferred_pages"].append((seq, page_before))
+                # A banned-string rewind can reach into this page, even if the new token is the first one held
+                # (the rewind then feeds the page's last token again). Publishing the page under its content
+                # hash may merge it with another job's identical page, so defer that until the matching below
+                # finds nothing to hold, or the hold resolves. The next page starts filling right away: link
+                # it to the completed page's current (unique) hash in the meantime, so it never reads as the
+                # root of a sequence
+                if match_banned:
+                    self.deferred_pages.append((seq, page_before))
                     if page_after < len(seq.allocated_pages):
                         seq.allocated_pages[page_after].prev_hash = seq.allocated_pages[page_before].phash
                 else:
@@ -1033,6 +1043,8 @@ class Job:
             if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
                 # The trailing character may still be completed by upcoming tokens; keep holding, but not
                 # forever, in case a broken generation never completes the character
+                if not (self.checkpoint and self.checkpoint["offset"] > 0):
+                    self.hash_deferred_pages()
                 return emit(results)
             # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
             # remaining replacement characters are interior or at EOS and cannot be repaired later
@@ -1054,7 +1066,6 @@ class Job:
                     "held_k_probs": self.held_k_probs.clone(1),
                     "held_logits": self.held_logits.clone(1),
                     "explored_tokens": [next_token.item()],
-                    "deferred_pages": [],
                 }
                 # Keep the nearest recurrent stash warm in the LRU cache in case this hold ends in a rewind
                 if self.recurrent_state is not None:
@@ -1143,7 +1154,7 @@ class Job:
             self.mtp_last_aux = []
             self.checkpoint_rewound = True
             # Every deferred page held rewound tokens and was truncated above
-            self.checkpoint["deferred_pages"].clear()
+            self.deferred_pages.clear()
             off_tokens = self.held_tokens.slice(len(self.checkpoint["held_tokens"]), None)
             off_text = self.held_text[len(self.checkpoint["held_text"]):]
             self.held_text = self.checkpoint["held_text"]
@@ -1164,14 +1175,7 @@ class Job:
         if requeue_now and not ending:
             unset_checkpoint()
 
-        # Banned-string matching is suspended for forced tokens (and while more remain queued), so a
-        # rewind can never truncate an injection
-        elif (
-            self.banned_strings_utf32_offsets is not None
-            and self.new_tokens > 0
-            and not forced_sample
-            and self.forced_ids is None
-        ):
+        elif match_banned:
             match = ext.partial_strings_match(
                 np.frombuffer(self.held_text.lower().encode("utf-32-le"), dtype = np.uint8),
                 self.banned_strings_utf32_offsets,
