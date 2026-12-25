@@ -3,6 +3,7 @@
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -43,6 +44,20 @@ struct Pool
     // Windows Dekker handshake counter (workers currently parked in WaitOnAddress)
     std::atomic<int> sleeping{0};
 
+    // Spin budget between jobs, and what the Linux pool adapts it by (check_contention)
+    static constexpr int MAX_TRACKED = 256;
+    static constexpr int DEFAULT_SPIN_US = 4000;
+    struct alignas(64) PaddedCount { std::atomic<int64_t> v{0}; };
+    bool adaptive_spin = true;
+    int max_spin_us = DEFAULT_SPIN_US;
+    std::atomic<int> spin_us{DEFAULT_SPIN_US};
+    PaddedCount preempted[MAX_TRACKED];             // involuntary context switches, published by each worker
+    int64_t window_count[MAX_TRACKED] = {};
+    std::chrono::steady_clock::time_point window_start{};
+    int quiet_windows = 4;
+
+    Pool();
+    void check_contention();
     void pin_self(int idx);
     void worker_loop(int idx, uint64_t seen);
     void ensure(int n);

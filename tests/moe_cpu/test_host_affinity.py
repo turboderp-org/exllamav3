@@ -8,6 +8,8 @@ reports). No GPU or model needed.
 
 import multiprocessing
 import os
+import platform
+import subprocess
 import sys
 
 import pytest
@@ -31,6 +33,24 @@ def test_core_order_binding_shape():
     # Windows entries encode (group << 16) | bit-within-group
     if sys.platform == "win32":
         assert all(0 <= e & 0xFFFF < 64 for e in order)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or platform.machine() != "x86_64", reason = "Linux x86-64")
+def test_time_slice_is_set_and_inherited():
+    # In a child process: the setting would stay with the test runner. Policy and nice level must survive it
+    code = (
+        "import os, threading, subprocess\n"
+        "from exllamav3.model.moe_cpu_affinity import request_time_slice\n"
+        "expected = os.nice(3)\n"
+        "assert not request_time_slice(0)\n"
+        "assert request_time_slice(100)\n"
+        "nice = []\n"
+        "t = threading.Thread(target = lambda: nice.append(os.getpriority(os.PRIO_PROCESS, threading.get_native_id())))\n"
+        "t.start(); t.join()\n"
+        "assert nice[0] == os.getpriority(os.PRIO_PROCESS, 0) == expected\n"
+        "assert os.sched_getscheduler(0) == os.SCHED_OTHER\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True)
+    assert r.returncode == 0, r.stderr
 
 
 # 4 physical cores, SMT: order = one LP per core, then the siblings (adjacent-pair layout)

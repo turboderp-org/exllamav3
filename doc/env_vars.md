@@ -647,12 +647,20 @@ Selects the CPU MoE kernel tier:
   - `avx2_sk` / `avx_vnni_sk`: split-K along `k` for small-shape decode work balance on the band-2
     planar layout (automatically evaluated alongside non-split-K in `auto` mode).
 
-### `EXL3_MOE_POOL_SPIN_US` (default: `4000`)
+### `EXL3_MOE_POOL_SPIN_US` (default: `4000`, on Linux `300` while other programs compete for the cores)
 
 Wall-clock spin budget in microseconds that CPU MoE worker pool threads spin before parking between
 dispatches (on Linux, transitioning into graduated naps; on Windows, parking via `WaitOnAddress`
 with a Dekker wakeup handshake so hot-spinning workers avoid `WakeByAddressAll` syscalls). Set to
-`0` to park immediately after the brief intra-layer `PAUSE` window.
+`0` to park immediately after the brief intra-layer `PAUSE` window. Long budgets hurt when other
+programs keep the CPU busy: the scheduler charges the spinning to the threads, which then wait their turn
+when a job arrives.
+
+### `EXL3_MOE_CPU_SLICE_US` (default: `100`)
+
+Linux 6.12 or later: time slice in microseconds the CPU MoE worker process requests from the scheduler
+(`sched_setattr`, no privileges needed). A shorter slice lets its threads run sooner when they have work, without
+a larger share of the CPU, which matters when other programs keep all cores busy. `0` keeps the system's slice.
 
 ### `EXL3_MOE_CLANG_CL` (default: unset)
 

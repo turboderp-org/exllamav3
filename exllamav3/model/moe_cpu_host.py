@@ -13,7 +13,7 @@ from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
 from ..util.memory import check_host_memory, windows_memory_status
 from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
-                              apply_process_affinity, process_cpus,
+                              apply_process_affinity, process_cpus, request_time_slice,
                               set_host_torch_threads_cap, sync_host_torch_threads)
 from .model_tp_cuda import (
     cuda_host_register,
@@ -782,6 +782,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         err = apply_process_affinity(cpus)
         if err is not None:
             print(f" !! CPU MoE worker affinity: {err}; worker confined to the host's LPs")
+    # Before any thread starts: they inherit it
+    request_time_slice(int(os.environ.get("EXL3_MOE_CPU_SLICE_US") or 100))
     if pin_siblings:
         # A draft component's pool beside the main model's: share its physical cores, not its LPs
         cext.exl3_moe_cpu_pool_pin_siblings()

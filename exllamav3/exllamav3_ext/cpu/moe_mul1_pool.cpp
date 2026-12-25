@@ -17,6 +17,7 @@
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #else
 // min/max macro suppression is handled globally (-DNOMINMAX in setup.py)
 #include <windows.h>
@@ -221,12 +222,8 @@ void Pool::worker_loop(int idx, uint64_t seen)
     // Intel P-cores and ~65 on Zen 4/5, but only ~5-15 cycles on hybrid E-cores where a fixed
     // 65536-iteration spin parks in ~0.2 ms and triggers an OS wake-up on every layer. Clock
     // sampling starts only after 4096 PAUSEs so hot intra-layer phase transitions pay zero
-    // clock-read overhead. EXL3_MOE_POOL_SPIN_US overrides (default 4000 us).
-    static const auto spin_budget = [] {
-        const char* e = std::getenv("EXL3_MOE_POOL_SPIN_US");
-        const long long v = e ? std::atoll(e) : 4000;
-        return std::chrono::microseconds(v > 0 ? v : 0);
-    }();
+    // clock-read overhead. EXL3_MOE_POOL_SPIN_US overrides (default 4000 us, shorter while other
+    // programs compete for the cores, see Pool::check_contention).
     std::chrono::steady_clock::time_point spin_start{};
     bool clock_started = false;
     while (true) {
@@ -243,7 +240,13 @@ void Pool::worker_loop(int idx, uint64_t seen)
             {
                 spin_start = std::chrono::steady_clock::now();
                 clock_started = true;
+#ifdef __linux__
+                rusage ru;
+                if (adaptive_spin && idx < MAX_TRACKED && getrusage(RUSAGE_THREAD, &ru) == 0)
+                    preempted[idx].v.store(ru.ru_nivcsw, std::memory_order_relaxed);
+#endif
             }
+            const std::chrono::microseconds spin_budget(spin_us.load(std::memory_order_relaxed));
             if (spin_budget.count() > 0 && std::chrono::steady_clock::now() - spin_start < spin_budget)
             {
                 idle = 0;
@@ -294,6 +297,14 @@ void Pool::worker_loop(int idx, uint64_t seen)
     }
 }
 
+Pool::Pool()
+{
+    const char* e = std::getenv("EXL3_MOE_POOL_SPIN_US");
+    adaptive_spin = !e;
+    if (e) max_spin_us = static_cast<int>(std::clamp(std::atoll(e), 0ll, 1000000000ll));
+    spin_us.store(max_spin_us, std::memory_order_relaxed);
+}
+
 // Called between runs (under g_pool_mutex), so no worker is inside fn. A smaller n retires the
 // surplus workers instead of keeping them: every one of them would wake and spin on each
 // later dispatch, pinned onto the same cores as the participants (core_order wraps). The
@@ -339,6 +350,38 @@ void Pool::prime()
 #endif
 }
 
+#ifdef __linux__
+// Spinning between jobs is paid from a thread's fair share of the CPU. With the cores to itself that costs nothing and
+// saves the wake-up, but when other programs want them, a pool that spins all the time has no share left when a job
+// arrives, and one worker waiting its turn holds up the layer. Contention shows in how often the scheduler takes the
+// core away: the median worker of a 14600K was preempted 3-9 times a second on an idle machine and 49 times or more
+// with 4 or more busy processes. The median, since single workers see hundreds on an idle machine too (interrupts,
+// a desktop). Called by the dispatching thread
+void Pool::check_contention()
+{
+    using namespace std::chrono;
+    static constexpr int SHORT_SPIN_US = 300, PREEMPTED_PER_S = 32, QUIET_WINDOWS = 4;
+    const auto now = steady_clock::now();
+    const auto window = now - window_start;
+    if (window < milliseconds(250)) return;
+    const int n = std::min(num_workers, MAX_TRACKED) - 1;
+    int64_t delta[MAX_TRACKED];
+    for (int i = 0; i < n; ++i)
+    {
+        const int64_t v = preempted[i + 1].v.load(std::memory_order_relaxed);
+        delta[i] = v - window_count[i + 1];
+        window_count[i + 1] = v;
+    }
+    window_start = now;
+    if (n < 1 || window > seconds(1)) return;       // counts from before a pause between requests
+    std::nth_element(delta, delta + n / 2, delta + n);
+    if (delta[n / 2] >= PREEMPTED_PER_S * duration<double>(window).count()) quiet_windows = 0;
+    else if (quiet_windows < QUIET_WINDOWS) ++quiet_windows;
+    spin_us.store(quiet_windows < QUIET_WINDOWS ? std::min(SHORT_SPIN_US, max_spin_us) : max_spin_us,
+                  std::memory_order_relaxed);
+}
+#endif
+
 // Run fn on workers 0..n-1; returns when all are done (implicit barrier). n_req > 0
 // caps the worker count for this run: small jobs (one or two experts) saturate RAM
 // bandwidth on a fraction of the pool, and every surplus worker is another straggler
@@ -348,6 +391,9 @@ void Pool::run(PoolFn f, void* c, int n_req)
     int n = num_workers;
     if (n_req > 0 && n_req < n) n = n_req;
     if (n <= 1) { f(c, 0, 1); return; }
+#ifdef __linux__
+    if (adaptive_spin) check_contention();
+#endif
     ctx = c;
     fn.store(f, std::memory_order_relaxed);
     const uint64_t d0 = done.load(std::memory_order_acquire);

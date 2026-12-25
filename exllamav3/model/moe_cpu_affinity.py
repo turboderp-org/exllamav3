@@ -68,6 +68,39 @@ def _reset_host_torch_threads_state():
     _HOST_TORCH_TLS = threading.local()
 
 
+def request_time_slice(us: int) -> bool:
+    """
+    Ask the Linux scheduler for time slices of `us` microseconds for every thread of this process, and by inheritance
+    the ones created later. On a loaded machine a thread that becomes runnable preempts others the sooner the shorter
+    its own slice is; its share of the CPU does not change. A job of the expert pool takes 0.1-0.3 ms and waits for its
+    last thread, so with the default slice of several milliseconds one thread waiting its turn stalls a whole layer.
+    Needs no privileges. Kernels before 6.12 ignore the value. Returns whether it was set.
+    """
+    import ctypes, platform
+    if us <= 0 or not sys.platform.startswith("linux") or platform.machine() != "x86_64":
+        return False
+
+    class SchedAttr(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("policy", ctypes.c_uint32), ("flags", ctypes.c_uint64),
+                    ("nice", ctypes.c_int32), ("priority", ctypes.c_uint32), ("runtime", ctypes.c_uint64),
+                    ("deadline", ctypes.c_uint64), ("period", ctypes.c_uint64),
+                    ("util_min", ctypes.c_uint32), ("util_max", ctypes.c_uint32)]
+
+    SCHED_SETATTR, SCHED_GETATTR, SCHED_OTHER, SCHED_BATCH = 314, 315, 0, 3
+    syscall = ctypes.CDLL(None, use_errno = True).syscall
+    ok = True
+    for tid in map(int, os.listdir("/proc/self/task")):
+        # Read first: the call replaces nice level and policy too
+        attr = SchedAttr()
+        size = ctypes.sizeof(attr)
+        if syscall(SCHED_GETATTR, tid, ctypes.byref(attr), size, 0) or attr.policy not in (SCHED_OTHER, SCHED_BATCH):
+            ok = False
+            continue
+        attr.size, attr.runtime = size, us * 1000
+        ok = syscall(SCHED_SETATTR, tid, ctypes.byref(attr), 0) == 0 and ok
+    return ok
+
+
 def _lp(enc: int) -> int:
     return enc & 0xFFFF
 
