@@ -503,21 +503,25 @@ jobs:
         if: matrix.rocm != ''
         id: rocm_deps
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           # AMD's pip ROCm distribution: torch from the pytorch index, the SDK (runtime libraries plus
-          # the development tree with hipcc and the headers) from the core index. Both indexes also
-          # list torch's plain dependencies, hence best-match across indexes. No GPU is needed to build
+          # the development tree with hipcc and the headers) from the core index. Install with pip
+          # rather than uv: uv >= 0.14 rejects rocm-sdk-core's "amdclang++" console_scripts entry
+          # point name. No GPU is needed to build
           $rocmVersion = '${{ matrix.rocm }}'
           $rocmShort = $rocmVersion.Remove($rocmVersion.LastIndexOf('.'))
           Write-Output "ROCM_VERSION_BUILD=$rocmShort" >> "$env:GITHUB_OUTPUT"
 
-          uv pip install --index-strategy unsafe-best-match `
+          uv pip install pip
+          python -m pip install --no-cache-dir `
             --extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/ `
             --extra-index-url https://stable.repo.amd.com/rocm/core/whl-next/ `
             "torch==${{ matrix.torch }}+rocm$rocmVersion" "rocm[libraries,devel]==$rocmVersion"
           # Expand the development tree (shipped as an archive inside the devel wheel)
           python -m rocm_sdk init
           python -m rocm_sdk version
-          uv pip install --upgrade build "setuptools==84.0.0" wheel packaging ninja safetensors tokenizers numpy
+          python -m pip install --no-cache-dir --upgrade build "setuptools==84.0.0" wheel packaging ninja safetensors tokenizers numpy
 
       - name: Compute Torch requirement pin
         id: dep_pins
@@ -746,7 +750,7 @@ jobs:
           # A prebuilt extension loads without a GPU (the HIP runtime only enumerates devices on first use),
           # so this catches unresolved symbols and a wheel that would fall back to a JIT build
           $wheel = Get-ChildItem dist/*.whl | Select-Object -First 1
-          uv pip install $wheel.FullName
+          python -m pip install --no-cache-dir $wheel.FullName
           Push-Location $env:RUNNER_TEMP
           python -c "import exllamav3, exllamav3.ext, exllamav3.version; assert exllamav3.ext.is_precompiled_extension_available(), 'extension not prebuilt'; print('import ok', exllamav3.version.__version__)"
           Pop-Location
