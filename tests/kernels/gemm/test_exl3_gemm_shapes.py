@@ -156,3 +156,26 @@ def test_incompatible_divisibility_rejected(device):
                       torch.ones(n, dtype = torch.half, device = device), n, s, True, False)
             checked += 1
     assert checked > 0
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("s", [101, 102, 103])    # EXL3_SPLITK_TAG_BASE + 1..3
+@pytest.mark.parametrize("m", [5, 16])
+@torch.inference_mode()
+def test_splitk_deterministic(device, s, m):
+    """The last block to finish sums the K slices of its column tile: the order of the sum, and so the
+    result, must not depend on which block that is"""
+    k = n = 1536
+    g = generator(m)
+    p = tref.random_packed((k // 16) * (n // 16), 4, np.random.default_rng(m)).reshape(k // 16, n // 16, -1)
+    suh, svh = rand_scale(k, g), rand_scale(n, g)
+    A = (torch.randn(m, k, generator = g) * 0.5).half()
+    ref = A.double() @ tref.dequant(p, suh, svh, 4, "mcg")
+    A, tr, suh, svh = (t.to(device) for t in (A, torch.from_numpy(p.copy()), suh, svh))
+    outs = []
+    for _ in range(50):
+        C = torch.empty((m, n), dtype = torch.float, device = device)
+        assert ext.exl3_gemm(A, tr, C, suh, torch.empty_like(A), svh, s, True, False, k // 128) == s
+        outs.append(C)
+    _assert_close(outs[0], ref)
+    assert all(torch.equal(C, outs[0]) for C in outs)
