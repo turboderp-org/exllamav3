@@ -850,6 +850,10 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_ROCM_GR_FIN_CPB` (default: auto)
+
+Column quads per block of the gated-residual decode finalize kernel (`gr_finalize_decode_kernel`, 1 to 8 rows) on ROCm. Every block first rebuilds the low-rank activations of all rows from the dots workspace (rows x (rank + streams) floats) before it streams its slice of the up-projection, so with one column quad per block the 640 blocks of a 2560-wide model re-read about 23 MB of dots from L2 at 7 rows, against 6.5 MB of up-projection. With 2 or 4 quads per block (one group of four warps each) the activations are built once per block and shared, which divides those re-reads by 2 or 4. Each output column is still computed by the same arithmetic in the same order, so the output is bit-identical. Unset picks 2 up to 4 rows and 4 above on gfx1201 and keeps one quad per block on other devices (on gfx1200, an RX 9060 XT with Qwen4-35B-A3B, 2 or 4 quads per block made single-row decode about 5 % slower: 75.1 -> 71.2 tokens/s); `1` keeps one quad per block, `2` or `4` fixes the value on any device. CUDA keeps one quad per block.
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted
