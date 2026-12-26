@@ -1038,6 +1038,10 @@ fp16 input of the down projection, as in the per-expert path). `EXL3_MOE_BATCH_R
 covers GPU-resident experts, `EXL3_MOE_STREAM_BATCH_RECON` the streamed CPU experts (the
 `EXL3_MOE_STREAM_FUSED_T` overflow tier). Set to `0` to restore the per-expert loops.
 
+### `EXL3_MOE_RECON_FP16_OUT` (default: `0`)
+
+Set to `1` to write the batched-reconstruct MoE down projection (`BatchReconLayer`) into an fp16 wave scratch buffer instead of fp32, and gather from fp16 in `exl3_moe_gather` (still accumulating into the fp32 `final_hidden_states` in fixed expert order). On RDNA4 (R9700, ROCm 10.2), fp16 output speeds up `hgemm_batched` down projections by 12–24 %, cuts `exl3_moe_gather` latency by 44 % (`1749 -> 979 µs`), and doubles the wave slot capacity (`2 * EXL3_MOE_RECON_ROWS`) at equal scratch VRAM. Not bit-identical on prefill (fp16 down-projection rounding; prefill 4k KLD `2.39e-4`, 16/16 greedy match, Wikitext2 PPL unchanged); decode is unaffected and bit-identical.
+
 ### `EXL3_MOE_RECON_TILES` (default: `0`), `EXL3_MOE_RECON_BATCH` (default: `16`), `EXL3_MOE_RECON_PAD` (default: `1.1`), `EXL3_MOE_RECON_ROWS` (default: `16384`), `EXL3_MOE_RECON_MB` (default: `256`), `EXL3_MOE_RECON_MAX_ROWS` (default: unset), `EXL3_MOE_RECON_FOLDED` (default: `1`)
 
 Tuning for the batched reconstruct tier. By default every expert above the fused kernel's row

@@ -48,6 +48,10 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
 # Prefill internal sub-chunk size (shared experts accumulation + FUSED_DET scratch wave cap); 0 disables
 _moe_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+# EXL3_MOE_RECON_FP16_OUT=1: batched reconstruct down projection writes fp16 slots (gathered and
+# weighted in fp32 by exl3_moe_gather). Cuts down GEMM latency on RDNA4 (bat32 -> bat16), halves
+# gather memory traffic, and doubles the wave slot cap at equal scratch VRAM.
+RECON_FP16_OUT = os.environ.get("EXL3_MOE_RECON_FP16_OUT", "0") == "1"
 
 _count_bins_cache = {}
 
@@ -1714,14 +1718,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         starts_np = np.concatenate(([0], np.cumsum(cnt[:-1]))).astype(np.int64)
                         grp_layouts = [recon.layout([expert_count_list[e] for e in grp]) for grp in groups]
                         total_slots = fused_total + sum(rg for _, rg in grp_layouts)
-                        if _moe_sub_chunk > 0 and groups and total_slots > RECON_ROWS:
+                        if groups and ((_moe_sub_chunk > 0 and total_slots > RECON_ROWS) or RECON_FP16_OUT):
                             wave_mode = True
-                            # Pack groups into waves capped at RECON_ROWS (at least 1 group per wave)
+                            # Pack groups into waves capped at wave_cap (double rows when fp16 scratch)
+                            wave_cap = (RECON_ROWS * 2) if RECON_FP16_OUT else RECON_ROWS
                             group_waves = []
                             cur_g = []
                             cur_s = 0
                             for grp, (offs, rows_g) in zip(groups, grp_layouts):
-                                if cur_g and cur_s + rows_g > RECON_ROWS:
+                                if cur_g and cur_s + rows_g > wave_cap:
                                     group_waves.append((cur_g, cur_s))
                                     cur_g = []
                                     cur_s = 0
@@ -1729,7 +1734,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 cur_s += rows_g
                             if cur_g:
                                 group_waves.append((cur_g, cur_s))
-                            max_wave_slots = max([fused_total] + [ws for _, ws in group_waves])
+                            max_wave_slots = max(ws for _, ws in group_waves)
                             # Pack starts + optional fused (base, kind) + all wave (base, kind) in one H2D
                             n_rows_tbl = 1 + (2 if fused_total else 0) + 2 * len(group_waves)
                             tbl_np = np.zeros((n_rows_tbl, E1), dtype = np.int64)
@@ -1754,7 +1759,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             if fused_total:
                                 fused_tbl = all_tbls[1:3]
                             wave_tbls = all_tbls[wave_row0:]
-                            scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            if RECON_FP16_OUT:
+                                scratch = torch.empty((max(fused_total, 1), y.shape[1]), dtype = torch.float, device = y.device) if fused_total else None
+                                wave_scratch_slots = max_wave_slots
+                            else:
+                                scratch = torch.empty((max(max(fused_total, max_wave_slots), 1), y.shape[1]), dtype = torch.float, device = y.device)
+                                wave_scratch_slots = 0
                         else:
                             base = np.zeros(E1, dtype = np.int64)
                             kind = np.zeros(E1, dtype = np.int64)
@@ -1839,6 +1849,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
                 batched = ()
                 if wave_mode:
+                    if RECON_FP16_OUT:
+                        del scratch
+                        wave_scratch = torch.empty((max(wave_scratch_slots, 1), y.shape[1]), dtype = torch.half, device = y.device)
+                    else:
+                        wave_scratch = scratch
                     y_c = y if y.is_contiguous() else y.contiguous()
                     starts_list = [0]
                     for c in expert_count_list:
@@ -1853,16 +1868,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             recon.run_group(
                                 y_c, fhs_ext, token_sorted, weight_sorted,
                                 grp, [starts_list[e] for e in grp], [expert_count_list[e] for e in grp],
-                                out_slab = scratch[slot : slot + rows_g],
+                                out_slab = wave_scratch[slot : slot + rows_g],
                                 meta_d = layer_meta[:, off : off + B])
                             slot += rows_g
                             off += B
                             batched.update(grp)
                         ext.exl3_moe_gather(
-                            final_hidden_states, scratch[:w_slots], flat_expert_local, inv_order,
+                            final_hidden_states, wave_scratch[:w_slots], flat_expert_local, inv_order,
                             starts_d[:num_ex], wave_tbls[2 * wi, :num_ex], wave_tbls[2 * wi + 1, :num_ex],
                             weight_sorted)
-                    del scratch, inv_order, starts_d, fused_tbl, wave_tbls, all_tbls, layer_meta
+                    del wave_scratch, inv_order, starts_d, fused_tbl, wave_tbls, all_tbls, layer_meta
+                    if not RECON_FP16_OUT:
+                        del scratch
                 else:
                     if groups:
                         batched = self._run_batch_recon(
