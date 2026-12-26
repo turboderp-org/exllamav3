@@ -695,6 +695,7 @@ class GatedMLP(Module):
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         act_limit: float = 0.0,
+        act_limit2: float = 0.0,
         pad_to = 128,
         gates: list[Linear | Module] = None,
         ups: list[Linear | Module] = None,
@@ -719,6 +720,7 @@ class GatedMLP(Module):
         self.intermediate_split_size = intermediate_split_size
         self.pad_to = pad_to
         self.act_limit = act_limit
+        self.act_limit2 = act_limit2
 
         if key_fused_gate_up:
             assert not intermediate_split_size or intermediate_size <= intermediate_split_size, \
@@ -842,6 +844,7 @@ class GatedMLP(Module):
             case "silu": self.activation_fn_call = ext.silu_mul
             case "relu2": self.activation_fn_call = ext.relu2_mul
             case "gelu": self.activation_fn_call = ext.gelu_mul
+            case "swiglu_softcap": self.activation_fn_call = self._swiglu_softcap_mul
 
         self.tp_reduce = False
         self.multi_gu: list[MultiLinear | None] = [None] * self.num_slices
@@ -939,7 +942,12 @@ class GatedMLP(Module):
                     u0.inner.bc if u0.quant_type == "exl3" else None,
                     self.downs[0].inner.bc,
                     self.act_limit,
+                    self.activation_fn == "swiglu_softcap",
+                    self.act_limit2,
                 )
+
+    def _swiglu_softcap_mul(self, g, u, a, limit):
+        ext.softcap_swiglu_mul(g, u, a, limit, self.act_limit2)
 
 
     @override
@@ -1056,7 +1064,7 @@ class GatedMLP(Module):
                 if "capture_sens" in params:
                     capture_out_sensitivity(
                         params["capture_sens"], self.gates[s], self.ups[s], self.downs[s],
-                        g, u, self.activation_fn, self.act_limit
+                        g, u, self.activation_fn, self.act_limit, act_limit2 = self.act_limit2
                     )
 
                 # Fused gated activation + input Hadamard + INT8 quant directly into down_proj,
@@ -1201,7 +1209,8 @@ class GatedMLP(Module):
                 "interm_dtype": self.interm_dtype,
                 "interm_div": self.interm_div,
                 "intermediate_split_size": self.intermediate_split_size,
-                "act_limit": self.act_limit
+                "act_limit": self.act_limit,
+                "act_limit2": self.act_limit2,
             },
             "gates": [_export(self.gates[i]) for i in range(self.num_slices)],
             "ups": [_export(self.ups[i]) for i in range(self.num_slices)],
@@ -1214,11 +1223,12 @@ class GatedMLP(Module):
     def tp_import(local_context, exported, plan, **kwargs):
         key = exported["kwargs"]["key"]
         device = local_context["device"]
-        first, last, unit = plan[key]
         num_slices = len(exported["gates"])
-
-        if first >= last:
-            num_slices = 0
+        replicated = key not in plan
+        if not replicated:
+            first, last, unit = plan[key]
+            if first >= last:
+                num_slices = 0
 
         def _import_i_split(name, i, split):
             nonlocal exported, plan
@@ -1230,7 +1240,16 @@ class GatedMLP(Module):
             return exported[name][i]["cls"].tp_import(local_context, exported[name][i], plan) \
                 if exported.get(name) else None
 
-        if num_slices == 1:
+        if replicated:
+            module = GatedMLP(
+                config = None,
+                **exported["kwargs"],
+                gates = [_import_i("gates", i) for i in range(num_slices)],
+                ups = [_import_i("ups", i) for i in range(num_slices)],
+                downs = [_import_i("downs", i) for i in range(num_slices)],
+            )
+
+        elif num_slices == 1:
             assert unit == "channels"
             gu_split = (True, first, last)
             d_split = (False, first, last)

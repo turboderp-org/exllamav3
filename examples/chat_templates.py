@@ -651,6 +651,48 @@ class PromptFormat_ernie(PromptFormat):
         ]
 
 
+class PromptFormat_ernie5(PromptFormat):
+    description = "ERNIE 5.5"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def default_system_prompt(self, think):
+        return "You are a helpful assistant."
+
+    def format(self, system_prompt, messages, think):
+        context = "<|ERNIE_MASK|><|ernie:im_start|>system\n"
+        if system_prompt:
+            context += f"<ernie:system_setting>\n{system_prompt}\n</ernie:system_setting>\n"
+        context += "<ernie:global_setting>"
+        if think:
+            context += "\nreasoning_effort=high"
+        context += "\n</ernie:global_setting><|ernie:im_end|>\n"
+        for i, (u, a) in enumerate(messages):
+            if i > 0:
+                context += "\n"
+            context += f"<|ernie:im_start|>user\n{u}<|ernie:im_end|>\n"
+            context += "<|ernie:im_start|>assistant\n"
+            if a is not None:
+                context += f"<ernie:think></ernie:think>{a}<|ernie:im_end|>"
+            elif not think:
+                context += "<ernie:think></ernie:think>"
+        return context
+
+    def add_bos(self):
+        return False
+
+    def stop_conditions(self, tokenizer):
+        return [
+            tokenizer.eos_token_id,
+            tokenizer.single_id("<|ernie:im_end|>"),
+            tokenizer.single_id("<|ERNIE_MASK|>"),
+        ]
+
+    def thinktag(self):
+        return "<ernie:think>", "</ernie:think>"
+
+
 class PromptFormat_smollm3(PromptFormat):
     description = "SmolLM3 format (ChatML)"
 
@@ -1490,6 +1532,7 @@ prompt_formats = {
     "cohere": PromptFormat_cohere,
     "dots": PromptFormat_dots,
     "ernie": PromptFormat_ernie,
+    "ernie5": PromptFormat_ernie5,
     "smollm3": PromptFormat_smollm3,
     "commanda": PromptFormat_commanda,
     "exaone": PromptFormat_exaone,

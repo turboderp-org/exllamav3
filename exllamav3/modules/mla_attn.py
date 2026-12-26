@@ -106,7 +106,10 @@ class MLAttention(Module):
         key_o: str = "o_proj",
         key_head_gate: str | None = None,
         key_out_gate: str | None = None,
+        out_gate_from_q_resid: bool = False,
         key_sinks: str | None = None,
+        key_vha_u: str | None = None,
+        key_vha_v: str | None = None,
         window: int = 0,
         window_ring: bool = False,
         qbits_key: str = "bits",
@@ -115,6 +118,9 @@ class MLAttention(Module):
         index_n_heads: int = 0,
         index_head_dim: int = 0,
         index_topk: int = 0,
+        index_window: int = 0,
+        index_hadamard: bool = False,
+        indexer_rope_settings: RopeSettings | None = None,
         index_norm_eps: float = 1e-6,
         index_kpool: int = 0,
         index_kpool_tail: bool = True,
@@ -213,7 +219,19 @@ class MLAttention(Module):
         self.key_sinks = key_sinks
         self.key_head_gate = key_head_gate
         self.key_out_gate = key_out_gate
+        self.out_gate_from_q_resid = bool(out_gate_from_q_resid)
+        self.key_vha_u = key_vha_u
+        self.key_vha_v = key_vha_v
+        self.index_window = int(index_window)
+        self.index_hadamard = bool(index_hadamard)
+        self.indexer_rope_settings = indexer_rope_settings
         self.sinks = None
+        self.vha_u = None
+        self.vha_v = None
+        self.vha_mix = None
+        self.vha_mix_h = None
+        self.idx_rope = None
+        self.idx_had = None
         self.window = window
         # Keep the window in a per-slot ring (recurrent state, see cache/mla.py) instead of a paged cache layer
         self.window_ring = bool(window_ring)
@@ -322,12 +340,14 @@ class MLAttention(Module):
                 qmap = None, out_dtype = torch.float, pad_to = 1,
             ))
 
-        # Hy4: an elementwise sigmoid gate on the attention output, from the block input. It is as
-        # large as o_proj and reads the same input as the q/kv projections, so it quantizes with them
+        # Elementwise sigmoid gate on the attention output: from the block input (Hy4) or from
+        # the compressed q_a latent (ERNIE 5.5, out_gate_from_q_resid = True)
         if key_out_gate is not None:
+            og_in = q_lora_rank if self.out_gate_from_q_resid else hidden_size
+            og_qmap = (qmap + ".q_a" if qmap is not None else None) if self.out_gate_from_q_resid else qmap_in
             self.out_gate = _sub("out_gate", lambda: Linear(
-                config, f"{key}.{key_out_gate}", hidden_size, num_q_heads * v_head_dim,
-                qmap = qmap_in, out_dtype = torch.half, trim_padded_out = True,
+                config, f"{key}.{key_out_gate}", og_in, num_q_heads * v_head_dim,
+                qmap = og_qmap, out_dtype = torch.half, trim_padded_out = True,
                 select_hq_bits = select_hq_bits, qbits_key = qbits_key,
             ))
 
@@ -411,9 +431,10 @@ class MLAttention(Module):
     def optimizer_targets(self):
         q = (self.q_a_proj.optimizer_targets() if self.q_a_proj else []) + \
             self.q_proj.optimizer_targets() + \
-            (self.idx_wq_b.optimizer_targets() if self.idx_wq_b else [])
+            (self.idx_wq_b.optimizer_targets() if self.idx_wq_b else []) + \
+            (self.out_gate.optimizer_targets() if (self.out_gate and self.out_gate_from_q_resid) else [])
         kv = self.kv_a_proj_with_mqa.optimizer_targets() + \
-            (self.out_gate.optimizer_targets() if self.out_gate else [])
+            (self.out_gate.optimizer_targets() if (self.out_gate and not self.out_gate_from_q_resid) else [])
         o = self.o_proj.optimizer_targets()
         return [[q, kv, o]]
 
@@ -447,6 +468,34 @@ class MLAttention(Module):
             self.sinks = self.config.stc.get_tensor(
                 f"{self.key}.{self.key_sinks}", device, no_defer = True, allow_bf16 = True, arena = False
             ).float().contiguous()
+
+        # VHA postmix (ERNIE 5.5): fold m = I + V @ U^T (H, H) on device; keep U/V for get_tensors()
+        if self.key_vha_u is not None and self.key_vha_v is not None and self.vha_mix is None:
+            stc = getattr(self.config, "stc", None)
+            if stc is not None:
+                u = stc.get_tensor(
+                    f"{self.key}.{self.key_vha_u}", device,
+                    no_defer = True, allow_bf16 = True, arena = False, optional = True,
+                )
+                v = stc.get_tensor(
+                    f"{self.key}.{self.key_vha_v}", device,
+                    no_defer = True, allow_bf16 = True, arena = False, optional = True,
+                )
+                if u is not None and v is not None:
+                    self.vha_u = u.contiguous()
+                    self.vha_v = v.contiguous()
+                    m = v.float() @ u.float().t()
+                    m = m + torch.eye(m.shape[0], dtype = torch.float, device = device)
+                    self.vha_mix = m.contiguous()
+        if self.vha_mix is not None and self.vha_mix_h is None:
+            self.vha_mix_h = self.vha_mix.half().contiguous()
+
+        if self.indexer_rope_settings is not None:
+            self.idx_rope = RoPE(device, self.indexer_rope_settings)
+        if self.index_hadamard and self.index_head_dim:
+            from ..util.hadamard import get_hadamard_dt
+            d = self.index_head_dim
+            self.idx_had = get_hadamard_dt(d, device, torch.half, scale = d ** -0.5)
 
         if self.rope_settings:
             self.rope = RoPE(device, self.rope_settings)
@@ -523,6 +572,9 @@ class MLAttention(Module):
                 t[pre + self.index_keys["gate"]] = self.idx_kpool_gate.contiguous()
         if self.sinks is not None:
             t[f"{self.key}.{self.key_sinks}"] = self.sinks.contiguous()
+        if self.vha_u is not None and self.vha_v is not None:
+            t[f"{self.key}.{self.key_vha_u}"] = self.vha_u.contiguous()
+            t[f"{self.key}.{self.key_vha_v}"] = self.vha_v.contiguous()
         return t
 
 
@@ -534,6 +586,8 @@ class MLAttention(Module):
         for rl in self.recurrent_layers:
             rl.free()
         self.rope = None
+        self.idx_rope = None
+        self.idx_had = None
         self.table_scale = None
         self.w_uk_flat = None
         self.w_uv_flat = None
@@ -542,6 +596,10 @@ class MLAttention(Module):
         self.idx_kpool_value = None
         self.idx_kpool_norm = None
         self.sinks = None
+        self.vha_u = None
+        self.vha_v = None
+        self.vha_mix = None
+        self.vha_mix_h = None
         self._scratch = {}
         self.dispatch_cache = {}
 
@@ -595,13 +653,22 @@ class MLAttention(Module):
 
 
     def _out(self, o: torch.Tensor, params: dict) -> torch.Tensor:
+        if self.vha_mix is not None:
+            shape = o.shape
+            if o.dtype == torch.half and self.vha_mix_h is not None and o.numel() == self.num_q_heads * self.v_head_dim:
+                o = torch.matmul(self.vha_mix_h, o.view(self.num_q_heads, self.v_head_dim)).view(shape)
+            else:
+                oh = o.view(*shape[:-1], self.num_q_heads, self.v_head_dim)
+                m = self.vha_mix_h if (o.dtype == torch.half and self.vha_mix_h is not None) else self.vha_mix.to(oh.dtype)
+                oh = torch.einsum("hg,...gd->...hd", m, oh)
+                o = oh.reshape(shape)
         gate = params.pop("mla_head_gate", None)
         if gate is not None:
             shape = o.shape
             o = (o.view(*shape[:-1], self.num_q_heads, self.v_head_dim).float() * gate.unsqueeze(-1)).to(o.dtype).view(shape)
         gate = params.pop("mla_out_gate", None)
         if gate is not None:
-            o = o * gate.sigmoid_().view(o.shape)
+            o = o * gate.sigmoid_().to(o.dtype).view(o.shape)
         return self.o_proj.forward(o, params)
 
 
@@ -621,9 +688,9 @@ class MLAttention(Module):
         head stride, so no slice copy or writeback is made (the eager mirror of the BC
         path's rope_gr on its kidx4/qidx4 narrow views)."""
         from ..ext import exllamav3_ext as ext
-        if self.rope is None or self.qk_rope_head_dim == 0:
+        rope = self.idx_rope if self.idx_rope is not None else self.rope
+        if rope is None or self.qk_rope_head_dim == 0:
             return
-        rope = self.rope
         v = x4[..., -self.qk_rope_head_dim :] if trailing else x4[..., : self.qk_rope_head_dim]
         ext.rope(
             v, v, None, None,
@@ -638,6 +705,15 @@ class MLAttention(Module):
             rope.rope_settings.rotate_dims, 0,
         )
 
+    def _indexer_post_rope_(self, x4):
+        """Optional fixed orthonormal Hadamard transform on roped indexer q/k (ERNIE 5.5)."""
+        if self.idx_had is None:
+            return x4
+        shape = x4.shape
+        xf = x4.reshape(-1, shape[-1])
+        xf.copy_(torch.matmul(xf, self.idx_had).to(xf.dtype))
+        return x4
+
     def _indexer_keys(self, x, params, position, positions, position_ids, inv_freq):
         """Roped indexer keys for the current chunk, (bsz, seqlen, index_head_dim). Only the
         first qk_rope_head_dim dims rotate (interleaved pairing, same table as the main
@@ -650,6 +726,7 @@ class MLAttention(Module):
         bsz, seqlen, D_i = k.shape
         k = k.view(bsz, seqlen, 1, D_i)
         self._indexer_rope_(k, position, positions, position_ids, inv_freq)
+        self._indexer_post_rope_(k)
         k = k.view(bsz, seqlen, D_i)
         if self.index_kpool:
             # Pack the per-token pool-gate scores next to the key: pooled keys are rebuilt
@@ -669,14 +746,27 @@ class MLAttention(Module):
         from .attention_fn.dsa_triton import dsa_indexer_scores
         from ..ext import exllamav3_ext as ext
 
+        # ERNIE 5.5: the indexer selects over [0, seq - window) per row (the trailing sliding
+        # window is excluded from top-k and merged back in below); 0 = plain DSA
+        idx_win = getattr(self, "index_window", 0)
+
+        t_max = max(host_seqlens) + seqlen
+        if t_max <= self.index_topk + idx_win:
+            k_pad = -(-t_max // 32) * 32
+            pos = torch.repeat_interleave(
+                torch.as_tensor(host_seqlens, device = x.device, dtype = torch.int32), seqlen
+            ) + torch.arange(seqlen, device = x.device, dtype = torch.int32).repeat(bsz)
+            cols = torch.arange(k_pad, device = x.device, dtype = torch.int32).unsqueeze(0)
+            return torch.where(cols <= pos.unsqueeze(1), cols, cols.new_full((), -1))
+
         H_i, D_i = self.index_n_heads, self.index_head_dim
         q_idx = self.idx_wq_b.forward(q_resid, params).view(bsz, seqlen, H_i, D_i).contiguous()
         self._indexer_rope_(q_idx, position, positions, position_ids, inv_freq)
+        self._indexer_post_rope_(q_idx)
         # Raw head weights; the scoring kernel folds in the D_i**-0.5 and H_i**-0.5 scales and
         # runs the relu-weighted reduction in fp32, matching the reference
         w = self.idx_weights.forward(x, params)
 
-        t_max = max(host_seqlens) + seqlen
         k_pad = -(-min(self.index_topk, t_max) // 32) * 32
         indices = torch.empty((bsz * seqlen, k_pad), dtype = torch.int32, device = x.device)
         # Row slabs bound the transient score matrix in one direction, tiles over the visible
@@ -704,7 +794,7 @@ class MLAttention(Module):
                     if k_idx_chunk is not None:
                         return dsa_indexer_scores(
                             q_idx[b, r0:r1], w[b, r0:r1], k_idx_chunk[b][t0:t1],
-                            pos0 - t0, 1, t1 - t0, scores = scores_out,
+                            pos0 - t0 - idx_win, 1, t1 - t0, scores = scores_out,
                         )
                     epp = idx_pool.shape[1]
                     bt = block_table[b]
@@ -712,7 +802,7 @@ class MLAttention(Module):
                         bt = bt[t0 // epp : -(-t1 // epp)]
                     return dsa_indexer_scores(
                         q_idx[b, r0:r1], w[b, r0:r1], idx_pool.view(-1, D_i),
-                        pos0 - t0, 1, t1 - t0, scores = scores_out,
+                        pos0 - t0 - idx_win, 1, t1 - t0, scores = scores_out,
                         block_table = bt, epp = epp,
                     )
 
@@ -750,6 +840,22 @@ class MLAttention(Module):
                 out_slab.fill_(-1)
                 out_slab[:, :k_sel] = torch.where(
                     run_scr > -float("inf"), run_idx, run_idx.new_full((), -1))
+        if idx_win:
+            R = bsz * seqlen
+            w32 = -(-idx_win // 32) * 32
+            merged = torch.full((R, k_pad + w32), -1, dtype = torch.int32, device = x.device)
+            merged[:, :k_pad] = indices
+            pos = torch.repeat_interleave(
+                torch.as_tensor(host_seqlens, device = x.device, dtype = torch.long), seqlen
+            ) + torch.arange(seqlen, device = x.device, dtype = torch.long).repeat(bsz)
+            w_row = (pos + 1).clamp(max = idx_win)
+            win_pos = (pos + 1).unsqueeze(1) - w_row.unsqueeze(1) + \
+                torch.arange(idx_win, device = x.device, dtype = torch.long).unsqueeze(0)
+            win_valid = torch.arange(idx_win, device = x.device, dtype = torch.long) \
+                .unsqueeze(0) < w_row.unsqueeze(1)
+            merged[:, k_pad:k_pad + idx_win] = torch.where(
+                win_valid, win_pos, merged.new_full((), -1)).to(torch.int32)
+            return merged
         return indices
 
 
@@ -1043,7 +1149,7 @@ class MLAttention(Module):
         elif self.indexer_mode is not None:
             assert causal, "DSA indexer layers are causal-only"
             assert host_seqlens is not None
-            sparse = max(host_seqlens) + seqlen > self.index_topk
+            sparse = max(host_seqlens) + seqlen > self.index_topk + self.index_window
         else:
             sparse = False
         # Sinks and windows exist in the gathered kernel only: a dense or windowed layer hands it the
@@ -1054,15 +1160,17 @@ class MLAttention(Module):
             if host_seqlens is None:
                 host_seqlens = _host_seqlens(params, cache_seqlens)
 
-        # Head and output gate logits, from the block input (the graph path runs its own)
+        # Head and output gate logits (from block input; q_resid-sourced out_gate runs after project_q)
         if self.head_gate is not None:
             params["mla_head_gate"] = torch.sigmoid(self.head_gate.forward(x, params).float())
-        if self.out_gate is not None:
+        if self.out_gate is not None and not self.out_gate_from_q_resid:
             params["mla_out_gate"] = self.out_gate.forward(x, params)
 
         # Queries
         _dbg_sync("attend-entry (upstream modules)", x.device)
         q, q_resid = self.project_q(x, params, return_resid = True)
+        if self.out_gate is not None and self.out_gate_from_q_resid:
+            params["mla_out_gate"] = self.out_gate.forward(q_resid, params)
         q = q.view(R, H, self.qk_head_dim)
         if self.l4_beta:
             # Whole query (nope + pe), before the split so the absorbed and MHA paths both
@@ -1554,11 +1662,17 @@ class MLAttention(Module):
         )
 
 
+    def _bc_mla_unsupported(self) -> bool:
+        return (
+            self.vha_mix is not None or self.out_gate_from_q_resid
+            or self.index_window > 0 or self.idx_had is not None or self.idx_rope is not None
+        )
+
     def bc_mla_step(self, x, params, layer, block_table, cache_seqlens, selection = None):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path). `selection` overrides the module's
         own (window rings)."""
-        if self._lora_any and params.get("use_lora", True):
+        if self._bc_mla_unsupported() or (self._lora_any and params.get("use_lora", True)):
             return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
@@ -1827,6 +1941,8 @@ class MLAttention(Module):
     def autosplit_prepare(self, params):
         """Decode slot statics for the whole (bsz, q_len) family, allocated before the loader's
         measuring window (they stay resident; nothing is graph-captured at load time)"""
+        if self._bc_mla_unsupported():
+            return
         found = self._autosplit_layer(params)
         if found is None:
             return
@@ -1866,7 +1982,7 @@ class MLAttention(Module):
         from ..constants import PAGE_SIZE
         num_pages = (layer.qk if quant else layer.k).shape[0]
         t_syn = num_pages * PAGE_SIZE - chunk
-        if t_syn + chunk <= self.index_topk:
+        if t_syn + chunk <= self.index_topk + self.index_window:
             return   # cache too small to ever reach the sparse regime
         if quant:
             layer.qk[0].zero_()
@@ -1905,7 +2021,7 @@ class MLAttention(Module):
         "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights", "head_gate", "out_gate",
     )
     _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate", "idx_kpool_value", "idx_kpool_norm",
-                   "sinks")
+                   "sinks", "vha_mix")
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         stc = self.config.stc
@@ -1982,6 +2098,9 @@ class MLAttention(Module):
                 "index_n_heads": self.index_n_heads,
                 "index_head_dim": self.index_head_dim,
                 "index_topk": self.index_topk,
+                "index_window": self.index_window,
+                "index_hadamard": self.index_hadamard,
+                "indexer_rope_settings": self.indexer_rope_settings,
                 "index_norm_eps": self.index_norm_eps,
                 "index_kpool": self.index_kpool,
                 "index_kpool_tail": self.index_kpool_tail,
@@ -1990,7 +2109,10 @@ class MLAttention(Module):
                 "key_indexer": self.key_indexer,
                 "key_head_gate": self.key_head_gate,
                 "key_out_gate": self.key_out_gate,
+                "out_gate_from_q_resid": self.out_gate_from_q_resid,
                 "key_sinks": self.key_sinks,
+                "key_vha_u": self.key_vha_u,
+                "key_vha_v": self.key_vha_v,
                 "window": self.window,
                 "window_ring": self.window_ring,
                 "table_rope_settings": self.table_rope_settings,

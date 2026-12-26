@@ -203,7 +203,9 @@ class DSparkInputLayer(Module):
     """
 
     def __init__(self, config, key: str, hidden_size: int, n_taps: int, hc_mult: int,
-                 noise_token_id: int, block_size: int, rms_norm_eps: float):
+                 noise_token_id: int, block_size: int, rms_norm_eps: float,
+                 key_main_proj: str = "mtp.0.main_proj",
+                 key_main_norm: str = "mtp.0.main_norm"):
         super().__init__(config, key, None)
         from ...modules import Linear
         self.module_name = "DSparkInputLayer"
@@ -212,7 +214,7 @@ class DSparkInputLayer(Module):
         self.block_size = block_size
         self.main_proj = Linear(
             config = config,
-            key = "mtp.0.main_proj",
+            key = key_main_proj,
             in_features = n_taps * hidden_size,
             out_features = hidden_size,
             qmap = "mtp.input",
@@ -221,12 +223,23 @@ class DSparkInputLayer(Module):
             pad_to = 1,
             select_hq_bits = 1,
         )
-        self.main_norm = RMSNorm(config, "mtp.0.main_norm", rms_norm_eps)
+        self.main_norm = RMSNorm(config, key_main_norm, rms_norm_eps)
         self.register_submodule(self.main_proj)
         self.register_submodule(self.main_norm)
         self.attached_model = None
         self.own_embed = None   # set by attach when the target is TP (embedding not borrowable)
         self.caps.update({"x_cpu": True})
+
+    @override
+    def get_compile_sizes(self, stc):
+        return self.main_proj.get_compile_sizes(stc) + self.main_norm.get_compile_sizes(stc)
+
+    @override
+    def get_compile_tensors(self, stc):
+        t = {}
+        t.update(self.main_proj.get_compile_tensors(stc))
+        t.update(self.main_norm.get_compile_tensors(stc))
+        return t
 
 
     def optimizer_targets(self):

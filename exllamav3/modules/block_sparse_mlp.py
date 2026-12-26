@@ -23,6 +23,7 @@ from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
     routing_std, routing_std_bias, routing_ds3, routing_ds3_logit, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    routing_ernie,
     _routing_buffers, _gate_t, _esb_h,
 )
 
@@ -182,7 +183,7 @@ class _ExpertLoRABank:
 # broadcast from the output rank: two collectives per MoE layer per token fewer. Every router in
 # use is on those paths except the grouped DS3 router (n_group > 1, Ling 3.x), which is still
 # torch-composed (fp32 logits) and keeps the broadcast
-_replicated_router_types = ("std", "std_bias", "dots", "sqrtsp", "sqrtsp_hash")
+_replicated_router_types = ("std", "std_bias", "dots", "sqrtsp", "sqrtsp_hash", "ernie")
 _routing_check_stats = {}
 
 def _routing_check_compare(key, local_sel, local_w, sel, w):
@@ -333,6 +334,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.routing_first = routing_first
         self.routing_last = routing_last
         self.routing_device = routing_device
+        self.has_shared_experts = shared_experts is not None
+        self.shared_tp_owner = None
+        self.shared_tp_replicated = False
+        self.routed_tp_owner = None
 
         self.routed_scaling_factor = routed_scaling_factor
         self.n_group = n_group
@@ -600,6 +605,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             case "dots": self.routing_fn = routing_dots
             case "sqrtsp": self.routing_fn = routing_sqrtsp
             case "sqrtsp_hash": self.routing_fn = routing_sqrtsp_hash
+            case "ernie": self.routing_fn = routing_ernie
             case _: raise ValueError(f"Unknown router type {router_type}")
 
         self.tp_reduce = False
@@ -1458,7 +1464,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             z = y
 
         routing_cfg = router_lora_cfg or self.routing_cfg
-        if self.routing_gate is not None:
+        has_local_router = self.routing_gate is not None or (
+            self.router_type == "ernie" and routing_cfg is not None
+        )
+        if has_local_router:
             selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
                 selected_experts, routing_weights = \
@@ -1490,7 +1499,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         aff = params.get("moe_affinity")
         pass_qmaps = params.get("capture_qmaps")
         latent_routed_cap = (
-            self.routing_gate is not None and
+            has_local_router and
             bool(params.get("activate_all_experts")) and
             self.latent_out is not None and
             "capture" in params and
@@ -1499,7 +1508,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
         sens_weights = None
         aff_w = None
-        if self.routing_gate is not None and params.get("activate_all_experts"):
+        if has_local_router and params.get("activate_all_experts"):
             need_sens = "capture_sens" in params and self.gated
             if need_sens or aff is not None or latent_routed_cap:
                 sel, w = self.routing_fn(
@@ -1524,7 +1533,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             st["x"].append(y[keep].half().cpu())
                             st["sel"].append(sel[keep].cpu())
                             st["w"].append(w[keep].half().cpu())
-        elif "capture_sens" in params and self.gated and self.routing_gate is not None:
+        elif "capture_sens" in params and self.gated and has_local_router:
             sens_weights = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
             sens_weights.scatter_(1, selected_experts, routing_weights.float())
 
@@ -2079,13 +2088,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Latent MoE: optional RMSNorm on the routed latent sum before projecting back to residual width
         latent_reduced = False
         routed_latent_norm = getattr(self, "routed_latent_norm", None)
+        routed_tp_owner = getattr(self, "routed_tp_owner", None)
+        has_shared_experts = getattr(self, "has_shared_experts", self.shared_experts is not None)
+        shared_tp_replicated = getattr(self, "shared_tp_replicated", False)
+        shared_tp_owner = getattr(self, "shared_tp_owner", None)
         if routed_latent_norm is not None:
             if self.tp_reduce:
-                self.tp_collect(
-                    params["backend"],
-                    final_hidden_states,
-                    self.intermediate_size > 0 and self.num_local_experts > 0,
-                )
+                if routed_tp_owner is not None:
+                    params["backend"].broadcast(final_hidden_states, routed_tp_owner)
+                else:
+                    self.tp_collect(
+                        params["backend"],
+                        final_hidden_states,
+                        self.intermediate_size > 0 and self.num_local_experts > 0,
+                    )
                 latent_reduced = True
             final_hidden_states = routed_latent_norm.forward(final_hidden_states, params, out_dtype = torch.half)
 
@@ -2101,22 +2117,27 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         pre_norm_reduce = self.tp_reduce and (
             latent_reduced or
             self.routed_post_norm is not None or
-            (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
+            (has_shared_experts and self.shared_experts_post_norm is not None and not bc_sh_exp)
         )
         if pre_norm_reduce and not latent_reduced:
-            self.tp_collect(
-                params["backend"],
-                final_hidden_states,
-                self.intermediate_size > 0 and self.num_local_experts > 0
-            )
+            if routed_tp_owner is not None:
+                params["backend"].broadcast(final_hidden_states, routed_tp_owner)
+            else:
+                self.tp_collect(
+                    params["backend"],
+                    final_hidden_states,
+                    self.intermediate_size > 0 and self.num_local_experts > 0
+                )
 
         # Extra norm (Gemma4)
         if self.routed_post_norm:
             final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
 
-        # Shared experts
-        if self.shared_experts and not bc_sh_exp:
+        # Shared experts (under pre_norm_reduce, ranks without a local shared_experts shard
+        # still join the collective so every rank adds the same complete shared contribution)
+        if (self.shared_experts or (pre_norm_reduce and has_shared_experts)) and not bc_sh_exp:
             if (
+                self.shared_experts and
                 shared_hidden_states is None and
                 _moe_sub_chunk > 0 and bsz > _moe_sub_chunk and
                 not pre_norm_reduce and self.shared_experts_post_norm is None and
@@ -2143,11 +2164,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         fhs2[:, r0:r1] += ys
                     del ys
             else:
-                y = shared_hidden_states
-                if y is None:
-                    y = self.shared_experts.forward(x, params)
-                if pre_norm_reduce:
-                    self.tp_collect(params["backend"], y, True)
+                if self.shared_experts:
+                    y = shared_hidden_states
+                    if y is None:
+                        y = self.shared_experts.forward(x, params)
+                    if pre_norm_reduce and y.dtype != final_hidden_states.dtype:
+                        y = y.to(final_hidden_states.dtype)
+                else:
+                    y = torch.zeros(
+                        final_hidden_states.shape,
+                        dtype = final_hidden_states.dtype,
+                        device = self.device,
+                    )
+                if pre_norm_reduce and not shared_tp_replicated:
+                    if shared_tp_owner is not None:
+                        params["backend"].broadcast(y, shared_tp_owner)
+                    else:
+                        self.tp_collect(params["backend"], y, self.shared_experts is not None)
                 if self.shared_experts_post_norm:
                     y = self.shared_experts_post_norm.forward(y, params)
                 if self.shared_gate:
@@ -2416,7 +2449,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         for d in self.downs: storage += d.storage_size()
         # The latent projections are replicated on every rank, and so is the routing gate (with
         # its transposed and int8 copies, see block_sparse_mlp_routing._gate_t)
-        storage_d = 3 * self.routing_gate.storage_size()
+        storage_d = 3 * self.routing_gate.storage_size() if self.routing_gate is not None else 0
         if self.latent_in is not None:
             storage_d += self.latent_in.storage_size() + self.latent_out.storage_size()
         # Routing selection plus the argsort / sorted token, weight / inverse order index tensors
@@ -2443,10 +2476,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         tpa_list = [tpa]
         if self.shared_experts:
             sh = self.shared_experts.make_tp_allocation(options)
-            if self.shared_coop_ok():
-                for t in sh:
-                    t.max_devices = 1
-            tpa_list += sh
+            if self.routed_latent_norm is not None and isinstance(self.shared_experts, GatedMLP):
+                # routed_latent_norm reduces routed outputs in latent space ahead of shared_experts;
+                # replicating the small shared_experts MLP on every rank eliminates a second
+                # full-width all_reduce per MoE layer.
+                tpa.storage_per_device += sum(t.storage_per_device + t.storage_to_split for t in sh)
+            else:
+                if self.shared_coop_ok():
+                    for t in sh:
+                        t.max_devices = 1
+                tpa_list += sh
         return tpa_list
 
 
@@ -2572,11 +2611,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # shared_coop_ok) is absent on the others: its contribution enters the reduction from
         # the owner alone
         sh_present = True
+        sh_replicated = False
         if exported.get("shared_experts") is not None:
             sh_key = exported["shared_experts"]["kwargs"]["key"]
             if sh_key in plan:
                 sh_first, sh_last, _ = plan[sh_key]
                 sh_present = sh_last > sh_first
+            else:
+                sh_replicated = True
         module = BlockSparseMLP(
             config = None,
             **exported["kwargs"],
@@ -2614,8 +2656,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             module.tp_reduce = True
             # Routed and shared experts are allocated separately; only when one rank owns both
             # is the trailing collective a plain broadcast
+            module.has_shared_experts = exported.get("shared_experts") is not None
+            module.shared_tp_replicated = sh_replicated
+            module.routed_tp_owner = module.tp_single_owner(local_context, key)
             owner_keys = [key]
-            if exported.get("shared_experts") is not None:
-                owner_keys.append(exported["shared_experts"]["kwargs"]["key"])
+            if module.has_shared_experts and not sh_replicated:
+                sh_key = exported["shared_experts"]["kwargs"]["key"]
+                module.shared_tp_owner = module.tp_single_owner(local_context, sh_key)
+                owner_keys.append(sh_key)
             module.tp_owner = module.tp_single_owner(local_context, *owner_keys)
         return module
