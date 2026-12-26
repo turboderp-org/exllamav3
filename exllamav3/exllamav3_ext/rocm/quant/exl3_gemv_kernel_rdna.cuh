@@ -42,11 +42,26 @@
 #define EXL3_GEMV_SH_STRIDE 18
 #define EXL3_GEMV_SH_QUANT_U16 (16 * 8)
 
-static inline size_t exl3_gemv_smem_bytes(int warps_per_block)
+// __device__ __host__ on this one and its wrapper below: the host launch
+// sites size the carve with them AND the kernels compute their pointer
+// offsets with the same calls.
+__device__ __host__ static inline size_t exl3_gemv_smem_bytes(int warps_per_block)
 {
     return (size_t) warps_per_block *
            (16 * EXL3_GEMV_SH_STRIDE * sizeof(half) +
             EXL3_GEMV_SH_QUANT_U16 * sizeof(uint16_t));
+}
+
+// Bytes reserved at the head of the dynamic carve for the LDS core's per-warp
+// B staging (sh_b_dq + sh_b_quant). The TILES and DIRECT cores never touch
+// those buffers, so they reserve nothing -- at 16 warps that is 13 KiB per
+// block, which is what capped occupancy on the TILES kernels. ONE definition,
+// used by every host launch site AND by the kernels' pointer offsets (which
+// take the same runtime core argument the launch passed), so the size and the
+// layout cannot drift apart.
+__device__ __host__ static inline size_t exl3_gemv_smem_bytes_lds_b(int core, int warps_per_block)
+{
+    return core == EXL3_GEMV_CORE_LDS ? exl3_gemv_smem_bytes(warps_per_block) : 0;
 }
 
 // =============================================================================
@@ -435,19 +450,31 @@ void exl3_gemv_dot_kernel
     void* __restrict__ C,
     const int size_k,
     const int size_n,
-    const int core
+    const int core,
+    const int tpb,            // adjacent N-tiles per warp, TILES core (exl3_gemv_single_t)
+    const int kb_begin,       // K-slab start (in 16-wide k-tiles); 0 for single-pass
+    const int kb_end,         // K-slab end   (in 16-wide k-tiles); size_k/16 for single-pass
+    float* __restrict__ acc_buf,  // partial fp32 accumulator when !c_fp32 && multi-slab (else null)
+    const int kslab_flags     // bit 0: add prior acc, bit 1: write fp32 partial instead of final C
 )
 {
     const int warp_id = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
 
-    // Each warp handles one N-tile (16 outputs)
-    const int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp_id;
     const int n_tiles = size_n / 16;
+
+    // tpb = 2 (host only offers it with core == TILES and an even-pair grid):
+    // each warp covers two adjacent N-tiles through exl3_gemv_dot_tile_tiles
+    // <T = 2> -- one shared A load stream, double-wide B reads, half the grid.
+    // Each tile's accumulator still walks k = kb_begin .. kb_end in the
+    // one-tile order, so both outputs stay bit-identical to tpb = 1.
+    const bool pair = (tpb >= 2) && (core == EXL3_GEMV_CORE_TILES);
+    const int tile_n = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * (pair ? 2 : 1);
 
     if (tile_n >= n_tiles) return;
 
-    // Dynamic shared memory -- layout mirrors exl3_gemv_smem_bytes() above
+    // Dynamic shared memory -- layout mirrors exl3_gemv_smem_bytes_lds_b()
+    // above: the staging buffers exist only for the LDS core.
     extern __shared__ char shared_mem[];
 
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
@@ -458,22 +485,38 @@ void exl3_gemv_dot_kernel
     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 
+    #define EXL3_GEMV_STORE(tn, v) \
+        if (lane < 16) { \
+            const int out_idx = (tn) * 16 + lane; \
+            float val = (v); \
+            if (kslab_flags & 1) \
+                val += acc_buf ? acc_buf[out_idx] : ((const float*) C)[out_idx]; \
+            if (kslab_flags & 2) { \
+                if (acc_buf) acc_buf[out_idx] = val; \
+                else ((float*) C)[out_idx] = val; \
+            } else { \
+                if constexpr (c_fp32) ((float*) C)[out_idx] = val; \
+                else ((half*) C)[out_idx] = __float2half(val); \
+            } \
+        }
+
+    if (pair && tile_n + 1 < n_tiles)
+    {
+        float o[2];
+        exl3_gemv_dot_tile_tiles<bits, cb, 1, false, exl3_tiles_u_single_t2<bits>(), 2>
+            (A, 0, B, n_tiles, tile_n, lane, kb_begin, kb_end, o);
+        EXL3_GEMV_STORE(tile_n, o[0])
+        EXL3_GEMV_STORE(tile_n + 1, o[1])
+        return;
+    }
+
     float accum = exl3_gemv_dot_tile_sel<bits, cb, false, true>
     (
-        core, A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant, 0, size_k / 16
+        core, A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant, kb_begin, kb_end
     );
 
-    // =========================================================================
-    // Step 4: Write output
-    // =========================================================================
-    if (lane < 16)
-    {
-        const int out_idx = tile_n * 16 + lane;
-        if constexpr (c_fp32)
-            ((float*) C)[out_idx] = accum;
-        else
-            ((half*) C)[out_idx] = __float2half(accum);
-    }
+    EXL3_GEMV_STORE(tile_n, accum)
+    #undef EXL3_GEMV_STORE
 }
 
 // =============================================================================
@@ -498,9 +541,9 @@ void exl3_gemv_dot_kernel
 // reduction has a __syncthreads); the return value is the full dot product,
 // meaningful for warp 0 lanes 0-15 only.
 
-static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes_splitk(int core, int warps_per_block)
 {
-    return exl3_gemv_smem_bytes(warps_per_block) +
+    return exl3_gemv_smem_bytes_lds_b(core, warps_per_block) +
            (size_t) warps_per_block * 16 * EXL3_GEMV_TILES_TMAX * sizeof(float);
 }
 
@@ -679,11 +722,14 @@ __device__ __forceinline__ void exl3_gemv_rotate_in
 
 // Dynamic shared memory: the single-matrix carve (per-warp B staging, plus the
 // split-K reduction slots) followed by the rotated input, size_k halves. Both
-// base carves are multiples of 8 bytes, which the half4 stores need.
-static inline size_t exl3_gemv_smem_bytes_fused(int warps_per_block, bool splitk, int size_k)
+// base carves are multiples of 8 bytes, which the half4 stores need. The B
+// staging is core-sized (exl3_gemv_smem_bytes_lds_b): nothing on the TILES /
+// DIRECT cores. core comes first everywhere so no call site can pair the old
+// argument order with the new meaning.
+static inline size_t exl3_gemv_smem_bytes_fused(int core, int warps_per_block, bool splitk, int size_k)
 {
-    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(warps_per_block)
-                         : exl3_gemv_smem_bytes(warps_per_block);
+    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(core, warps_per_block)
+                         : exl3_gemv_smem_bytes_lds_b(core, warps_per_block);
     return base + (size_t) size_k * sizeof(half);
 }
 
@@ -911,9 +957,15 @@ void exl3_gemv_dot_kernel_splitk
     void* __restrict__ C,
     const int size_k,
     const int size_n,
-    const int core
+    const int core,
+    const int tpb,            // unused (grid is one tile per block); mirrors exl3_gemv_dot_kernel
+    const int kb_begin,       // unused
+    const int kb_end,         // unused
+    float* __restrict__ acc_buf,  // unused
+    const int kslab_flags     // unused
 )
 {
+    (void) tpb; (void) kb_begin; (void) kb_end; (void) acc_buf; (void) kslab_flags;
     const int warp_id = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
 
@@ -923,9 +975,9 @@ void exl3_gemv_dot_kernel_splitk
 
     extern __shared__ char shared_mem[];
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
+    half* sh_b_dq = (half*) shared_mem;                                   // LDS core only
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
+    float* sh_red = (float*) (shared_mem + exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 

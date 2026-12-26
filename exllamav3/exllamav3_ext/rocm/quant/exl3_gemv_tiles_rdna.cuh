@@ -674,8 +674,9 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_tiles
 //
 //                       K=1-3   K=4   K=5-6   K=7-8
 //   split-K, T = 2        U2     U1     U1      U1
-//   split-K, T = 1        U4     U2     U2      U1     (EXL3_GEMV_TILES_T=1)
-//   single-warp (head)    U4     U2     U4      U1
+//   split-K, T = 1        U4     U2     U2      U2     (EXL3_GEMV_TILES_T=1)
+//   single-warp (head)    U4     U2     U4      U2     (EXL3_GEMV_SINGLE_T=1)
+//   single-warp, T = 2    U2     U2     U2      U2     (EXL3_GEMV_SINGLE_T=2)
 //   rows M = 8: U1 (register budget)
 //
 // All RDNA3/4 parts take the same values -- they share the wave32 VMEM/VALU
@@ -702,6 +703,21 @@ __device__ __forceinline__ constexpr int exl3_tiles_u_half_splitk()
     return EXL3_HALF_U_T1;
 }
 
+// K = 7/8 load-depth overrides (compile time, -D): the high-K entries were
+// pinned at U = 1 back when those bitrates had no compact decoder; with the
+// current decoders U = 2 measures best, but the per-site override keeps the
+// 2-vs-4 sweep on real parts (gfx1201/gfx1200) a rebuild-free decision. The
+// T >= 2 and M >= 8 entries stay conservative (register budget).
+#ifndef EXL3_TILES_U_SPLITK_HIGHK
+#define EXL3_TILES_U_SPLITK_HIGHK 2
+#endif
+#ifndef EXL3_TILES_U_SINGLE_HIGHK
+#define EXL3_TILES_U_SINGLE_HIGHK 2
+#endif
+#ifndef EXL3_TILES_U_SINGLE_T2_HIGHK
+#define EXL3_TILES_U_SINGLE_T2_HIGHK 2
+#endif
+
 template <int bits, int M, int T>
 __device__ __forceinline__ constexpr int exl3_tiles_u_splitk()
 {
@@ -709,7 +725,7 @@ __device__ __forceinline__ constexpr int exl3_tiles_u_splitk()
     if constexpr (Exl3Width<bits>::half) return exl3_tiles_u_half_splitk<Exl3Width<bits>::ka, M, T>();
     if constexpr (M >= 8) return 1;
     if constexpr (T >= 2) return (bits <= 3) ? 2 : 1;
-    return (bits <= 3) ? 4 : (bits <= 6 ? 2 : 1);
+    return (bits <= 3) ? 4 : (bits <= 6 ? 2 : EXL3_TILES_U_SPLITK_HIGHK);
 #endif
 }
 
@@ -717,5 +733,16 @@ template <int bits>
 __device__ __forceinline__ constexpr int exl3_tiles_u_single()
 {
     if constexpr (Exl3Width<bits>::half) return 4;
-    return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : 1));
+    return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : EXL3_TILES_U_SINGLE_HIGHK));
+}
+
+// Two adjacent N-tiles per wave in the single-warp kernel (tpb = 2): every
+// lane carries T * R raw dwords per k-tile on top of the U-deep load window,
+// so the table flattens at 2. At R = 8 (bits = 7) U = 2, T = 2 is 32 raw
+// VGPRs; drop EXL3_TILES_U_SINGLE_T2_HIGHK to 1 if a part spills.
+template <int bits>
+__device__ __forceinline__ constexpr int exl3_tiles_u_single_t2()
+{
+    if constexpr (Exl3Width<bits>::half) return 2;
+    return (bits <= 6) ? 2 : EXL3_TILES_U_SINGLE_T2_HIGHK;
 }

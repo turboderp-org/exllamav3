@@ -363,6 +363,24 @@ QTIP-style small-m fp16 GEMV path, dispatched from the main GEMM entry point whe
 heuristic applies. `0` disables, `1` uses the measured heuristic envelope (default), `2` forces
 the path wherever its hard constraints allow (testing).
 
+### `EXL3_GEMV_SINGLE_T` (ROCm; default: `2` on the tiles core)
+
+N-tiles per wave in the single-warp (non split-K) RDNA GEMV dot kernel. `2` (default) makes each
+wave cover two adjacent 16-wide N-tiles through the tiles core (`EXL3_ROCM_GEMV_TILES=1`): shared
+A loads, double-wide B reads and a halved grid, which is what lm_head-scale outputs want. `1`
+restores one tile per wave for A/B benchmarking (bit-identical either way). Always `1` on the
+direct/LDS cores, whose grids stay one tile per warp. See also `EXL3_GEMV_TILES_T` for the
+split-K kernels' tiles-per-block.
+
+### `EXL3_GEMV_KSLAB_MB` (ROCm; default: auto `512` above `600` MiB)
+
+K-slab size in MiB for large single-warp RDNA GEMV matrices (such as `K = 8` `lm_head` weights
+exceeding `600` MiB, where RDNA4 hits an L2 TLB reach cliff). When unset, matrices whose weight
+footprint exceeds `600` MiB are walked in contiguous `<= 512` MiB K-slabs chaining an fp32 partial
+accumulator across passes, restoring full HBM bandwidth without copying weights. Set to `0` to
+disable K-slabbing (single pass, for A/B benchmarking), or to a positive integer in MiB to override
+both the trigger threshold and slab size.
+
 ### `EXL3_GEMV_SMEM` (default: `-1`)
 
 Weight-extraction strategy inside the fp16 GEMV kernel: `-1` picks per bitrate (default), `0`
