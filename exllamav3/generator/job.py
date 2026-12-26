@@ -623,6 +623,37 @@ class Job:
         self._release_banned_hold()
         self._init_banned_strings(banned_strings)
 
+    def set_stop_conditions(self, stop_conditions: list | None):
+        """
+        Replace the job's stop conditions mid-generation. Takes effect for tokens sampled after the call;
+        timing and caveats are as for set_sampler().
+
+        Text currently held back by a partial match against the old stop strings is released: it can no
+        longer be rewound, and it goes out with the next output. Text held for other reasons stays held.
+
+        The requeue state is not a separate snapshot: prepare_for_requeue() reads these attributes when
+        it builds rq_state, so a job requeued after this call resumes with the new stop conditions.
+
+        :param stop_conditions:
+            New list of stop conditions (ints for tokens, strs for strings), or None/[] to disable.
+        """
+        new_tokens = set()
+        new_strings = set()
+        for t in stop_conditions or []:
+            if isinstance(t, int):
+                new_tokens.add(t)
+            elif isinstance(t, str):
+                new_strings.add(t)
+            else:
+                raise ValueError("Unsupported type in stop_conditions")
+        self.stop_tokens = new_tokens
+        self.stop_strings = new_strings
+        self.stop_tokens_list = list(new_tokens)
+        self.stop_strings_list = list(new_strings)
+        self.stop_string_max_length = max([0] + [len(x) for x in self.stop_strings_list])
+        self.stop_strings_utf32_buffer, self.stop_strings_utf32_offsets = \
+            _strings_to_utf32(tuple(list(self.stop_strings)))
+
 
     def _init_banned_strings(self, banned_strings: list[str] | None):
         if banned_strings:
