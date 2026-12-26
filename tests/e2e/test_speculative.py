@@ -50,7 +50,14 @@ DRAFT_CASES = {
     # Gemma4 assistant: reads the target's window rings, or its paged sliding layers with -swa_full
     "gemma4-assistant": ("gemma4-assistant-target", lambda dirs: ["-dm", dirs["gemma4-assistant"]], REFERENCE_TEXT),
     "gemma4-assistant-swa-full": ("gemma4-assistant-target", lambda dirs: ["-dm", dirs["gemma4-assistant"], "-swa_full"], REFERENCE_TEXT),
+    # EAGLE-1 head through the MTP path
+    "eagle": ("eagle-target", lambda dirs: ["-dm", dirs["eagle-8b"]], REFERENCE_TEXT),
 }
+# Mean accepted drafts per round a case must reach: a drafter fed the wrong state still lands the odd token.
+# eagle (at the default draft size): 0.71 with either the leptonai or the yuhuili Llama-3.1-8B head; at most 0.56
+# with a layer-0 input norm, 0.37 fed the pre-norm residual, 0.01 with the fc inputs swapped
+MIN_ACCEPTED_PER_ROUND = {"eagle": 0.63}
+CASE_NEW_TOKENS = {"eagle": 256}     # enough rounds for a stable acceptance rate
 LONG_PROMPT_CASES = {"dflash2-rings"}
 EXTRA_MODELS = {"ar-recurrent": ["recurrent"]}
 
@@ -68,6 +75,7 @@ def test_drafting_is_lossless(case, model_registry, device):
             pytest.skip(f"draft model '{mid}' not available")
 
     hybrid = case.startswith("hybrid")
+    new_tokens = CASE_NEW_TOKENS.get(case, NEW_TOKENS)
     with load_model(entry.path, device, *draft_args(dirs)) as lm:
         if case == "dflash2-rings":
             assert lm.draft_model.caps.get("recurrent_states"), "the drafter's sliding-window layers should be window rings"
@@ -75,15 +83,20 @@ def test_drafting_is_lossless(case, model_registry, device):
         if not hybrid and case not in LONG_PROMPT_CASES:
             ids = ids[:, :PROMPT_TOKENS]
         plain = lm.generator(draft_model = None, draft_cache = None, ngram_match_min = 0, hybrid_draft_tokens = 0)
-        ref_tokens, ref_logits, _ = greedy(plain, ids, NEW_TOKENS, return_logits = True)
+        ref_tokens, ref_logits, _ = greedy(plain, ids, new_tokens, return_logits = True)
         del plain
         gen = lm.generator()
-        tokens, _, events = greedy(gen, ids, NEW_TOKENS)
+        tokens, _, events = greedy(gen, ids, new_tokens)
         hybrid_rounds = gen.hybrid_rounds
+        num_draft_tokens = gen.num_draft_tokens
 
     final = events.get("eos")
     assert final is not None and final.get("accepted_draft_tokens", 0) > 0, \
         f"{case}: no drafted tokens were accepted ({final and final.get('rejected_draft_tokens')} rejected)"
+    if case in MIN_ACCEPTED_PER_ROUND:
+        accepted, rejected = final["accepted_draft_tokens"], final.get("rejected_draft_tokens", 0)
+        per_round = accepted * num_draft_tokens / (accepted + rejected)
+        assert per_round > MIN_ACCEPTED_PER_ROUND[case], f"{case}: {per_round:.2f} accepted drafts per round"
     if hybrid:
         assert hybrid_rounds > 0, f"{case}: no hybrid draft round fired"
     assert_greedy_equivalent(ref_tokens, ref_logits, tokens, NEAR_TIE, tag = case)

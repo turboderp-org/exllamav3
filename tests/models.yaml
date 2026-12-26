@@ -57,6 +57,18 @@ models:
     path: gemma4-31b-it-assistant/hf
     tags: [draft, mtp]
 
+  # EAGLE-1 drafter: a standalone head converted with util/convert_eagle.py, driven like an MTP head
+  eagle-target:
+    path: llama3.1-8b-instruct/exl3/4.0bpw
+    tags: [eagle]     # a role for the EAGLE cases only
+    draft: eagle-8b
+
+  eagle-8b:
+    path: eagle-llama3.1-8b-instruct/bf16
+    tags: [draft, mtp]
+    notes: leptonai/EAGLE-Llama-3.1-8B-Instruct, converted with
+      python util/convert_eagle.py -i eagle-llama3.1-8b-instruct/hf -o eagle-llama3.1-8b-instruct/bf16
+
   moe:
     path: qwen3-30b-a3b/exl3/4.0bpw
     tags: [moe, attention]
