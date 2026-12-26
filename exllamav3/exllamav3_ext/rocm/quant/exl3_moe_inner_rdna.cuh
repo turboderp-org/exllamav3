@@ -40,6 +40,13 @@
 // Tile slicing (stream-K over tiles_k * tiles_n tiles per block), the fp16 partial
 // sums through global memory, the lock protocol and the sub_k reduction are the old
 // inner's: on the same grid the output is bit-identical to EXL3_ROCM_MOE_PIPE=0.
+//
+// OPT instances (EXL3_ROCM_MOE_PIPE_OPT, default on for gfx12, N = 128 only) extend this:
+// row tiles of 80 / 96 / 128 rows so a 65..128-row expert streams B once
+// (quant/exl3_moe_kernel.cuh, TILEBLOCKS_M = 5 / 6 / 8), and double-buffered B staging
+// (BT_SETS_L = 2, 32 KB LDS total on N = 128, still <= 32 KB for two blocks per WGP) so
+// decoding tile s + 1 overlaps loading tile s's WMMA B fragments and drops one wave barrier
+// per k-tile. Both are bit-identical to the plain pipelined instances.
 // =============================================================================
 
 #include "exl3_gemm_inner_rdna.cuh"
@@ -108,14 +115,17 @@ constexpr int BT_STRIDE = 16;
 #define EXL3_MOE_PIPE_AHEAD 0
 #endif
 constexpr int BT_SETS = EXL3_MOE_PIPE_AHEAD ? 2 : 1;
+
 // A chunk rows are TILESIZE_K halves, unpadded; the 16-byte chunks of a row are XOR-
 // swizzled by row (a_swz) instead, which removes the ds_load_b128 bank conflicts the
 // padding used to (padding costs more LDS, which decides whether two blocks fit a
 // WGP).
 
 // LDS needed by moe_gemm_pipe, bytes. The sub_k reduction scratch aliases the B staging
-// set that is free at a column end, so it adds nothing. Independent of bits.
-template <int bits, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N>
+// set that is free at a column end, so it adds nothing. Independent of bits. For N = 128
+// OPT instances, BT_SETS_L = 2 adds one 8 KB staging set (24 KB -> 32 KB total), which
+// still fits the 32 KB/block ceiling for two 512-thread blocks per WGP.
+template <int bits, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N, bool OPT = false>
 constexpr int smem_bytes()
 {
     constexpr int TILEBLOCKS_K = TILESIZE_K / 16;
@@ -124,10 +134,15 @@ constexpr int smem_bytes()
     constexpr int SH_A_STRIDE = TILESIZE_K;
     constexpr int AG = PipeAChunk<TILEBLOCKS_M>::AG;
     constexpr int warps = NUM_WARPS * TILEBLOCKS_K;
-    return BT_SETS * warps * FN * 16 * BT_STRIDE * 2 + 2 * AG * TILEBLOCKS_M * 16 * SH_A_STRIDE * 2;
+    constexpr int bt_sets = (OPT && TILESIZE_N == 128) ? 2 : BT_SETS;
+    return bt_sets * warps * FN * 16 * BT_STRIDE * 2 + 2 * AG * TILEBLOCKS_M * 16 * SH_A_STRIDE * 2;
 }
 
-template <int bits, int cb, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N>
+// OPT (EXL3_ROCM_MOE_PIPE_OPT, quant/exl3_moe_kernel.cuh, N = 128 only): enables wide
+// 80 / 96 / 128-row tiles and double-buffered B staging (BT_SETS_L = 2, 32 KB LDS total),
+// hiding the staging -> fragment LDS round trip while staying at two blocks per WGP.
+// Output is bit-identical to the plain pipelined path.
+template <int bits, int cb, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N, bool OPT = false>
 __device__ __forceinline__
 void moe_gemm_pipe
 (
@@ -143,8 +158,11 @@ void moe_gemm_pipe
     // The 64-row tile carries 64 accumulator VGPRs: a 2-deep B ring keeps it under the
     // 192-VGPR budget of two blocks per WGP (B latency is not its limit, WMMA is). The
     // 48-row tile keeps DB: a 2-deep ring costs it throughput, and at DB = 4 the few
-    // spills the budget forces land outside the loops (kernel prologue / expert tail)
+    // spills the budget forces land outside the loops (kernel prologue / expert tail).
+    // The OPT row tiles do 80 / 96 / 128 rows (5 / 6 / 8 row blocks, up to 64 accumulator
+    // VGPRs at N = 128 / FN = 1): also hard-capped at DB = 2 by this rule.
     constexpr int DB = (TILEBLOCKS_M >= 4 && EXL3_MOE_PIPE_DB > 2) ? 2 : EXL3_MOE_PIPE_DB;
+    constexpr int BT_SETS_L = (OPT && TILESIZE_N == 128) ? 2 : BT_SETS;  // staging sets the loop round-trips
     constexpr int AG = PipeAChunk<TILEBLOCKS_M>::AG;
 
     constexpr int TILEBLOCKS_K = TILESIZE_K / 16;
@@ -167,12 +185,12 @@ void moe_gemm_pipe
     static_assert(TILEBLOCKS_K == 1 || 8 * EXL3_GEMM_BASE_THREADS * FN * 4 <= BT_SET * 2,
                   "sub_k reduction scratch must fit one B staging set");
     static_assert(DB >= 2, "B ring depth");
-    static_assert(smem_bytes<bits, TILEBLOCKS_M, TILESIZE_K, TILESIZE_N>() <= SMEM_MAX, "LDS");
+    static_assert(smem_bytes<bits, TILEBLOCKS_M, TILESIZE_K, TILESIZE_N, OPT>() <= SMEM_MAX, "LDS");
     constexpr bool A_ALL = AG * A_ROWS * A_VEC == THREADS;
 
     extern __shared__ half shared[];
     half* sh_bt = shared;                            // [2 sets][WARPS][FN][16 n][BT_STRIDE k]
-    half* sh_a  = sh_bt + BT_SETS * BT_SET;                // [2 bufs][AG][A_ROWS][SH_A_STRIDE]
+    half* sh_a  = sh_bt + BT_SETS_L * BT_SET;              // [2 bufs][AG][A_ROWS][SH_A_STRIDE]
 
     const int t       = threadIdx.x % EXL3_GEMM_BASE_THREADS;
     const int sub_k   = threadIdx.x / EXL3_GEMM_BASE_THREADS;
@@ -474,11 +492,11 @@ void moe_gemm_pipe
     // B ring: tiles 0 .. DB-1 in slots 0 .. DB-1; tile 0 decoded into set 0.
     // A: chunk 0 staged in buffer 0, chunk 1 in flight.
     #pragma unroll
-    for (int s = 0; s < (BT_SETS == 2 ? DB : DB - 1); ++s) fetch_b(rb[s]);
+    for (int s = 0; s < (BT_SETS_L == 2 ? DB : DB - 1); ++s) fetch_b(rb[s]);
     fetch_a_chunk();
     store_a_chunk(0);
     fetch_a_chunk();
-    if constexpr (BT_SETS == 2) decode_b(rb[0], 0);
+    if constexpr (BT_SETS_L == 2) decode_b(rb[0], 0);
     clear_frag_c();
 
     // ---- main loop -------------------------------------------------------------
@@ -508,7 +526,7 @@ void moe_gemm_pipe
                 fetch_a_chunk();
             }
             WmmaFragB frag_b[FN];
-            if constexpr (BT_SETS == 2)
+            if constexpr (BT_SETS_L == 2)
             {
                 wave_lds_sync();
                 load_b_frags(frag_b, s % 2);
@@ -527,7 +545,7 @@ void moe_gemm_pipe
             if (s % AG == AG - 1) a_buf ^= 1;
             if ((c_k == tiles_k - 1) || (c_j == slice_len - 1)) [[unlikely]]
             {
-                reduce(BT_SETS == 2 ? s % 2 : 0);
+                reduce(BT_SETS_L == 2 ? s % 2 : 0);
                 if (c_j == slice_len - 1) goto done;
                 c_j++;
                 if (++c_k == tiles_k) { c_k = 0; c_n++; }
@@ -544,17 +562,26 @@ void moe_gemm_pipe
 }
 
 // Dynamic LDS the pipelined kernel is launched with: the largest row tile's need. Kept
-// <= 32 KB (runtime occupancy: two 512-thread blocks per WGP only at <= 32 KB each)
-template <int TILESIZE_K, int TILESIZE_N>
+// <= 32 KB (runtime occupancy: two 512-thread blocks per WGP only at <= 32 KB each).
+// The OPT row tiles 5 / 6 / 8 (80 / 96 / 128 rows) do not raise this: their chunk depth
+// drops to AG = 1 (see PipeAChunk), so AG * row blocks stays <= 8 and the A term of the
+// 128-row tile equals the 64-row tile's at AG = 2.
+template <int TILESIZE_K, int TILESIZE_N, bool OPT = false>
 constexpr int smem_launch_bytes()
 {
-    constexpr int a = smem_bytes<2, 1, TILESIZE_K, TILESIZE_N>();
-    constexpr int b = smem_bytes<2, 2, TILESIZE_K, TILESIZE_N>();
-    constexpr int c = smem_bytes<2, 3, TILESIZE_K, TILESIZE_N>();
-    constexpr int d = smem_bytes<2, 4, TILESIZE_K, TILESIZE_N>();
+    constexpr int a = smem_bytes<2, 1, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int b = smem_bytes<2, 2, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int c = smem_bytes<2, 3, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int d = smem_bytes<2, 4, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int e = smem_bytes<2, 5, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int f = smem_bytes<2, 6, TILESIZE_K, TILESIZE_N, OPT>();
+    constexpr int g = smem_bytes<2, 8, TILESIZE_K, TILESIZE_N, OPT>();
     constexpr int ab = a > b ? a : b;
     constexpr int cd = c > d ? c : d;
-    return ab > cd ? ab : cd;
+    constexpr int ef = e > f ? e : f;
+    constexpr int abcd = ab > cd ? ab : cd;
+    constexpr int efg = ef > g ? ef : g;
+    return abcd > efg ? abcd : efg;
 }
 
 } // namespace moe_pipe

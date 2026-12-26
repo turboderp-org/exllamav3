@@ -20,6 +20,24 @@ EXL3_MOE_DECLARE_PIPE_GETTERS(6);
 EXL3_MOE_DECLARE_PIPE_GETTERS(7);
 EXL3_MOE_DECLARE_PIPE_GETTERS(8);
 
+// OPT pipelined instances (EXL3_ROCM_MOE_PIPE_OPT): wide 80 / 96 / 128-row tiles and double-buffered
+// B staging in 32 KB LDS. N = 128 uniform integer rates only (N = 256 and half-integer rates keep
+// the plain pipe instances)
+#define EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(K) \
+    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb1_pipe_opt(); \
+    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb2_pipe_opt();
+
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(0);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(1);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(2);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(3);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(4);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(5);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(6);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(7);
+EXL3_MOE_DECLARE_PIPE_OPT_GETTERS(8);
+#undef EXL3_MOE_DECLARE_PIPE_OPT_GETTERS
+
 // Half-integer rates, mul1 only (quant/comp_units/exl3_moe_inst_h*_cb2.cu, ROCm arm): t_bits =
 // EXL3_HALF_BITS(K), uniform gate / up / down, pipelined mainloop only
 #define EXL3_MOE_DECLARE_PIPE_GETTERS_H(K) \

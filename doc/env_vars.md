@@ -498,6 +498,19 @@ Dense layers and single-expert MoE calls follow `EXL3_INT8_PREFILL` instead.
 Fewest rows an expert batch needs before it takes the `EXL3_ROCM_MOE_INT8` mainloop; smaller
 batches stay on the FP16 mainloop.
 
+### `EXL3_ROCM_MOE_PIPE_OPT` (ROCm; default: `1` on RDNA4 (gfx12), `0` on RDNA3 (gfx11))
+
+Optimized FP16 pipelined fused-MoE instances for `N = 128` (`EXL3_ROCM_MOE_PIPE=1`, not the INT8
+mainloop; `N = 256` and half-integer rates stay on the plain pipelined kernel). Two changes over
+the plain pipelined kernel, both bit-identical to it for the same launch: row tiles of
+80 / 96 / 128 rows for compile-time rates (plus 128-row runtime-K mul1), so an expert of
+65..128 rows — the bulk of a 4k prefill at `EXL3_MOE_FUSED_ROWS=128` — streams and decodes its
+trellis once instead of twice as the 64 + 16 split did; and double-buffered B staging in LDS
+(`BT_SETS_L = 2`, 32 KB total at `N = 128`, still within the 32 KB/block ceiling for two
+512-thread blocks per WGP), overlapping decode of tile `s + 1` with WMMA B-fragment loads of
+tile `s` and removing one wave barrier per k-tile. Set `0` to run the plain pipelined instances —
+read per call, so one process can A/B both.
+
 ### `EXL3_DEBUG_AUTOTUNE` (default: unset)
 
 Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after the clamp, grid)
