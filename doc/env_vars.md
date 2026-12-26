@@ -1373,6 +1373,50 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+## ROCm decode
+
+### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)
+
+ROCm: the single-matrix RDNA multi-row GEMV (`exl3_gemv_mr_*`) rotates its input inside the dot kernel
+instead of in a separate `exl3_gemv_mr_had_in_single` launch, saving one launch per dense linear when
+the rotated rows plus reduction slots fit within 8 KiB of LDS per block (single-row decode; larger
+calls and calls whose output overlaps the input keep the two-kernel form). Each wave rotates only the
+128-column segments its own split-K range covers into LDS, so no block barrier is needed. Rotation and
+dot product execute the same arithmetic on the same values, so the output is bit-identical.
+
+### `EXL3_MOE_DEC_FUSE_IN` (default: `0`)
+
+ROCm: routed-MoE decode of gated SiLU experts without biases through a two-launch route
+(`exl3_rocm_moe_decode_fx`) instead of `exl3_rocm_moe_decode`. The gate|up and down dot kernels rotate
+their own input into LDS (gate|up from the token's row, down from `silu(gate) * up`), picks outside a
+tensor-parallel rank's expert range are skipped in place, and the slot count is bounded only by the
+arrival counters rather than a fixed `S <= 64` cap. Output is bit-identical to the unfused two-launch
+arithmetic.
+
+### `EXL3_ROCM_MOE_SH_FOLD` (default: `0`)
+
+ROCm: fold the shared expert into the two launches of the RDNA routed-MoE decode op
+(`exl3_rocm_moe_decode_fold`) as extra slots at its own bit width (integer 2 to 8 bits), gated by
+`sigmoid(y . gate_w)` inside the down launch's grouped reduce, removing the separate shared-expert
+launches and merge kernel. Colliding routed slots are paired (`MR = 2`) for `bsz > 1`, and up to 4
+adjacent N-tiles per block are selected automatically using the device's `multiProcessorCount` wave
+floor (`EXL3_GEMV_TILES_T` overrides when set). Under tensor parallelism the shared expert splits across
+ranks in 128-channel units (instead of sitting whole on one rank, `EXL3_MOE_SHARED_COOP`), each rank
+folds its slice, and the all-reduce completes the sum. Calls outside its bounds keep the shared expert
+on its usual path (`EXL3_MOE_SHARED_STREAM`). Different summation order from the unfolded path, so
+output is deterministic and matches reference PPL/KLD rather than being bit-identical.
+
+### `EXL3_ROCM_GEMV_BATCH_SEG` (default: `1`)
+
+ROCm: batch the segment-arrival `__threadfence()` and `atomicAdd(seg_counter, ...)` across all `tpb`
+adjacent 16-column tiles computed by one workgroup in the multi-tile RDNA split-K GEMV and MoE decode
+kernels (`exl3_gemv_mr_dot_{single,multi,conv1d}`, `exl3_gemv_mr_fused_single`, `exl3_mgemv_dot_kernel_splitk`,
+`exl3_moe_dec_dot`, `exl3_moe_dec_dot_grouped`, and `exl3_moe_dec_dot_fold`). Because `size_n % 128 == 0`,
+`tile_n = blockIdx.x * tpb`, and `tpb` divides `8`, all `tpb` tiles of a block belong to the same 128-column
+output Hadamard segment, so storing all `tpb` tiles before executing one fence and one `atomicAdd(seg_counter, tpb)`
+is bit-identical to per-tile arrival while cutting epilogue fences and atomics by `tpb`× (`2`×–`4`×). Set to `0`
+to restore per-tile arrival.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

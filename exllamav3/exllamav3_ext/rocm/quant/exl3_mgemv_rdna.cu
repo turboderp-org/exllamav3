@@ -360,7 +360,8 @@ void exl3_mgemv_dot_kernel_splitk
     const int num_tokens,
     const int core,
     const bool fuse_out,
-    const int tpb                         // N-tiles per block (exl3_gemv_tiles_tpb)
+    const int tpb,                        // N-tiles per block (exl3_gemv_tiles_tpb)
+    const bool batch_seg
 )
 {
     if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
@@ -419,13 +420,36 @@ void exl3_mgemv_dot_kernel_splitk
     );
 
     if (warp_id == 0)
-        for (int t = 0; t < tpb; ++t)
-            exl3_mgemv_store_or_fuse<c_fp32>
+    {
+        if (fuse_out && batch_seg && tpb > 1)
+        {
+            void* Cb = c_list ? c_list[mat_index] : C;
+            const int64_t row_off = c_list ? 0 : (int64_t) j * size_n;
+            float scale = 0.088388347648f;  // 1/sqrt(128)
+            if (weights) scale *= __half2float(weights[orig_pos]);
+            const int n_segs = size_n / 128;
+            int* seg_counter = pb->seg_counters + j * n_segs + tile_n / 8;
+            int* red_counter = weights ? pb->red_counters + tile_n / 8 : nullptr;
+            const int red_target = weights
+                ? exl3_mgemv_packed_count(indices, bszm, min_index, max_index) : 0;
+            exl3_gemv_fused_epilogue_batch<c_fp32>
             (
-                accum[t], fuse_out, C, c_list, svh_list, weights, indices, pb,
-                size_n, bszm, min_index, max_index, num_tokens,
-                j, mat_index, orig_pos, tile_n + t, lane
+                accum, tpb, Cb, row_off, size_n, tile_n, lane,
+                (const half*) svh_list[mat_index], scale,
+                seg_counter, red_counter, red_target, num_tokens
             );
+        }
+        else
+        {
+            for (int t = 0; t < tpb; ++t)
+                exl3_mgemv_store_or_fuse<c_fp32>
+                (
+                    accum[t], fuse_out, C, c_list, svh_list, weights, indices, pb,
+                    size_n, bszm, min_index, max_index, num_tokens,
+                    j, mat_index, orig_pos, tile_n + t, lane
+                );
+        }
+    }
 }
 
 // =============================================================================
@@ -657,6 +681,7 @@ bool exl3_mgemv_try_launch
         int warps = splitk ? exl3_gemv_splitk_warps(size_k / 16, n_tiles, bszm)
                            : EXL3_MGEMV_WARPS;
         const int tpb = splitk ? exl3_gemv_tiles_tpb(lds_core, device, n_tiles, bszm, warps) : 1;
+        const bool batch_seg = exl3_rocm_gemv_batch_seg_enabled();
 
         dim3 grid(splitk ? n_tiles / tpb : CEIL_DIVIDE(n_tiles, warps), bszm);
         dim3 block(warps * 32);
@@ -683,7 +708,7 @@ bool exl3_mgemv_try_launch
                     (void*) &kernel_name<bits_val, false, codebook, warps_val>); \
             }
 
-        #define MGEMV_TPB , tpb
+        #define MGEMV_TPB , tpb, batch_seg
         #define LAUNCH_MGEMV_CB(bits_val, codebook) \
             if (splitk) { \
                 switch (warps) { \
