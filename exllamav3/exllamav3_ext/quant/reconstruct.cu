@@ -208,7 +208,7 @@ void reconstruct_slice
 // column-then-row order is H W H).
 #define RH_THREADS 256
 
-template <int K, int cb, bool HALF = false>
+template <int K, int cb, bool HALF = false, bool TRANS = false>
 __device__ __forceinline__
 void reconstruct_had_tile
 (
@@ -376,7 +376,48 @@ void reconstruct_had_tile
         out.y = *reinterpret_cast<const uint32_t*>(&o1);
         out.z = *reinterpret_cast<const uint32_t*>(&o2);
         out.w = *reinterpret_cast<const uint32_t*>(&o3);
-        ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        if constexpr (TRANS)
+        {
+            __syncwarp();
+            smem.tile_u4[R * 16 + (q ^ (R >> 3))] = out;
+        }
+        else
+        {
+            ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        }
+    }
+    if constexpr (TRANS)
+    {
+        __syncthreads();
+        const size_t k_len = (size_t) gridDim.y * 128;
+        const int q_col = warp_id * 2 + row_half;
+        const int rb = q;
+        const int col_swz = q_col ^ rb;
+        const uint4 v0 = smem.tile_u4[(rb * 8 + 0) * 16 + col_swz];
+        const uint4 v1 = smem.tile_u4[(rb * 8 + 1) * 16 + col_swz];
+        const uint4 v2 = smem.tile_u4[(rb * 8 + 2) * 16 + col_swz];
+        const uint4 v3 = smem.tile_u4[(rb * 8 + 3) * 16 + col_swz];
+        const uint4 v4 = smem.tile_u4[(rb * 8 + 4) * 16 + col_swz];
+        const uint4 v5 = smem.tile_u4[(rb * 8 + 5) * 16 + col_swz];
+        const uint4 v6 = smem.tile_u4[(rb * 8 + 6) * 16 + col_swz];
+        const uint4 v7 = smem.tile_u4[(rb * 8 + 7) * 16 + col_swz];
+        const size_t row_base = (size_t) (nb * 128 + q_col * 8) * k_len + (size_t) kb * 128;
+        auto store_pair = [&] (int pair_idx, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+                               uint32_t u4, uint32_t u5, uint32_t u6, uint32_t u7)
+        {
+            uint4 ev = make_uint4(
+                __byte_perm(u0, u1, 0x5410u), __byte_perm(u2, u3, 0x5410u),
+                __byte_perm(u4, u5, 0x5410u), __byte_perm(u6, u7, 0x5410u));
+            uint4 od = make_uint4(
+                __byte_perm(u0, u1, 0x7632u), __byte_perm(u2, u3, 0x7632u),
+                __byte_perm(u4, u5, 0x7632u), __byte_perm(u6, u7, 0x7632u));
+            ((uint4*) (g_unpacked + row_base + (size_t) (pair_idx * 2 + 0) * k_len))[rb] = ev;
+            ((uint4*) (g_unpacked + row_base + (size_t) (pair_idx * 2 + 1) * k_len))[rb] = od;
+        };
+        store_pair(0, v0.x, v1.x, v2.x, v3.x, v4.x, v5.x, v6.x, v7.x);
+        store_pair(1, v0.y, v1.y, v2.y, v3.y, v4.y, v5.y, v6.y, v7.y);
+        store_pair(2, v0.z, v1.z, v2.z, v3.z, v4.z, v5.z, v6.z, v7.z);
+        store_pair(3, v0.w, v1.w, v2.w, v3.w, v4.w, v5.w, v6.w, v7.w);
     }
 #elif defined(USE_ROCM) && (defined(__GFX11__) || defined(__GFX12__))
     // RDNA3 (gfx11) / RDNA4 (gfx12) wave32 16x16x16 WMMA 2D Sylvester H128:
@@ -617,7 +658,48 @@ void reconstruct_had_tile
         out.y = *reinterpret_cast<const uint32_t*>(&o1);
         out.z = *reinterpret_cast<const uint32_t*>(&o2);
         out.w = *reinterpret_cast<const uint32_t*>(&o3);
-        ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        if constexpr (TRANS)
+        {
+            __syncwarp();
+            smem.tile_u4[R * 16 + (q ^ (R >> 3))] = out;
+        }
+        else
+        {
+            ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        }
+    }
+    if constexpr (TRANS)
+    {
+        __syncthreads();
+        const size_t k_len = (size_t) gridDim.y * 128;
+        const int q_col = warp_id * 2 + row_half;
+        const int rb = q;
+        const int col_swz = q_col ^ rb;
+        const uint4 v0 = smem.tile_u4[(rb * 8 + 0) * 16 + col_swz];
+        const uint4 v1 = smem.tile_u4[(rb * 8 + 1) * 16 + col_swz];
+        const uint4 v2 = smem.tile_u4[(rb * 8 + 2) * 16 + col_swz];
+        const uint4 v3 = smem.tile_u4[(rb * 8 + 3) * 16 + col_swz];
+        const uint4 v4 = smem.tile_u4[(rb * 8 + 4) * 16 + col_swz];
+        const uint4 v5 = smem.tile_u4[(rb * 8 + 5) * 16 + col_swz];
+        const uint4 v6 = smem.tile_u4[(rb * 8 + 6) * 16 + col_swz];
+        const uint4 v7 = smem.tile_u4[(rb * 8 + 7) * 16 + col_swz];
+        const size_t row_base = (size_t) (nb * 128 + q_col * 8) * k_len + (size_t) kb * 128;
+        auto store_pair = [&] (int pair_idx, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+                               uint32_t u4, uint32_t u5, uint32_t u6, uint32_t u7)
+        {
+            uint4 ev = make_uint4(
+                __byte_perm(u0, u1, 0x5410u), __byte_perm(u2, u3, 0x5410u),
+                __byte_perm(u4, u5, 0x5410u), __byte_perm(u6, u7, 0x5410u));
+            uint4 od = make_uint4(
+                __byte_perm(u0, u1, 0x7632u), __byte_perm(u2, u3, 0x7632u),
+                __byte_perm(u4, u5, 0x7632u), __byte_perm(u6, u7, 0x7632u));
+            ((uint4*) (g_unpacked + row_base + (size_t) (pair_idx * 2 + 0) * k_len))[rb] = ev;
+            ((uint4*) (g_unpacked + row_base + (size_t) (pair_idx * 2 + 1) * k_len))[rb] = od;
+        };
+        store_pair(0, v0.x, v1.x, v2.x, v3.x, v4.x, v5.x, v6.x, v7.x);
+        store_pair(1, v0.y, v1.y, v2.y, v3.y, v4.y, v5.y, v6.y, v7.y);
+        store_pair(2, v0.z, v1.z, v2.z, v3.z, v4.z, v5.z, v6.z, v7.z);
+        store_pair(3, v0.w, v1.w, v2.w, v3.w, v4.w, v5.w, v6.w, v7.w);
     }
 #else
     __shared__ uint32_t s_packed[8][8][packed_size / 2];
@@ -749,8 +831,44 @@ void reconstruct_had_tile
         half4 v;
         v.x = __hmul2(__hmul2(h01, su2), sv4.x);
         v.y = __hmul2(__hmul2(h23, su2), sv4.y);
-        *((half4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;
+#if defined(USE_ROCM)
+        if constexpr (TRANS)
+        {
+            stile[base] = v.x;
+            stile[base + 1] = v.y;
+        }
+        else
+#endif
+        {
+            *((half4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;
+        }
     }
+#if defined(USE_ROCM)
+    if constexpr (TRANS)
+    {
+        __syncthreads();
+        const size_t k_len = (size_t) gridDim.y * 128;
+        #pragma unroll
+        for (int qq = 0; qq < CHUNKS_PW; ++qq)
+        {
+            int q = warp_id * CHUNKS_PW + qq;
+            int qs = q ^ lane_id;
+            half4 r0 = *((const half4*) (stile + (lane_id * 4 + 0) * 64 + qs * 2));
+            half4 r1 = *((const half4*) (stile + (lane_id * 4 + 1) * 64 + qs * 2));
+            half4 r2 = *((const half4*) (stile + (lane_id * 4 + 2) * 64 + qs * 2));
+            half4 r3 = *((const half4*) (stile + (lane_id * 4 + 3) * 64 + qs * 2));
+            half4 c0 = { __halves2half2(__low2half(r0.x), __low2half(r1.x)), __halves2half2(__low2half(r2.x), __low2half(r3.x)) };
+            half4 c1 = { __halves2half2(__high2half(r0.x), __high2half(r1.x)), __halves2half2(__high2half(r2.x), __high2half(r3.x)) };
+            half4 c2 = { __halves2half2(__low2half(r0.y), __low2half(r1.y)), __halves2half2(__low2half(r2.y), __low2half(r3.y)) };
+            half4 c3 = { __halves2half2(__high2half(r0.y), __high2half(r1.y)), __halves2half2(__high2half(r2.y), __high2half(r3.y)) };
+            size_t col_base = (size_t) (nb * 128 + q * 4) * k_len + (size_t) kb * 128 + lane_id * 4;
+            *((half4*) (g_unpacked + col_base + (size_t) 0 * k_len)) = c0;
+            *((half4*) (g_unpacked + col_base + (size_t) 1 * k_len)) = c1;
+            *((half4*) (g_unpacked + col_base + (size_t) 2 * k_len)) = c2;
+            *((half4*) (g_unpacked + col_base + (size_t) 3 * k_len)) = c3;
+        }
+    }
+#endif
 #endif
 }
 
@@ -767,8 +885,25 @@ void reconstruct_had_kernel
     int packed_n_offset
 )
 {
-    reconstruct_had_tile<K, cb, HALF>(g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
+    reconstruct_had_tile<K, cb, HALF, false>(g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
 }
+
+#if defined(USE_ROCM)
+template <int K, int cb, bool HALF = false>
+__global__ __launch_bounds__(RH_THREADS)
+void reconstruct_had_kernel_t
+(
+    half* __restrict__ g_unpacked,
+    const uint16_t* __restrict__ g_packed,
+    const half* __restrict__ suh,
+    const half* __restrict__ svh,
+    int packed_blocks_n,
+    int packed_n_offset
+)
+{
+    reconstruct_had_tile<K, cb, HALF, true>(g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
+}
+#endif
 
 // Batched variant: blockIdx.z selects the matrix from per-matrix pointer tables, the outputs
 // are consecutive [k, n] slabs out_stride halfs apart. Whole matrices only (no n slicing).
@@ -882,6 +1017,75 @@ void reconstruct_had_slice
     );
     cuda_check(cudaPeekAtLastError());
 }
+
+#if defined(USE_ROCM)
+#define __(i, cb) reconstruct_had_kernel_t<i, cb>
+constexpr auto reconstruct_had_kernel_t_instances = std::array
+{
+    __(1, 0), __(2, 0), __(3, 0), __(4, 0), __(5, 0), __(6, 0), __(7, 0), __(8, 0),
+    __(1, 1), __(2, 1), __(3, 1), __(4, 1), __(5, 1), __(6, 1), __(7, 1), __(8, 1),
+    __(1, 2), __(2, 2), __(3, 2), __(4, 2), __(5, 2), __(6, 2), __(7, 2), __(8, 2),
+    reconstruct_had_kernel_t<1, 2, true>, reconstruct_had_kernel_t<2, 2, true>, reconstruct_had_kernel_t<3, 2, true>
+};
+#undef __
+
+void reconstruct_had_slice_t
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    at::Tensor suh,
+    at::Tensor svh,
+    float K_,
+    bool mcg,
+    bool mul1,
+    int64_t n_offset
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const BitsK bk = bits_from_K(K_);
+    const int K = bk.bits;
+    TORCH_CHECK(!bk.half || mul1, "reconstruct: half-integer bitrates require the mul1 codebook");
+    TORCH_CHECK_SHAPES(unpacked, 1, packed, 0, 16);
+    TORCH_CHECK_SIZE(packed, 2, 16 * K + (bk.half ? 8 : 0));
+    TORCH_CHECK_DTYPE(unpacked, kHalf);
+    TORCH_CHECK_DTYPE(suh, kHalf);
+    TORCH_CHECK_DTYPE(svh, kHalf);
+
+    TORCH_CHECK(unpacked.size(1) % 128 == 0, "reconstruct_had_t: K dimension must be divisible by 128");
+    TORCH_CHECK(unpacked.size(0) % 128 == 0, "reconstruct_had_t: N dimension must be divisible by 128");
+    TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
+    TORCH_CHECK(n_offset >= 0, "n_offset must be non-negative");
+    TORCH_CHECK(n_offset + unpacked.size(0) <= packed.size(1) * 16, "reconstruct_t slice exceeds packed tensor bounds");
+    TORCH_CHECK(suh.numel() >= unpacked.size(1), "reconstruct_had_t: suh size");
+    TORCH_CHECK(svh.numel() >= unpacked.size(0), "reconstruct_had_t: svh size");
+
+    if (unpacked.numel() == 0)
+        return;
+
+    dim3 gridDim(unpacked.size(0) / 128, unpacked.size(1) / 128);
+
+    int cbi = K - 1;
+    if (bk.half) cbi += 24;
+    else if (mcg) cbi += 8;
+    else if (mul1) cbi += 16;
+    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_had_kernel_t_instances.size(),
+                "kernel index out of range: ", cbi);
+
+    auto reconstruct_had_fn = reconstruct_had_kernel_t_instances[cbi];
+    reconstruct_had_fn<<<gridDim, RH_THREADS, 0, stream>>>
+    (
+        (half*) unpacked.data_ptr(),
+        (const uint16_t*) packed.data_ptr(),
+        (const half*) suh.data_ptr(),
+        (const half*) svh.data_ptr(),
+        packed.size(1),
+        (int) (n_offset / 16)
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+#endif
 
 void reconstruct
 (
