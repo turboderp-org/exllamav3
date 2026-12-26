@@ -291,6 +291,63 @@ def _try_gr_mix_cuda(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine,
     return post, mixed
 
 
+# ROCm RDNA3/4 (wave32) counterpart of EXL3_GR_CUDA (EXL3_GR_PREFILL_MMA): same three ext kernels
+# (portable norm/silu + native RDNA WMMA gr_mix_gate_upx reading upx_h directly) around one
+# rocBLAS/hipBLASLt fp16 GEMM. Cached device caps; the env var itself is read per call so A/B
+# toggling works within a process.
+_GR_MMA_CAPS = {}
+
+
+def _gr_prefill_mma_ok(dev):
+    if not ROCM or not getattr(ext, "HAS_GR_MIX_ROCM", False):
+        return False
+    env = os.environ.get("EXL3_GR_PREFILL_MMA", "")
+    if env and env[0] == "0":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    caps = _GR_MMA_CAPS.get(idx)
+    if caps is None:
+        props = torch.cuda.get_device_properties(idx)
+        caps = _GR_MMA_CAPS[idx] = (int(props.major), int(getattr(props, "warp_size", 64)))
+    major, warp_size = caps
+    if warp_size != 32 or major < 11:
+        return False
+    return True if (env and env[0] == "1") else major >= 12
+
+
+def _try_gr_mix_rocm(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine, y_prev, post_prev):
+    if not _gr_prefill_mma_ok(s3.device):
+        return None
+    R, H, D = s3.shape
+    dev = s3.device
+    if R < 9 or (D & 31) != 0 or (rank & 15) != 0:
+        return None
+    M = proj_m
+    has_apply = y_prev is not None
+    # Row slabbing bounds the transients (xw dominates: (sub, H, D) fp16 = 40 MB at sub = 2048,
+    # D = 2560) for long prefill chunks; post/mixed are the full-size outputs, allocated once.
+    sub = R if _gr_sub_chunk <= 0 else min(R, _gr_sub_chunk, 2048)
+    with torch.cuda.device(dev):
+        post = _ws(dev, (R, H), torch.float) if use_combine else None
+        mixed = _ws(dev, (R, D), torch.half)
+        xw_buf = _ws(dev, (sub, H * D), torch.half)
+        dm_buf = _ws(dev, (sub, M), torch.half)
+        t_buf = _ws(dev, (sub, rank), torch.half)
+        for r0 in range(0, R, sub):
+            r1 = min(r0 + sub, R)
+            Rn = r1 - r0
+            s_sub = s3[r0:r1]                      # updated in place when has_apply
+            xw = xw_buf[:Rn].view(Rn, H, D)
+            dm = dm_buf[:Rn]
+            t_sub = t_buf[:Rn]
+            ext.gr_mix_norm_apply(s_sub, y_prev[r0:r1] if has_apply else None,
+                                  post_prev[r0:r1] if has_apply else None, w_h, xw, rms_eps)
+            torch.mm(xw.view(Rn, H * D), proj_h[:M].t(), out = dm)
+            ext.gr_mix_silu_post(dm, t_sub, post[r0:r1] if use_combine else None, H)
+            ext.gr_mix_gate_upx(t_sub, upx_h, xw, mixed[r0:r1])
+    return post, mixed
+
+
 def gr_mix_triton(
     s3: torch.Tensor,               # (R, H, D) fp32 contiguous, updated in place when y_prev is not None
     w_h: torch.Tensor,              # (H, D) fp16
@@ -304,6 +361,8 @@ def gr_mix_triton(
     post_prev: torch.Tensor | None = None,  # (R, H) fp32 contiguous
 ):
     res = _try_gr_mix_cuda(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine, y_prev, post_prev)
+    if res is None:
+        res = _try_gr_mix_rocm(s3, w_h, proj_h, upx_h, rms_eps, rank, proj_m, use_combine, y_prev, post_prev)
     if res is not None:
         return res
     R, H, D = s3.shape
