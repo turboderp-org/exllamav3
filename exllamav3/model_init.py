@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from . import Model, Config, Cache, Tokenizer
+from .constants import PAGE_SIZE
 from .model.lora import LoRA
 from .loader import SafetensorsCollection, VariantSafetensorsCollection
 import torch
@@ -311,6 +312,13 @@ def init(
         vars(args).get("hybrid_draft_tokens") or 0,
     )
     if "cache_size" in vars(args):
+        cache_size = args.cache_size
+        if cache_size < PAGE_SIZE:
+            raise ValueError(f"Cache size ({cache_size}) must be at least {PAGE_SIZE} tokens")
+        if cache_size % PAGE_SIZE != 0:
+            rounded = (cache_size // PAGE_SIZE) * PAGE_SIZE
+            printp(not quiet, f" -- Rounding cache size down from {cache_size} to {rounded} (nearest multiple of {PAGE_SIZE})")
+            cache_size = rounded
         cache_sysmem_layers = getattr(args, "cache_sysmem_layers", None)
         if args.cache_quant is not None:
             split = [int(bits) for bits in args.cache_quant.split(",")]
@@ -322,7 +330,7 @@ def init(
                 raise ValueError("Specify either one or two bitrates for cache quantization")
             cache = Cache(
                 model,
-                max_num_tokens = args.cache_size,
+                max_num_tokens = cache_size,
                 layer_type = CacheLayer_quant,
                 k_bits = k_bits,
                 v_bits = v_bits,
@@ -342,7 +350,7 @@ def init(
             )
             draft_cache = Cache(
                 draft_model,
-                max_num_tokens = args.cache_size,
+                max_num_tokens = cache_size,
                 layer_type = CacheLayer_quant,
                 k_bits = k_bits,
                 v_bits = v_bits,
@@ -354,7 +362,7 @@ def init(
         else:
             cache = Cache(
                 model,
-                max_num_tokens = args.cache_size,
+                max_num_tokens = cache_size,
                 layer_type = CacheLayer_fp16,
                 max_history = max_history,
                 max_batch_size = args.autosplit_max_batch_size,
@@ -368,7 +376,7 @@ def init(
             )
             draft_cache = Cache(
                 draft_model,
-                max_num_tokens = args.cache_size,
+                max_num_tokens = cache_size,
                 layer_type = CacheLayer_fp16,
                 max_history = max_history,
                 max_batch_size = args.autosplit_max_batch_size,
