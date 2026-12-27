@@ -4,6 +4,7 @@
 
 class Graph;
 
+void dsa_topk_prepare_cap(int device, int max_T, int k_pad);
 void dsa_topk_prepare(const at::Tensor& scores_static, int k_pad);
 
 void dsa_topk_gr
@@ -13,7 +14,9 @@ void dsa_topk_gr
     int k,
     Graph* graph,
     const c10::optional<at::Tensor>& t_ptr = {},
-    int t_seq = 0
+    int t_seq = 0,
+    int split_t_hint = 0,
+    bool dynamic_scores = false
 );
 
 void dsa_topk

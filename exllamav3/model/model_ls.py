@@ -398,6 +398,7 @@ class Model_LSMixin(ABC):
 
                         num_exports = len(params.get("export_states") or [])
                         prev_gr_export_next = params.get("_gr_export_next")
+                        load_statics_before = set(g_tensor_cache.cache)
 
                         # Load module
                         defer = module.can_defer_load()
@@ -585,6 +586,11 @@ class Model_LSMixin(ABC):
                             # No further modules will allocate on load_device; drop its open-block
                             # list so no slabs stay pinned beyond live weights on that device
                             config.stc.release_arena(load_device.index)
+                        # Drop any static buffers allocated solely by the failed attempt so they
+                        # don't stay pinned on the rejected device
+                        for k in list(g_tensor_cache.cache):
+                            if k not in load_statics_before:
+                                del g_tensor_cache.cache[k]
                         dummy_state = None
                         # States the failed attempt exported belong to the module now retried elsewhere
                         if params.get("export_states"):

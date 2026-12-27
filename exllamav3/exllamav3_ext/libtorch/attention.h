@@ -248,7 +248,8 @@ struct BC_Attention
         at::Tensor qsa_q4;       // rope view (bsz, q_len, H_i, rotate_dims)
         at::Tensor qsa_kraw;     // (R, D_i) raw keys
         at::Tensor qsa_wts;      // (R, H_i) fp16, filled with 1.0 (uniform head weights)
-        at::Tensor qsa_scores;   // (R, S_max) fp32 (fp16 accepted), -inf filled once
+        at::Tensor qsa_scores;   // (R, S_max) fp32/fp16 static, or undefined when dynamic per call
+        int qsa_scores_cap = 0;  // full pooled-plane capacity (S_max), for split top-k sizing
         at::Tensor qsa_pool_idx; // (R, KP_pool) i32 selected block ids
         at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices (aliases qsa_pool_idx when cr == 1)
         at::Tensor qsa_arr;      // batched (bsz > 1): (2, MAX_BSZ) i32 per-job [q_pos0, T_pool]
@@ -490,7 +491,8 @@ struct BC_Attention
         c10::optional<at::Tensor> dsa_qin = c10::nullopt,
         c10::optional<at::Tensor> dsa_knorm = c10::nullopt,
         std::shared_ptr<TritonKernel> k_dsa_q_norm = nullptr,
-        std::shared_ptr<TritonKernel> k_dsa_k_norm = nullptr
+        std::shared_ptr<TritonKernel> k_dsa_k_norm = nullptr,
+        int qsa_scores_cap = 0
     );
 
     void configure_slot_hot
@@ -541,7 +543,8 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
-        bool use_lora = true
+        bool use_lora = true,
+        const c10::optional<at::Tensor>& qsa_scores = c10::nullopt
     );
 
     void run_gr
@@ -564,6 +567,7 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
+        const c10::optional<at::Tensor>& qsa_scores_override,
         bool active_lora,
         Graph* graph
     );

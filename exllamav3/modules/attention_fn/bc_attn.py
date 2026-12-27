@@ -483,6 +483,27 @@ class BCAttn:
             sizes = [self._partial_sizes(b, q, r) for b, q, r in served] or [(1, 1)]
         self._cap_po = max(po for po, _ in sizes)
         self._cap_ml = max(ml for _, ml in sizes)
+        if self.qsa:
+            cap = self.qsa_layer.pooled.shape[0] * self.qsa_layer.pooled.shape[1]
+            self.qsa_scores_cap = -(-cap // 128) * 128
+            # Score backings above the static threshold (default 16 MiB; EXL3_QSA_STATIC_SCORE_MB)
+            # are allocated transiently per step from PyTorch's caching allocator so they share the
+            # transient VRAM pool with prefill/MoE buffers instead of pinning up to 512 MiB/GPU.
+            # autosplit_extra_measure() still touches the worst-case (cap_r, qsa_scores_cap) size
+            # inside autosplit's transient window so growing context/batch cannot OOM later.
+            static_limit = int(os.environ.get("EXL3_QSA_STATIC_SCORE_MB", "16")) << 20
+            score_bytes = self._cap_r * self.qsa_scores_cap * self.qsa_idx.SCORE_DTYPE.itemsize
+            self.qsa_dynamic_scores = score_bytes > static_limit
+        else:
+            self.qsa_scores_cap = 0
+            self.qsa_dynamic_scores = False
+
+    def autosplit_extra_measure(self):
+        """Touch the worst-case dynamic score buffer inside autosplit's transient peak window so
+        full-capacity sparse decode is guaranteed to fit without pinning VRAM resident."""
+        if self.qsa and self.qsa_dynamic_scores:
+            t = torch.empty((self._cap_r, self.qsa_scores_cap), dtype = self.qsa_idx.SCORE_DTYPE, device = self.device)
+            del t
 
     def autosplit_prepare(self):
         """Configure slots whose statics bound every served decode shape before autosplit measures."""
@@ -885,13 +906,15 @@ class BCAttn:
             wts = sbuf("bca_qsa_wts", R, Hi)
             if not self.qsa_dsa:
                 wts.fill_(1.0)
-            cap = self.qsa_layer.pooled.shape[0] * self.qsa_layer.pooled.shape[1]
-            s_max = -(-cap // 128) * 128
-            scores = sbuf("bca_qsa_scores", R, s_max, dtype = idx.SCORE_DTYPE)
-            # The scoring kernel writes only [0, T); the graphed warmup top-k scans the full
-            # static width, so the tail must hold -inf from this one-time fill (the captured
-            # graph patches the top-k scan width to T afterwards; eager calls narrow it to T)
-            scores.fill_(-float("inf"))
+            s_max = self.qsa_scores_cap
+            if self.qsa_dynamic_scores:
+                scores = None
+            else:
+                scores = sbuf("bca_qsa_scores", R, s_max, dtype = idx.SCORE_DTYPE)
+                # The scoring kernel writes only [0, T); the graphed warmup top-k scans the full
+                # static width, so the tail must hold -inf from this one-time fill (the captured
+                # graph patches the top-k scan width to T afterwards; eager calls narrow it to T)
+                scores.fill_(-float("inf"))
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = None if self.qsa_dsa else sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
@@ -900,12 +923,13 @@ class BCAttn:
                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32",
+                "S_stride": "i32",
             } | {n: "constexpr" for n in (
-                "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+                "H_i", "H_pad", "D_i", "compress_rate", "scale", "BLOCK_N",
                 "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
             fewq_consts = dict(
                 H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                compress_rate = cr, scale = float(idx.scale),
                 SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                 DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
             )
@@ -978,6 +1002,7 @@ class BCAttn:
             fewq_gy, splits, split_len, programs,
             dsa_arr,
             dsa_qin, dsa_knorm, k_dsa_q_norm, k_dsa_k_norm,
+            self.qsa_scores_cap if regime == 1 else 0,
         )
 
     # ---- Hot block cache (sysmem-offloaded QSA layer) ------------------------------------------
@@ -1070,10 +1095,15 @@ class BCAttn:
         # table could break the assumption silently, so fail here instead
         assert block_table.data_ptr() % 16 == 0, \
             "BC_Attention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
+        qsa_scores = None
+        if self.qsa and regime == 1 and self.qsa_dynamic_scores:
+            t_scan = max(1, t_total // self.qsa_idx.compress_ratio)
+            s_stride = min(self.qsa_scores_cap, max(128, 1 << (t_scan - 1).bit_length()))
+            qsa_scores = torch.empty((bsz * q_len, s_stride), dtype = self.qsa_idx.SCORE_DTYPE, device = x.device)
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
                     position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
-                    use_lora = use_lora)
+                    use_lora = use_lora, qsa_scores = qsa_scores)
         return y
 
 

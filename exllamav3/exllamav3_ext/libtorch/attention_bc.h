@@ -217,7 +217,8 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("dsa_qin") = c10::nullopt,
     py::arg("dsa_knorm") = c10::nullopt,
     py::arg("k_dsa_q_norm") = nullptr,
-    py::arg("k_dsa_k_norm") = nullptr
+    py::arg("k_dsa_k_norm") = nullptr,
+    py::arg("qsa_scores_cap") = 0
 )
 .def("configure_slot_hot", &BC_Attention::configure_slot_hot,
     py::arg("bsz"),
@@ -287,5 +288,6 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("conv_state") = c10::nullopt,
     py::arg("conv_slots") = c10::nullopt,
     py::arg("clip_positions") = c10::nullopt,
-    py::arg("use_lora") = true
+    py::arg("use_lora") = true,
+    py::arg("qsa_scores") = c10::nullopt
 );

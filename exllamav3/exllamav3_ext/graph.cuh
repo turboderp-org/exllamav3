@@ -93,6 +93,8 @@ enum GraphedParams
     GP_dsa_pool_len,
     GP_dsa_T,
     GP_dsa_bound_max,
+    GP_dsa_scores,
+    GP_dsa_stride,
     GP_dsa_indices,
     GP_dsa_k_len,
     GP_dsa_shared_hw,

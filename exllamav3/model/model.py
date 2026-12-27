@@ -529,6 +529,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         self.active_devices = []
         self.unload_tp()
         self.output_device = None
+        # Release global shared static buffers now that the modules holding them are unloaded
+        g_tensor_cache.drop_all()
         # Attached caches lose their layer tensors with the modules that allocated them
         for ref in self.cache_weakrefs.values():
             cache = ref()
@@ -847,9 +849,6 @@ class Model(Model_TPMixin, Model_LSMixin):
                         draft_model.attach_to(self)
 
             free_mem()
-
-            # Release all global shared tensors (refs still held by modules until model is unloaded)
-            g_tensor_cache.drop_all()
 
             # Mark every attached cache usable.
             self._mark_caches_initialized()

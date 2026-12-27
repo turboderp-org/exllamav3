@@ -548,7 +548,8 @@ void BC_Attention::configure_slot_qsa
     c10::optional<at::Tensor> dsa_qin,
     c10::optional<at::Tensor> dsa_knorm,
     std::shared_ptr<TritonKernel> k_dsa_q_norm,
-    std::shared_ptr<TritonKernel> k_dsa_k_norm
+    std::shared_ptr<TritonKernel> k_dsa_k_norm,
+    int qsa_scores_cap
 )
 {
     TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa/set_dsa");
@@ -604,7 +605,7 @@ void BC_Attention::configure_slot_qsa
     {
         TORCH_CHECK(bsz >= 1 && bsz <= MAX_BSZ && q_len >= 1 && q_len <= MAX_QLEN,
                     "BC_Attention: QSA sparse slot shape out of range");
-        TORCH_CHECK(wts && scores && pool_idx && k_fewq && k_split && k_combine &&
+        TORCH_CHECK(wts && (scores || qsa_scores_cap > 0) && pool_idx && k_fewq && k_split && k_combine &&
                     (qsa_dsa || (indices && k_expand)),
                     "BC_Attention: QSA sparse statics/kernels missing");
         if (bsz > 1)
@@ -613,7 +614,18 @@ void BC_Attention::configure_slot_qsa
             s.qsa_arr = dsa_arr.value();
         }
         s.qsa_wts = wts.value();
-        s.qsa_scores = scores.value();
+        if (scores)
+        {
+            s.qsa_scores = scores.value();
+            s.qsa_scores_cap = qsa_scores_cap > 0 ? qsa_scores_cap : (int) s.qsa_scores.size(1);
+        }
+        else
+        {
+            TORCH_CHECK(qsa_scores_cap > 0 && qsa_scores_cap % 128 == 0,
+                        "BC_Attention: dynamic QSA score slot requires qsa_scores_cap (positive multiple of 128)");
+            s.qsa_scores = at::Tensor();
+            s.qsa_scores_cap = qsa_scores_cap;
+        }
         s.qsa_pool_idx = pool_idx.value();
         s.qsa_indices = indices ? indices.value() : s.qsa_pool_idx;
         s.k_qsa_fewq = k_fewq;
@@ -819,6 +831,7 @@ void BC_Attention::run_gr
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
     const c10::optional<at::Tensor>& clip_positions,
+    const c10::optional<at::Tensor>& qsa_scores_override,
     bool active_lora,
     Graph* graph
 )
@@ -1326,23 +1339,37 @@ void BC_Attention::run_gr
                         0, rotate_dims, 0, graph);
             }
         }
+        const bool dyn_scores = !s.qsa_scores.defined();
+        TORCH_CHECK(!dyn_scores || qsa_scores_override.has_value(),
+                    "BC_Attention: dynamic QSA slot requires qsa_scores tensor");
+        const at::Tensor& scores_buf = dyn_scores ? qsa_scores_override.value() : s.qsa_scores;
+        const int s_stride = (int) scores_buf.size(1);
+        if (dyn_scores)
+        {
+            TORCH_CHECK(scores_buf.dim() == 2 && scores_buf.size(0) >= R && scores_buf.is_contiguous() &&
+                        s_stride % 128 == 0 && s_stride >= t_scan && ((uintptr_t) scores_buf.data_ptr()) % 16 == 0,
+                        "BC_Attention: dynamic qsa_scores must be contiguous, 16B aligned, width multiple of 128 >= t_scan");
+        }
         {
             std::vector<void*> args =
             {
                 (void*) s.qsa_q.data_ptr(),
                 (void*) s.qsa_wts.data_ptr(),
                 (void*) qsa_pool_plane.data_ptr(),
-                (void*) s.qsa_scores.data_ptr(),
+                (void*) scores_buf.data_ptr(),
                 multirow ? (void*) arr_bound : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) (uintptr_t) (uint32_t) R,
                 multirow ? (void*) arr_pos : (void*) (uintptr_t) (uint32_t) (int) position,
                 multirow ? (void*) arr_bound : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) block_table.data_ptr(),
                 (void*) (uintptr_t) (uint32_t) (multirow ? (int) block_table.size(1) : 0),
+                (void*) (uintptr_t) (uint32_t) s_stride,
             };
             s.k_qsa_fewq->launch(R, s.qsa_fewq_gy, 1, args, stream);
             if (graph)
             {
+                if (dyn_scores)
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_scores, 3);
                 if (!multirow)
                 {
                     graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_T, 4, 4);
@@ -1352,18 +1379,25 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_fewq->handle(), GP_attn_block_table, 8);
                 if (multirow)
                     graph->record_param(s.k_qsa_fewq->handle(), GP_attn_num_pages, 9, 4);
+                if (dyn_scores)
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_stride, 10, 4);
                 graph->record_param(s.k_qsa_fewq->handle(), GP_end, 0);
             }
         }
         // Batched: per-job pool bound rides as a device pointer (t_seq = q_len), so no scan-width
-        // patch is needed. Single-row: eager calls narrow to [0, t_scan), graphs patch the width
-        const at::Tensor qsa_scores = (graph || multirow) ? s.qsa_scores : s.qsa_scores.narrow(1, 0, t_scan);
+        // patch is needed. Single-row: dynamic scores and eager calls narrow to [0, t_scan) (capture
+        // passes s.qsa_scores_cap as split_t_hint so the split top-k kernel is still chosen for large
+        // caches without ever reading past t_scan); static graphs scan the full -inf-initialized buffer
+        const at::Tensor qsa_scores_view = multirow
+            ? scores_buf
+            : ((graph && !dyn_scores) ? scores_buf : scores_buf.narrow(1, 0, t_scan));
         if (!graph && !multirow)
-            dsa_topk_prepare(s.qsa_scores, (int) s.qsa_pool_idx.size(1));
+            dsa_topk_prepare_cap(scores_buf.device().index(), s.qsa_scores_cap, (int) s.qsa_pool_idx.size(1));
         if (multirow)
-            dsa_topk_gr(s.qsa_scores, s.qsa_pool_idx, qsa_topk, graph, arr_bound_t, q_len);
+            dsa_topk_gr(qsa_scores_view, s.qsa_pool_idx, qsa_topk, graph, arr_bound_t, q_len, 0, dyn_scores);
         else
-            dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+            dsa_topk_gr(qsa_scores_view, s.qsa_pool_idx, qsa_topk, graph, {}, 0,
+                        graph ? s.qsa_scores_cap : 0, dyn_scores);
         if (s.k_qsa_expand)
         {
             std::vector<void*> args =
@@ -1554,7 +1588,8 @@ void BC_Attention::run
     const c10::optional<at::Tensor>& conv_state,
     const c10::optional<at::Tensor>& conv_slots,
     const c10::optional<at::Tensor>& clip_positions,
-    bool use_lora
+    bool use_lora,
+    const c10::optional<at::Tensor>& qsa_scores
 )
 {
     py::gil_scoped_release release;
@@ -1594,7 +1629,7 @@ void BC_Attention::run
     if (s.runs[gi] == 0 || g->disabled)
     {
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, active_lora, nullptr);
+               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, nullptr);
         s.runs[gi] = 1;
         return;
     }
@@ -1603,7 +1638,7 @@ void BC_Attention::run
     {
         GraphCapture capture(*g);
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-               xk, xv, conv_state, conv_slots, clip_positions, active_lora, g);
+               xk, xv, conv_state, conv_slots, clip_positions, qsa_scores, active_lora, g);
         capture.finish();
         s.runs[gi] = 2;
     }
@@ -1853,10 +1888,31 @@ void BC_Attention::run
                 params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) pid_stride);
             }
         }
+        const bool dyn_scores = !s.qsa_scores.defined();
+        void* scores_ptr = nullptr;
+        int s_stride = 0;
+        if (dyn_scores)
+        {
+            TORCH_CHECK(qsa_scores.has_value(), "BC_Attention: dynamic QSA slot requires qsa_scores tensor");
+            const at::Tensor& sb = qsa_scores.value();
+            s_stride = (int) sb.size(1);
+            TORCH_CHECK(sb.dim() == 2 && sb.size(0) >= R && sb.is_contiguous() &&
+                        s_stride % 128 == 0 && s_stride >= t_scan && ((uintptr_t) sb.data_ptr()) % 16 == 0,
+                        "BC_Attention: dynamic qsa_scores must be contiguous, 16B aligned, width multiple of 128 >= t_scan");
+            scores_ptr = sb.data_ptr();
+        }
         if (multirow)
         {
+            if (dyn_scores)
+                params.emplace_back(GP_dsa_scores, scores_ptr);
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
             params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+            if (dyn_scores)
+            {
+                params.emplace_back(GP_dsa_stride, (void*) (uintptr_t) (uint32_t) s_stride);
+                params.emplace_back(GP_dsa_scores, scores_ptr);                              // top-k
+                params.emplace_back(GP_dsa_stride, (void*) (uintptr_t) (uint32_t) s_stride); // top-k
+            }
             if (hot)
                 push_hot();
             else
@@ -1867,11 +1923,20 @@ void BC_Attention::run
         }
         else
         {
+            if (dyn_scores)
+                params.emplace_back(GP_dsa_scores, scores_ptr);
             params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);
             params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);
             params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+            if (dyn_scores)
+            {
+                params.emplace_back(GP_dsa_stride, (void*) (uintptr_t) (uint32_t) s_stride);
+                params.emplace_back(GP_dsa_scores, scores_ptr);                              // top-k
+            }
             params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
+            if (dyn_scores)
+                params.emplace_back(GP_dsa_stride, (void*) (uintptr_t) (uint32_t) s_stride); // top-k
             if (s.k_qsa_expand)
                 params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
             if (hot)

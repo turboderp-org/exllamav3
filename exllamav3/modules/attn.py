@@ -1230,6 +1230,12 @@ class Attention(Module):
 
         if self.qsa_indexer is None or not isinstance(layer, QSAPlanes):
             return
+        # Dynamic QSA/DSA score backings (above the static threshold): touch the worst-case
+        # (cap_r, qsa_scores_cap) transient inside autosplit's measuring window so full-capacity
+        # sparse decode is budgeted while sharing the transient VRAM pool with prefill/MoE buffers
+        bca = self.bc_attn.get(id(layer))
+        if bca:
+            bca.autosplit_extra_measure()
         chunk = params["batch_shape"][1]
         # Sparse prefill at maximum context. Synthetic state: every block-table entry aliases
         # page 0, zeroed so the math stays finite

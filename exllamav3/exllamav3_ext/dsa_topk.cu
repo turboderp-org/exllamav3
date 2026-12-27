@@ -378,12 +378,18 @@ static at::Tensor& dsa_topk_ws(int device)
 // prefix of that static, below TOPK_SPLIT_MIN_T, and so never take the split path itself; without
 // this the replay-side split kernel would allocate its workspace under capture (cudaMalloc is not
 // permitted while a stream is capturing)
-void dsa_topk_prepare(const at::Tensor& scores_static, int k_pad)
+void dsa_topk_prepare_cap(int device, int max_T, int k_pad)
 {
     static const bool allow_split = [](){ const char* e = getenv("EXL3_DSA_TOPK_SPLIT"); return !(e && *e == '0'); }();
-    if (!allow_split || scores_static.dim() != 2) return;
-    if (scores_static.size(1) < TOPK_SPLIT_MIN_T || k_pad > TOPK_SPLIT_MAX_KPAD) return;
-    (void) dsa_topk_ws(scores_static.device().index());
+    if (!allow_split) return;
+    if (max_T < TOPK_SPLIT_MIN_T || k_pad > TOPK_SPLIT_MAX_KPAD) return;
+    (void) dsa_topk_ws(device);
+}
+
+void dsa_topk_prepare(const at::Tensor& scores_static, int k_pad)
+{
+    if (scores_static.dim() != 2) return;
+    dsa_topk_prepare_cap(scores_static.device().index(), (int) scores_static.size(1), k_pad);
 }
 
 template <bool VEC, typename S>
@@ -668,6 +674,8 @@ static void dsa_topk_launch
     Graph* graph,
     const int* t_ptr_,
     int t_seq,
+    int split_t_hint,
+    bool dynamic_scores,
     cudaStream_t stream
 )
 {
@@ -675,19 +683,22 @@ static void dsa_topk_launch
     int T = scores.size(1);
     int k_pad = indices.size(1);
     bool vec = scores.stride(0) % 8 == 0 && ((uintptr_t) scores.data_ptr()) % 16 == 0;
+    if (dynamic_scores)
+        TORCH_CHECK(vec, "dsa_topk: dynamic scores must be 16-byte aligned with 8-element aligned row stride");
 
     // Few-row, long-scan selections are parallelism-starved in the single-block kernel;
     // split each row into G span-local selections and merge. EXL3_DSA_TOPK_SPLIT=0 forces
     // the legacy path (A/B testing)
     static const bool allow_split = [](){ const char* e = getenv("EXL3_DSA_TOPK_SPLIT"); return !(e && *e == '0'); }();
+    int T_split = split_t_hint > 0 ? split_t_hint : T;
     bool split = allow_split && vec && t_seq == 0 &&
-        R <= TOPK_SPLIT_MAX_R && T >= TOPK_SPLIT_MIN_T && k_pad <= TOPK_SPLIT_MAX_KPAD;
+        R <= TOPK_SPLIT_MAX_R && T_split >= TOPK_SPLIT_MIN_T && k_pad <= TOPK_SPLIT_MAX_KPAD;
     if (split)
     {
         // Enough spans to cut the candidate count well below T, few enough that the merge
-        // stays cheap. Computed from the launch-time T: graphs capture at full static width,
-        // so replays with a smaller patched T just leave trailing spans empty
-        int G = min(TOPK_SPLIT_G, max(2, T / (8 * max(k, 1))));
+        // stays cheap. Computed from T_split (full capacity hint for graphs): replays with
+        // a smaller patched T just leave trailing spans empty
+        int G = min(TOPK_SPLIT_G, max(2, T_split / (8 * max(k, 1))));
         at::Tensor& ws = dsa_topk_ws(scores.device().index());
         int* ws_idx = (int*) ws.data_ptr();
         int* ws_cnt = ws_idx + (size_t) TOPK_SPLIT_MAX_R * TOPK_SPLIT_G * TOPK_SPLIT_MAX_KPAD;
@@ -705,9 +716,14 @@ static void dsa_topk_launch
             (int*) indices.data_ptr(), G, k, k_pad, nullptr, nullptr, k_pad, 1
         );
         cuda_check(cudaPeekAtLastError());
-        if (graph && !t_ptr_)
+        if (graph && (dynamic_scores || !t_ptr_))
         {
-            graph->record_param((void*) dsa_topk_split_kernel<true, S>, GP_dsa_T, 4, 4);
+            if (dynamic_scores)
+                graph->record_param((void*) dsa_topk_split_kernel<true, S>, GP_dsa_scores, 0);
+            if (!t_ptr_)
+                graph->record_param((void*) dsa_topk_split_kernel<true, S>, GP_dsa_T, 4, 4);
+            if (dynamic_scores)
+                graph->record_param((void*) dsa_topk_split_kernel<true, S>, GP_dsa_stride, 5, 4);
             graph->record_param((void*) dsa_topk_split_kernel<true, S>, GP_end, 0);
         }
         return;
@@ -730,10 +746,15 @@ static void dsa_topk_launch
         );
     cuda_check(cudaPeekAtLastError());
 
-    // With a device-side T there is nothing to patch per replay
-    if (graph && !t_ptr_)
+    // With a device-side T and static scores there is nothing to patch per replay
+    if (graph && (dynamic_scores || !t_ptr_))
     {
-        graph->record_param(kfn, GP_dsa_T, 2, 4);
+        if (dynamic_scores)
+            graph->record_param(kfn, GP_dsa_scores, 0);
+        if (!t_ptr_)
+            graph->record_param(kfn, GP_dsa_T, 2, 4);
+        if (dynamic_scores)
+            graph->record_param(kfn, GP_dsa_stride, 3, 4);
         graph->record_param(kfn, GP_end, 0);
     }
 }
@@ -745,7 +766,9 @@ void dsa_topk_gr
     int k,
     Graph* graph,
     const c10::optional<at::Tensor>& t_ptr,
-    int t_seq
+    int t_seq,
+    int split_t_hint,
+    bool dynamic_scores
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -774,9 +797,9 @@ void dsa_topk_gr
 
     const int* t_ptr_ = t_ptr ? (const int*) t_ptr.value().data_ptr() : nullptr;
     if (f32)
-        dsa_topk_launch<float>(scores, indices, k, graph, t_ptr_, t_seq, stream);
+        dsa_topk_launch<float>(scores, indices, k, graph, t_ptr_, t_seq, split_t_hint, dynamic_scores, stream);
     else
-        dsa_topk_launch<half>(scores, indices, k, graph, t_ptr_, t_seq, stream);
+        dsa_topk_launch<half>(scores, indices, k, graph, t_ptr_, t_seq, split_t_hint, dynamic_scores, stream);
 }
 
 // Tiled selection without a full-width score row: each scored tile contributes its local
