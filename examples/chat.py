@@ -32,7 +32,13 @@ def write_svg_to_temp(svg: str) -> Path:
 def main(args):
 
     # Prompt format
-    if args.modes or args.mode is None:
+    if args.modes:
+        print("Available modes:")
+        for k, v in prompt_formats.items():
+            print(f" - {k:16} {v.description}")
+        return
+    if args.mode is not None and args.mode not in prompt_formats:
+        print_error(f"Unknown prompt mode: {args.mode}")
         print("Available modes:")
         for k, v in prompt_formats.items():
             print(f" - {k:16} {v.description}")
@@ -40,16 +46,28 @@ def main(args):
 
     user_name = args.user_name
     bot_name = args.bot_name
-    max_response_tokens = args.max_response_tokens
     multiline = args.multiline
-    show_tps = args.show_tps
+    show_tps = not args.no_show_tps
     think = args.think
     last_input_ids = None
     assert not (args.think and args.no_think), "Cannot enable think and no_think modes at the same time"
     save_probs = args.probs
 
+    # Load model
+    model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
+    context_length = cache.max_num_tokens
+
     # Prompt format
-    prompt_format = prompt_formats[args.mode](user_name, bot_name)
+    mode = args.mode
+    if mode is None:
+        mode = arch_prompt_formats.get(config.architecture)
+        if mode is not None:
+            print(f" -- Auto-selected prompt mode '{mode}' for {config.architecture} (override with -mode)")
+        else:
+            mode = "raw"
+            print(f" !! No default prompt mode for {config.architecture}, falling back to '{mode}' (override with -mode, list with -modes)")
+
+    prompt_format = prompt_formats[mode](user_name, bot_name)
     spc = {}
     if args.think_budget is not None:
         spc["thinking_budget"] = args.think_budget
@@ -68,18 +86,18 @@ def main(args):
         read_input_fn = read_input_ptk
         streamer_cm = Streamer_rich
 
-    # Load model
-    model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
-    context_length = cache.max_num_tokens
-
-    # Limit max_response_tokens if cache_size is too small
-    if max_response_tokens > context_length // 2:
+    # Default max_response_tokens to half of cache_size, and clamp explicit values that exceed it
+    if args.max_response_tokens is None:
         max_response_tokens = context_length // 2
-        print_error(
-            f" !! --max_response_tokens {args.max_response_tokens} leaves no room in the cache "
-            f"({context_length} tokens) for the system prompt and user messages. Reducing max response "
-            f"tokens to {max_response_tokens}."
-        )
+    else:
+        max_response_tokens = args.max_response_tokens
+        if max_response_tokens > context_length // 2:
+            max_response_tokens = context_length // 2
+            print_error(
+                f" !! --max_response_tokens {args.max_response_tokens} leaves no room in the cache "
+                f"({context_length} tokens) for the system prompt and user messages. Reducing max response "
+                f"tokens to {max_response_tokens}."
+            )
 
     # Generator
     generator = Generator(
@@ -671,19 +689,20 @@ if __name__ == "__main__":
         default_cache_size = 32768,
         default_autosplit_max_batch_size = 1
     )
-    parser.add_argument("-mode", "--mode", type = str, help = "Prompt mode", default = None)
+    parser.add_argument("-mode", "--mode", type = str, help = "Prompt mode (auto-selected from architecture if omitted)", default = None)
     parser.add_argument("-modes", "--modes", action = "store_true", help = "List available prompt modes and exit")
     parser.add_argument("-un", "--user_name", type = str, default = "User", help = "User name (raw mode only)")
     parser.add_argument("-bn", "--bot_name", type = str, default = "Assistant", help = "Bot name (raw mode only)")
     parser.add_argument("-mli", "--multiline", action = "store_true", help = "Enable multi line input (use Alt-Enter to submit input)")
     parser.add_argument("-sp", "--system_prompt", type = str, help = "Use custom system prompt")
-    parser.add_argument("-maxr", "--max_response_tokens", type = int, default = 5000, help = "Max tokens per response, default = 5000")
+    parser.add_argument("-maxr", "--max_response_tokens", type = int, default = None, help = "Max tokens per response, default = half of --cache_size")
     parser.add_argument("-basic", "--basic_console", action = "store_true", help = "Use basic console output (no markdown and fancy prompt input")
     parser.add_argument("-think", "--think", action = "store_true", help = "Use (very simplistic) reasoning template and formatting")
     parser.add_argument("-no_think", "--no_think", action = "store_true", help = "Suppress think tags (won't necessarily stop reasoning model from reasoning anyway)")
     parser.add_argument("-think_budget", "--think_budget", type = int, help = "Thinking budget for supported models", default = None)
     parser.add_argument("-amnesia", "--amnesia", action = "store_true", help = "Forget context with every new prompt")
-    parser.add_argument("-tps", "--show_tps", action = "store_true", help = "Show tokens/second after every reply")
+    parser.add_argument("-tps", "--show_tps", action = "store_true", help = "Show tokens/second after every reply (enabled by default; kept for compatibility)")
+    parser.add_argument("-no_tps", "--no_show_tps", action = "store_true", help = "Disable tokens/second output after every reply")
     parser.add_argument("-probs", "--probs", type = int, help = "Sample top-K raw probabilities per token, adds overhead", default = 0)
     parser.add_argument("-prompt", "--prompt", type = str, help = "Run single prompt, then exit")
     parser.add_argument("-save", "--save", type = str, help = "Save output to file (use with --prompt)")
