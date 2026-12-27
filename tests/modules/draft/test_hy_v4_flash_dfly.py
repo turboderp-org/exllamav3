@@ -39,6 +39,8 @@ class _DummyLinear:
         return x.to(self.device)
 
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        # Match LinearEXL3 / LinearFP16, which require contiguous inputs
+        assert x.is_contiguous(), f"non-contiguous input {tuple(x.shape)}"
         y = F.linear(x.float(), self.weight.float(), self.bias.float() if self.bias is not None else None)
         return y.to(out_dtype) if out_dtype is not None else y
 
@@ -206,3 +208,18 @@ def test_dfly_sample_from_state_logit_correction_and_conf_with_lc():
     assert (ids < unpadded_v).all()
     assert (ids != 0).all()
     assert params["draft_conf"].shape == (2, 3)
+
+    # Also cover confidence_head_with_lc=False when bsz > 1 and window < state.shape[1]
+    model.confidence_head_with_lc = False
+    model.confidence = _DummyLinear(torch.randn(1, h), torch.randn(1))
+    head.slot_scale = torch.ones(7)
+    state_b3 = torch.randn(3, 7, h).half()
+    params_b3 = {
+        "dfly_seed_emb": torch.randn(3, 1, h).half(),
+        "draft_window": 4,
+        "export_draft_conf": True,
+    }
+    ids_b3 = HyV4FlashDFlyModel.sample_from_state(model, state_b3, params_b3)
+    assert ids_b3.shape == (3, 4)
+    assert (ids_b3 < unpadded_v).all()
+    assert params_b3["draft_conf"].shape == (3, 4)
