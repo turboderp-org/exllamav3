@@ -8,6 +8,9 @@ import torch
 # exits, rather than waiting forever for results that will no longer be produced
 _CANCELLED_SENTINEL = object()
 
+# Event loop passes after a generator step that streamed nothing, i.e. prompt ingestion (see _run_iteration)
+PREFILL_YIELDS = 8
+
 class AsyncGenerator:
     """
     Async wrapper for dynamic generator. See definition of Generator.
@@ -50,7 +53,11 @@ class AsyncGenerator:
 
                 # Yield back to the event loop so result consumers and cancellation requests can run between
                 # generator iterations, even if the synchronous generator immediately has more work available.
-                await asyncio.sleep(0)
+                # A closed connection takes several passes to end up cancelling its job, and a prefill chunk can
+                # take seconds at a long context: with one pass per chunk, the job would read several more of them.
+                streaming = any(result.get("stage") == "streaming" for result in results)
+                for _ in range(1 if streaming else PREFILL_YIELDS):
+                    await asyncio.sleep(0)
 
         except asyncio.CancelledError:
             # Silently return on cancel
