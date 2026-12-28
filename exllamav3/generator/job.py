@@ -1420,6 +1420,8 @@ class Job:
             self.full_completion = ""
             self.sam = ext.BC_SAM() if (generator.ngram_match_min or generator.hybrid_draft_tokens) else None
             self.sam_match = None   # (sequence length, match begin, match end) of the last suffix-automaton query
+            self._hybrid_last_end = None    # Source offset of last qualifying hybrid match (for local edit resync)
+            self._hybrid_pending_end = None # Pre-verification match end, advanced by actual accepted drafts
             self.corpus_cursor = generator.ngram_corpus.cursor() if generator.ngram_corpus else None
 
         self.time_enqueue = time.time()
@@ -2116,6 +2118,35 @@ class Job:
         if lag < length:
             cont = cont.repeat(1, -(-length // lag))
         return cont[:, :length], end - beg
+
+
+    def match_hybrid_draft(self, length: int, min_match: int = 8, local_resync_window: int = 64):
+        """
+        Query BC_SAM for a qualifying hybrid burst continuation without mutating cursor state.
+        Returns (tokens [1, <=length], matched_len, match_end, qualified: bool).
+        Cold runs require `matched >= min_match`; runs within `local_resync_window` of the previous
+        accepted hybrid match end resync after 4 matching tokens so small edits stay locked on.
+        """
+        assert self.sam
+        seq = self.sequences[0].sequence_ids.torch()
+        beg, end = self.suffix_match(seq)
+        matched = max(0, end - beg)
+        cold_min = min(length, max(4, min_match))
+
+        last_end = getattr(self, "_hybrid_last_end", None)
+        if last_end is not None and (abs(beg - last_end) <= local_resync_window or abs(end - last_end) <= local_resync_window):
+            eff_min = min(cold_min, 4)
+        else:
+            eff_min = cold_min
+
+        if matched < eff_min or end <= beg:
+            return torch.empty((1, 0), dtype = torch.long), matched, end, False
+
+        cont = seq[:, end:]
+        lag = cont.shape[-1]
+        if lag < length:
+            cont = cont.repeat(1, -(-length // lag))
+        return cont[:, :length], matched, end, True
 
 
     def get_ngram_draft(self, draft_length: int):
