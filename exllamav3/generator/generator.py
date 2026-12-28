@@ -83,6 +83,7 @@ class Generator:
         record_draft_stats: bool = False,
         ngram_corpus: str | None = None,
         hybrid_draft_tokens: int = 0,
+        hybrid_min_match: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
         **kwargs
@@ -312,6 +313,18 @@ class Generator:
         self.ngram_match_min = ngram_match_min
         # The widest verification pass any round can take: the regular drafter's window or a hybrid draft
         self.hybrid_draft_tokens = max(0, hybrid_draft_tokens or 0)
+        self.hybrid_min_match = (
+            max(4, min(self.hybrid_draft_tokens, hybrid_min_match))
+            if hybrid_min_match > 0 and self.hybrid_draft_tokens > 0
+            else (min(self.hybrid_draft_tokens, 8) if self.hybrid_draft_tokens > 0 else 0)
+        )
+        self._hybrid_can_skip_draft = (
+            self.draft_model is None
+            or bool(self.draft_model.caps.get("dflash_draft"))
+            or bool(self.draft_model.caps.get("mtp_draft"))
+            or bool(self.draft_model.caps.get("solospec_draft"))
+        )
+        self._hybrid_skipped_draft = False
         self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens)
         self.dynamic_draft = dynamic_draft_tokens and self.num_draft_tokens > 0
         self.draft_max_rows = max(0, draft_max_rows or 0)
@@ -872,12 +885,24 @@ class Generator:
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         self._mtp_stepped = False
         self._draft_probs = None
+        self._hybrid_skipped_draft = False
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
-        if self.sparse_head is not None and draft_window > 0:
-            self._sparse_flag = self.sparse_head.round_flag()
-            round_start = time.perf_counter()
-        if self.draft_model and draft_window > 0:
+        draft_tokens = None
+
+        # Pre-draft hybrid fast path: when all active jobs have a qualifying BC_SAM continuation
+        # and the drafter can be skipped safely (draftless, DFlash, MTP, SoloSpec), bypass the neural draft pass
+        if self.hybrid_draft_tokens and getattr(self, "_hybrid_can_skip_draft", False):
+            H_pre = self.row_limited(self.hybrid_draft_tokens)
+            if H_pre > 0:
+                draft_tokens = self._try_pre_hybrid_gen(H_pre)
+
+        if draft_tokens is not None:
+            pass
+        elif self.draft_model and draft_window > 0:
+            if self.sparse_head is not None:
+                self._sparse_flag = self.sparse_head.round_flag()
+                round_start = time.perf_counter()
             if self.solospec_draft:
                 draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
             elif self.dflash_draft:
@@ -904,8 +929,8 @@ class Generator:
                 set_moe_cpu_hot(self.model.config, text = True, draft = False)
                 self._decode_hot = True
 
-        # Long suffix-match draft over the regular one, when a job is repeating its context
-        if self.hybrid_draft_tokens:
+        # Post-draft hybrid fallback (for autoregressive drafters or partial-batch bsz > 1 matches)
+        if self.hybrid_draft_tokens and not self._hybrid_skipped_draft:
             draft_tokens = self.iterate_hybrid_gen(
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
@@ -1862,30 +1887,63 @@ class Generator:
                          self.draft_max_rows, rows, limited)
         return limited
 
+    def _try_pre_hybrid_gen(self, H: int) -> torch.Tensor | None:
+        """
+        Pre-draft hybrid suffix continuation: if every active prefill-done job qualifies on BC_SAM,
+        return the (rows, H) draft tensor directly and skip the neural draft forward pass completely.
+        """
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        if not jobs or not H:
+            return None
+        min_match = getattr(self, "hybrid_min_match", min(H, 8))
+        out_rows = []
+        for job in jobs:
+            if (len(job.sequences) != 1 or job.sam is None or job.checkpoint is not None
+                    or job.forced_ids is not None or job.new_tokens < job.min_new_tokens
+                    or any(f.is_active or f.trigger_token is not None for f in job.filters)
+                    or job.sampler.reqs_past_ids):
+                return None
+            seq = job.sequences[0]
+            if len(seq.sequence_ids) - seq.kv_position != 1:
+                return None
+            long, _matched, ok = job.match_hybrid_draft(H, min_match = min_match)
+            if not ok or long.shape[-1] != H:
+                return None
+            out_rows.append(long)
+        for job in jobs:
+            if job.time_first_token is None:
+                cuda_sync_active()
+                job.time_first_token = time.time()
+        self._draft_conf_round = None
+        self._draft_probs = None
+        self._hybrid_skipped_draft = True
+        self.hybrid_rounds += 1
+        return torch.cat(out_rows, dim = 0)
+
+
     def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
         """
         Replace the round's draft with hybrid_draft_tokens tokens of suffix-match continuation when some job's
-        current suffix matches at least that many tokens of its earlier context and the continuation agrees
-        with the regular draft (the model's own short-range guess). The verification pass is rectangular, so
-        when any row takes the long draft every row does: rows without a qualifying match keep their regular
-        draft and are padded with whatever continuation their longest match offers, then with repeats of
-        their last token, which verification rejects at the first mismatch. Returns the (rows, width) draft
-        for iterate_gen, or the regular draft unchanged. H is that length for this round, already trimmed
-        to the row ceiling.
+        current suffix matches earlier context and the continuation agrees with the regular draft's first
+        token (or all tokens on legacy full-H mode). Used for autoregressive draft models and partial-batch
+        bsz > 1 hits where the pre-draft skip did not fire.
         """
         jobs = [job for job in self.active_jobs if job.is_prefill_done()]
         if not jobs or not H:
             return draft_tokens
+        min_match = getattr(self, "hybrid_min_match", H)
         rows = []
         fire = False
         for i, job in enumerate(jobs):
             short = draft_tokens[i : i + 1] if draft_tokens is not None else None
-            long, matched = job.get_hybrid_draft(H)
-            # A qualifying row: a match of at least H tokens, H tokens following it, and no disagreement with
-            # the regular drafter over the positions it covers
-            ok = matched >= H and long.shape[-1] == H
-            if ok and short is not None and short.shape[-1] and not torch.equal(long[:, :short.shape[-1]], short):
-                ok = False
+            long, matched, ok = job.match_hybrid_draft(H, min_match = min_match)
+            ok = ok and long.shape[-1] == H
+            if ok and short is not None and short.shape[-1]:
+                # Keep full-prefix agreement on legacy full-H mode; relax to 1-token agreement when
+                # hybrid_min_match < H so deep drafter phrasing drift does not suppress verbatim bursts
+                check_len = min(short.shape[-1], 1 if min_match < H else short.shape[-1])
+                if not torch.equal(long[:, :check_len], short[:, :check_len]):
+                    ok = False
             fire = fire or ok
             rows.append((ok, short, long))
         if not fire:
@@ -2023,8 +2081,10 @@ class Generator:
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
         mtp_stepped = getattr(self, "_mtp_stepped", False)
         self._mtp_stepped = False
-        draft_probs = self._draft_probs
+        draft_probs = getattr(self, "_draft_probs", None)
         self._draft_probs = None
+        hybrid_skipped_draft = getattr(self, "_hybrid_skipped_draft", False)
+        self._hybrid_skipped_draft = False
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -2533,6 +2593,11 @@ class Generator:
                             accepted_length - 1,
                         ))
 
+                # Advance hybrid local-resync cursor by actual accepted drafts (avoids overshoot on partial accept)
+                if getattr(job, "_hybrid_pending_end", None) is not None:
+                    job._hybrid_last_end = job._hybrid_pending_end + max(0, accepted_length - 1)
+                    job._hybrid_pending_end = None
+
                 # The last sampled token leads the next forward
                 self.model.prefetch_tokens([sampled_token.item()])
 
@@ -2570,7 +2635,7 @@ class Generator:
         # Settle a recurrent drafter's speculative pass: it consumed the round's input token and every
         # drafted token (last_history of them); the rejected drafts are undone, leaving its state at
         # the accepted prefix, i.e. at the new K/V position (or behind it after a long hybrid round)
-        if self.draft_recurrent and draft_tokens is not None:
+        if self.draft_recurrent and draft_tokens is not None and not hybrid_skipped_draft:
             accepted_idx = 0
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx:
