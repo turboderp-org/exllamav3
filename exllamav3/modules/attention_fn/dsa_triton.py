@@ -1026,6 +1026,9 @@ def _dsa_pool_expand_kernel(
 _dsa_qc_stage = os.environ.get("EXL3_DSA_QC_STAGE", "1") != "0"
 _dsa_qc_stage_min_r = int(os.environ.get("EXL3_DSA_QC_STAGE_MIN_R", "64"))
 _dsa_qc_stage_max_entries = int(os.environ.get("EXL3_DSA_QC_STAGE_MAX_ENTRIES", str(1 << 20)))
+# Dense page-copy fast path threshold for stage_host on small, heavily oversampled pools (avoids
+# torch.unique() over millions of indices, its host sync, and index remapping)
+_DSA_STAGE_DENSE_MAX = 65536
 
 
 @triton.jit
@@ -1205,8 +1208,15 @@ def dsa_attn(
             and block_table.shape[0] == 1 and pool_len > 0):
         # Host-backed pools bypass GPU L2: stage the unique referenced entries (sparse) or active
         # pages (dense, <= index_topk) once into contiguous VRAM, keeping page_size fixed so
-        # Triton does not recompile per chunk
-        if indices is not None:
+        # Triton does not recompile per chunk. When the pool is small enough and the chunk's
+        # selections heavily oversample it (e.g. R=4096 x K=2048 over <=65k entries), copying all
+        # active pages directly avoids torch.unique(), its host sync, and index remapping.
+        eff_k = k_len or (indices.shape[1] if indices is not None else 0)
+        use_sparse_stage = (
+            indices is not None
+            and not (pool_len <= _DSA_STAGE_DENSE_MAX and R * eff_k >= 4 * pool_len)
+        )
+        if use_sparse_stage:
             valid = indices >= 0
             uniq_e = torch.unique(indices[valid])
             u_cnt = int(uniq_e.numel())
