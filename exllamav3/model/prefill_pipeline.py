@@ -91,15 +91,21 @@ class PrefillPipeline:
 
         draft_stage = None
         if draft_model is not None:
-            if draft_model.loaded_tp or draft_model.caps.get("load_with_target") \
-                    or draft_model.caps.get("draft_uses_target_cache"):
+            if draft_model.loaded_tp:
                 return None
-            draft_devices = {torch.device(m.device) for m, _, _ in draft_model.fwd_modules}
-            draft_devices.discard(torch.device("cpu"))
-            if len(draft_devices) != 1:
+            # Drafters that share the target's cache and have no prefill of their own (e.g. HyV4Flash DFly2-LC,
+            # SoloSpec) only harvest the target's exported states after the last target stage; run `then` there
+            if draft_model.caps.get("draft_uses_target_cache") and draft_model.caps.get("block_draft"):
+                draft_stage = -1
+            elif draft_model.caps.get("load_with_target") or draft_model.caps.get("draft_uses_target_cache"):
                 return None
-            draft_stage = len(stages)
-            stages.append((draft_devices.pop(), 0, 0))
+            else:
+                draft_devices = {torch.device(m.device) for m, _, _ in draft_model.fwd_modules}
+                draft_devices.discard(torch.device("cpu"))
+                if len(draft_devices) != 1:
+                    return None
+                draft_stage = len(stages)
+                stages.append((draft_devices.pop(), 0, 0))
         return stages, draft_stage
 
 
@@ -219,7 +225,7 @@ class PrefillPipeline:
         # The page table can move on before later devices get to this chunk
         if "block_table" in params:
             params["block_table"] = params["block_table"].clone()
-        n = self.draft_stage if self.draft_stage is not None else len(self.route)
+        n = self.draft_stage if (self.draft_stage is not None and self.draft_stage >= 0) else len(self.route)
         end = len(model.fwd_modules) if to_output else model.last_kv_end
         run = dict(x = None, params = params)
         started = threading.Event()
@@ -252,9 +258,16 @@ class PrefillPipeline:
             run["x"] = None
             then(run["params"])
 
-        steps = [first] + [partial(section, s) for s in range(1, n)]
-        if self.draft_stage is not None:
-            steps.append(finish if then is not None else None)
+        def last_section_with_finish(stage: int):
+            section(stage)
+            finish()
+
+        if self.draft_stage == -1 and then is not None:
+            steps = [first] + [partial(section, s) for s in range(1, n - 1)] + [partial(last_section_with_finish, n - 1)]
+        else:
+            steps = [first] + [partial(section, s) for s in range(1, n)]
+            if self.draft_stage is not None and self.draft_stage >= 0:
+                steps.append(finish if then is not None else None)
         item = _Item(steps, owner, True)
         item.started = started
         self._issue(item)
@@ -281,13 +294,17 @@ class PrefillPipeline:
                 by_stage.setdefault(self.route.index(torch.device(layer.device)), {})[k] = layer
             for s, layers in by_stage.items():
                 steps[s] = lambda layers = layers: side.update(snapshot.stash_layers(layers))
-        if state.draft is not None:
+        if state.draft is not None and self.draft_stage is not None:
             def draft_step():
                 stashed["draft"] = state.draft.stash()
                 # Without a target side the pair's position is the draft side's, which hadn't taken the chunk above
                 if state.target is None:
                     stashed["position"] = stashed["draft"]["position"]
-            steps[self.draft_stage] = draft_step
+            if self.draft_stage >= 0:
+                steps[self.draft_stage] = draft_step
+            else:
+                prev = steps[-1]
+                steps[-1] = (lambda prev = prev: (prev(), draft_step())) if prev is not None else draft_step
         item = _Item(steps, owner, False)
         self.pending_stashes.add(id(stashed))
 
