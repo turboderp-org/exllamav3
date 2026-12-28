@@ -6,6 +6,10 @@ DSA (CacheLayer_dsa), and sparse indexed MLA (CacheLayer_MLA_fp16, CacheLayer_ML
 - Bit-exact parity vs VRAM for sparse & dense prefill staging, direct decode reads, and BCMLA
   graphed decode (including BLOCK_H=32 on H>=32 sysmem layers)
 - copy_page, ext.cache_rotate (defrag), CPUPageCache store/fetch, tp_export, and free()
+
+Dense layers of a quantized cache (CacheLayer_quant, opt-in through sysmem_dense) are covered at the end: which
+layers are eligible, the same page operations, and bit-exact parity vs VRAM for prefill and for eager and graphed
+decode.
 """
 
 from types import SimpleNamespace
@@ -15,6 +19,7 @@ import torch
 from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
 from exllamav3.cache.dsa import CacheLayer_dsa
 from exllamav3.cache.mla import CacheLayer_MLA_fp16, CacheLayer_MLA_quant
+from exllamav3.cache.quant import CacheLayer_quant
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.generator.cpu_cache import CPUPageCache
@@ -51,6 +56,10 @@ def _fake_mla_attn(kv_lora = 512, qk_rope = 64, idx_dim = 128, kpool = 4, kpool_
         index_kpool_mode = kpool_mode,
         indexer_mode = indexer_mode,
     )
+
+
+def _fake_dense_attn(nkv = 2, hd = 128, sliding_window = -1):
+    return SimpleNamespace(num_kv_heads = nkv, head_dim = hd, sliding_window = sliding_window, layer_idx = 0)
 
 
 @pytest.mark.parametrize("quant", [False, True])
@@ -303,7 +312,7 @@ def test_dsa_sysmem_csa_vs_hca_and_prefill_decode_bit_exact(device, k_bits):
     assert arena_map.closed
 
 
-@pytest.mark.parametrize("kind", ["qsa_fp16", "qsa_q8", "dsa_fp16", "dsa_q8", "mla_fp16", "mla_q8"])
+@pytest.mark.parametrize("kind", ["qsa_fp16", "qsa_q8", "dsa_fp16", "dsa_q8", "mla_fp16", "mla_q8", "dense_q4"])
 def test_sysmem_refuses_alloc_when_host_memory_insufficient(monkeypatch, device, kind):
     import exllamav3.util.memory as mem_mod
 
@@ -317,6 +326,8 @@ def test_sysmem_refuses_alloc_when_host_memory_insufficient(monkeypatch, device,
         layer = CacheLayer_dsa(None, _fake_dsa_attn(), 1, 8 * PAGE_SIZE, k_bits = 8, sysmem = True)
     elif kind == "mla_fp16":
         layer = CacheLayer_MLA_fp16(None, _fake_mla_attn(), 1, 8 * PAGE_SIZE, sysmem = True)
+    elif kind == "dense_q4":
+        layer = CacheLayer_quant(None, _fake_dense_attn(), 1, 8 * PAGE_SIZE, k_bits = 4, v_bits = 4, sysmem = True)
     else:
         layer = CacheLayer_MLA_quant(None, _fake_mla_attn(), 1, 8 * PAGE_SIZE, k_bits = 8, sysmem = True)
 
@@ -431,8 +442,7 @@ def test_cache_sysmem_kwarg_and_env_routing(monkeypatch, device):
     m = FakeModel()
     c = Cache(m, max_num_tokens = 4 * PAGE_SIZE, layer_type = CacheLayer_quant, k_bits = 8, v_bits = 8, sysmem = True)
     assert c.sysmem is True and c.sysmem_num_layers == 4
-    assert not hasattr(c.layers[0, 0], "sysmem")
-    assert [c.layers[i, 0].sysmem for i in (1, 2, 3, 4, 5)] == [True, False, True, True, True]
+    assert [c.layers[i, 0].sysmem for i in range(6)] == [False, True, False, True, True, True]
 
     # String device argument ("cuda:0") works in alloc()
     dev_str = f"cuda:{device.index if device.index is not None else 0}"
@@ -1099,3 +1109,267 @@ def test_mla_sysmem_bcmla_external_staged_parity(tmp_path, device, quant):
 
     gpu_l.free()
     sys_l.free()
+
+
+@pytest.mark.nogpu
+def test_cache_dense_sysmem_routing(monkeypatch):
+    from exllamav3.cache import Cache, CacheLayer_fp16
+    from exllamav3.modules.attention_fn import dispatch
+
+    class FakeAttn:
+        num_kv_heads = 2
+        def __init__(self, idx, head_dim = 128, sliding_window = -1, qsa = False):
+            self.layer_idx = idx
+            self.head_dim = head_dim
+            self.sliding_window = sliding_window
+            self.qsa_indexer = SimpleNamespace(head_dim = 128, compress_ratio = 4) if qsa else None
+            self.cache_layers = []
+
+        def cache_layer_type(self, default, kwargs):
+            if self.qsa_indexer is None:
+                return default, kwargs
+            return CacheLayer_qsa_quant if issubclass(default, CacheLayer_quant) else CacheLayer_qsa, kwargs
+
+    class FakeModel:
+        config = None
+        recurrent_state_cls = None
+
+        def __init__(self):
+            self.cache_weakrefs = {}
+            self._layers = [
+                FakeAttn(0),
+                FakeAttn(1, sliding_window = 4095),
+                FakeAttn(2, qsa = True),
+                FakeAttn(3, head_dim = 48),     # not a whole number of 32-value groups
+                FakeAttn(4, head_dim = 1024),   # above the attention kernels' limit
+                FakeAttn(5, head_dim = 512),
+            ]
+
+        def get_cache_layers(self):
+            return self._layers
+
+        def get_recurrent_layers(self):
+            return []
+
+        def get_layer_instances(self, idx):
+            return [(idx, 0)]
+
+    q4 = {"layer_type": CacheLayer_quant, "k_bits": 4, "v_bits": 4}
+
+    def offloaded(cache_kwargs = q4, **kwargs):
+        c = Cache(FakeModel(), max_num_tokens = 4 * PAGE_SIZE, **cache_kwargs, **kwargs)
+        idx = [i for i in range(6) if getattr(c.layers[i, 0], "sysmem", False)]
+        assert c.sysmem is bool(idx) and c.sysmem_num_layers == len(idx)
+        return idx
+
+    for name in ("EXL3_SPARSE_KV_SYSMEM", "EXL3_SPARSE_KV_SYSMEM_LAYERS", "EXL3_DENSE_KV_SYSMEM"):
+        monkeypatch.delenv(name, raising = False)
+
+    # Dense layers only go along with sysmem_dense=True, which offloads nothing by itself
+    assert offloaded() == []
+    assert offloaded(sysmem = True) == [2]
+    assert offloaded(sysmem_dense = True) == []
+    assert offloaded(sysmem = True, sysmem_dense = True) == [0, 2, 5]
+    assert offloaded(sysmem = False, sysmem_dense = True) == []
+
+    # One layer budget for dense and sparse layers, in model order
+    assert offloaded(sysmem_num_layers = 0, sysmem_dense = True) == []
+    assert offloaded(sysmem_num_layers = 2, sysmem_dense = True) == [0, 2]
+    assert offloaded(sysmem_num_layers = -1, sysmem_dense = True) == [0, 2, 5]
+
+    # Env var, overridden by the argument
+    monkeypatch.setenv("EXL3_DENSE_KV_SYSMEM", "1")
+    assert offloaded() == []
+    assert offloaded(sysmem = True) == [0, 2, 5]
+    assert offloaded(sysmem = True, sysmem_dense = False) == [2]
+    monkeypatch.setenv("EXL3_SPARSE_KV_SYSMEM_LAYERS", "1")
+    assert offloaded() == [0]
+
+    # Caches whose dense layers attend over fp16 temporaries stay in VRAM
+    assert offloaded({"layer_type": CacheLayer_fp16}, sysmem = True) == [2]
+    assert offloaded({**q4, "compand_a": 0.5}, sysmem = True) == [2]
+    monkeypatch.setattr(dispatch, "_qc_attn", False)
+    assert offloaded(sysmem = True) == [2]
+
+
+@pytest.mark.nogpu
+def test_dense_sysmem_layer_accounting():
+    args = (None, _fake_dense_attn(), 1, 4 * PAGE_SIZE)
+    vram = CacheLayer_quant(*args, k_bits = 4, v_bits = 6)
+    layer = CacheLayer_quant(*args, k_bits = 4, v_bits = 6, sysmem = True)
+
+    assert vram.sysmem is False and layer.sysmem is True
+    assert vram.storage_size() == 4 * PAGE_SIZE * 256 // 32 * (4 * 4 + 6 * 4 + 2 * 2)
+    assert layer.storage_size() == 0
+    assert layer.overhead_size() == vram.overhead_size()
+
+    # The TP import rebuilds the layer from these arguments
+    for l in (vram, layer):
+        ex = l.tp_export(None)
+        assert ex["cls"](None, _fake_dense_attn(), **ex["args"]).sysmem is l.sysmem
+
+    vram.alloc(torch.device("cpu"))
+    layer.alloc(torch.device("cpu"))
+    assert [(t.shape, t.dtype) for t in layer.get_tensors()] == [(t.shape, t.dtype) for t in vram.get_tensors()]
+    layer.free()
+    assert layer.get_tensors() == [None] * 4 and layer._host_slices == []
+
+
+@pytest.mark.parametrize("k_bits,v_bits", [(4, 4), (8, 6)])
+def test_dense_sysmem_page_ops_match_vram(device, k_bits, v_bits):
+    n_pages = 8
+    gpu_l, sys_l = layers = [
+        CacheLayer_quant(None, _fake_dense_attn(), i, n_pages * PAGE_SIZE, k_bits = k_bits, v_bits = v_bits,
+                         sysmem = bool(i)) for i in range(2)
+    ]
+    gpu_l.alloc(device)
+    allocated = torch.cuda.memory_allocated(device)
+    sys_l.alloc(device)
+    assert torch.cuda.memory_allocated(device) == allocated
+    assert sys_l._arena is not None and sys_l._arena.pinned
+    assert all(h.device.type == "cpu" and h.is_pinned() for h in sys_l._host_slices)
+    assert all(t.device == device and t.data_ptr() % 16 == 0 for t in sys_l.get_tensors())
+
+    def assert_same():
+        torch.cuda.synchronize(device)
+        for a, b, h in zip(gpu_l.get_tensors(), sys_l.get_tensors(), sys_l._host_slices, strict = True):
+            assert torch.equal(a, b) and torch.equal(a.cpu(), h)
+
+    # Append across a page boundary, on scattered pages
+    torch.manual_seed(5)
+    bt = torch.randperm(n_pages, dtype = torch.int32, device = device).unsqueeze(0)
+    k, v = torch.randn((2, 1, 600, 2, 128), dtype = torch.half, device = device)
+    for pos, length in ((0, 500), (500, 100)):
+        cs = torch.tensor([pos], dtype = torch.int32, device = device)
+        for l in layers:
+            l.update_kv_direct(cs, bt, k[:, pos : pos + length], v[:, pos : pos + length], length)
+    assert_same()
+
+    src, dst = int(bt[0, 1]), int(bt[0, 5])
+    for l in layers:
+        l.copy_page(l, src, dst, 24)
+    assert_same()
+    assert torch.equal(sys_l.qk[dst, :24], sys_l.qk[src, :24])
+
+    # ext.cache_rotate (defrag)
+    rot = torch.tensor([-1, src, src, dst, dst, -1], dtype = torch.int32, device = device)
+    for l in layers:
+        for t in l.get_tensors():
+            ext.cache_rotate(t, rot, torch.empty(t[0].shape, dtype = t.dtype, device = device))
+    assert_same()
+
+    # CPUPageCache store + fetch
+    page = SimpleNamespace(
+        page_index = dst,
+        phash = b"d" * 32,
+        prev_hash = None,
+        sequence = torch.arange(PAGE_SIZE, dtype = torch.long).unsqueeze(0),
+        persistable = False,
+    )
+    tier = CPUPageCache(
+        [SimpleNamespace(layers = {0: sys_l}, model = SimpleNamespace(loaded_tp = False))], max_size = 32 * 1024 * 1024
+    )
+    tier.store(page, serial = 1)
+    torch.cuda.synchronize(device)
+    for t in sys_l.get_archive_tensors():
+        t[dst].zero_()
+    tier.fetch(page.phash, page_index = dst, serial = 2)
+    assert_same()
+    tier.close()
+
+    arena_map = sys_l._arena.map
+    for l in layers:
+        l.free()
+    assert sys_l._arena is None and sys_l._host_slices == []
+    assert arena_map.closed
+
+
+def test_dense_sysmem_alloc_rolls_back_arena(monkeypatch, device):
+    from exllamav3.util.pinned_arena import PinnedArena
+
+    layer = CacheLayer_quant(None, _fake_dense_attn(), 1, 4 * PAGE_SIZE, k_bits = 4, v_bits = 4, sysmem = True)
+    created_maps, views = [], []
+    real_init, real_view = PinnedArena.__init__, ext.pinned_cuda_view
+
+    def spy_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created_maps.append(self.map)
+
+    def fail_on_third_view(*args):
+        if len(views) == 2:
+            raise RuntimeError("simulated failure")
+        views.append(None)
+        return real_view(*args)
+
+    monkeypatch.setattr(PinnedArena, "__init__", spy_init)
+    monkeypatch.setattr(ext, "pinned_cuda_view", fail_on_third_view)
+    with pytest.raises(RuntimeError, match = "simulated failure"):
+        layer.alloc(device)
+    assert len(created_maps) == 1 and created_maps[0].closed
+    assert layer._arena is None and layer._host_slices == []
+    assert layer.get_tensors() == [None] * 4
+
+
+def _build_exl3_attn(directory, device, H = 8, kvh = 2, head_dim = 128, hidden = 512, seed = 17):
+    from exllamav3.modules import Attention
+    from exllamav3.util.rope import RopeSettings
+    from testlib.checkpoint import module_config
+    from testlib.exl3 import checkpoint_tensors, generator
+
+    key = "model.layers.0.self_attn"
+    g = generator(seed)
+    t = {}
+    for name, k, n in (
+        ("q_proj", hidden, H * head_dim),
+        ("k_proj", hidden, kvh * head_dim),
+        ("v_proj", hidden, kvh * head_dim),
+        ("o_proj", H * head_dim, hidden),
+    ):
+        t.update(checkpoint_tensors(f"{key}.{name}", k, n, 4, g))
+    module = Attention(
+        config = module_config(t, directory), key = key, layer_idx = 0, hidden_size = hidden, head_dim = head_dim,
+        num_q_heads = H, num_kv_heads = kvh, rope_settings = RopeSettings(head_dim = head_dim),
+        key_q = "q_proj", key_k = "k_proj", key_v = "v_proj", key_o = "o_proj",
+    )
+    module.load(torch.device(device))
+    return module
+
+
+@pytest.mark.parametrize("graphed", [False, True])
+@pytest.mark.parametrize("bsz", [1, 2])
+@torch.inference_mode()
+def test_dense_sysmem_prefill_and_decode_bit_exact_vs_vram(tmp_path, device, monkeypatch, bsz, graphed):
+    import exllamav3.modules.attn as attn_mod
+    monkeypatch.setattr(attn_mod, "_bc_attn_enable", graphed)
+
+    module = _build_exl3_attn(tmp_path, device)
+    n_pages = 12
+    gpu_l, sys_l = layers = [
+        CacheLayer_quant(None, module, i, bsz * n_pages * PAGE_SIZE, k_bits = 4, v_bits = 4, sysmem = bool(i))
+        for i in range(2)
+    ]
+    for l in layers:
+        l.alloc(device)
+
+    # Prefill on either side of the staging threshold, then decode and draft verification: each shape often enough
+    # for its graph to be captured and replayed, across a page boundary
+    chunks = [2048, 300, 64, 17] + [16] * 4 + [1] * 4 + [200] + [4] * 4 + [1] * 2
+    torch.manual_seed(6)
+    bt = torch.randperm(bsz * n_pages, dtype = torch.int32, device = device).view(bsz, n_pages)
+    x = (torch.randn((bsz, sum(chunks), 512), device = device) * 0.05).half()    # attention scores of std ~1
+    pos = 0
+    for n in chunks:
+        out = [
+            module.forward(x[:, pos : pos + n].contiguous(), {
+                "cache": l, "block_table": bt, "cache_seqlens": torch.tensor([pos] * bsz, dtype = torch.int32),
+                "attn_mode": "flash_attn", "position": pos,
+            }) for l in layers
+        ]
+        assert torch.isfinite(out[0]).all()
+        torch.testing.assert_close(out[1], out[0], rtol = 0, atol = 0, msg = lambda m: f"{n} rows at {pos}: {m}")
+        pos += n
+
+    for l in layers:
+        bca = module.bc_attn.get(id(l))
+        assert (bool(bca) and (bsz, 1, 0) in bca.slot_widths) == graphed
+        l.free()

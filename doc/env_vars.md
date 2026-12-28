@@ -300,7 +300,7 @@ offloaded layer is backed by a `PinnedArena` that checks `MemAvailable` against
 `EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than triggering an OS OOM.
 Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or `sysmem_num_layers` argument on
 `Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`, overrides this variable). Ignored on
-dense / non-sparse cache layers.
+dense / non-sparse cache layers (but see `EXL3_DENSE_KV_SYSMEM`).
 
 ### `EXL3_SPARSE_KV_SYSMEM_LAYERS` (default: unset)
 
@@ -309,7 +309,19 @@ layers) to offload to pinned system RAM: `0` disables, `-1` offloads all eligibl
 positive value `N` enables sysmem offload for up to `N` layers without needing
 `EXL3_SPARSE_KV_SYSMEM=1`. When set, takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by
 `Cache(..., sysmem=False)` or an explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`)
-argument.
+argument. With `EXL3_DENSE_KV_SYSMEM`, dense attention layers count toward `N` too.
+
+### `EXL3_DENSE_KV_SYSMEM` (default: `0`)
+
+Make the dense (full attention) layers of a quantized cache eligible for the two options above. By
+itself it offloads nothing. All four planes of an offloaded layer (`qk`/`qv`/`sk`/`sv`) live in
+pinned host RAM, so its K/V take no VRAM at any cache size. In return, every decode pass reads the
+layer's whole context over PCIe, where a sparse layer reads only the tokens its indexer selects. The
+time per pass grows with the context length and with the number of offloaded layers, so offload only
+as many as it takes to fit. FP16 caches, companded caches, sliding-window layers, and head dims the
+packed-cache kernels do not take (above 512, or not a multiple of 32) stay in VRAM. Equivalent to
+`Cache(..., sysmem_dense=True)`, or `-csd` / `--cache_sysmem_dense` via `model_init`, which leaves
+the dense layers of a draft model in VRAM.
 
 ### `EXL3_QSA_HOT_TOKENS` (default: auto)
 

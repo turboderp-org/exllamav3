@@ -52,6 +52,16 @@ _fns_per_query_qc: list[AttnFn] = [
 # with full-size fp16 temporaries for A/B testing
 _qc_attn = _qc_staging < 2
 
+
+def qc_attn_supported(dim: int, compand_a: float) -> bool:
+    """
+    Whether cached attention reads the packed tensors of a CacheLayer_quant in place. If not, every call
+    dequantizes the whole cache into fp16 temporaries (CacheLayer_quant.get_kv)
+    """
+    # packed groups of 32; non-pow2 dims run zero-padded
+    return _qc_attn and compand_a == 0.0 and dim <= 512 and dim % 32 == 0
+
+
 attn_fns: list[AttnFn] = _fns_triton_fast + [
     fn_triton_attn_nocache,
     fn_triton_paged_attn,
@@ -134,11 +144,9 @@ def attn_dispatch(
         assert cache_seqlens is not None
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[cache_idx, cache_instance or 0]
         if (
-            _qc_attn and
             isinstance(layer, CacheLayer_quant) and
-            layer.compand_a == 0.0 and
+            qc_attn_supported(dim, layer.compand_a) and
             q.dtype == torch.float16 and
-            dim <= 512 and dim % 32 == 0 and   # packed groups of 32; non-pow2 dims run zero-padded
             cu_seqlens is None
         ):
             layer.update_kv_direct(cache_seqlens, block_table, k, v, q_len)
