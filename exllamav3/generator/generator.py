@@ -1200,6 +1200,18 @@ class Generator:
     def _build_draft_sample(self):
         """Build per-row top-K draft sampling parameters for active prefill-done jobs,
         or None when no active job uses a rejection-capable sampling sampler."""
+        # When hybrid suffix-match drafting has a qualifying candidate this round, fall back to
+        # deterministic greedy drafting so iterate_hybrid_gen's agreement check never conditions
+        # rejection sampling on a random draft draw (which would bias the target distribution).
+        if self.hybrid_draft_tokens:
+            H = self.row_limited(self.hybrid_draft_tokens)
+            if H:
+                for job in self.active_jobs:
+                    if not job.is_prefill_done():
+                        continue
+                    long, matched = job.get_hybrid_draft(H)
+                    if matched >= H and long.shape[-1] == H:
+                        return None
         specs = []
         any_sampling = False
         for job in self.active_jobs:
