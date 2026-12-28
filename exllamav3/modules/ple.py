@@ -489,6 +489,8 @@ class PLELayer(Module):
             module = PLELayer(config = None, **exported["kwargs"], stub = True)
             module.device = device
             module.tp_owner = module.tp_single_owner(local_context, key)
+            if exported.get("branch_scales") is not None:
+                module.branch_scales = consumer.recv(exported["branch_scales"], cuda = True).contiguous()
             return module
         subs = {n: exported[n]["cls"].tp_import(local_context, exported[n], plan)
                 for n in PLELayer._tp_submodules if exported.get(n) is not None}
@@ -613,6 +615,46 @@ class PLELayer(Module):
                 streams[:, t0:t1].add_(delta)
             return None, None
         return self.forward_streams_reference(streams, emb, params, conv_state)
+
+    def _use_tp_compact(self, x: torch.Tensor, params: dict) -> bool:
+        return (
+            self.tp_owner is not None
+            and not self.conv_kernel_size
+            and self.hc_mult > 1
+            and x.dtype == torch.float
+            and x.shape[0] * x.shape[1] >= 64
+            and params.get("backend") is not None
+        )
+
+    def _compute_gate_value(self, streams: torch.Tensor, token_history: torch.Tensor, params: dict):
+        """Compute (gate (bsz, seq, H) fp32, value (bsz, seq, D) fp16) for conv-less PLE."""
+        bsz, seq = streams.shape[:2]
+        H, D = self.hc_mult, self.hidden_size
+        emb = self.ple_embedding.forward(token_history, params)
+        if self.head_norm is not None:
+            heads = self.ple_embedding.num_heads
+            emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
+        if self.kv_proj is not None:
+            kv = self.kv_proj.forward(emb, params)
+            key, value = kv[..., :H * D].view(bsz, seq, H, D), kv[..., H * D:].contiguous()
+        else:
+            key = self.key_proj.forward(emb, params).view(bsz, seq, H, D)
+            value = self.value_proj.forward(emb, params)
+        if self.value_norm is not None:
+            value = self.value_norm.forward(value, params, out_dtype = torch.half)
+        key = self.norm_key.forward(key, params, out_dtype = torch.float)
+        query = self.norm_query.forward(streams, params, out_dtype = torch.float)
+        gate = torch.bmm(query.view(-1, 1, D), key.reshape(-1, D, 1)).view(bsz, seq, H)
+        return gate, value
+
+    def _apply_gate_to_streams(self, streams: torch.Tensor, gate: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+        bsz, seq, H, D = streams.shape
+        gated = torch.empty((bsz, seq, H, D), dtype = torch.float, device = value.device)
+        ext.ple_gate(gate, value, gated, self.gate_scale)
+        if self.branch_scales is not None:
+            gated.addcmul_(self.branch_scales, value.float().unsqueeze(2))
+        gated.add_(streams)
+        return gated
 
     def forward_streams_reference(self, streams, emb, params, conv_state = None):
         """Op-by-op form of forward_streams (torch + individual ext kernels)."""
@@ -809,6 +851,15 @@ class PLELayer(Module):
         # (a warmup pass runs without collectives and then merely misses this layer's delta)
         if self.stub:
             assert self.tp_owner is not None, "PLE stub without an owner"
+            if self._use_tp_compact(x, params):
+                hc_flush(params)
+                bsz, seq = x.shape[:2]
+                value = torch.empty((bsz, seq, self.hidden_size), dtype = torch.half, device = x.device)
+                gate = torch.empty((bsz, seq, self.hc_mult), dtype = torch.float, device = x.device)
+                backend = params["backend"]
+                backend.broadcast(value, self.tp_owner)
+                backend.broadcast(gate, self.tp_owner)
+                return self._apply_gate_to_streams(x, gate, value)
             out = x.clone()
             self.tp_collect(params["backend"], out, False)
             return out
@@ -904,6 +955,26 @@ class PLELayer(Module):
         win = self.conv_state_len
 
         history, rsl, slots = self._state_history(ids, params)
+        if self._use_tp_compact(x, params):
+            gate, value = self._compute_gate_value(x, history, params)
+            if rsl is not None:
+                _, id_state = rsl.get_state_tensors()
+                for i, s in enumerate(slots):
+                    if save_history:
+                        wi = min(id_state.shape[-1], history.shape[-1])
+                        id_state[s, -wi:].copy_(history[i, -wi:])
+                    else:
+                        id_state[s, :ctx].copy_(history[i, -ctx:])
+            keep = params.pop("ple_keep_rows", None)
+            if keep is not None:
+                value = (value * keep.half().unsqueeze(-1)).contiguous()
+            else:
+                value = value.contiguous()
+            gate = gate.contiguous()
+            backend = params["backend"]
+            backend.broadcast(value, self.tp_owner)
+            backend.broadcast(gate, self.tp_owner)
+            return self._apply_gate_to_streams(x, gate, value)
         if rsl is not None:
             conv_state, id_state = rsl.get_state_tensors()
             cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device) if win else None
