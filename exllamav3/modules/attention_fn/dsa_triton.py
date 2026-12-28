@@ -1432,10 +1432,12 @@ def dsa_attn(
         c = m_consts((block_h, block_n, num_stages))
         mqa = dsa_mqa.prefill_eligible(c)
         if mqa is not None:
+            D_out = D_c if out_latent else (D_c + D_r)
             with torch.cuda.device(q.device):
-                grid = (R * (H // mqa[0]) * ((D_c + D_r) // mqa[1]),)
+                grid = (R * triton.cdiv(H, mqa[0]) * (D_out // mqa[1]),)
+                warps = dsa_mqa.prefill_warps(q_split, mqa)
                 dsa_mqa._dsa_prefill_mqa_kernel[grid](
-                    *m_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = dsa_mqa.PREFILL_WARPS, num_stages = 1,
+                    *m_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = warps, num_stages = 1,
                 )
             return out
 
