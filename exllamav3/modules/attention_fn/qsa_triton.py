@@ -663,7 +663,37 @@ def _qsa_union_dedup_kernel(
     tl.store(union_len + g, out_pos)
 
 
-@triton.jit(do_not_specialize = ["R", "pos0", "kv_rows", "max_u"])
+@triton.jit(do_not_specialize = ["max_u", "n_groups"])
+def _qsa_union_slice_bounds_kernel(
+    union_blks,     # (n_groups, max_u) i32 strictly ascending in [0, union_len[g])
+    union_len,      # (n_groups,) i32
+    cutoffs,        # (n_slices + 1,) i32: cutoffs[0]=0, cutoffs[s]=uniq_blks[s*cap], cutoffs[n_slices]=nb
+    u_cuts,         # (n_slices + 1, n_groups) i32 out
+    max_u,
+    n_groups,
+    STEPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    """Binary-search each group's sorted union_blks for the KV-slice boundary cutoffs."""
+    g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+    s = tl.program_id(1)
+    valid_g = g < n_groups
+    U = tl.load(union_len + g, mask = valid_g, other = 0)
+    target = tl.load(cutoffs + s)
+    ub_base = union_blks + g.to(tl.int64) * max_u
+    lo = tl.zeros((BLOCK_G,), tl.int32)
+    hi = U
+    for _ in tl.static_range(STEPS):
+        active = valid_g & (lo < hi)
+        mid = (lo + hi) >> 1
+        val = tl.load(ub_base + mid, mask = active, other = 0)
+        go_right = active & (val < target)
+        lo = tl.where(go_right, mid + 1, lo)
+        hi = tl.where(active & ~go_right, mid, hi)
+    tl.store(u_cuts + s.to(tl.int64) * n_groups + g, lo, mask = valid_g)
+
+
+@triton.jit(do_not_specialize = ["R", "pos0", "kv_rows", "max_u", "slice_first", "slice_last"])
 def _qsa_union_attn_kernel(
     q,              # (R, n_q_heads, head_dim) fp16
     k_cache,        # (kv_rows, n_kv_heads, head_dim) fp16
@@ -691,6 +721,13 @@ def _qsa_union_attn_kernel(
     h32 = None,
     QCK: tl.constexpr = 0,
     QCV: tl.constexpr = 0,
+    acc_buf = None,             # (R, n_q_heads, head_dim) fp32 (SLICE_MODE == 1 only)
+    ml_buf = None,              # (2, R, n_q_heads) fp32 (SLICE_MODE == 1 only)
+    u_lo_ptr = None,            # (n_groups,) i32 (SLICE_MODE == 1 only)
+    u_hi_ptr = None,            # (n_groups,) i32 (SLICE_MODE == 1 only)
+    slice_first = 1,            # runtime 0/1 (SLICE_MODE == 1 only)
+    slice_last = 1,             # runtime 0/1 (SLICE_MODE == 1 only)
+    SLICE_MODE: tl.constexpr = 0,
 ):
     kv_head = tl.program_id(0)
     g = tl.program_id(1)
@@ -699,6 +736,16 @@ def _qsa_union_attn_kernel(
     HD2: tl.constexpr = head_dim // 2
     # Sorted union_blks: only the trailing blocks can hold any query's incomplete tail block
     TAIL_GUARD: tl.constexpr = (G + CR - 1) // CR + 1
+
+    U = tl.load(union_len + g)
+    if SLICE_MODE:
+        u_lo = tl.load(u_lo_ptr + g)
+        u_hi = tl.load(u_hi_ptr + g)
+        if (u_lo >= u_hi) & (slice_first == 0) & (slice_last == 0):
+            return
+    else:
+        u_lo = 0
+        u_hi = U
 
     om = tl.arange(0, BM)
     q_local = om // GROUP_SIZE
@@ -719,29 +766,43 @@ def _qsa_union_attn_kernel(
         if QCK > 0:
             q0 = _rot_h32(q0, h32, BM, HD2)
             q1 = _rot_h32(q1, h32, BM, HD2)
-        acc0 = tl.zeros((BM, HD2), tl.float32)
-        acc1 = tl.zeros((BM, HD2), tl.float32)
+        if SLICE_MODE and slice_first == 0:
+            acc_base = acc_buf + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
+            acc0 = tl.load(acc_base + od0[None, :], mask = valid_m[:, None], other = 0.0)
+            acc1 = tl.load(acc_base + od1[None, :], mask = valid_m[:, None], other = 0.0)
+        else:
+            acc0 = tl.zeros((BM, HD2), tl.float32)
+            acc1 = tl.zeros((BM, HD2), tl.float32)
     else:
         offs_d = tl.arange(0, head_dim)
         q_tile = tl.load(q_base + offs_d[None, :], mask = valid_m[:, None], other = 0.0)
         if QCK > 0:
             q_tile = _rot_h32(q_tile, h32, BM, head_dim)
-        acc = tl.zeros((BM, head_dim), tl.float32)
+        if SLICE_MODE and slice_first == 0:
+            acc_base = acc_buf + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
+            acc = tl.load(acc_base + offs_d[None, :], mask = valid_m[:, None], other = 0.0)
+        else:
+            acc = tl.zeros((BM, head_dim), tl.float32)
 
-    U = tl.load(union_len + g)
     up_base = union_phys + g.to(tl.int64) * max_u
     ub_base = union_blks + g.to(tl.int64) * max_u
     um_base = union_masks + g.to(tl.int64) * max_u
 
-    m = tl.full((BM,), -float("inf"), tl.float32)
-    l = tl.full((BM,), 0.0, tl.float32)
+    if SLICE_MODE and slice_first == 0:
+        ml_off = q_row.to(tl.int64) * n_q_heads + q_head
+        ml_stride = R.to(tl.int64) * n_q_heads
+        m = tl.load(ml_buf + ml_off, mask = valid_m, other = -float("inf"))
+        l = tl.load(ml_buf + ml_stride + ml_off, mask = valid_m, other = 0.0)
+    else:
+        m = tl.full((BM,), -float("inf"), tl.float32)
+        l = tl.full((BM,), 0.0, tl.float32)
     on = tl.arange(0, BLOCK_N)
     ob_idx = on // CR
     or_idx = on - ob_idx * CR
 
-    for u0 in range(0, U, BLOCK_BLKS):
+    for u0 in range(u_lo, u_hi, BLOCK_BLKS):
         u_off = u0 + ob_idx
-        u_valid = u_off < U
+        u_valid = u_off < u_hi
         ptok = tl.load(up_base + u_off, mask = u_valid, other = 0).to(tl.int64) + or_idx
         kv_valid = u_valid & (ptok < kv_rows)
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
@@ -803,21 +864,33 @@ def _qsa_union_attn_kernel(
             acc = tl.dot(ph, v_tile, acc * alpha[:, None])
         m = m_new
 
-    denom = tl.where(l == 0.0, 1.0, l)
-    o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
-    if SPLIT_D:
-        o0 = (acc0 / denom[:, None]).to(tl.float16)
-        o1 = (acc1 / denom[:, None]).to(tl.float16)
-        if QCV > 0:
-            o0 = _rot_h32(o0, h32, BM, HD2)
-            o1 = _rot_h32(o1, h32, BM, HD2)
-        tl.store(o_base + od0[None, :], o0, mask = valid_m[:, None])
-        tl.store(o_base + od1[None, :], o1, mask = valid_m[:, None])
+    if SLICE_MODE and slice_last == 0:
+        ml_off = q_row.to(tl.int64) * n_q_heads + q_head
+        acc_base = acc_buf + ml_off[:, None] * head_dim
+        ml_stride = R.to(tl.int64) * n_q_heads
+        if SPLIT_D:
+            tl.store(acc_base + od0[None, :], acc0, mask = valid_m[:, None])
+            tl.store(acc_base + od1[None, :], acc1, mask = valid_m[:, None])
+        else:
+            tl.store(acc_base + offs_d[None, :], acc, mask = valid_m[:, None])
+        tl.store(ml_buf + ml_off, m, mask = valid_m)
+        tl.store(ml_buf + ml_stride + ml_off, l, mask = valid_m)
     else:
-        o_tile = (acc / denom[:, None]).to(tl.float16)
-        if QCV > 0:
-            o_tile = _rot_h32(o_tile, h32, BM, head_dim)
-        tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
+        denom = tl.where(l == 0.0, 1.0, l)
+        o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
+        if SPLIT_D:
+            o0 = (acc0 / denom[:, None]).to(tl.float16)
+            o1 = (acc1 / denom[:, None]).to(tl.float16)
+            if QCV > 0:
+                o0 = _rot_h32(o0, h32, BM, HD2)
+                o1 = _rot_h32(o1, h32, BM, HD2)
+            tl.store(o_base + od0[None, :], o0, mask = valid_m[:, None])
+            tl.store(o_base + od1[None, :], o1, mask = valid_m[:, None])
+        else:
+            o_tile = (acc / denom[:, None]).to(tl.float16)
+            if QCV > 0:
+                o_tile = _rot_h32(o_tile, h32, BM, head_dim)
+            tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
 # ---- Dequantize-once staging of a quantized cache's selected blocks (QSAIndexer._union_dequant_slabs) -------------
@@ -914,8 +987,8 @@ def qsa_union_bm(
 
 def qsa_sparse_attend_union(
     q: torch.Tensor,               # (R, n_q_heads, head_dim) fp16 contiguous
-    k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
-    v: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
+    k: torch.Tensor | None,        # (rows, n_kv_heads, head_dim) fp16 contiguous (or None with dequant_layer)
+    v: torch.Tensor | None,        # (rows, n_kv_heads, head_dim) fp16 contiguous (or None with dequant_layer)
     pool_idx: torch.Tensor,        # (R, KP_pool) i32 contiguous, -1 padded
     pos0: int,
     k_sel: int,                    # block_topk
@@ -927,12 +1000,25 @@ def qsa_sparse_attend_union(
     qc: tuple | None = None,
     n_kv_heads: int | None = None,
     stage_unique: bool = False,
+    stage_budget: int = 0,         # max CR-token blocks staged per KV slice (0 = uncapped)
+    dequant_layer = None,          # optional CacheLayer_quant: stage & dequantize unique blocks to fp16
+    dequant_piece_blocks: int = 4096,
+    slabs_out: list | None = None, # optional diagnostics list: receives (R, slice_blocks) per slice
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows.
-    qc: optional (k_scales, v_scales, k_bits, v_bits) for online dequantization of packed pages."""
+    qc: optional (k_scales, v_scales, k_bits, v_bits) for online dequantization of packed pages.
+    dequant_layer: optional quantized cache layer whose referenced unique blocks are staged and
+    dequantized to fp16 once per disjoint KV slice (1.0x PCIe / dequant within stage_budget)."""
     R, H, hd = q.shape
     dev = q.device
-    if qc is not None:
+    if dequant_layer is not None:
+        assert block_table is not None, \
+            "qsa_sparse_attend_union: dequant_layer requires a block table"
+        k_bits = v_bits = 0
+        k_scales = v_scales = h32 = _get_dummy_f32(dev)
+        kvh = n_kv_heads if n_kv_heads is not None else dequant_layer.token_dim // hd
+        kv_rows = 0
+    elif qc is not None:
         assert block_table is not None, \
             "qsa_sparse_attend_union: packed K/V requires a block table"
         k_scales, v_scales, k_bits, v_bits = qc
@@ -1009,11 +1095,92 @@ def qsa_sparse_attend_union(
 
     with torch.cuda.device(dev):
         bk_sc = min(256, triton.next_power_of_2(max(k_sel + 1, 32)))
-        mark_any = bool(stage_unique and paged)
+        mark_any = bool((stage_unique or dequant_layer is not None) and paged)
         built = {}
         staged = [None]
         probe_dummies = [None]
         bench_state = {}
+
+        def _init_staging(any_blk):
+            uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
+            u_cnt = int(uniq_blks.numel())
+            if u_cnt == 0:
+                return dict(u_cnt = 0, n_slices = 0)
+            cap_blks = min(u_cnt, stage_budget) if stage_budget > 0 else u_cnt
+            n_slices = triton.cdiv(u_cnt, cap_blks)
+            bpp = ps // cr
+            remap = torch.empty((nb,), dtype = torch.int32, device = dev)
+            idx_seq = torch.arange(u_cnt, dtype = torch.int32, device = dev)
+            remap[uniq_blks] = (idx_seq if n_slices == 1 else (idx_seq % cap_blks)) * cr
+            cutoffs = None
+            if n_slices > 1:
+                cut_idx = torch.arange(1, n_slices, dtype = torch.long, device = dev) * cap_blks
+                cutoffs = torch.empty((n_slices + 1,), dtype = torch.int32, device = dev)
+                cutoffs[0] = 0
+                cutoffs[1 : n_slices] = uniq_blks[cut_idx]
+                cutoffs[n_slices] = nb
+
+            if dequant_layer is not None:
+                from ...ext import exllamav3_ext as ext
+                source = (dequant_layer.qk, dequant_layer.qv, dequant_layer.sk, dequant_layer.sv)
+                n_phys = source[0].shape[0] * bpp
+                piece = max(1, min(dequant_piece_blocks, cap_blks))
+                packed = [torch.empty((piece, cr, *p.shape[2:]), dtype = p.dtype, device = dev) for p in source]
+                qk_p, qv_p, sk_p, sv_p = packed
+                fp16_k = torch.empty((cap_blks, cr, dequant_layer.token_dim), dtype = torch.half, device = dev)
+                fp16_v = torch.empty((cap_blks, cr, dequant_layer.token_dim), dtype = torch.half, device = dev)
+                compand_a = dequant_layer.compand_a
+
+                def _fill(s_idx):
+                    s0 = s_idx * cap_blks
+                    s1 = min(s0 + cap_blks, u_cnt)
+                    d = s1 - s0
+                    sb = uniq_blks[s0 : s1]
+                    phys = block_table[sb // bpp].long() * bpp + (sb % bpp).long()
+                    for c0 in range(0, d, piece):
+                        n = min(piece, d - c0)
+                        ph = phys[c0 : c0 + n]
+                        for p, st in zip(source, packed):
+                            torch.index_select(p.view(n_phys, -1), 0, ph, out = st.view(piece, -1)[:n])
+                        ext.dequant_cache_cont(qk_p[:n], sk_p[:n], fp16_k[c0 : c0 + n], compand_a)
+                        ext.dequant_cache_cont(qv_p[:n], sv_p[:n], fp16_v[c0 : c0 + n], compand_a)
+                    return fp16_k.view(-1, kvh, hd), fp16_v.view(-1, kvh, hd), k_scales, v_scales, d * cr, d
+            elif is_quant:
+                k_s = torch.empty((cap_blks, cr, k.shape[-1]), dtype = k.dtype, device = dev)
+                v_s = torch.empty((cap_blks, cr, v.shape[-1]), dtype = v.dtype, device = dev)
+                ks_s = torch.empty((cap_blks, cr, k_scales.shape[-1]), dtype = k_scales.dtype, device = dev)
+                vs_s = torch.empty((cap_blks, cr, v_scales.shape[-1]), dtype = v_scales.dtype, device = dev)
+
+                def _fill(s_idx):
+                    s0 = s_idx * cap_blks
+                    s1 = min(s0 + cap_blks, u_cnt)
+                    d = s1 - s0
+                    sb = uniq_blks[s0 : s1]
+                    phys = block_table[sb // bpp].long() * bpp + (sb % bpp).long()
+                    torch.index_select(k.view(-1, cr, k.shape[-1]), 0, phys, out = k_s[:d])
+                    torch.index_select(v.view(-1, cr, v.shape[-1]), 0, phys, out = v_s[:d])
+                    torch.index_select(k_scales.view(-1, cr, k_scales.shape[-1]), 0, phys, out = ks_s[:d])
+                    torch.index_select(v_scales.view(-1, cr, v_scales.shape[-1]), 0, phys, out = vs_s[:d])
+                    return k_s, v_s, ks_s, vs_s, d * cr, d
+            else:
+                k_s = torch.empty((cap_blks, cr, kvh, hd), dtype = k.dtype, device = dev)
+                v_s = torch.empty((cap_blks, cr, kvh, hd), dtype = v.dtype, device = dev)
+
+                def _fill(s_idx):
+                    s0 = s_idx * cap_blks
+                    s1 = min(s0 + cap_blks, u_cnt)
+                    d = s1 - s0
+                    sb = uniq_blks[s0 : s1]
+                    phys = block_table[sb // bpp].long() * bpp + (sb % bpp).long()
+                    torch.index_select(k.view(-1, cr, kvh, hd), 0, phys, out = k_s[:d])
+                    torch.index_select(v.view(-1, cr, kvh, hd), 0, phys, out = v_s[:d])
+                    return k_s.view(-1, kvh, hd), v_s.view(-1, kvh, hd), k_scales, v_scales, d * cr, d
+
+            s0_data = _fill(0)
+            return dict(
+                u_cnt = u_cnt, cap_blks = cap_blks, n_slices = n_slices,
+                remap = remap, cutoffs = cutoffs, fill = _fill, s0_data = s0_data,
+            )
 
         def _build_union(bm):
             entry = built.get(bm)
@@ -1048,37 +1215,32 @@ def qsa_sparse_attend_union(
             )
             del sorted_keys
             k_use, v_use, ks_use, vs_use, kv_rows_use = k, v, k_scales, v_scales, kv_rows
+            u_cuts = None
             if mark_any:
-                # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
-                # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
-                # Unique blocks are independent of BM, so a cold-start BM=64/32 bench reuses the staging.
+                # Stage unique CR-token blocks referenced by the chunk into contiguous VRAM,
+                # sliced across disjoint KV subsets within stage_budget so each block is read
+                # and (if quantized) dequantized exactly once. Unique blocks are independent of
+                # BM, so a cold-start BM=64/32 bench reuses slice 0's staging.
                 if staged[0] is None:
-                    uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
-                    u_cnt = int(uniq_blks.numel())
-                    if u_cnt > 0:
-                        bpp = ps // cr
-                        phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
-                        if is_quant:
-                            k_s = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
-                            v_s = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
-                            ks_s = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
-                            vs_s = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
-                        else:
-                            k_s = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                            v_s = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                            ks_s, vs_s = k_scales, v_scales
-                        remap = torch.empty((nb,), dtype = torch.int32, device = dev)
-                        remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
-                        staged[0] = (k_s, v_s, ks_s, vs_s, u_cnt * cr, remap)
-                    else:
-                        staged[0] = False
-                if staged[0]:
-                    k_use, v_use, ks_use, vs_use, kv_rows_use, remap = staged[0]
-                    union_phys = remap[union_blks.clamp(0, nb - 1)]
-            attn_args = (q, k_use, v_use, union_phys, union_blks, union_masks, union_len, o,
+                    staged[0] = _init_staging(any_blk)
+                st_info = staged[0]
+                if st_info["n_slices"] > 0:
+                    k_use, v_use, ks_use, vs_use, kv_rows_use, _ = st_info["s0_data"]
+                    union_phys = st_info["remap"][union_blks.clamp(0, nb - 1)]
+                    if st_info["n_slices"] > 1:
+                        n_sl = st_info["n_slices"]
+                        u_cuts = torch.empty((n_sl + 1, n_groups), dtype = torch.int32, device = dev)
+                        steps = max(16, max_u.bit_length())
+                        _qsa_union_slice_bounds_kernel[(triton.cdiv(n_groups, 64), n_sl + 1)](
+                            union_blks, union_len, st_info["cutoffs"], u_cuts,
+                            max_u, n_groups, STEPS = steps, BLOCK_G = 64,
+                            num_warps = 2,
+                        )
+            attn_len = u_cuts[1] if u_cuts is not None else union_len
+            attn_args = (q, k_use, v_use, union_phys, union_blks, union_masks, attn_len, o,
                          R, pos0, kv_rows_use, max_u)
             attn_kw = dict(k_scales = ks_use, v_scales = vs_use, **base_kw)
-            entry = (G, n_groups, max_u, union_phys, union_blks, union_masks, union_len,
+            entry = (G, n_groups, max_u, union_phys, union_blks, union_masks, union_len, u_cuts,
                      k_use, v_use, kv_rows_use, attn_args, attn_kw)
             built[bm] = entry
             return entry
@@ -1088,8 +1250,10 @@ def qsa_sparse_attend_union(
                 up0 = torch.empty((1, 1), dtype = torch.int32, device = dev)
                 um0 = torch.empty((1, 1), dtype = torch.uint8, device = dev)
                 ul0 = torch.empty((1,), dtype = torch.int32, device = dev)
+                kp0 = torch.empty((1, kvh, hd), dtype = torch.half, device = dev) if dequant_layer is not None else k
+                vp0 = kp0 if dequant_layer is not None else v
                 probe_dummies[0] = (
-                    (q, k, v, up0, up0, um0, ul0, o, R, pos0, kv_rows, 64),
+                    (q, kp0, vp0, up0, up0, um0, ul0, o, R, pos0, kv_rows, 64),
                     dict(k_scales = k_scales, v_scales = v_scales, **base_kw),
                 )
             p_args, p_kw = probe_dummies[0]
@@ -1108,8 +1272,9 @@ def qsa_sparse_attend_union(
             bm = c[0]
             st = bench_state.get(bm)
             if st is None:
-                (G, n_groups, max_u, union_phys, union_blks, union_masks, union_len,
+                (G, n_groups, max_u, union_phys, union_blks, union_masks, _ulen, u_cuts,
                  k_use, v_use, kv_rows_use, attn_args, attn_kw) = _build_union(bm)
+                b_len = u_cuts[1] if u_cuts is not None else _ulen
                 if bench_rep > 1:
                     try:
                         pad = n_groups * G - R
@@ -1119,7 +1284,7 @@ def qsa_sparse_attend_union(
                         st = (
                             n_groups * bench_rep,
                             (q_b, k_use, v_use, union_phys.repeat(bench_rep, 1), union_blks.repeat(bench_rep, 1),
-                             union_masks.repeat(bench_rep, 1), union_len.repeat(bench_rep), o_b,
+                             union_masks.repeat(bench_rep, 1), b_len.repeat(bench_rep), o_b,
                              q_b.shape[0], pos0, kv_rows_use, max_u),
                             attn_kw,
                         )
@@ -1134,8 +1299,57 @@ def qsa_sparse_attend_union(
         best_cfg = pick_fastest_config(dev, "qsa_union_attn", pick_key, cands, _probe, _bench)
         bench_state.clear()
         probe_dummies[0] = None
-        _, n_groups, _, _, _, _, _, _, _, _, attn_args, attn_kw = _build_union(best_cfg[0])
-        _qsa_union_attn_kernel[(kvh, n_groups)](*attn_args, **_cfg_kw(best_cfg), **attn_kw)
+        (_, n_groups, max_u, union_phys, union_blks, union_masks, union_len, u_cuts,
+         k_use, v_use, kv_rows_use, attn_args, attn_kw) = _build_union(best_cfg[0])
+
+        st_info = staged[0]
+        if st_info is not None and st_info["n_slices"] == 0:
+            o.zero_()
+            return o
+        if st_info is None or st_info["n_slices"] == 1:
+            if slabs_out is not None and st_info is not None:
+                slabs_out.append((R, st_info["u_cnt"]))
+            _qsa_union_attn_kernel[(kvh, n_groups)](*attn_args, **_cfg_kw(best_cfg), **attn_kw)
+        else:
+            n_sl = st_info["n_slices"]
+            acc_buf = torch.empty((R, H, hd), dtype = torch.float32, device = dev)
+            ml_buf = torch.empty((2, R, H), dtype = torch.float32, device = dev)
+            # Verify SLICE_MODE=1 fits device shared memory (same BM so union_blks stay valid);
+            # cached per (arch, limit, shape, quant, BM) so paid once.
+            sliced_cands = [best_cfg] + [c for c in cands if c != best_cfg and c[0] == best_cfg[0]]
+            s0_k, s0_v, s0_ks, s0_vs, s0_r, _ = st_info["s0_data"]
+            sliced_cfg = pick_config(
+                dev, "qsa_union_attn_sliced", (*pick_key, best_cfg[0]), sliced_cands,
+                lambda c: shared_bytes(
+                    _qsa_union_attn_kernel,
+                    (q, s0_k, s0_v, union_phys, union_blks, union_masks, union_len, o,
+                     R, pos0, s0_r, max_u),
+                    k_scales = s0_ks, v_scales = s0_vs,
+                    acc_buf = acc_buf, ml_buf = ml_buf,
+                    u_lo_ptr = u_cuts[0], u_hi_ptr = u_cuts[1],
+                    slice_first = 1, slice_last = 0, SLICE_MODE = 1,
+                    **_cfg_kw(c), **base_kw,
+                ),
+            )
+            cfg_kw = _cfg_kw(sliced_cfg)
+            for s_idx in range(n_sl):
+                if s_idx == 0:
+                    k_s, v_s, ks_s, vs_s, kv_r, d_s = st_info["s0_data"]
+                else:
+                    k_s, v_s, ks_s, vs_s, kv_r, d_s = st_info["fill"](s_idx)
+                if slabs_out is not None:
+                    slabs_out.append((R, d_s))
+                _qsa_union_attn_kernel[(kvh, n_groups)](
+                    q, k_s, v_s, union_phys, union_blks, union_masks, union_len, o,
+                    R, pos0, kv_r, max_u,
+                    k_scales = ks_s, v_scales = vs_s,
+                    acc_buf = acc_buf, ml_buf = ml_buf,
+                    u_lo_ptr = u_cuts[s_idx], u_hi_ptr = u_cuts[s_idx + 1],
+                    slice_first = 1 if s_idx == 0 else 0,
+                    slice_last = 1 if s_idx == n_sl - 1 else 0,
+                    SLICE_MODE = 1,
+                    **cfg_kw, **base_kw,
+                )
     return o
 
 

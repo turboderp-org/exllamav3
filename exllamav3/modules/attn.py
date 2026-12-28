@@ -1255,6 +1255,31 @@ class Attention(Module):
         x = torch.zeros((1, chunk, self.hidden_size), dtype = torch.half, device = self.device)
         self.forward(x, p2)
 
+        # Because the synthetic block_table aliases page 0 and x is zero, sparse union staging
+        # only sees a handful of unique blocks above. Explicitly touch the worst-case bounded
+        # FP16 staging + multi-slice FP32 accumulator transients so autosplit budgets headroom
+        # for long-context prefills (sharing the transient pool with MoE / dense prefill).
+        max_tok = num_pages * PAGE_SIZE
+        is_sysmem = bool(getattr(layer, "sysmem", False))
+        deq_tok = self.qsa_indexer.DEQUANT_TOKENS
+        if (quant and (deq_tok > 0 or layer.compand_a != 0.0)) or (not quant and is_sysmem):
+            budget_tok = deq_tok if deq_tok > 0 else 131072
+            if is_sysmem or max_tok > budget_tok:
+                cap_tok = min(max_tok, budget_tok)
+                tdim = layer.token_dim if quant else (self.num_kv_heads * self.head_dim)
+                kd = torch.empty((cap_tok, tdim), dtype = torch.half, device = self.device)
+                vd = torch.empty((cap_tok, tdim), dtype = torch.half, device = self.device)
+                extra = []
+                if quant:
+                    piece_tok = min(self.qsa_indexer.DEQUANT_PIECE_TOKENS, cap_tok)
+                    for src in (layer.qk, layer.qv, layer.sk, layer.sv):
+                        extra.append(torch.empty((piece_tok, *src.shape[2:]), dtype = src.dtype, device = self.device))
+                if max_tok > budget_tok and (not quant or deq_tok > 0):
+                    c_eff = min(chunk, _attn_sub_chunk) if _attn_sub_chunk > 0 else chunk
+                    extra.append(torch.empty((c_eff, self.num_q_heads, self.head_dim), dtype = torch.float32, device = self.device))
+                    extra.append(torch.empty((2, c_eff, self.num_q_heads), dtype = torch.float32, device = self.device))
+                del kd, vd, extra
+
 
     def decode_flash_attn(
         self,

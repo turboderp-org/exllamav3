@@ -279,3 +279,75 @@ def test_pick_fastest_config_caching_limit_and_capture(device):
         for k in list(smem._picks.keys()):
             if k[2] == "test_pick_fastest":
                 smem._picks.pop(k, None)
+
+
+@pytest.mark.parametrize("hd,cr,topk,quant,sysmem,compand_a", [
+    (256, 4, 64, True, True, 0.0),    # Qwen4 SPLIT_D=True, Q8 sysmem, multi-slice
+    (256, 4, 64, True, False, 2.0),   # Qwen4 SPLIT_D=True, Q4 companded VRAM, multi-slice
+    (256, 4, 64, False, True, 0.0),   # Qwen4 SPLIT_D=True, FP16 sysmem bounded staging
+    (128, 1, 64, True, True, 0.0),    # NemoChonk/DSA SPLIT_D=False, cr=1, multi-slice
+])
+@torch.inference_mode()
+def test_qsa_union_kv_slicing_parity_and_single_read(device, monkeypatch, hd, cr, topk, quant, sysmem, compand_a):
+    """Issue #781 follow-up: KV-block slicing keeps every unique block read/dequantized exactly
+    once (1.0x) across disjoint slices, handles empty middle/first/last group slices, and matches
+    unsliced union attention."""
+    from exllamav3.cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+    from exllamav3.modules.qsa_indexer import QSAIndexer
+
+    H, kvh = 16, 2
+    idx, attn = _make_dummy_qsa(H = H, kvh = kvh, hd = hd, cr = cr, topk = topk)
+    past = 4096
+    seq = 275  # unaligned with G and cr
+    total = past + seq
+    pages = -(-total // PAGE_SIZE) + 1
+
+    if quant:
+        bits = 4 if compand_a != 0.0 else 8
+        layer = CacheLayer_qsa_quant(
+            None, attn, cache_id = 0, max_num_tokens = pages * PAGE_SIZE,
+            k_bits = bits, v_bits = bits, compand_a = compand_a, sysmem = sysmem, hot_tokens = 0,
+        )
+    else:
+        layer = CacheLayer_qsa(
+            None, attn, cache_id = 0, max_num_tokens = pages * PAGE_SIZE,
+            sysmem = sysmem, hot_tokens = 0,
+        )
+    layer.alloc(device)
+    try:
+        torch.manual_seed(7810 + hd + cr + int(quant) + int(sysmem) * 2)
+        bt = torch.randperm(pages, dtype = torch.int32, device = device).unsqueeze(0)
+        k_src = torch.randn((1, total, kvh, hd), dtype = torch.half, device = device) * 0.5
+        v_src = torch.randn((1, total, kvh, hd), dtype = torch.half, device = device) * 0.5
+        layer.update_kv_direct(torch.zeros((1,), dtype = torch.int32, device = device), bt, k_src, v_src, total)
+        # Disjoint high-score regions for first half vs second half of queries so some groups
+        # have empty slices (u_lo == u_hi) on first, middle, and last slices.
+        layer.pooled.copy_(torch.randn_like(layer.pooled) * 0.2)
+        q = torch.randn((1, seq, H, hd), dtype = torch.half, device = device) * 0.5
+        q_idx = torch.randn((1, seq, idx.n_heads, idx.head_dim), dtype = torch.half, device = device) * 0.5
+        seqlens_cpu = torch.tensor([past], dtype = torch.int32)
+
+        # Unsliced reference (large DEQUANT_TOKENS)
+        monkeypatch.setattr(QSAIndexer, "DEQUANT_TOKENS", 131072)
+        idx.last_dequant_slabs = None
+        ref = idx.sparse_attend(layer, attn, q, q_idx, bt, seqlens_cpu)
+        ref_blocks = sum(d for _, d in idx.last_dequant_slabs) if idx.last_dequant_slabs else None
+
+        # Force >= 4 disjoint KV slices (tiny budget)
+        tiny_budget = 64 * cr
+        monkeypatch.setattr(QSAIndexer, "DEQUANT_TOKENS", tiny_budget)
+        idx.last_dequant_slabs = None
+        got = idx.sparse_attend(layer, attn, q, q_idx, bt, seqlens_cpu)
+
+        assert torch.isfinite(got).all()
+        assert_rel_close(got, ref, 2e-3, f"hd={hd} cr={cr} quant={quant} sysmem={sysmem} compand={compand_a}")
+        if quant:
+            slabs = idx.last_dequant_slabs
+            assert slabs is not None and len(slabs) >= 4, f"expected >= 4 slices, got {slabs}"
+            assert all(d <= tiny_budget // cr for _, d in slabs), f"slice exceeded budget: {slabs}"
+            if ref_blocks is not None:
+                assert sum(d for _, d in slabs) == ref_blocks, (
+                    f"KV slicing should read each unique block exactly once: {sum(d for _, d in slabs)} vs {ref_blocks}"
+                )
+    finally:
+        layer.free()

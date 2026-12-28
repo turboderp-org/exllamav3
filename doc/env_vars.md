@@ -269,11 +269,12 @@ kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
 
 Transient VRAM budget, in tokens, of the FP16 K/V that a quantized QSA cache's union sparse
 prefill dequantizes once instead of dequantizing each selected block every time a row group loads
-it. Sequences fitting within the budget dequantize every page of their window once; longer
-sequences dequantize only the selected blocks in budget-sized slabs of query rows. At the default
-`131072`, peak transient VRAM is up to ~256 MiB per device on Qwen3.8 / Qwen4 (2 KiB/token). Lower
-to tighten VRAM headroom, or set to `0` to fall back to online per-group dequantization with no
-FP16 staging buffer.
+it (also bounds transient staging for `sysmem=True` FP16 QSA caches). Sequences fitting within the
+budget dequantize every page of their window once; longer or `sysmem=True` sequences stage only the
+unique selected blocks across disjoint budget-sized KV slices so each block is read and dequantized
+once. At the default `131072`, peak transient staging VRAM is up to ~256 MiB per device on
+Qwen3.8 / Qwen4 (2 KiB/token). Lower to tighten VRAM headroom, or set to `0` to fall back to online
+per-group dequantization with no FP16 staging buffer.
 
 ### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
 
