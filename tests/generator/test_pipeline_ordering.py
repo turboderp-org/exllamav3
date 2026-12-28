@@ -302,7 +302,58 @@ def test_plan_declines_a_draft_on_several_devices(draft):
     assert PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d) is None
 
 
-@pytest.mark.parametrize("cap", ["load_with_target", "draft_uses_target_cache"])
-def test_plan_declines_a_draft_tied_to_the_target(cap):
-    d = plan_model(["cuda:0"], caps = {cap: True})
+def test_plan_declines_a_draft_tied_to_the_target():
+    d = plan_model(["cuda:0"], caps = {"load_with_target": True})
     assert PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d) is None
+
+
+@pytest.mark.parametrize("load_with_target", [False, True])
+@pytest.mark.parametrize("block_draft", [False, True])
+def test_plan_accepts_target_cache_draft(load_with_target, block_draft):
+    caps = {"draft_uses_target_cache": True, "block_draft": block_draft, "load_with_target": load_with_target}
+    d = plan_model(["cuda:0", "cuda:1"], caps = caps)
+    stages, draft_stage = PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d)
+    assert stages == [(D0, 0, 1), (D1, 1, 2)]
+    assert draft_stage == -1
+
+
+def test_target_cache_block_draft_runs_then_at_last_stage_in_order():
+    model = StubModel({D1: 0.01})
+    pipe = PrefillPipeline(model, STAGES, -1)
+    seen = []
+
+    def then(params):
+        seen.append((params["chunk"], model.done[D1], threading.current_thread().name))
+
+    for n in range(6):
+        pipe.prefill(torch.zeros(1, 4), chunk_params(n), "job", then = then)
+    # Also verify then=None works cleanly with draft_stage == -1
+    pipe.prefill(torch.zeros(1, 4), chunk_params(6), "job", then = None)
+    pipe.flush()
+
+    assert [c for c, _, _ in seen] == list(range(6))
+    # Each `then` ran immediately after D1 finished that chunk, on D1's worker thread
+    d1_threads = {e[2] for e in model.log if e[0] == D1}
+    assert len(d1_threads) == 1
+    assert all(done == c + 1 and thr in d1_threads for c, done, thr in seen)
+    pipe.close()
+
+
+def test_target_cache_block_draft_stash_preserves_target_and_draft():
+    model = StubModel()
+    pipe = PrefillPipeline(model, STAGES, -1)
+    target_state = StubState(model, position = 0)
+    draft_stashed = []
+    draft_state = SimpleNamespace(stash = lambda: (draft_stashed.append(model.done[D1]) or {"position": model.done[D1]}))
+    paired = SimpleNamespace(position = 2, checkpoint_size = 1, target = target_state, draft = draft_state)
+
+    pipe.prefill(torch.zeros(1, 4), chunk_params(0, [target_state]), "job")
+    pipe.prefill(torch.zeros(1, 4), chunk_params(1, [target_state]), "job")
+    stashed = pipe.stash(paired, "job")
+    pipe.flush()
+
+    assert stashed["target"]["a"][1] == 2
+    assert stashed["target"]["b"][1] == 2
+    assert stashed["draft"] == {"position": 2}
+    assert draft_stashed == [2]
+    pipe.close()
