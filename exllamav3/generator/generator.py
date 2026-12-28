@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import random
 import torch
 import os
 from ..model.model import Model
@@ -25,6 +26,7 @@ from .pagetable import prev_ids
 from .filter import Filter
 from concurrent.futures import ThreadPoolExecutor
 from .sampler import Sampler
+from .sampler.custom import draft_sample_logits
 from .visualizer import CacheVisualizer
 import time
 from ..util.device_copy import to_device
@@ -47,6 +49,7 @@ class Generator:
     sparse_head = None
     _sparse_flag = False
     _decode_hot = False
+    _draft_probs = None
 
     def __init__(
         self,
@@ -868,6 +871,7 @@ class Generator:
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         self._mtp_stepped = False
+        self._draft_probs = None
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
@@ -1193,6 +1197,38 @@ class Generator:
         self.visualizer.update(chains, usage)
 
 
+    def _build_draft_sample(self):
+        """Build per-row top-K draft sampling parameters for active prefill-done jobs,
+        or None when no active job uses a rejection-capable sampling sampler."""
+        specs = []
+        any_sampling = False
+        for job in self.active_jobs:
+            if not job.is_prefill_done():
+                continue
+            spec = None
+            if len(job.sequences) == 1 and hasattr(job.sampler, "draft_sample_spec"):
+                spec = job.sampler.draft_sample_spec()
+            for _ in job.sequences:
+                if spec is not None:
+                    any_sampling = True
+                    specs.append(spec)
+                else:
+                    specs.append((0.0, 0.0))
+        if not any_sampling:
+            return None
+        n = len(specs)
+        inv_t = self._staging("draft_inv_temp", n, dtype = torch.float)
+        mp = self._staging("draft_minp_log", n, dtype = torch.float)
+        for i, (it, m) in enumerate(specs):
+            inv_t[i] = it
+            mp[i] = m
+        return {
+            "inv_temp": inv_t,
+            "minp_log": mp,
+            "seed": random.randint(0, (1 << 32) - 1),
+        }
+
+
     def iterate_draftmodel_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
@@ -1277,13 +1313,24 @@ class Generator:
                 p.update({"recurrent_states": draft_states, "recurrent_history": True, "recurrent_spec_step": step})
             return p
 
-        # Greedy sample batched draft tokens. With a confidence calibrator, drafting stops early
+        # Sample or greedy-pick batched draft tokens. With a confidence calibrator, drafting stops early
         cal = self.draft_calibrator
+        draft_sample = self._build_draft_sample()
         conf_cols = []
+        cand_cols = []
+        prob_cols = []
         reach = None
         for idx in range(window):
             batch_logits = self.draft_model.forward(input_ids = batch_ids, params = draft_params(idx))
-            if cal is not None:
+            if draft_sample is not None:
+                new_ids, conf, cands, probs = draft_sample_logits(
+                    batch_logits,
+                    draft_sample,
+                    vocab_limit = self.tokenizer.actual_vocab_size,
+                )
+                cand_cols.append(cands)
+                prob_cols.append(probs)
+            elif cal is not None:
                 conf, new_ids = torch.max(batch_logits, dim = -1)
             else:
                 new_ids = torch.argmax(batch_logits, dim = -1)
@@ -1303,6 +1350,11 @@ class Generator:
         # drafter at the next unprocessed token
         self.draft_model.prefill(input_ids = batch_ids, params = draft_params(window))
 
+        if cand_cols:
+            self._draft_probs = (
+                torch.cat(cand_cols, dim = 1)[:batch_size, :window],
+                torch.cat(prob_cols, dim = 1)[:batch_size, :window],
+            )
         if conf_cols:
             self._draft_conf_round = {
                 "ids": self.draft_ids_pinned[:batch_size, :window],
@@ -1375,11 +1427,14 @@ class Generator:
         # Whatever else the target exported for the drafter (see iterate_gen), carried the same way
         temp_aux = [torch.cat(rows, dim = 0) for rows in zip(*mtp_aux_list)]
 
-        # Greedy sample batched draft tokens. As in iterate_draftmodel_gen, drafting stops once
+        # Sample or greedy-pick batched draft tokens. As in iterate_draftmodel_gen, drafting stops once
         # every row's running product of estimated conditional acceptance probabilities falls
         # below the confidence target, keeping the first low-confidence token as the label probe
         cal = self.draft_calibrator
+        draft_sample = self._build_draft_sample()
         conf_cols = []
+        cand_cols = []
+        prob_cols = []
         reach = None
         # The drafted ids stay on the device inside the loop: each step's argmax feeds the next step's
         # input directly (with the sparse head, together with the token's embedding row, so the embedding
@@ -1426,6 +1481,8 @@ class Generator:
                     params["source_recurrent_states"] = target_states
             if cal is not None:
                 params["export_draft_conf"] = True
+            if draft_sample is not None:
+                params["draft_sample"] = draft_sample
             if draft_emb is not None:
                 params["draft_embedding"] = draft_emb
             if block:
@@ -1437,6 +1494,10 @@ class Generator:
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
             draft_cols.append(new_ids)
+            dp = params.get("draft_probs")
+            if dp is not None:
+                cand_cols.append(dp[0])
+                prob_cols.append(dp[1])
             draft_emb = params.get("draft_embedding")
             # Without a row from the sparse head, the next step looks the token up in the embedding table,
             # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
@@ -1467,6 +1528,11 @@ class Generator:
                     break
         self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
+        if cand_cols:
+            self._draft_probs = (
+                torch.cat(cand_cols, dim = 1)[:batch_size, :window],
+                torch.cat(prob_cols, dim = 1)[:batch_size, :window],
+            )
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {
                 "ids": self.draft_ids_pinned[:batch_size, :window],
@@ -1541,12 +1607,16 @@ class Generator:
             params["recurrent_states"] = [job.recurrent_state.draft for job in self.active_jobs if job.is_prefill_done()]
         if self.draft_calibrator is not None:
             params["export_draft_conf"] = True
+        draft_sample = self._build_draft_sample()
+        if draft_sample is not None:
+            params["draft_sample"] = draft_sample
         params["sparse_head"] = self._sparse_flag
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
         )
         new_ids = self.draft_model.sample_from_state(out_state, params)
+        raw_len = new_ids.shape[1]
 
         # Draft models with a confidence head cap the usable draft length per round;
         # 0 means no draft position cleared the threshold, so skip drafting entirely
@@ -1576,6 +1646,13 @@ class Generator:
             if w_used == 0:
                 return None
             window = w_used
+
+        dp = params.get("draft_probs")
+        if dp is not None:
+            dp_c, dp_p = dp
+            if dp_c.shape[1] == raw_len:
+                dp_c, dp_p = dp_c[:, 1:], dp_p[:, 1:]
+            self._draft_probs = (dp_c[:batch_size, :window], dp_p[:batch_size, :window])
 
         self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
         return self.draft_ids_pinned[:, :window]
@@ -1682,6 +1759,9 @@ class Generator:
             "suppress_token_id": self.draft_model.mask_token_id,
             "vocab_limit": self.draft_model.vocab_limit,
         }
+        draft_sample = self._build_draft_sample()
+        if draft_sample is not None:
+            head_params["draft_sample"] = draft_sample
         new_ids = self.model.lm_head_argmax(hidden[:, 1:, :], head_params)
         w_out = min(window, new_ids.shape[-1])
 
@@ -1694,6 +1774,10 @@ class Generator:
             if w_used == 0:
                 return None
             w_out = w_used
+
+        dp = head_params.get("draft_probs")
+        if dp is not None:
+            self._draft_probs = (dp[0][:batch_size, :w_out], dp[1][:batch_size, :w_out])
 
         self.draft_ids_pinned[:batch_size, :w_out].copy_(new_ids[:batch_size, :w_out])
         return self.draft_ids_pinned[:, :w_out]
@@ -1821,8 +1905,9 @@ class Generator:
             fill = fill[:H]
             out[i, : fill.shape[-1]] = fill
             out[i, fill.shape[-1] :] = fill[-1]
-        # The regular drafter's confidence record no longer describes the verified window
+        # The regular drafter's confidence and proposal distributions no longer describe the verified window
         self._draft_conf_round = None
+        self._draft_probs = None
         self.hybrid_rounds += 1
         return out
 
@@ -1938,6 +2023,8 @@ class Generator:
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
         mtp_stepped = getattr(self, "_mtp_stepped", False)
         self._mtp_stepped = False
+        draft_probs = self._draft_probs
+        self._draft_probs = None
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -2184,6 +2271,12 @@ class Generator:
         # must advance between positions.
         else:
             W = batch_logits.shape[1]
+            dp_c, dp_p = draft_probs if (
+                draft_probs is not None
+                and draft_tokens is not None
+                and W == draft_tokens.shape[1] + 1
+                and draft_probs[0].shape[1] == W - 1
+            ) else (None, None)
             # Pass 1 over the batch: every job whose positions are independent (see batchable below) launches
             # its W samplers now, staging the device results in one pinned buffer, (bsz, W); the whole batch
             # then pays one synchronize instead of one per job, and the per-job walk below is host-only. A
@@ -2212,6 +2305,12 @@ class Generator:
                     continue
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
+                job_rej = (
+                    dp_c is not None
+                    and a < dp_c.shape[0]
+                    and hasattr(job.sampler, "draft_sample_spec")
+                    and job.sampler.draft_sample_spec() is not None
+                )
                 if (
                     W > 1
                     and getattr(job.sampler, "is_greedy", False)
@@ -2241,16 +2340,45 @@ class Generator:
                         ((tokens[:, i:i + 1], None, None, None), False)
                         for i in range(W)
                     ]
+                    staged_jobs[id(job)] = (staged, rng_state, None)
+                elif (
+                    W > 1
+                    and job_rej
+                    and getattr(job.sampler, "fused_only", False)
+                    and job.new_tokens >= 1
+                    and job.device_logit_mask is None
+                    and not job.return_probs
+                    and job.return_top_tokens <= 0
+                ):
+                    # Exact top-K Leviathan/Chen rejection sampling over all W rows in one fused call:
+                    # stages (accepted_count, replacement_or_bonus_token) in pinned_w[r, :2].
+                    rej_out = job.sampler.verify_rejection(
+                        job_logits,
+                        draft_tokens[a, :W - 1],
+                        dp_c[a, :W - 1],
+                        dp_p[a, :W - 1],
+                        job.rng.randint(0, (1 << 32) - 1),
+                        self.tokenizer,
+                        None,
+                    )
+                    dst = pinned_w[r:r + 1, :2]
+                    dst.copy_(rej_out.view(1, 2), non_blocking = True)
+                    staged_jobs[id(job)] = (None, rng_state, dst)
                 else:
                     staged = []
                     for i in range(W):
-                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        dv = (
+                            draft_tokens[a, i:i + 1],
+                            dp_c[a, i:i + 1],
+                            dp_p[a, i:i + 1],
+                        ) if (job_rej and i < W - 1) else None
+                        sampled = job.receive_logits(job_logits[:, i:i + 1, :], draft_verify = dv)
                         is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                         if is_cuda:
                             pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
                             sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
                         staged.append((sampled, False))
-                staged_jobs[id(job)] = (staged, rng_state)
+                    staged_jobs[id(job)] = (staged, rng_state, None)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
@@ -2269,17 +2397,40 @@ class Generator:
                 # and constrain the positions after it, and a pending constrain_output_now injection is
                 # consumed one token per sampled position
                 staged = None
+                rej_acc = None
+                rej_tok = None
                 st = staged_jobs.get(id(job))
                 if st is not None:
-                    staged, rng_state = st
+                    staged, rng_state, rej_dst = st
+                    if rej_dst is not None:
+                        rej_acc = rej_dst[0, 0].item()
+                        rej_tok = rej_dst[:, 1:2]
+                serial_rej = (
+                    staged is None
+                    and rej_acc is None
+                    and dp_c is not None
+                    and b - a == 1
+                    and a < dp_c.shape[0]
+                    and hasattr(job.sampler, "draft_sample_spec")
+                    and job.sampler.draft_sample_spec() is not None
+                )
                 for i in range(W):
                     positions_used = i + 1
                     token_logits = job_logits[:, i:i + 1, :]
-                    if staged is not None:
+                    if rej_acc is not None:
+                        next_token = draft_tokens[j:j + 1, i:i + 1] if i < rej_acc else rej_tok
+                        next_k_tokens, next_k_probs, next_prob = None, None, None
+                    elif staged is not None:
                         (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
                     else:
+                        dv = (
+                            draft_tokens[a, i:i + 1],
+                            dp_c[a, i:i + 1],
+                            dp_p[a, i:i + 1],
+                        ) if (serial_rej and i < W - 1) else None
                         next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
                             token_logits,
+                            draft_verify = dv,
                         )
                     eos, sampled_token, rq = job.receive_sample(
                         token_logits,
@@ -2335,7 +2486,7 @@ class Generator:
                     # draft acceptance so state can be stashed at an exact page boundary.
                     if draft_tokens is not None and i < batch_logits.shape[1] - 1:
                         cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                        if (rej_acc is not None and i == rej_acc) or draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
 

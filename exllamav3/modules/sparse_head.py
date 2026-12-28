@@ -608,7 +608,9 @@ class SparseHead:
         head_softcap: bool = True,
         head_pre_scale: bool = True,
         vocab_size: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        suppress_token_id: int | None = None,
+        return_row_idx: bool = False,
+    ):
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
         DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
@@ -620,14 +622,23 @@ class SparseHead:
         n = self.n_active
         logits = self._logits(x.reshape(-1, x.shape[-1]))[:, :n]
         cols = self.cols[:n]
+        valid_idx = None
         if vocab_size is not None and vocab_size < self.vocab_size:
             valid = (cols >= 0) & (cols < vocab_size)
-            logits = logits[:, valid]
-            cols = cols[valid]
-        logits = self._transform(logits, head_softcap, head_pre_scale) * scale
+            valid_idx = valid.nonzero(as_tuple = False).squeeze(-1)
+            logits = logits[:, valid_idx]
+            cols = cols[valid_idx]
+        if suppress_token_id is not None:
+            logits = logits.masked_fill(cols == suppress_token_id, float("-inf"))
+        logits = self._transform(logits, head_softcap, head_pre_scale)
+        if scale != 1.0:
+            logits = logits * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)
+        if return_row_idx:
+            row_idx = valid_idx[idx] if valid_idx is not None else idx
+            return unary.view(*shape, -1), cols[idx].view(*shape, -1), row_idx.view(*shape, -1)
         return unary.view(*shape, -1), cols[idx].view(*shape, -1)
 
 

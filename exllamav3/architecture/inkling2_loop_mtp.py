@@ -336,7 +336,7 @@ class Inkling2DraftModel(Model):
 
             # Tokens from the target's sparse head, as lm_head_argmax would take them: the walk is one call
             sh = None if target.loaded_tp else target.modules[target.logit_layer_idx].sparse_head
-            if sh is not None and params.get("sparse_head") is True and sh.ready:
+            if sh is not None and params.get("sparse_head") is True and sh.ready and params.get("draft_sample") is None:
                 walked = head.walk_sparse(anchor.contiguous(), terms, hidden, sh)
                 if walked is not None:
                     ids, conf = walked
@@ -351,6 +351,7 @@ class Inkling2DraftModel(Model):
         prev = anchor
         ids = [anchor]
         conf = [hidden.new_zeros((bsz,))]
+        prob_cols = []
         for i in range(steps):
             if on_device:
                 head.walk_step(rnn_state, prev.contiguous(), terms[i], hidden[i], scratch, corrected_all[i])
@@ -359,9 +360,17 @@ class Inkling2DraftModel(Model):
                 rnn_state, correction = head.step(rnn_state, prev, terms[:, i])
                 corrected = (hidden[:, i] + correction).half().unsqueeze(1)
             prev = to_device(target.lm_head_argmax(corrected, params), dev)[:, 0]
+            dp = params.pop("draft_probs", None)
+            if dp is not None:
+                prob_cols.append(dp)
             ids.append(prev)
             if export_conf:
                 conf.append(to_device(params["draft_conf"], dev).float()[:, 0])
+        if prob_cols:
+            params["draft_probs"] = (
+                torch.cat([c for c, _ in prob_cols], dim = 1),
+                torch.cat([p for _, p in prob_cols], dim = 1),
+            )
         if export_conf:
             params["draft_conf"] = torch.stack(conf, dim = 1)
         return torch.stack(ids, dim = 1)

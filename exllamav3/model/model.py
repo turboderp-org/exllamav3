@@ -430,17 +430,27 @@ class Model(Model_TPMixin, Model_LSMixin):
     @torch.inference_mode
     def lm_head_argmax(self, state: torch.Tensor, params: dict) -> torch.Tensor:
         """
-        Greedy token per position from a hidden state through this model's LM head, for drafters
-        that borrow the target's head (MTP, DFlash). Works in both layer-split and tensor-parallel
-        mode. With params["export_draft_conf"], also exports the winning logit per position as
-        params["draft_conf"], which the generator's confidence-calibrated draft sizing consumes.
-        The vocabulary is cropped to the unpadded size in both modes, so a zero-initialized
-        padding column can never win. A checkpoint whose own head is wider than its vocabulary
-        (config.unpadded_vocab_size) is cropped to the vocabulary: its surplus rows are never
-        trained, and a drafter's states can land on them.
+        Draft token per position from a hidden state through this model's LM head, for drafters
+        that borrow the target's head (MTP, DFlash, SoloSpec). Works in both layer-split and
+        tensor-parallel mode. With params["draft_sample"], samples from the top-16 draft
+        distribution and exports params["draft_probs"] = (cands, probs) for exact rejection
+        verification; otherwise takes the greedy argmax. With params["export_draft_conf"], also
+        exports the un-noised winning logit per position as params["draft_conf"].
         """
         export = bool(params.get("export_draft_conf"))
+        ds = params.get("draft_sample")
+        vlim = params.get("vocab_limit") or getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)
+        suppress = params.get("suppress_token_id")
         if self.loaded_tp:
+            if ds is not None and suppress is None:
+                from ..generator.sampler.custom import DRAFT_SAMPLE_K, draft_sample_topk
+                staged = self.tp_producer.send(state.half())
+                unary, cands = self.tp_dispatch_lm_head_topk((staged, {}), DRAFT_SAMPLE_K, vocab_size = vlim)
+                ids, conf, probs = draft_sample_topk(unary, cands, ds)
+                params["draft_probs"] = (cands, probs)
+                if export:
+                    params["draft_conf"] = conf
+                return ids
             ids, conf = self.tp_dispatch_lm_head_argmax(state, return_max = True)
             if export:
                 params["draft_conf"] = conf
@@ -451,6 +461,21 @@ class Model(Model_TPMixin, Model_LSMixin):
         sh = lm.sparse_head
         flag = params.get("sparse_head") if sh is not None else None
         if flag is True and sh.ready:
+            if ds is not None and sh.n_active >= 16:
+                from ..generator.sampler.custom import DRAFT_SAMPLE_K, draft_sample_topk
+                x_sh = lm.prepare_for_device(state, params)
+                unary, cands, row_idx = sh.topk(
+                    x_sh, DRAFT_SAMPLE_K, vocab_size = vlim,
+                    suppress_token_id = suppress, return_row_idx = True,
+                )
+                ids, conf, probs, win_idx = draft_sample_topk(unary, cands, ds, return_idx = True)
+                params["draft_probs"] = (cands, probs)
+                if export:
+                    params["draft_conf"] = conf
+                if sh.emb_rows is not None:
+                    win_rows = row_idx.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
+                    params["draft_embedding"] = sh.emb_rows[win_rows]
+                return ids
             ids, conf, emb = sh.argmax(lm.prepare_for_device(state, params), embedding = True)
             if export:
                 params["draft_conf"] = conf
@@ -458,16 +483,24 @@ class Model(Model_TPMixin, Model_LSMixin):
                 params["draft_embedding"] = emb
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
-        vlim = params.get("vocab_limit") or getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)
-        logits = logits[..., :vlim]
-        suppress = params.get("suppress_token_id")
-        if suppress is not None and suppress < logits.shape[-1]:
-            logits[..., suppress] = float("-inf")
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
-            full_ids = torch.argmax(logits, dim = -1)
+            sub_p = logits[..., :vlim]
+            full_ids = torch.argmax(sub_p, dim = -1)
             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state, params))
             sh.record_probe(full_ids, sparse_ids)
+        if ds is not None:
+            from ..generator.sampler.custom import draft_sample_logits
+            ids, conf, cands, probs = draft_sample_logits(
+                logits, ds, vocab_limit = vlim, suppress_token_id = suppress,
+            )
+            params["draft_probs"] = (cands, probs)
+            if export:
+                params["draft_conf"] = conf
+            return ids
+        logits = logits[..., :vlim]
+        if suppress is not None and suppress < logits.shape[-1]:
+            logits[..., suppress] = float("-inf")
         if export:
             conf, ids = torch.max(logits, dim = -1)
             params["draft_conf"] = conf

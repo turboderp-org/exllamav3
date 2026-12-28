@@ -400,16 +400,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gumbel_noise_f32", &gumbel_noise_f32, "gumbel_noise_f32");
     m.def("gumbel_noise_log", &gumbel_noise_log, "gumbel_noise_log");
     m.def("fused_sampler", &fused_sampler, "fused_sampler");
+    m.def("fused_rejection_verify", &fused_rejection_verify, "fused_rejection_verify");
+    m.def("draft_topk_sample", &draft_topk_sample, "draft_topk_sample");
     m.def("apply_logit_bitmask", &apply_logit_bitmask, "apply_logit_bitmask");
     m.attr("FUSED_SAMPLER_MAX_BLOCKS") = FUSED_SAMPLER_MAX_BLOCKS;
     m.attr("FUSED_SAMPLER_HIST_STRIDE") = FUSED_SAMPLER_HIST_STRIDE;
+    m.attr("FUSED_SAMPLER_REJ_CTRL_BYTES") = FUSED_SAMPLER_REJ_CTRL_BYTES;
     m.def("apply_rep_pens", &apply_rep_pens, "apply_rep_pens");
     m.def("dry_penalty", &dry_penalty, "dry_penalty");
     m.def("apply_pres_freq_pens", &apply_pres_freq_pens, "apply_pres_freq_pens");
     m.def("adaptivep_gumbel_noise_f32", &adaptivep_gumbel_noise_f32, "adaptivep_gumbel_noise_f32");
 
     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
-    m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk");
+    m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk",
+          py::arg("unary"), py::arg("cands"), py::arg("gate"), py::arg("pred_cb"), py::arg("succ_cb"),
+          py::arg("anchor"), py::arg("out"), py::arg("conf"),
+          py::arg("inv_temp") = py::none(), py::arg("minp_log") = py::none(),
+          py::arg("out_probs") = py::none(), py::arg("seed") = 0);
     m.def("dflash2_topk", &dflash2_topk, "dflash2_topk");
     m.def("cache_rotate", &cache_rotate, "cache_rotate");
     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");

@@ -998,6 +998,639 @@ void fused_sampler
     cuda_check(cudaPeekAtLastError());
 }
 
+// ----------------------------------------------------------------------------------------------
+// Exact top-K speculative rejection verification (Leviathan / Chen) for SS_Fused modes 1/2/3.
+//
+// For a single job's verify block of W rows (n_draft = W - 1 batched, or n_draft = 1 with W = 1
+// for serial 1-row verification), each draft position r carries its sparse top-K distribution
+// (draft_cands[r], draft_probs[r]) with K <= FUSED_SAMPLER_MAX_REJ_K. All W rows compute their
+// kept-set bounds (reusing fs_partial_max / fs_histogram / fs_select) and normalizer Z_r in
+// parallel; a single-block decision pass tests u_r * q_r(x) < p_r(x) serially to find the first
+// rejection rej_row and computes the <= K log-space residual adjustments
+//   delta_c = ln(1 - q_c / p_c)  if p_c > q_c  else -inf
+// for rej_row. Finally, one single-row Gumbel-Max pass with a 4096-bit shared-memory bloom filter
+// over those <= K ids samples the exact residual norm(max(0, p - q)) (or bonus row if all draft
+// tokens were accepted) without mutating logits or allocating any V-sized buffer.
+// ----------------------------------------------------------------------------------------------
+
+namespace
+{
+
+struct FSRejCtrl
+{
+    int rej_row;
+    int k_res;
+    int skip_sample;
+    float m;
+    int res_ids[FUSED_SAMPLER_MAX_REJ_K];
+    float res_deltas[FUSED_SAMPLER_MAX_REJ_K];
+};
+
+static_assert(sizeof(FSRejCtrl) <= FUSED_SAMPLER_REJ_CTRL_BYTES, "FSRejCtrl exceeds stride");
+
+template <int MODE>
+inline __device__ bool fs_eval_kept
+(
+    float x,
+    float threshold,
+    float fs3_m,
+    float fs3_scale,
+    float fs3_pbias,
+    unsigned int fs3_kb,
+    unsigned int fs3_ks,
+    unsigned int fs3_pb,
+    unsigned int fs3_ps,
+    float& bias_out
+)
+{
+    if (x == FS_NEG_INF) return false;
+    if constexpr (MODE >= 2)
+        if (x < threshold) return false;
+    bias_out = 0.0f;
+    if constexpr (MODE == 3)
+    {
+        int b = 0, s = 0;
+        if (x != fs3_m)
+        {
+            fs_bin(x, fs3_m, fs3_scale, b, s);
+            if ((unsigned int) b > fs3_kb ||
+                ((unsigned int) b == fs3_kb && (unsigned int) s > fs3_ks)) return false;
+        }
+        if ((unsigned int) b == fs3_pb && (unsigned int) s == fs3_ps)
+            bias_out = fs3_pbias;
+    }
+    return true;
+}
+
+template <typename T, int MODE>
+__global__ __launch_bounds__(FS_THREADS)
+void fs_partial_norm_kernel
+(
+    const T* __restrict__ logits,
+    const half* __restrict__ mask,
+    const uint32_t* __restrict__ bits,
+    const float* __restrict__ ws_max,           // (W, num_blocks)
+    float* __restrict__ ws_sum,                 // (W, num_blocks)
+    const uint8_t* __restrict__ hist,
+    const int dim,
+    const int size,
+    const int num_blocks,
+    const bool mask_per_row,
+    const int bits_words,
+    const float inv_temp,
+    const float minp_log,
+    const int filters,
+    const float inv_temp_filter
+)
+{
+    int row = blockIdx.y;
+    const T* row_logits = logits + (size_t) row * dim;
+    const half* row_mask = mask ? mask + (mask_per_row ? (size_t) row * dim : 0) : nullptr;
+    const uint32_t* row_bits = bits ? bits + (mask_per_row ? (size_t) row * bits_words : 0) : nullptr;
+
+    float m = FS_NEG_INF;
+    float threshold = FS_NEG_INF;
+    float fs3_m = 0.0f, fs3_scale = 0.0f, fs3_pbias = 0.0f;
+    unsigned int fs3_kb = 0, fs3_ks = 0, fs3_pb = FS_NB, fs3_ps = 0;
+
+    if constexpr (MODE == 3)
+    {
+        const FSCtrl* ctrl = fs_hist_ctrl((uint8_t*) hist, row);
+        m = fs3_m = ctrl->m;
+        fs3_kb = ctrl->keep_b;
+        fs3_ks = ctrl->keep_s;
+        fs3_pb = ctrl->part_b;
+        fs3_ps = ctrl->part_s;
+        fs3_pbias = ctrl->part_bias;
+        fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
+        if (filters & FUSED_SAMPLER_F_MINP)
+            threshold = fs3_m + minp_log;
+    }
+    else
+    {
+        for (int j = threadIdx.x; j < num_blocks; j += FS_THREADS)
+            m = fmaxf(m, ws_max[row * num_blocks + j]);
+        m = fs_block_reduce_max(m);
+        __shared__ float sh_m;
+        if (threadIdx.x == 0) sh_m = m;
+        __syncthreads();
+        m = sh_m;
+        if constexpr (MODE == 2)
+            threshold = m + minp_log;
+    }
+
+    float acc = 0.0f;
+    if (m != FS_NEG_INF)
+    {
+        for (int i = blockIdx.x * FS_THREADS + threadIdx.x; i < size; i += num_blocks * FS_THREADS)
+        {
+            float x = fs_mask(fs_to_float(row_logits[i]), row_mask, row_bits, i);
+            float bias = 0.0f;
+            if (fs_eval_kept<MODE>(x, threshold, fs3_m, fs3_scale, fs3_pbias, fs3_kb, fs3_ks, fs3_pb, fs3_ps, bias))
+                acc += expf((x - m) * inv_temp + bias);
+        }
+    }
+    acc = block_reduce_sum_f(acc, FS_THREADS);
+    if (threadIdx.x == 0)
+        ws_sum[row * num_blocks + blockIdx.x] = acc;
+}
+
+template <typename T, int MODE>
+__global__ __launch_bounds__(FS_THREADS)
+void fs_rejection_decide_kernel
+(
+    const T* __restrict__ logits,
+    const half* __restrict__ mask,
+    const uint32_t* __restrict__ bits,
+    const float* __restrict__ ws_max,           // (W, num_blocks)
+    const float* __restrict__ ws_sum,           // (W, num_blocks)
+    const uint8_t* __restrict__ hist,
+    const int64_t* __restrict__ draft_ids,      // (n_draft,)
+    const int64_t* __restrict__ draft_cands,    // (n_draft, K)
+    const float* __restrict__ draft_probs,      // (n_draft, K)
+    uint64_t* __restrict__ out,                 // (2,)
+    FSRejCtrl* __restrict__ ctrl_rej,
+    const int W,
+    const int n_draft,
+    const int K,
+    const int dim,
+    const int size,
+    const int num_blocks,
+    const bool mask_per_row,
+    const int bits_words,
+    const float inv_temp,
+    const float minp_log,
+    const int filters,
+    const float inv_temp_filter,
+    const uint32_t random
+)
+{
+    // Single-block decision pass (W <= 64): thread 0 reduces num_blocks <= 128 per row
+    if (threadIdx.x != 0) return;
+
+    auto row_params = [&](int r, float& m, float& threshold, double& Z,
+                          float& fs3_m, float& fs3_scale, float& fs3_pbias,
+                          unsigned int& fs3_kb, unsigned int& fs3_ks,
+                          unsigned int& fs3_pb, unsigned int& fs3_ps)
+    {
+        threshold = FS_NEG_INF;
+        fs3_m = 0.0f; fs3_scale = 0.0f; fs3_pbias = 0.0f;
+        fs3_kb = 0; fs3_ks = 0; fs3_pb = FS_NB; fs3_ps = 0;
+        if constexpr (MODE == 3)
+        {
+            const FSCtrl* c = fs_hist_ctrl((uint8_t*) hist, r);
+            m = fs3_m = c->m;
+            fs3_kb = c->keep_b;
+            fs3_ks = c->keep_s;
+            fs3_pb = c->part_b;
+            fs3_ps = c->part_s;
+            fs3_pbias = c->part_bias;
+            fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
+            if (filters & FUSED_SAMPLER_F_MINP)
+                threshold = fs3_m + minp_log;
+        }
+        else
+        {
+            m = FS_NEG_INF;
+            for (int j = 0; j < num_blocks; ++j)
+                m = fmaxf(m, ws_max[r * num_blocks + j]);
+            if constexpr (MODE == 2)
+                threshold = m + minp_log;
+        }
+        Z = 0.0;
+        for (int j = 0; j < num_blocks; ++j)
+            Z += (double) ws_sum[r * num_blocks + j];
+    };
+
+    auto eval_prob = [&](int r, int64_t tok, float m, float threshold, double Z,
+                         float fs3_m, float fs3_scale, float fs3_pbias,
+                         unsigned int fs3_kb, unsigned int fs3_ks,
+                         unsigned int fs3_pb, unsigned int fs3_ps) -> double
+    {
+        if (tok < 0 || tok >= size || m == FS_NEG_INF || Z <= 0.0) return 0.0;
+        const T* row_logits = logits + (size_t) r * dim;
+        const half* row_mask = mask ? mask + (mask_per_row ? (size_t) r * dim : 0) : nullptr;
+        const uint32_t* row_bits = bits ? bits + (mask_per_row ? (size_t) r * bits_words : 0) : nullptr;
+        float x = fs_mask(fs_to_float(row_logits[tok]), row_mask, row_bits, (int) tok);
+        float bias = 0.0f;
+        if (!fs_eval_kept<MODE>(x, threshold, fs3_m, fs3_scale, fs3_pbias, fs3_kb, fs3_ks, fs3_pb, fs3_ps, bias))
+            return 0.0;
+        return exp((double) ((x - m) * inv_temp + bias)) / Z;
+    };
+
+    int rej_row = n_draft;
+    float r_m = FS_NEG_INF, r_thresh = FS_NEG_INF;
+    double r_Z = 0.0;
+    float r_fs3_m = 0.0f, r_fs3_scale = 0.0f, r_fs3_pbias = 0.0f;
+    unsigned int r_kb = 0, r_ks = 0, r_pb = FS_NB, r_ps = 0;
+
+    for (int r = 0; r < n_draft; ++r)
+    {
+        row_params(r, r_m, r_thresh, r_Z, r_fs3_m, r_fs3_scale, r_fs3_pbias, r_kb, r_ks, r_pb, r_ps);
+        int64_t tok = draft_ids[r];
+        double p_x = eval_prob(r, tok, r_m, r_thresh, r_Z, r_fs3_m, r_fs3_scale, r_fs3_pbias, r_kb, r_ks, r_pb, r_ps);
+
+        double q_x = 0.0;
+        const int64_t* c_row = draft_cands + (size_t) r * K;
+        const float* q_row = draft_probs + (size_t) r * K;
+        for (int c = 0; c < K; ++c)
+            if (c_row[c] == tok) q_x += (double) q_row[c];
+
+        curandStatePhilox4_32_10_t rng;
+        curand_init(random, (uint64_t) r, 0, &rng);
+        double u = (double) curand_uniform(&rng);
+
+        // Exact Leviathan acceptance: accept with prob min(1, p_x / q_x).
+        // Handle u == 1.0 cleanly via p_x >= q_x short-circuit.
+        bool accept = (q_x > 0.0) && (p_x >= q_x || u * q_x < p_x);
+        if (!accept)
+        {
+            rej_row = r;
+            break;
+        }
+    }
+
+    out[0] = (uint64_t) rej_row;
+
+    // Serial 1-row check (W == n_draft == 1) accepted: return draft_ids[0] directly
+    if (rej_row >= W)
+    {
+        out[1] = (uint64_t) draft_ids[0];
+        ctrl_rej->skip_sample = 1;
+        ctrl_rej->rej_row = 0;
+        ctrl_rej->k_res = 0;
+        ctrl_rej->m = FS_NEG_INF;
+        return;
+    }
+
+    ctrl_rej->skip_sample = 0;
+    ctrl_rej->rej_row = rej_row;
+
+    // Bonus row (all n_draft accepted, rej_row == n_draft < W): pure target sample
+    if (rej_row == n_draft)
+    {
+        row_params(rej_row, r_m, r_thresh, r_Z, r_fs3_m, r_fs3_scale, r_fs3_pbias, r_kb, r_ks, r_pb, r_ps);
+        ctrl_rej->m = r_m;
+        ctrl_rej->k_res = 0;
+        return;
+    }
+
+    // Rejected at rej_row: build deduplicated <= K log-space residual adjustments
+    ctrl_rej->m = r_m;
+    const int64_t* c_row = draft_cands + (size_t) rej_row * K;
+    const float* q_row = draft_probs + (size_t) rej_row * K;
+    int k_res = 0;
+    int u_ids[FUSED_SAMPLER_MAX_REJ_K];
+    double u_q[FUSED_SAMPLER_MAX_REJ_K];
+
+    for (int c = 0; c < K; ++c)
+    {
+        int64_t id = c_row[c];
+        double qc = (double) q_row[c];
+        if (id < 0 || id >= size || qc <= 0.0) continue;
+        int found = -1;
+        for (int u = 0; u < k_res; ++u)
+            if (u_ids[u] == (int) id) { found = u; break; }
+        if (found >= 0) u_q[found] += qc;
+        else { u_ids[k_res] = (int) id; u_q[k_res] = qc; ++k_res; }
+    }
+
+    double min_pq_sum = 0.0;
+    for (int u = 0; u < k_res; ++u)
+    {
+        double p_u = eval_prob(rej_row, (int64_t) u_ids[u], r_m, r_thresh, r_Z,
+                               r_fs3_m, r_fs3_scale, r_fs3_pbias, r_kb, r_ks, r_pb, r_ps);
+        min_pq_sum += fmin(p_u, u_q[u]);
+        ctrl_rej->res_ids[u] = u_ids[u];
+        if (p_u > u_q[u])
+            ctrl_rej->res_deltas[u] = (float) log(1.0 - u_q[u] / p_u);
+        else
+            ctrl_rej->res_deltas[u] = FS_NEG_INF;
+    }
+
+    // Degenerate numerical guard: if residual mass vanished due to fp rounding, sample pure p
+    if (r_Z <= 0.0 || 1.0 - min_pq_sum < 1e-7)
+        k_res = 0;
+    ctrl_rej->k_res = k_res;
+}
+
+template <typename T, int MODE>
+__global__ __launch_bounds__(FS_THREADS)
+void fs_partial_argmax_residual_kernel
+(
+    const T* __restrict__ logits,
+    const half* __restrict__ mask,
+    const uint32_t* __restrict__ bits,
+    ValIdx* __restrict__ ws_vi,                 // (num_blocks,)
+    const uint8_t* __restrict__ hist,
+    const FSRejCtrl* __restrict__ ctrl_rej,
+    const int dim,
+    const int size,
+    const int num_blocks,
+    const bool mask_per_row,
+    const int bits_words,
+    const float inv_temp,
+    const float minp_log,
+    const int filters,
+    const float inv_temp_filter,
+    const uint32_t random
+)
+{
+    if (ctrl_rej->skip_sample) return;
+
+    const int row = ctrl_rej->rej_row;
+    const int k_res = ctrl_rej->k_res;
+    const float m = ctrl_rej->m;
+
+    __shared__ uint32_t bloom[128];
+    __shared__ int sh_ids[FUSED_SAMPLER_MAX_REJ_K];
+    __shared__ float sh_deltas[FUSED_SAMPLER_MAX_REJ_K];
+
+    if (threadIdx.x < 128) bloom[threadIdx.x] = 0;
+    if (threadIdx.x < k_res)
+    {
+        sh_ids[threadIdx.x] = ctrl_rej->res_ids[threadIdx.x];
+        sh_deltas[threadIdx.x] = ctrl_rej->res_deltas[threadIdx.x];
+    }
+    __syncthreads();
+    if (threadIdx.x < k_res)
+    {
+        int id = sh_ids[threadIdx.x];
+        atomicOr(&bloom[(id >> 5) & 127], 1u << (id & 31));
+    }
+    __syncthreads();
+
+    const T* row_logits = logits + (size_t) row * dim;
+    const half* row_mask = mask ? mask + (mask_per_row ? (size_t) row * dim : 0) : nullptr;
+    const uint32_t* row_bits = bits ? bits + (mask_per_row ? (size_t) row * bits_words : 0) : nullptr;
+
+    float threshold = FS_NEG_INF;
+    float fs3_m = 0.0f, fs3_scale = 0.0f, fs3_pbias = 0.0f;
+    unsigned int fs3_kb = 0, fs3_ks = 0, fs3_pb = FS_NB, fs3_ps = 0;
+
+    if constexpr (MODE == 2)
+    {
+        threshold = m + minp_log;
+    }
+    else if constexpr (MODE == 3)
+    {
+        const FSCtrl* ctrl = fs_hist_ctrl((uint8_t*) hist, row);
+        fs3_m = ctrl->m;
+        fs3_kb = ctrl->keep_b;
+        fs3_ks = ctrl->keep_s;
+        fs3_pb = ctrl->part_b;
+        fs3_ps = ctrl->part_s;
+        fs3_pbias = ctrl->part_bias;
+        fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
+        if (filters & FUSED_SAMPLER_F_MINP)
+            threshold = fs3_m + minp_log;
+    }
+
+    const uint32_t g_seed = random ^ 0x9E3779B9u;
+    ValIdx best = { FS_NEG_INF, INT_MAX };
+    for (int i = blockIdx.x * FS_THREADS + threadIdx.x; i < size; i += num_blocks * FS_THREADS)
+    {
+        float x = fs_mask(fs_to_float(row_logits[i]), row_mask, row_bits, i);
+        float bias = 0.0f;
+        if (!fs_eval_kept<MODE>(x, threshold, fs3_m, fs3_scale, fs3_pbias, fs3_kb, fs3_ks, fs3_pb, fs3_ps, bias))
+            continue;
+
+        float delta = 0.0f;
+        if (k_res > 0 && ((bloom[(i >> 5) & 127] >> (i & 31)) & 1u))
+        {
+            for (int c = 0; c < k_res; ++c)
+                if (sh_ids[c] == i) { delta = sh_deltas[c]; break; }
+            if (delta == FS_NEG_INF) continue;
+        }
+
+        curandStatePhilox4_32_10_t rng;
+        curand_init(g_seed, (uint64_t) row * dim + i, 0, &rng);
+        float v = (x - m) * inv_temp + fs_gumbel(curand_uniform(&rng)) + bias + delta;
+        fs_amax_first(best, v, i);
+    }
+
+    best = fs_block_reduce_argmax_first(best);
+    if (threadIdx.x == 0)
+        ws_vi[blockIdx.x] = best;
+}
+
+__global__ __launch_bounds__(FUSED_SAMPLER_MAX_BLOCKS)
+void fs_finalize_residual_kernel
+(
+    const ValIdx* __restrict__ ws_vi,
+    const FSRejCtrl* __restrict__ ctrl_rej,
+    uint64_t* __restrict__ out,                 // out[1] = sampled replacement/bonus token
+    const int num_blocks
+)
+{
+    if (ctrl_rej->skip_sample) return;
+
+    ValIdx v = threadIdx.x < num_blocks ?
+        ws_vi[threadIdx.x] :
+        ValIdx{ FS_NEG_INF, INT_MAX };
+
+    __shared__ ValIdx shared[FUSED_SAMPLER_MAX_BLOCKS / 32];
+    int lane_id = threadIdx.x % 32;
+    int warp_id = threadIdx.x / 32;
+    v = fs_warp_reduce_argmax_first(v);
+    if (lane_id == 0) shared[warp_id] = v;
+    __syncthreads();
+    if (warp_id == 0)
+    {
+        v = lane_id < FUSED_SAMPLER_MAX_BLOCKS / 32 ? shared[lane_id] : ValIdx{ FS_NEG_INF, INT_MAX };
+        v = fs_warp_reduce_argmax_first(v);
+        if (lane_id == 0)
+            out[1] = v.idx == INT_MAX ? 0 : (uint64_t) v.idx;
+    }
+}
+
+}  // namespace
+
+void fused_rejection_verify
+(
+    const at::Tensor& logits,                   // (W, dim), half or float
+    const c10::optional<at::Tensor>& logit_mask,
+    const c10::optional<at::Tensor>& logit_bitmask,
+    const at::Tensor& draft_ids,                // (n_draft,), long
+    const at::Tensor& draft_cands,              // (n_draft, K), long
+    const at::Tensor& draft_probs,              // (n_draft, K), float
+    at::Tensor& out,                            // (2,), long
+    at::Tensor& workspace,                      // >= W * FUSED_SAMPLER_MAX_BLOCKS * 3, float
+    at::Tensor& rej_ctrl,                       // >= FUSED_SAMPLER_REJ_CTRL_BYTES, uint8
+    int size,
+    float inv_temp,
+    float minp_log,
+    uint32_t random,
+    int mode,                                   // 1, 2, or 3
+    int filters,
+    int top_k,
+    float top_p,
+    float inv_temp_filter,
+    const c10::optional<at::Tensor>& histogram
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DIM(logits, 2);
+    TORCH_CHECK(logits.is_contiguous(), "fused_rejection_verify: logits must be contiguous");
+    TORCH_CHECK_DIM(draft_ids, 1);
+    TORCH_CHECK_DIM(draft_cands, 2);
+    TORCH_CHECK_DIM(draft_probs, 2);
+    TORCH_CHECK_DTYPE(draft_ids, kLong);
+    TORCH_CHECK_DTYPE(draft_cands, kLong);
+    TORCH_CHECK_DTYPE(draft_probs, kFloat);
+    TORCH_CHECK(draft_ids.is_contiguous() && draft_cands.is_contiguous() && draft_probs.is_contiguous(),
+                "fused_rejection_verify: draft tensors must be contiguous");
+    TORCH_CHECK_DTYPE(out, kLong);
+    TORCH_CHECK(out.numel() >= 2 && out.is_contiguous(), "fused_rejection_verify: out must have >= 2 contiguous longs");
+    TORCH_CHECK_DTYPE(workspace, kFloat);
+    TORCH_CHECK_DTYPE(rej_ctrl, kByte);
+    TORCH_CHECK(rej_ctrl.numel() >= FUSED_SAMPLER_REJ_CTRL_BYTES, "fused_rejection_verify: rej_ctrl too small");
+    TORCH_CHECK(mode >= 1 && mode <= 3, "fused_rejection_verify: mode must be 1, 2, or 3");
+
+    int W = logits.size(0);
+    int dim = logits.size(1);
+    int n_draft = draft_ids.size(0);
+    int K = draft_cands.size(1);
+    TORCH_CHECK(W >= 1 && n_draft >= 1 && n_draft <= W, "fused_rejection_verify: bad W / n_draft");
+    TORCH_CHECK(draft_cands.size(0) == n_draft && draft_probs.sizes() == draft_cands.sizes(),
+                "fused_rejection_verify: draft_cands / draft_probs shape mismatch");
+    TORCH_CHECK(K >= 1 && K <= FUSED_SAMPLER_MAX_REJ_K, "fused_rejection_verify: K out of range (1..32)");
+    TORCH_CHECK(size > 0 && size <= dim, "fused_rejection_verify: invalid size bound");
+
+    const half* mask_ptr = nullptr;
+    bool mask_per_row = false;
+    if (logit_mask.has_value())
+    {
+        const at::Tensor& mask = logit_mask.value();
+        TORCH_CHECK_DTYPE(mask, kHalf);
+        TORCH_CHECK_DIM(mask, 2);
+        TORCH_CHECK(mask.is_contiguous(), "fused_rejection_verify: mask must be contiguous");
+        TORCH_CHECK(mask.size(1) >= size, "fused_rejection_verify: mask narrower than size bound");
+        TORCH_CHECK(mask.size(0) == 1 || mask.size(0) == W, "fused_rejection_verify: bad mask batch dim");
+        TORCH_CHECK(mask.size(0) == 1 || mask.size(1) == dim, "fused_rejection_verify: per-row mask must match logits width");
+        mask_ptr = (const half*) mask.data_ptr();
+        mask_per_row = mask.size(0) == W;
+    }
+
+    const uint32_t* bits_ptr = nullptr;
+    int bits_words = 0;
+    if (logit_bitmask.has_value())
+    {
+        TORCH_CHECK(!mask_ptr, "fused_rejection_verify: logit_mask and logit_bitmask are mutually exclusive");
+        const at::Tensor& bits = logit_bitmask.value();
+        TORCH_CHECK_DTYPE(bits, kInt);
+        TORCH_CHECK_DIM(bits, 2);
+        TORCH_CHECK(bits.is_contiguous(), "fused_rejection_verify: bitmask must be contiguous");
+        TORCH_CHECK(bits.size(1) * 32 >= size, "fused_rejection_verify: bitmask narrower than size bound");
+        TORCH_CHECK(bits.size(0) == 1 || bits.size(0) == W, "fused_rejection_verify: bad bitmask batch dim");
+        bits_ptr = (const uint32_t*) bits.data_ptr();
+        bits_words = (int) bits.size(1);
+        mask_per_row = bits.size(0) == W;
+    }
+
+    int num_blocks = MIN(CEIL_DIVIDE(size, FS_THREADS * 4), FUSED_SAMPLER_MAX_BLOCKS);
+    TORCH_CHECK(workspace.numel() >= W * FUSED_SAMPLER_MAX_BLOCKS * 3, "fused_rejection_verify: workspace too small");
+    float* ws_max = (float*) workspace.data_ptr();
+    float* ws_sum = ws_max + W * FUSED_SAMPLER_MAX_BLOCKS;
+    ValIdx* ws_vi = (ValIdx*) ws_sum;
+
+    bool is_half = logits.dtype() == at::kHalf;
+    bool is_float = logits.dtype() == at::kFloat;
+    TORCH_CHECK(is_half || is_float, "fused_rejection_verify: logits must be half or float");
+
+    uint8_t* hist_ptr = nullptr;
+    if (mode == 3)
+    {
+        TORCH_CHECK(histogram.has_value(), "fused_rejection_verify: mode 3 requires a histogram buffer");
+        const at::Tensor& hist = histogram.value();
+        TORCH_CHECK_DTYPE(hist, kByte);
+        TORCH_CHECK(hist.numel() >= W * FUSED_SAMPLER_HIST_STRIDE, "fused_rejection_verify: histogram too small");
+        hist_ptr = (uint8_t*) hist.data_ptr();
+        TORCH_CHECK(((uintptr_t) hist_ptr) % 8 == 0, "fused_rejection_verify: histogram must be 8-byte aligned");
+        cuda_check(cudaMemsetAsync(hist_ptr, 0, (size_t) W * FUSED_SAMPLER_HIST_STRIDE, stream));
+    }
+
+    FSRejCtrl* ctrl_ptr = (FSRejCtrl*) rej_ctrl.data_ptr();
+    dim3 grid(num_blocks, W);
+
+    // Pass 1: per-row max (always needed to stabilize exp((x - m) * inv_temp))
+    if (is_half)
+        fs_partial_max_kernel<half><<<grid, FS_THREADS, 0, stream>>>
+            ((const half*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, dim, size, num_blocks, mask_per_row, bits_words);
+    else
+        fs_partial_max_kernel<float><<<grid, FS_THREADS, 0, stream>>>
+            ((const float*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, dim, size, num_blocks, mask_per_row, bits_words);
+
+    // Mode 3: exact histogram cutoff selection (identical to fused_sampler)
+    if (mode == 3)
+    {
+        #define FSR_HIST(T) \
+            fs_histogram_kernel<T><<<grid, FS_THREADS, 0, stream>>> \
+                ((const T*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, hist_ptr, dim, size, \
+                 num_blocks, mask_per_row, bits_words, filters, minp_log, inv_temp_filter);
+        #define FSR_REFINE(T) \
+            fs_histogram_refine_kernel<T><<<grid, FS_THREADS, 0, stream>>> \
+                ((const T*) logits.data_ptr(), mask_ptr, bits_ptr, hist_ptr, dim, size, \
+                 num_blocks, mask_per_row, bits_words, filters, minp_log, inv_temp_filter);
+        #define FSR_SELECT(PHASE) \
+            fs_select_kernel<<<W, FS_THREADS, 0, stream>>> \
+                (hist_ptr, PHASE, filters, top_k, top_p, minp_log, inv_temp_filter);
+
+        if (is_half) FSR_HIST(half) else FSR_HIST(float)
+        FSR_SELECT(0)
+        int rounds = ((filters & FUSED_SAMPLER_F_TOPK) && (filters & FUSED_SAMPLER_F_TOPP)) ? 2 : 1;
+        for (int r = 0; r < rounds; ++r)
+        {
+            if (is_half) FSR_REFINE(half) else FSR_REFINE(float)
+            FSR_SELECT(1)
+        }
+        #undef FSR_HIST
+        #undef FSR_REFINE
+        #undef FSR_SELECT
+    }
+
+    // Pass 2: normalizer Z_r across all W rows, decision pass, and single-row residual sample
+    #define FSR_RUN(T, MODE) \
+        fs_partial_norm_kernel<T, MODE><<<grid, FS_THREADS, 0, stream>>>( \
+            (const T*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, ws_sum, hist_ptr, \
+            dim, size, num_blocks, mask_per_row, bits_words, inv_temp, minp_log, filters, inv_temp_filter); \
+        fs_rejection_decide_kernel<T, MODE><<<1, FS_THREADS, 0, stream>>>( \
+            (const T*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, ws_sum, hist_ptr, \
+            (const int64_t*) draft_ids.data_ptr(), (const int64_t*) draft_cands.data_ptr(), \
+            (const float*) draft_probs.data_ptr(), (uint64_t*) out.data_ptr(), ctrl_ptr, \
+            W, n_draft, K, dim, size, num_blocks, mask_per_row, bits_words, \
+            inv_temp, minp_log, filters, inv_temp_filter, random); \
+        fs_partial_argmax_residual_kernel<T, MODE><<<num_blocks, FS_THREADS, 0, stream>>>( \
+            (const T*) logits.data_ptr(), mask_ptr, bits_ptr, ws_vi, hist_ptr, ctrl_ptr, \
+            dim, size, num_blocks, mask_per_row, bits_words, inv_temp, minp_log, filters, inv_temp_filter, random);
+
+    if (is_half)
+    {
+        if      (mode == 1) { FSR_RUN(half, 1) }
+        else if (mode == 2) { FSR_RUN(half, 2) }
+        else                { FSR_RUN(half, 3) }
+    }
+    else
+    {
+        if      (mode == 1) { FSR_RUN(float, 1) }
+        else if (mode == 2) { FSR_RUN(float, 2) }
+        else                { FSR_RUN(float, 3) }
+    }
+    #undef FSR_RUN
+
+    fs_finalize_residual_kernel<<<1, FUSED_SAMPLER_MAX_BLOCKS, 0, stream>>>
+    (
+        ws_vi,
+        ctrl_ptr,
+        (uint64_t*) out.data_ptr(),
+        num_blocks
+    );
+
+    cuda_check(cudaPeekAtLastError());
+}
+
 // Masked copy for the eager sampling path: out = bit set ? in : -inf. Replaces the dense
 // logits + logit_mask add when the mask arrives as a packed bitmask, without expanding the mask
 // on the host or sending a full-width tensor over PCIe. Out-of-place, preserving the raw logits
@@ -1081,5 +1714,140 @@ void apply_logit_bitmask
             bitmask.size(0) == bsz, (int) bitmask.size(1)
         );
 
+    cuda_check(cudaPeekAtLastError());
+}
+
+namespace
+{
+
+__global__ void draft_topk_sample_kernel
+(
+    const float* __restrict__ unary,            // (bsz, rows, K)
+    const int64_t* __restrict__ cands,          // (bsz, rows, K)
+    const float* __restrict__ inv_temp,         // (bsz,)
+    const float* __restrict__ minp_log,         // (bsz,)
+    int64_t* __restrict__ out_ids,              // (bsz, rows)
+    float* __restrict__ out_conf,               // (bsz, rows)
+    float* __restrict__ out_probs,              // (bsz, rows, K)
+    int64_t* __restrict__ out_idx,              // (bsz, rows)
+    const int rows,
+    const int K,
+    const int total,
+    const uint32_t seed
+)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int b = idx / rows;
+    const float* u_row = unary + (size_t) idx * K;
+    const int64_t* c_row = cands + (size_t) idx * K;
+    float* p_row = out_probs + (size_t) idx * K;
+
+    float u[FUSED_SAMPLER_MAX_REJ_K];
+    int best = 0;
+    float max_u = u_row[0];
+    u[0] = max_u;
+    for (int c = 1; c < K; ++c)
+    {
+        float v = u_row[c];
+        u[c] = v;
+        if (v > max_u) { max_u = v; best = c; }
+    }
+
+    const float it = inv_temp[b];
+    if (it > 0.0f)
+    {
+        const float mp = minp_log[b];
+        const float thresh = mp < 0.0f ? (max_u + mp) : FS_NEG_INF;
+        float sum_w = 0.0f;
+        for (int c = 0; c < K; ++c)
+        {
+            float w = (u[c] >= thresh) ? expf((u[c] - max_u) * it) : 0.0f;
+            p_row[c] = w;
+            sum_w += w;
+        }
+        if (sum_w > 0.0f)
+        {
+            const float inv_sum = 1.0f / sum_w;
+            for (int c = 0; c < K; ++c) p_row[c] *= inv_sum;
+
+            curandStatePhilox4_32_10_t rng;
+            curand_init(seed, (uint64_t) idx, 0, &rng);
+            float rnd = curand_uniform(&rng);
+            float cdf = 0.0f;
+            best = K - 1;
+            for (int c = 0; c < K; ++c)
+            {
+                cdf += p_row[c];
+                if (rnd <= cdf) { best = c; break; }
+            }
+            if (p_row[best] == 0.0f)
+            {
+                for (int c = K - 1; c >= 0; --c)
+                    if (p_row[c] > 0.0f) { best = c; break; }
+            }
+        }
+        else
+        {
+            for (int c = 0; c < K; ++c) p_row[c] = 0.0f;
+        }
+    }
+    else
+    {
+        for (int c = 0; c < K; ++c) p_row[c] = 0.0f;
+    }
+
+    out_ids[idx] = c_row[best];
+    out_conf[idx] = u[best];
+    out_idx[idx] = best;
+}
+
+}  // namespace
+
+void draft_topk_sample
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& inv_temp,
+    const at::Tensor& minp_log,
+    at::Tensor& out_ids,
+    at::Tensor& out_conf,
+    at::Tensor& out_probs,
+    at::Tensor& out_idx,
+    uint32_t seed
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DIM(unary, 3);
+    TORCH_CHECK_DIM(cands, 3);
+    TORCH_CHECK_DTYPE(unary, kFloat);
+    TORCH_CHECK_DTYPE(cands, kLong);
+    TORCH_CHECK_DTYPE(inv_temp, kFloat);
+    TORCH_CHECK_DTYPE(minp_log, kFloat);
+    TORCH_CHECK(unary.is_contiguous() && cands.is_contiguous() && inv_temp.is_contiguous() && minp_log.is_contiguous(),
+                "draft_topk_sample: inputs must be contiguous");
+    int bsz = unary.size(0);
+    int rows = unary.size(1);
+    int K = unary.size(2);
+    TORCH_CHECK(K >= 1 && K <= FUSED_SAMPLER_MAX_REJ_K, "draft_topk_sample: K out of range (1..32)");
+    int total = bsz * rows;
+    if (!total) return;
+
+    int blocks = CEIL_DIVIDE(total, 32);
+    draft_topk_sample_kernel<<<blocks, 32, 0, stream>>>
+    (
+        (const float*) unary.data_ptr(),
+        (const int64_t*) cands.data_ptr(),
+        (const float*) inv_temp.data_ptr(),
+        (const float*) minp_log.data_ptr(),
+        (int64_t*) out_ids.data_ptr(),
+        (float*) out_conf.data_ptr(),
+        (float*) out_probs.data_ptr(),
+        (int64_t*) out_idx.data_ptr(),
+        rows, K, total, seed
+    );
     cuda_check(cudaPeekAtLastError());
 }

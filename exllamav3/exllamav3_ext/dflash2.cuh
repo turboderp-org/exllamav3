@@ -21,7 +21,11 @@ void dflash2_selector_walk
     const at::Tensor& succ_cb,
     const at::Tensor& anchor,
     at::Tensor& out,
-    const c10::optional<at::Tensor>& conf
+    const c10::optional<at::Tensor>& conf,
+    const c10::optional<at::Tensor>& inv_temp = c10::nullopt,
+    const c10::optional<at::Tensor>& minp_log = c10::nullopt,
+    const c10::optional<at::Tensor>& out_probs = c10::nullopt,
+    uint32_t seed = 0
 );
 
 void dflash2_topk

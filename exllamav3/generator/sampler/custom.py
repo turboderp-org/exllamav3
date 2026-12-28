@@ -220,6 +220,29 @@ class SS_Fused(SS_Base):
         self.inv_temp_filter = self.inv_temp if temp_first else 1.0
         self.workspaces = {}
         self.histograms = {}
+        self.rej_ctrls = {}
+
+    def _get_buffers(self, device, bsz: int):
+        ws_key = (device, bsz)
+        workspace = self.workspaces.get(ws_key)
+        if workspace is None:
+            workspace = torch.empty(
+                (bsz * ext.FUSED_SAMPLER_MAX_BLOCKS * 3,),
+                dtype = torch.float,
+                device = device,
+            )
+            self.workspaces[ws_key] = workspace
+        histogram = None
+        if self.mode == SS_Fused.MODE_SAMPLE_FILTERS:
+            histogram = self.histograms.get(ws_key)
+            if histogram is None:
+                histogram = torch.empty(
+                    (bsz * ext.FUSED_SAMPLER_HIST_STRIDE,),
+                    dtype = torch.uint8,
+                    device = device,
+                )
+                self.histograms[ws_key] = histogram
+        return workspace, histogram
 
     def run(self, state: SamplingState):
         match state.state:
@@ -234,26 +257,7 @@ class SS_Fused(SS_Base):
         if not logits.is_contiguous():
             logits = logits.contiguous()
 
-        ws_key = (logits.device, state.bsz)
-        workspace = self.workspaces.get(ws_key)
-        if workspace is None:
-            workspace = torch.empty(
-                (state.bsz * ext.FUSED_SAMPLER_MAX_BLOCKS * 3,),
-                dtype = torch.float,
-                device = logits.device,
-            )
-            self.workspaces[ws_key] = workspace
-
-        histogram = None
-        if self.mode == SS_Fused.MODE_SAMPLE_FILTERS:
-            histogram = self.histograms.get(ws_key)
-            if histogram is None:
-                histogram = torch.empty(
-                    (state.bsz * ext.FUSED_SAMPLER_HIST_STRIDE,),
-                    dtype = torch.uint8,
-                    device = logits.device,
-                )
-                self.histograms[ws_key] = histogram
+        workspace, histogram = self._get_buffers(logits.device, state.bsz)
 
         state.sample = state.empty_sample()
         mask_is_bits = state.fused_mask is not None and state.fused_mask.dtype == torch.int32
@@ -275,6 +279,64 @@ class SS_Fused(SS_Base):
             histogram,
         )
         state.state = SS.DONE
+
+    def verify_rejection(
+        self,
+        state: SamplingState,
+        draft_ids: torch.Tensor,
+        draft_cands: torch.Tensor,
+        draft_probs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact Leviathan/Chen top-K rejection verification on state's W rows.
+        Returns (2,) int64 on device: [accepted_count, replacement_or_bonus_token]."""
+        match state.state:
+            case SS.INIT:
+                logits = state.in_logits
+            case SS.LOGITS:
+                logits = state.logits
+            case _:
+                raise ValueError("Sampling logic error")
+        if logits.dtype not in (torch.half, torch.float):
+            logits = logits.float()
+        if not logits.is_contiguous():
+            logits = logits.contiguous()
+
+        dev = logits.device
+        workspace, histogram = self._get_buffers(dev, state.bsz)
+        rej_ctrl = self.rej_ctrls.get(dev)
+        if rej_ctrl is None:
+            rej_ctrl = torch.empty((ext.FUSED_SAMPLER_REJ_CTRL_BYTES,), dtype = torch.uint8, device = dev)
+            self.rej_ctrls[dev] = rej_ctrl
+
+        out = torch.empty((2,), dtype = torch.long, device = dev)
+        mask_is_bits = state.fused_mask is not None and state.fused_mask.dtype == torch.int32
+        d_ids = draft_ids.to(dev, dtype = torch.long, non_blocking = draft_ids.is_pinned()).reshape(-1).contiguous()
+        n_draft = d_ids.shape[0]
+        d_cands = draft_cands.to(dev, dtype = torch.long, non_blocking = draft_cands.is_pinned()).reshape(n_draft, -1).contiguous()
+        d_probs = draft_probs.to(dev, dtype = torch.float, non_blocking = draft_probs.is_pinned()).reshape(n_draft, -1).contiguous()
+        ext.fused_rejection_verify(
+            logits,
+            None if mask_is_bits else state.fused_mask,
+            state.fused_mask if mask_is_bits else None,
+            d_ids,
+            d_cands,
+            d_probs,
+            out,
+            workspace,
+            rej_ctrl,
+            state.fused_dim or state.dim,
+            self.inv_temp,
+            self.minp_log,
+            state.rand_u32,
+            self.mode,
+            self.filters,
+            self.top_k,
+            self.top_p,
+            self.inv_temp_filter,
+            histogram,
+        )
+        state.state = SS.DONE
+        return out
 
 
 # Tail patterns that collapse into SS_Fused, matched against the alt()-simplified stack:
@@ -1199,19 +1261,33 @@ class CustomSampler(Sampler):
         )
 
 
-    @override
-    @torch.inference_mode
-    def forward(
-        self,
-        logits,
-        sequence_ids: torch.Tensor | None = None,
-        rand_u32: int | None = None,
-        tokenizer: Tokenizer | None = None,
-        logit_mask: torch.Tensor | None = None,
-        return_state: bool = False
-    ):
-        out_shape = logits.shape[:-1]
+    def draft_sample_spec(self) -> tuple[float, float] | None:
+        """Return (inv_temp, minp_log) if this sampler supports exact top-K rejection verification,
+        else None (greedy or non-SS_Fused terminal step)."""
+        if self.is_greedy or type(self).forward is not CustomSampler.forward or not self.steps:
+            return None
+        tail = self.steps[-1]
+        if type(tail) is not SS_Fused or tail.mode not in (
+            SS_Fused.MODE_SAMPLE,
+            SS_Fused.MODE_SAMPLE_MINP,
+            SS_Fused.MODE_SAMPLE_FILTERS,
+        ):
+            return None
+        has_minp = (
+            tail.mode == SS_Fused.MODE_SAMPLE_MINP
+            or (tail.mode == SS_Fused.MODE_SAMPLE_FILTERS and bool(tail.filters & SS_Fused.F_MINP))
+        )
+        return tail.inv_temp, (tail.minp_log if has_minp else 0.0)
 
+
+    def _prepare_fused_state(
+        self,
+        logits: torch.Tensor,
+        sequence_ids: torch.Tensor | None,
+        rand_u32: int | None,
+        tokenizer: Tokenizer | None,
+        logit_mask: torch.Tensor | None,
+    ) -> SamplingState:
         if tokenizer is not None and tokenizer.actual_vocab_size < logits.shape[-1]:
             logits[..., tokenizer.actual_vocab_size:] = -float("inf")
 
@@ -1225,16 +1301,11 @@ class CustomSampler(Sampler):
         dim = logits.shape[-1]
         bsz = logits.numel() // dim
 
-        # The mask may be a dense additive half tensor or a packed int32 bitmask with 32 tokens
-        # per word (bit clear = masked out), as produced by e.g. LLGuidanceFilter
         mask_is_bits = logit_mask is not None and logit_mask.dtype == torch.int32
         mask_width = None
         if logit_mask is not None:
             mask_width = logit_mask.shape[-1] * 32 if mask_is_bits else logit_mask.shape[-1]
 
-        # For a fully fused stack the mask is applied inside the kernel; a mask narrower than
-        # the logits bounds the scan instead of being padded with -inf. Same for the padded
-        # vocab region, which the in-place fill above has already masked.
         fused_mask = None
         fused_dim = None
         if (
@@ -1252,21 +1323,17 @@ class CustomSampler(Sampler):
             if logit_mask is not None:
                 fused_mask = logit_mask.view(logit_mask.shape[0], -1)
                 fused_dim = min(fused_dim, mask_width)
-
-        # Apply packed bitmask with a masked copy (out of place, like the additive path below)
         elif mask_is_bits:
             masked = torch.empty_like(logits.view(bsz, dim))
             ext.apply_logit_bitmask(logits.view(bsz, dim), masked, logit_mask)
             logits = masked
-
-        # Apply logit mask/bias tensor
         elif logit_mask is not None:
             pad = logits.shape[-1] - logit_mask.shape[-1]
             if pad > 0:
                 logit_mask = F.pad(logit_mask, (0, pad), value = float("-inf"))
             logits = logits + logit_mask
 
-        state = SamplingState(
+        return SamplingState(
             rand_u32 = rand_u32,
             dim = dim,
             bsz = bsz,
@@ -1277,9 +1344,157 @@ class CustomSampler(Sampler):
             fused_dim = fused_dim,
         )
 
-        for ss in self.steps:
-            assert state.state != SS.DONE, "Sampling logic error"
-            ss.run(state)
+
+    @torch.inference_mode
+    def verify_rejection(
+        self,
+        logits: torch.Tensor,
+        draft_ids: torch.Tensor,
+        draft_cands: torch.Tensor,
+        draft_probs: torch.Tensor,
+        rand_u32: int | None = None,
+        tokenizer: Tokenizer | None = None,
+        logit_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Batched exact top-K rejection verification for fused_only samplers over W rows.
+        Returns (2,) int64 on device: [accepted_count, replacement_or_bonus_token]."""
+        state = self._prepare_fused_state(logits, None, rand_u32, tokenizer, logit_mask)
+        return self.steps[-1].verify_rejection(state, draft_ids, draft_cands, draft_probs)
+
+
+    @override
+    @torch.inference_mode
+    def forward(
+        self,
+        logits,
+        sequence_ids: torch.Tensor | None = None,
+        rand_u32: int | None = None,
+        tokenizer: Tokenizer | None = None,
+        logit_mask: torch.Tensor | None = None,
+        return_state: bool = False,
+        draft_verify: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ):
+        out_shape = logits.shape[:-1]
+        state = self._prepare_fused_state(logits, sequence_ids, rand_u32, tokenizer, logit_mask)
+
+        if draft_verify is not None and type(self.steps[-1]) is SS_Fused and self.steps[-1].mode >= 1:
+            for ss in self.steps[:-1]:
+                assert state.state != SS.DONE, "Sampling logic error"
+                ss.run(state)
+            draft_ids, draft_cands, draft_probs = draft_verify
+            out = self.steps[-1].verify_rejection(state, draft_ids, draft_cands, draft_probs)
+            state.sample = out[1:2].view(1, 1)
+        else:
+            for ss in self.steps:
+                assert state.state != SS.DONE, "Sampling logic error"
+                ss.run(state)
         assert return_state or state.state == SS.DONE, "Sampling logic error"
 
         return state if return_state else state.sample.view(out_shape)
+
+
+# ----------------------------------------------------------------------------------------------
+# Shared top-K draft sampling helpers (used across lm_head_argmax, DFlash2, standalone draft)
+# ----------------------------------------------------------------------------------------------
+
+DRAFT_SAMPLE_K = 16
+
+
+def draft_sample_topk(
+    unary: torch.Tensor,            # (bsz, rows, K) float32
+    cands: torch.Tensor,            # (bsz, rows, K) int64
+    draft_sample: dict,             # {"inv_temp": (bsz,) fp32, "minp_log": (bsz,) fp32}
+    return_idx: bool = False,
+):
+    """Sample draft tokens from top-K (unary, cands) per row using each row's (inv_temp, minp_log).
+    Rows with inv_temp <= 0 stay greedy (probs zeroed). Returns (ids, conf, probs[, idx])."""
+    dev = unary.device
+    bsz, rows, k = unary.shape
+    cache_key = ("_dev", dev)
+    cached = draft_sample.get(cache_key)
+    if cached is not None:
+        inv_t, mp = cached
+    else:
+        inv_t = draft_sample["inv_temp"]
+        mp = draft_sample["minp_log"]
+        if inv_t.device != dev:
+            inv_t = inv_t.to(dev, non_blocking = inv_t.is_pinned())
+        if mp.device != dev:
+            mp = mp.to(dev, non_blocking = mp.is_pinned())
+        inv_t = inv_t.contiguous()
+        mp = mp.contiguous()
+        draft_sample[cache_key] = (inv_t, mp)
+
+    if unary.is_cuda and k <= 32:
+        u_c = unary.float().contiguous()
+        c_c = cands.long().contiguous()
+        ids = torch.empty((bsz, rows), dtype = torch.long, device = dev)
+        conf = torch.empty((bsz, rows), dtype = torch.float, device = dev)
+        probs = torch.empty((bsz, rows, k), dtype = torch.float, device = dev)
+        idx = torch.empty((bsz, rows), dtype = torch.long, device = dev)
+        seed = int(draft_sample.get("seed", 0))
+        draft_sample["seed"] = (seed + 1) & 0xFFFFFFFF
+        ext.draft_topk_sample(u_c, c_c, inv_t, mp, ids, conf, probs, idx, seed)
+        if return_idx:
+            return ids, conf, probs, idx
+        return ids, conf, probs
+
+    inv_t3 = inv_t.view(bsz, 1, 1)
+    mp3 = mp.view(bsz, 1, 1)
+    is_samp = (inv_t > 0.0).view(bsz, 1)
+
+    u = unary.float()
+    max_u = u.max(dim = -1, keepdim = True).values
+    keep = (mp3 >= 0.0) | (u >= max_u + mp3)
+    scaled = torch.where(keep, (u - max_u) * inv_t3.clamp_min(0.0), u.new_full((), -float("inf")))
+    probs = torch.softmax(scaled, dim = -1)
+    probs = torch.where(is_samp.unsqueeze(-1), probs, torch.zeros_like(probs))
+
+    cdf = probs.cumsum(dim = -1)
+    rnd = torch.rand((bsz, rows, 1), dtype = torch.float, device = dev)
+    samp_idx = (cdf >= rnd).to(torch.int32).argmax(dim = -1)
+    p_pick = probs.gather(-1, samp_idx.unsqueeze(-1)).squeeze(-1)
+    greedy_idx = u.argmax(dim = -1)
+    idx = torch.where(is_samp & (p_pick > 0.0), samp_idx, greedy_idx)
+
+    ids = cands.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    conf = u.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    if return_idx:
+        return ids, conf, probs, idx
+    return ids, conf, probs
+
+
+def draft_sample_logits(
+    logits: torch.Tensor,           # (bsz, rows, V) half or float
+    draft_sample: dict,
+    vocab_limit: int | None = None,
+    suppress_token_id: int | None = None,
+    k: int = DRAFT_SAMPLE_K,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Top-K draft sample from full logits, using ext.dflash2_topk on CUDA when eligible.
+    Returns (ids, conf, cands, probs)."""
+    bsz, rows, dim = logits.shape
+    vlim = min(vocab_limit, dim) if vocab_limit else dim
+    k_eff = min(k, vlim)
+    use_cuda_topk = (
+        ext.HAS_DFLASH2
+        and logits.is_cuda
+        and logits.dtype in (torch.half, torch.float)
+        and logits.stride(-1) == 1
+        and (logits.stride(1) * logits.element_size()) % 16 == 0
+        and k_eff in (8, 16, 32)
+        and suppress_token_id is None
+        and vlim <= 524288
+    )
+    if use_cuda_topk:
+        unary = torch.empty((bsz, rows, k_eff), dtype = torch.float, device = logits.device)
+        cands = torch.empty((bsz, rows, k_eff), dtype = torch.long, device = logits.device)
+        ext.dflash2_topk(logits, vlim, 1.0, 0.0, unary, cands)
+    else:
+        sub = logits[..., :vlim].float()
+        if suppress_token_id is not None and suppress_token_id < sub.shape[-1]:
+            sub = sub.clone()
+            sub[..., suppress_token_id] = float("-inf")
+        unary, cands = torch.topk(sub, k_eff, dim = -1, sorted = False)
+    ids, conf, probs = draft_sample_topk(unary, cands, draft_sample)
+    return ids, conf, cands, probs

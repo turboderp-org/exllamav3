@@ -374,6 +374,7 @@ class DFlash2Selector(Module):
         vocab_size: int | None = None,
         scale: float = 1.0,
         softcap: float = 0.0,
+        draft_sample: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """walk() in the generator's block layout: ids [b, rows + 1] = [anchor, path...] and,
         when requested, confidence [b, rows + 1] = [0, winning score...]. logits may be wider
@@ -402,7 +403,7 @@ class DFlash2Selector(Module):
             if softcap > 0.0:
                 logits = torch.tanh(logits / softcap) * softcap
             unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
-        return self._walk(hidden, gate, unary, cands, anchor_ids, return_confidence, cuda)
+        return self._walk(hidden, gate, unary, cands, anchor_ids, return_confidence, cuda, draft_sample)
 
 
     def walk_candidates(
@@ -412,39 +413,71 @@ class DFlash2Selector(Module):
         cands: torch.Tensor,
         anchor_ids: torch.Tensor,
         return_confidence: bool = False,
+        draft_sample: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """walk_block from candidates already selected: unary [b, rows, top_k] scores (scaled and
         softcapped as walk_block would) and cands [b, rows, top_k] vocabulary ids. The tensor-parallel
         target computes these per shard and merges them, so no full-width logits ever leave the ranks."""
         gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
         cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
-        return self._walk(hidden, gate, unary, cands, anchor_ids.long(), return_confidence, cuda)
+        return self._walk(hidden, gate, unary, cands, anchor_ids.long(), return_confidence, cuda, draft_sample)
 
 
-    def _walk(self, hidden, gate, unary, cands, anchor_ids, return_confidence, cuda):
+    def _walk(self, hidden, gate, unary, cands, anchor_ids, return_confidence, cuda, draft_sample = None):
         bsz, rows = unary.shape[:2]
+        cands_c = cands.long().contiguous()
         if cuda:
             out = torch.empty((bsz, rows + 1), dtype = torch.long, device = hidden.device)
             conf = torch.empty((bsz, rows + 1), dtype = torch.float, device = hidden.device) if return_confidence else None
-            ext.dflash2_selector_walk(
-                unary.float().contiguous(), cands.long().contiguous(), gate.contiguous(),
-                self.pred_codebook, self.succ_codebook, anchor_ids.to(hidden.device, non_blocking = anchor_ids.is_pinned()).contiguous(), out, conf,
-            )
+            if draft_sample is not None:
+                dev = hidden.device
+                it = draft_sample["inv_temp"]
+                mp = draft_sample["minp_log"]
+                if it.device != dev: it = it.to(dev, non_blocking = it.is_pinned())
+                if mp.device != dev: mp = mp.to(dev, non_blocking = mp.is_pinned())
+                out_probs = torch.empty(unary.shape, dtype = torch.float, device = dev)
+                ext.dflash2_selector_walk(
+                    unary.float().contiguous(), cands_c, gate.contiguous(),
+                    self.pred_codebook, self.succ_codebook,
+                    anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
+                    out, conf,
+                    inv_temp = it.contiguous(), minp_log = mp.contiguous(),
+                    out_probs = out_probs, seed = int(draft_sample["seed"]),
+                )
+                draft_sample["out_probs"] = (cands_c, out_probs)
+            else:
+                ext.dflash2_selector_walk(
+                    unary.float().contiguous(), cands_c, gate.contiguous(),
+                    self.pred_codebook, self.succ_codebook,
+                    anchor_ids.to(hidden.device, non_blocking = anchor_ids.is_pinned()).contiguous(),
+                    out, conf,
+                )
             return out, conf
-        return self._walk_torch(unary.float(), cands.long(), gate.float(), anchor_ids, return_confidence)
+        return self._walk_torch(unary.float(), cands_c, gate.float(), anchor_ids, return_confidence, draft_sample)
 
 
-    def _walk_torch(self, unary, cands, gate, anchor_ids, return_confidence):
+    def _walk_torch(self, unary, cands, gate, anchor_ids, return_confidence, draft_sample = None):
         pred = anchor_ids
         path = [pred]
         confidence = [torch.zeros_like(pred, dtype = torch.float)]
+        prob_steps = [] if draft_sample is not None else None
+        if draft_sample is not None:
+            from ...generator.sampler.custom import draft_sample_topk
         for i in range(unary.shape[1]):
             a_emb = F.embedding(pred, self.pred_codebook).float()
             b_emb = F.embedding(cands[:, i], self.succ_codebook).float()
             scores = unary[:, i] + torch.einsum("br,bkr->bk", a_emb * gate[:, i], b_emb)
-            score, idx = torch.max(scores, dim = -1)
-            pred = cands[:, i].gather(-1, idx[:, None])[:, 0]
+            if draft_sample is not None:
+                ids_i, score_i, probs_i = draft_sample_topk(scores.unsqueeze(1), cands[:, i:i+1], draft_sample)
+                pred = ids_i[:, 0]
+                score = score_i[:, 0]
+                prob_steps.append(probs_i[:, 0])
+            else:
+                score, idx = torch.max(scores, dim = -1)
+                pred = cands[:, i].gather(-1, idx[:, None])[:, 0]
             path.append(pred)
             confidence.append(score)
+        if draft_sample is not None:
+            draft_sample["out_probs"] = (cands, torch.stack(prob_steps, dim = 1))
         out = torch.stack(path, dim = 1)
         return out, (torch.stack(confidence, dim = 1) if return_confidence else None)

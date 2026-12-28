@@ -371,6 +371,8 @@ class DFlash2Model(Model):
             head_params = {"head_raw_logits": True} if raw else {}
         # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
         vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
+        ds = params.get("draft_sample")
+        ds_kw = {"draft_sample": ds} if ds is not None else {}
         if target.loaded_tp:
             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
             # the head and the candidates are merged on the output device, so only k ids and scores per
@@ -383,8 +385,10 @@ class DFlash2Model(Model):
             )
             out, confidence = self.selector.walk_candidates(
                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
-                return_confidence = export_conf,
+                return_confidence = export_conf, **ds_kw,
             )
+            if ds is not None and "out_probs" in ds:
+                params["draft_probs"] = ds.pop("out_probs")
             if export_conf:
                 params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
             return out
@@ -402,8 +406,10 @@ class DFlash2Model(Model):
             if cands.shape[-1] == self.selector.top_k:
                 out, confidence = self.selector.walk_candidates(
                     to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
-                    return_confidence = export_conf,
+                    return_confidence = export_conf, **ds_kw,
                 )
+                if ds is not None and "out_probs" in ds:
+                    params["draft_probs"] = ds.pop("out_probs")
                 if export_conf:
                     params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
                 return out
@@ -425,7 +431,10 @@ class DFlash2Model(Model):
             vocab_size = vocab_size,
             scale = self.config.output_multiplier,
             softcap = topk_cap,
+            **ds_kw,
         )
+        if ds is not None and "out_probs" in ds:
+            params["draft_probs"] = ds.pop("out_probs")
         if export_conf:
             params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
         return out

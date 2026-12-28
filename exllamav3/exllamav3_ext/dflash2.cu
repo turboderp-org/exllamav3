@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <curand_kernel.h>
 #include "dflash2.cuh"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -174,6 +175,10 @@ void dflash2_selector_walk_kernel
     const int64_t* __restrict__ anchor,     // [bsz]
     int64_t* __restrict__ out,              // [bsz, rows + 1]
     float* __restrict__ conf,               // [bsz, rows + 1] or nullptr
+    const float* __restrict__ inv_temp,     // [bsz] or nullptr (<= 0 -> greedy row)
+    const float* __restrict__ minp_log,     // [bsz] or nullptr (< 0 -> min_p cutoff)
+    float* __restrict__ out_probs,          // [bsz, rows, k] or nullptr
+    const uint32_t seed,
     const int rows,
     const int k,
     const int rank
@@ -222,12 +227,52 @@ void dflash2_selector_walk_kernel
         if (t == 0)
         {
             int best = 0;
-            float best_score = scores[0];
+            float max_s = scores[0];
             for (int c = 1; c < k; ++c)
-                if (scores[c] > best_score) { best_score = scores[c]; best = c; }
+                if (scores[c] > max_s) { max_s = scores[c]; best = c; }
+
+            const float it = inv_temp ? inv_temp[b] : 0.0f;
+            if (out_probs && it > 0.0f)
+            {
+                const float mp = minp_log ? minp_log[b] : 0.0f;
+                const float thresh = mp < 0.0f ? (max_s + mp) : -INFINITY;
+                float* p_row = out_probs + ((int64_t) b * rows + i) * k;
+                float sum_w = 0.0f;
+                for (int c = 0; c < k; ++c)
+                {
+                    float w = (scores[c] >= thresh) ? expf((scores[c] - max_s) * it) : 0.0f;
+                    p_row[c] = w;
+                    sum_w += w;
+                }
+                if (sum_w > 0.0f)
+                {
+                    const float inv_sum = 1.0f / sum_w;
+                    for (int c = 0; c < k; ++c) p_row[c] *= inv_sum;
+                    curandStatePhilox4_32_10_t rng;
+                    curand_init(seed, (uint64_t) b * rows + i, 0, &rng);
+                    float u = curand_uniform(&rng);
+                    float cdf = 0.0f;
+                    best = k - 1;
+                    for (int c = 0; c < k; ++c)
+                    {
+                        cdf += p_row[c];
+                        if (u <= cdf) { best = c; break; }
+                    }
+                    if (p_row[best] == 0.0f)
+                    {
+                        for (int c = k - 1; c >= 0; --c)
+                            if (p_row[c] > 0.0f) { best = c; break; }
+                    }
+                }
+            }
+            else if (out_probs)
+            {
+                float* p_row = out_probs + ((int64_t) b * rows + i) * k;
+                for (int c = 0; c < k; ++c) p_row[c] = 0.0f;
+            }
             s_pred = c_row[best];
             out[(int64_t) b * (rows + 1) + i + 1] = s_pred;
-            if (conf) conf[(int64_t) b * (rows + 1) + i + 1] = best_score;
+            if (conf) conf[(int64_t) b * (rows + 1) + i + 1] = scores[best];
         }
         __syncthreads();
     }
@@ -241,6 +286,8 @@ pred_cb, succ_cb: (vocab, rank) fp16 or bf16 codebooks, contiguous (same dtype)
 anchor:  (bsz,) int64 verified anchor token per row
 out:     (bsz, rows + 1) int64 -> [anchor, path...]
 conf:    (bsz, rows + 1) fp32 -> [0, winning score...] (optional)
+inv_temp, minp_log: (bsz,) fp32 per-row sampling params (optional; inv_temp <= 0 -> greedy)
+out_probs: (bsz, rows, k) fp32 draft probabilities for rejection sampling (optional)
 */
 
 void dflash2_selector_walk
@@ -252,7 +299,11 @@ void dflash2_selector_walk
     const at::Tensor& succ_cb,
     const at::Tensor& anchor,
     at::Tensor& out,
-    const c10::optional<at::Tensor>& conf
+    const c10::optional<at::Tensor>& conf,
+    const c10::optional<at::Tensor>& inv_temp,
+    const c10::optional<at::Tensor>& minp_log,
+    const c10::optional<at::Tensor>& out_probs,
+    uint32_t seed
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unary.device());
@@ -270,6 +321,9 @@ void dflash2_selector_walk
     TORCH_CHECK_DTYPE(anchor, kLong);
     TORCH_CHECK_DTYPE(out, kLong);
     TORCH_CHECK_DTYPE_OPT(conf, kFloat);
+    TORCH_CHECK_DTYPE_OPT(inv_temp, kFloat);
+    TORCH_CHECK_DTYPE_OPT(minp_log, kFloat);
+    TORCH_CHECK_DTYPE_OPT(out_probs, kFloat);
     TORCH_CHECK(gate.dtype() == at::kHalf || gate.dtype() == at::kFloat, "dflash2_selector_walk: gate must be fp16 or fp32");
     TORCH_CHECK(pred_cb.dtype() == succ_cb.dtype() && (pred_cb.dtype() == at::kHalf || pred_cb.dtype() == at::kBFloat16),
                 "dflash2_selector_walk: codebooks must both be fp16 or both bf16");
@@ -287,19 +341,28 @@ void dflash2_selector_walk
     TORCH_CHECK(out.size(0) == bsz && out.size(1) == rows + 1, "dflash2_selector_walk: out must be (bsz, rows + 1)");
     TORCH_CHECK(!conf.has_value() || (conf.value().is_contiguous() && conf.value().sizes() == out.sizes()),
                 "dflash2_selector_walk: conf must be (bsz, rows + 1), contiguous");
+    TORCH_CHECK(!inv_temp.has_value() || (inv_temp.value().is_contiguous() && inv_temp.value().numel() == bsz),
+                "dflash2_selector_walk: inv_temp must be (bsz,), contiguous");
+    TORCH_CHECK(!minp_log.has_value() || (minp_log.value().is_contiguous() && minp_log.value().numel() == bsz),
+                "dflash2_selector_walk: minp_log must be (bsz,), contiguous");
+    TORCH_CHECK(!out_probs.has_value() || (out_probs.value().is_contiguous() && out_probs.value().sizes() == unary.sizes()),
+                "dflash2_selector_walk: out_probs must be (bsz, rows, k), contiguous");
     // rank = 0 is an empty dot product (scores = unary); rows = 0 still writes the anchor column
     TORCH_CHECK(k >= 1, "dflash2_selector_walk: argmax over an empty candidate list");
     if (!bsz) return;
 
     size_t smem = (rank + k) * sizeof(float);
     float* conf_ptr = conf.has_value() ? (float*) conf.value().data_ptr() : nullptr;
+    const float* it_ptr = inv_temp.has_value() ? (const float*) inv_temp.value().data_ptr() : nullptr;
+    const float* mp_ptr = minp_log.has_value() ? (const float*) minp_log.value().data_ptr() : nullptr;
+    float* prob_ptr = out_probs.has_value() ? (float*) out_probs.value().data_ptr() : nullptr;
 
     #define LAUNCH(TG, TC) \
         dflash2_selector_walk_kernel<TG, TC><<<bsz, WALK_THREADS, smem, stream>>> \
         ( \
             (const float*) unary.data_ptr(), (const int64_t*) cands.data_ptr(), (const TG*) gate.data_ptr(), \
             (const TC*) pred_cb.data_ptr(), (const TC*) succ_cb.data_ptr(), (const int64_t*) anchor.data_ptr(), \
-            (int64_t*) out.data_ptr(), conf_ptr, rows, k, rank \
+            (int64_t*) out.data_ptr(), conf_ptr, it_ptr, mp_ptr, prob_ptr, seed, rows, k, rank \
         );
     if (gate.dtype() == at::kHalf) { if (pred_cb.dtype() == at::kHalf) { LAUNCH(half, half) } else { LAUNCH(half, __nv_bfloat16) } }
     else                           { if (pred_cb.dtype() == at::kHalf) { LAUNCH(float, half) } else { LAUNCH(float, __nv_bfloat16) } }

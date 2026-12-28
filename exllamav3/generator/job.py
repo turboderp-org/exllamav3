@@ -753,6 +753,7 @@ class Job:
     def receive_logits(
         self,
         logits: torch.Tensor,
+        draft_verify: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ):
         # TODO: (cfg)
         # assert logits.shape[0] == len(self.sequences) == (2 if self.gen_settings.cfg_scale is not None else 1)
@@ -778,12 +779,15 @@ class Job:
         if self.forced_ids is not None and self.new_tokens >= 0:
             next_token = self._pop_forced_token(logits.device)
         else:
+            fwd_kw = {"logit_mask": self.device_logit_mask}
+            if draft_verify is not None and self.new_tokens >= 0 and hasattr(self.sampler, "draft_sample_spec"):
+                fwd_kw["draft_verify"] = draft_verify
             next_token = self.sampler.forward(
                 logits,
                 self.current_device_ids,
                 self.rng.randint(0, (1<<32)-1),
                 self.generator.tokenizer,
-                logit_mask = self.device_logit_mask
+                **fwd_kw,
             )
 
         next_prob, next_k_tokens, next_k_probs = None, None, None

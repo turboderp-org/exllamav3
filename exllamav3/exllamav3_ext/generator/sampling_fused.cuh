@@ -14,6 +14,10 @@
 #define FUSED_SAMPLER_F_TOPP 2
 #define FUSED_SAMPLER_F_MINP 4
 
+// Top-K rejection verification limits / control-block stride
+#define FUSED_SAMPLER_MAX_REJ_K 32
+#define FUSED_SAMPLER_REJ_CTRL_BYTES 320
+
 void fused_sampler
 (
     const at::Tensor& logits,
@@ -31,6 +35,42 @@ void fused_sampler
     float top_p,
     float inv_temp_filter,
     const c10::optional<at::Tensor>& histogram
+);
+
+void fused_rejection_verify
+(
+    const at::Tensor& logits,
+    const c10::optional<at::Tensor>& logit_mask,
+    const c10::optional<at::Tensor>& logit_bitmask,
+    const at::Tensor& draft_ids,
+    const at::Tensor& draft_cands,
+    const at::Tensor& draft_probs,
+    at::Tensor& out,
+    at::Tensor& workspace,
+    at::Tensor& rej_ctrl,
+    int size,
+    float inv_temp,
+    float minp_log,
+    uint32_t random,
+    int mode,
+    int filters,
+    int top_k,
+    float top_p,
+    float inv_temp_filter,
+    const c10::optional<at::Tensor>& histogram
+);
+
+void draft_topk_sample
+(
+    const at::Tensor& unary,
+    const at::Tensor& cands,
+    const at::Tensor& inv_temp,
+    const at::Tensor& minp_log,
+    at::Tensor& out_ids,
+    at::Tensor& out_conf,
+    at::Tensor& out_probs,
+    at::Tensor& out_idx,
+    uint32_t seed
 );
 
 void apply_logit_bitmask

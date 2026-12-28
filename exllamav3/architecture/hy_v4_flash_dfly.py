@@ -548,7 +548,7 @@ class HyV4FlashDFlyModel(Model):
         prev_emb = to_device(params["dfly_seed_emb"], head.device)
         params.pop("draft_embedding", None)
         export = bool(params.get("export_draft_conf"))
-        ids, conf = [], []
+        ids, conf, prob_cols = [], [], []
 
         if self.use_logit_correction:
             lm = target.modules[target.logit_layer_idx]
@@ -562,9 +562,18 @@ class HyV4FlashDFlyModel(Model):
                 logits, lc_low = head.correct_logits(
                     base_logits[:, step : step + 1], slot_h, prev_emb, step, params
                 )
-                if suppress is not None and suppress < logits.shape[-1]:
-                    logits[..., suppress] = float("-inf")
-                step_ids = torch.argmax(logits, dim = -1)
+                ds = params.get("draft_sample")
+                if ds is not None:
+                    from ..generator.sampler.custom import draft_sample_logits
+                    step_ids, step_conf, step_cands, step_probs = draft_sample_logits(
+                        logits, ds, suppress_token_id = suppress,
+                    )
+                    prob_cols.append((step_cands, step_probs))
+                else:
+                    if suppress is not None and suppress < logits.shape[-1]:
+                        logits[..., suppress] = float("-inf")
+                    step_ids = torch.argmax(logits, dim = -1)
+                    step_conf = logits.max(dim = -1).values.float() if export and self.confidence is None else None
                 ids.append(step_ids)
                 if export and self.confidence is not None:
                     conf_in = (
@@ -574,7 +583,7 @@ class HyV4FlashDFlyModel(Model):
                     )
                     conf.append(self.confidence.forward(conf_in, params).float().view(-1, 1))
                 elif export:
-                    conf.append(logits.max(dim = -1).values.float().view(-1, 1))
+                    conf.append(step_conf.float().view(-1, 1))
                 if step + 1 < window:
                     prev_emb = to_device(
                         te.forward(to_device(step_ids, te.device), {}, out_dtype = torch.half),
@@ -585,6 +594,9 @@ class HyV4FlashDFlyModel(Model):
                 h = head.correct(state[:, step + slot_offset : step + slot_offset + 1], prev_emb, params)
                 step_ids = target.lm_head_argmax(h, params)
                 ids.append(step_ids)
+                dp = params.pop("draft_probs", None)
+                if dp is not None:
+                    prob_cols.append(dp)
                 if export and self.confidence is not None:
                     conf.append(self.confidence.forward(h, params).float().view(-1, 1))
                 elif export:
@@ -598,6 +610,11 @@ class HyV4FlashDFlyModel(Model):
                     prev_emb = to_device(prev_emb, head.device)
 
         params.pop("draft_embedding", None)
+        if prob_cols:
+            params["draft_probs"] = (
+                torch.cat([c for c, _ in prob_cols], dim = 1),
+                torch.cat([p for _, p in prob_cols], dim = 1),
+            )
         if export:
             params["draft_conf"] = torch.cat([to_device(c, conf[0].device) for c in conf], dim = 1)
         return torch.cat(ids, dim = 1)

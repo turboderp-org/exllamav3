@@ -402,19 +402,41 @@ class Gemma4AssistantModel(Model):
         state = to_device(state, head.device)
         params["next_target_hidden"] = head.post_projection.forward(state, params, out_dtype = torch.half)
         export = bool(params.get("export_draft_conf"))
+        ds = params.get("draft_sample")
         sh = head.lm_head.sparse_head
         flag = params.get("sparse_head") if sh is not None else None
         if flag is True and sh.ready:
+            if ds is not None and sh.n_active >= 16:
+                from ..generator.sampler.custom import DRAFT_SAMPLE_K, draft_sample_topk
+                unary, cands, row_idx = sh.topk(
+                    state, DRAFT_SAMPLE_K, vocab_size = self.config.vocab_size, return_row_idx = True,
+                )
+                ids, conf, probs, win_idx = draft_sample_topk(unary, cands, ds, return_idx = True)
+                params["draft_probs"] = (cands, probs)
+                if export:
+                    params["draft_conf"] = conf
+                if sh.emb_rows is not None:
+                    win_rows = row_idx.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
+                    params["draft_embedding"] = sh.emb_rows[win_rows]
+                return ids
             ids, conf, emb = sh.argmax(state, embedding = True)
             if export:
                 params["draft_conf"] = conf
             if emb is not None:
                 params["draft_embedding"] = emb
             return ids
-        logits = head.lm_head.forward(state, params)[..., :self.config.vocab_size]
+        logits = head.lm_head.forward(state, params)
         if flag == "probe":
             sparse_ids, _ = sh.argmax(state)
-            sh.record_probe(torch.argmax(logits, dim = -1), sparse_ids)
+            sh.record_probe(torch.argmax(logits[..., :self.config.vocab_size], dim = -1), sparse_ids)
+        if ds is not None:
+            from ..generator.sampler.custom import draft_sample_logits
+            ids, conf, cands, probs = draft_sample_logits(logits, ds, vocab_limit = self.config.vocab_size)
+            params["draft_probs"] = (cands, probs)
+            if export:
+                params["draft_conf"] = conf
+            return ids
+        logits = logits[..., :self.config.vocab_size]
         if export:
             conf, ids = torch.max(logits, dim = -1)
             params["draft_conf"] = conf
