@@ -34,6 +34,7 @@ class AttnArgs(NamedTuple):
     rel_bias: torch.Tensor | None = None    # (bsz, q_len, q_heads, extent) bias on the logit of the key
                                             # `distance` positions back, distance < extent (Inkling2). With it,
                                             # sinks may be per query: (bsz, q_len, q_heads)
+    stage_host: bool = False        # q_cache is in pinned host RAM: the prefill stages chunks of any length
 
     def per_query(self) -> bool:
         """Logit terms that vary per query row; only the functions in dispatch._fns_per_query take them"""

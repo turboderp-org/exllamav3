@@ -26,6 +26,8 @@ from exllamav3.generator.cpu_cache import CPUPageCache
 from exllamav3.modules.attention_fn.dsa_triton import dsa_attn
 from exllamav3.modules.attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union
 
+from testlib.compare import assert_rel_close
+
 
 def _fake_qsa_attn(nkv = 2, hd = 256, idx_hd = 128, cr = 4):
     return SimpleNamespace(
@@ -1341,6 +1343,8 @@ def _build_exl3_attn(directory, device, H = 8, kvh = 2, head_dim = 128, hidden =
 def test_dense_sysmem_prefill_and_decode_bit_exact_vs_vram(tmp_path, device, monkeypatch, bsz, graphed):
     import exllamav3.modules.attn as attn_mod
     monkeypatch.setattr(attn_mod, "_bc_attn_enable", graphed)
+    # A host-resident layer stages every prefill chunk, make the VRAM one do the same
+    monkeypatch.setenv("EXL3_QC_PF_TWO_PASS_MIN_Q", "17")
 
     module = _build_exl3_attn(tmp_path, device)
     n_pages = 12
@@ -1351,8 +1355,8 @@ def test_dense_sysmem_prefill_and_decode_bit_exact_vs_vram(tmp_path, device, mon
     for l in layers:
         l.alloc(device)
 
-    # Prefill on either side of the staging threshold, then decode and draft verification: each shape often enough
-    # for its graph to be captured and replayed, across a page boundary
+    # Prefill, then decode and draft verification: each shape often enough for its graph to be captured and replayed,
+    # across a page boundary
     chunks = [2048, 300, 64, 17] + [16] * 4 + [1] * 4 + [200] + [4] * 4 + [1] * 2
     torch.manual_seed(6)
     bt = torch.randperm(bsz * n_pages, dtype = torch.int32, device = device).view(bsz, n_pages)
@@ -1372,4 +1376,61 @@ def test_dense_sysmem_prefill_and_decode_bit_exact_vs_vram(tmp_path, device, mon
     for l in layers:
         bca = module.bc_attn.get(id(l))
         assert (bool(bca) and (bsz, 1, 0) in bca.slot_widths) == graphed
+        l.free()
+
+
+@torch.inference_mode()
+def test_dense_sysmem_short_prefill_chunks_are_staged(device, monkeypatch):
+    """Below the staging threshold too, a layer in host RAM reads its window over PCIe once per chunk"""
+    from exllamav3.modules.attention_fn import triton_paged
+    from exllamav3.modules.attention_fn.dispatch import attn_dispatch
+    monkeypatch.delenv("EXL3_QC_PF_TWO_PASS_MIN_Q", raising = False)
+    monkeypatch.setenv("EXL3_SDPA_PREFILL", "0")    # this path has a threshold of 9 rows
+
+    total, n_pages = 1500, 8
+    torch.manual_seed(7)
+    bt = torch.randperm(n_pages, dtype = torch.int32, device = device).unsqueeze(0)
+    q = torch.randn((1, total, 8, 128), dtype = torch.half, device = device)
+    k, v = torch.randn((2, 1, total, 2, 128), dtype = torch.half, device = device)
+    vram, host = layers = [
+        CacheLayer_quant(None, _fake_dense_attn(), i, n_pages * PAGE_SIZE, k_bits = 4, v_bits = 4, sysmem = bool(i))
+        for i in range(2)
+    ]
+    for l in layers:
+        l.alloc(device)
+        l.update_kv_direct(torch.zeros((1,), dtype = torch.int32, device = device), bt, k, v, total)
+
+    staged = []
+    real_dequant = ext.dequant_cache_paged_window
+
+    def spy_dequant(qk, *args):
+        staged.append(qk)
+        return real_dequant(qk, *args)
+
+    monkeypatch.setattr(ext, "dequant_cache_paged_window", spy_dequant)
+
+    def run(l, n):
+        """Attention output of the last n rows, and how many times it staged the window"""
+        staged.clear()
+        o = attn_dispatch(
+            q = q[:, -n:], k = k[:, -n:], v = v[:, -n:], cache = l, block_table = bt,
+            cache_seqlens = torch.tensor([total - n], dtype = torch.int32, device = device),
+        )
+        assert all(t is l.qk for t in staged)
+        return o, len(staged)
+
+    # rows, staging passes in VRAM and in host RAM
+    for n, want in ((16, (0, 0)), (17, (0, 1)), (64, (0, 1)), (255, (0, 1)), (256, (1, 1))):
+        (o_vram, n_vram), (o_host, n_host) = run(vram, n), run(host, n)
+        assert (n_vram, n_host) == want, f"{n} rows"
+        if n_vram == n_host:
+            assert torch.equal(o_host, o_vram), f"{n} rows"
+        else:
+            assert_rel_close(o_host, o_vram, 5e-3, f"{n} rows, staged vs direct")
+
+    # EXL3_QC_STAGING=0 stands for no staging scratch at all
+    monkeypatch.setattr(triton_paged, "_qc_staging", 0)
+    (o_vram, n_vram), (o_host, n_host) = run(vram, 64), run(host, 64)
+    assert (n_vram, n_host) == (0, 0) and torch.equal(o_host, o_vram)
+    for l in layers:
         l.free()

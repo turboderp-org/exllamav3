@@ -1,5 +1,6 @@
 import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
+from ...cache.qsa import QSAPlanes
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
 from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
@@ -139,6 +140,7 @@ def attn_dispatch(
     # kernels when possible: new K/V are quantized into the cache up front and never
     # materialized as full fp16 cache-sized temporaries
     q_cache = None
+    stage_host = False
     if cache is not None:
         assert block_table is not None
         assert cache_seqlens is not None
@@ -152,6 +154,7 @@ def attn_dispatch(
             layer.update_kv_direct(cache_seqlens, block_table, k, v, q_len)
             q_cache = layer.get_qkv()
             k_cache, v_cache = None, None
+            stage_host = layer.sysmem and not isinstance(layer, QSAPlanes)
         else:
             k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, window_size if window_size is not None else -1)
     else:
@@ -181,6 +184,7 @@ def attn_dispatch(
         sink_key0 = sink_key0,
         staging_pages = staging_pages,
         rel_bias = rel_bias,
+        stage_host = stage_host,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
