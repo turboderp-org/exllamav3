@@ -46,8 +46,8 @@ INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 # INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
 INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
-# Decode attention over a quantized K/V cache on CUDA: the kernel in exllamav3_ext/paged_attn_quant.cuh instead of Triton's. 1: sm_120,
-# where it was measured; 2: any sm_90 or later; 0: off
+# Attention over a quantized K/V cache on CUDA: the kernels in exllamav3_ext/paged_attn_quant.cuh (decode) and paged_attn_tiles.cuh
+# (prefill) instead of Triton's. 1: sm_120, where they were measured; 2: any sm_90 or later; 0: off
 CUDA_PAGED_QUANT = int(_env("EXL3_CUDA_PAGED_QUANT", 1, 0))
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
