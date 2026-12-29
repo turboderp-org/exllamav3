@@ -364,6 +364,13 @@ Prefill strategy for MLA layers: `mha` up-projects past latent tiles from the co
 and attends in MHA form (~2.8× fewer FLOPs per query-past pair); `absorbed` restores the
 single-kernel absorbed-form prefill for A/B testing.
 
+### `EXL3_CUDA_PAGED_QUANT` (default: `1`; CUDA)
+
+Decode attention over a quantized K/V cache (`head_dim` 128 or 256, 2 to 8 bits, no sliding window) uses the CUDA
+Flash-Decoding split kernel in `paged_attn_quant.cuh` instead of the Triton one. It is compiled per shape by NVRTC, which
+torch ships, on first use. `1` uses it on `sm_120`, where it was measured, `2` on `sm_90` and later, `0` never. Other
+shapes always use Triton, and so does everything if NVRTC cannot be loaded.
+
 ## EXL3 GEMM / GEMV
 
 ### `EXL3_GEMV` (default: `1`)
