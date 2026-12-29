@@ -83,7 +83,11 @@ class Inkling2VisionEmbedder(Module):
         y = self.patch_embedding.forward(x.half(), params, out_dtype = torch.half).float()
         indices = get_for_device(params, "bilinear_indices", self.device)
         weights = get_for_device(params, "bilinear_weights", self.device)
-        y += (table[indices].float() * weights[:, :, None]).sum(0).unsqueeze(0)
+        # One corner at a time: gathering all four at once takes 4x the fp32 scratch
+        pos_emb = table[indices[0]].float() * weights[0][:, None]
+        for c in range(1, indices.shape[0]):
+            pos_emb += table[indices[c]].float() * weights[c][:, None]
+        y += pos_emb.unsqueeze(0)
         head = (cls.float() + cls_pos.float()).view(1, 1, -1).expand(y.shape[0], 1, -1)
         y = torch.cat((head, y), dim = 1)
         return to2(y, out_dtype, self.out_dtype)

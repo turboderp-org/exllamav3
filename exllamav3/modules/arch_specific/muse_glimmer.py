@@ -93,7 +93,10 @@ class MuseGlimmerVisionPatchEmbedder(Module):
         bilinear_indices = get_for_device(params, "bilinear_indices", self.device)
         bilinear_weights = get_for_device(params, "bilinear_weights", self.device)
         table = self.position_embedding_table
-        pos_emb = (table[bilinear_indices].float() * bilinear_weights[:, :, None]).sum(0)
+        # One corner at a time: gathering all four at once takes 4x the fp32 scratch
+        pos_emb = table[bilinear_indices[0]].float() * bilinear_weights[0][:, None]
+        for c in range(1, bilinear_indices.shape[0]):
+            pos_emb += table[bilinear_indices[c]].float() * bilinear_weights[c][:, None]
         y += pos_emb.unsqueeze(0)
 
         # Reorder sequence for window attention, and the rotary grid along with it
