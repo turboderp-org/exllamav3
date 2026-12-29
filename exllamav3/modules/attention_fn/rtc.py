@@ -48,3 +48,28 @@ def compile_image(paths: list[str], defines: dict, options: list[str]) -> bytes:
         return read("GetCodeSize", "GetCode") if ROCM else read("GetCUBINSize", "GetCUBIN")
     finally:
         call("DestroyProgram", ctypes.byref(program))
+
+
+class Kernel:
+    """A compiled kernel to launch from Python on the current stream (ext.TritonKernel is the form BC_Attention launches)"""
+
+    def __init__(self, image: bytes, name: str, num_warps: int, shared_bytes: int):
+        self.lib, self.num_warps, self.shared_bytes = _lib("nvcuda.dll", "libcuda.so.1"), num_warps, shared_bytes
+        self.prefix, module, self.fn = "hip" if ROCM else "cu", ctypes.c_void_p(), ctypes.c_void_p()
+        self._call("ModuleLoadData", ctypes.byref(module), image)
+        self._call("ModuleGetFunction", ctypes.byref(self.fn), module, name.encode())
+        if not ROCM and shared_bytes > 48 * 1024:
+            self._call("FuncSetAttribute", self.fn, 8, shared_bytes)   # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+
+    def _call(self, name: str, *args):
+        if error := getattr(self.lib, self.prefix + name)(*args):
+            raise RuntimeError(f"{self.prefix}{name} failed with error {error}")
+
+    def launch(self, grid: tuple[int, int, int], args: list):
+        """args: tensors and 32-bit integers"""
+        values = [ctypes.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor) else ctypes.c_int(a) for a in args]
+        self._call(
+            "ModuleLaunchKernel" if ROCM else "LaunchKernel", self.fn, *grid, 32 * self.num_warps, 1, 1, self.shared_bytes,
+            ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),
+            (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values)), None,
+        )
