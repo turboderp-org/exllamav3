@@ -77,8 +77,10 @@ class Qwen3VLPosEmbedding(Module):
         weight_tensor = torch.tensor(
             weight_list, dtype = self.embedding.weight.dtype, device = self.embedding.weight.device
         )
-        pos_embeds = self.embedding(idx_tensor) * weight_tensor[:, :, None]
-        patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
+        # One corner at a time: gathering all four at once takes 4x the scratch
+        patch_pos_embeds = self.embedding(idx_tensor[0]) * weight_tensor[0][:, None]
+        for c in range(1, idx_tensor.shape[0]):
+            patch_pos_embeds += self.embedding(idx_tensor[c]) * weight_tensor[c][:, None]
 
         patch_pos_embeds = patch_pos_embeds.split([h * w for h, w in zip(grid_hs, grid_ws)])
 
