@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from . import rdna4_prefill
 from .common import AttnArgs, get_non_causal_span_arglist
 from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder, device_capability
 from ...util.backend import ROCM, gfx_arch, attn_decode_config
@@ -3170,6 +3171,16 @@ def paged_attn_triton_prefill(
     staging_slices = None
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
+        if (
+            _qc_staging == 1 and rdna4_prefill.serves(q.device, head_dim, qck, qcv) and new_kv_mode == 0 and k is None and causal and kv_append_len == q_len
+            and window_left < 0 and window_right < 0 and not softcap and sinks is None and rel_bias is None
+            and block_m is None and block_n is None and num_warps is None and num_stages is None and num_splits is None
+        ):
+            with torch.cuda.device(q.device):
+                done = rdna4_prefill.prefill(q, k_cache, v_cache, k_scales, v_scales, block_table, cache_seqlens, qck, qcv,
+                                          n_kv_heads, softmax_scale, max_kv_len, out)
+            if done is not None:
+                return done
         h32 = _get_h32(q.device)
 
         # Two-pass quantized-cache prefill: dequantize the referenced window once into a compact
