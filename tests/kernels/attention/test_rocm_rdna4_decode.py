@@ -1,0 +1,85 @@
+"""
+The RDNA4 HIP split kernel for decode attention over a quantized K/V cache (rocm/attn_decode_rdna4.cuh) against the
+eager Triton path, through a whole Attention module with synthetic EXL3 weights: same cache contents, same input. Both
+round to 16 bits at different places, so single outputs differ by a rounding step or two; the error is taken over the output.
+"""
+import pytest
+import torch
+
+import exllamav3.modules.attn as attn_mod
+from exllamav3.constants import PAGE_SIZE
+from exllamav3.modules.attention_fn import rdna4_decode
+from testlib import exl3
+from testlib.checkpoint import module_config
+from testlib.graph import _rfn
+from testlib.parity import mutated
+
+pytestmark = pytest.mark.rocm_only
+MAX_TOKENS = 32768
+
+
+def make_attn(tmp_path, device, head_dim, n_kv, group, bits):
+    from exllamav3.cache import CacheLayer_quant
+    from exllamav3.modules import Attention, Linear
+    hidden, gen, tensors = 1024, exl3.generator(1), {}
+    sizes = dict(q_proj = (hidden, n_kv * group * head_dim), k_proj = (hidden, n_kv * head_dim),
+                 v_proj = (hidden, n_kv * head_dim), o_proj = (n_kv * group * head_dim, hidden))
+    for name, (k, n) in sizes.items():
+        tensors |= exl3.checkpoint_tensors(f"attn.{name}", k, n, 4, gen)
+    config = module_config(tensors, tmp_path)
+    attn = Attention(config, "attn", 0, hidden, head_dim, n_kv * group, n_kv, None,
+                     **{name: Linear(config, f"attn.{name}", k, n) for name, (k, n) in sizes.items()})
+    config.stc.begin_deferred_load()
+    attn.load(device)
+    config.stc.end_deferred_load()
+    config.stc.close()
+    layer = CacheLayer_quant(config, attn, cache_id = 0, max_num_tokens = MAX_TOKENS, k_bits = bits[0], v_bits = bits[1])
+    layer.alloc(device)
+    return attn, layer
+
+
+def fill(layer, spread, seed):
+    """Any bit pattern is a valid payload. A large spread makes the attention sharp, and as the pages differ in scale the
+    highest score then jumps along the way, which makes the kernel rescale its running sums"""
+    torch.cuda.manual_seed_all(seed)
+    for t in vars(layer).values():
+        if isinstance(t, torch.Tensor):
+            t.copy_(torch.rand_like(t) * torch.rand_like(t[:, :1, :1]) * spread) if t.is_floating_point() else t.random_(-2 ** 31, 2 ** 31 - 1)
+
+
+@pytest.mark.parametrize("head_dim, n_kv, group, bits", [
+    (256, 4, 6, (6, 5)), (256, 4, 6, (8, 8)), (256, 2, 8, (4, 4)), (256, 2, 8, (7, 3)),
+    (128, 8, 4, (6, 5)), (128, 8, 4, (5, 2)), (128, 2, 16, (8, 8)), (128, 2, 16, (4, 4)),
+])
+@torch.inference_mode()
+def test_against_triton(device, tmp_path, head_dim, n_kv, group, bits):
+    if not rdna4_decode.serves(device, head_dim, *bits, 16):
+        pytest.skip("needs an RDNA4 device")
+    attn, layer = make_attn(tmp_path, device, head_dim, n_kv, group, bits)
+    rdna4_decode._kernels.clear()
+    errs = []
+    pages = torch.randperm(MAX_TOKENS // PAGE_SIZE, device = device, dtype = torch.int32)
+    for bsz, q_len, past, spread in [
+        *((1, r, p, s) for r in (1, 2, 4, 5, 8) for p, s in ((1, 0.5), (255, 0.5), (256, 4.0), (9000, 0.01), (9000, 40.0), (30001, 1.0))),
+        *((2, r, p, 0.3) for r in (1, 3, 5) for p in (3, 9001)),        # the second sequence is half as long: empty splits
+    ]:
+        x = (torch.randn(bsz, q_len, attn.hidden_size, generator = exl3.generator(past + q_len)) * 0.02).half().to(device)
+        used = -(-(past + q_len) // PAGE_SIZE)
+        lens = torch.tensor([past // (b + 1) for b in range(bsz)], dtype = torch.int32)
+
+        def run(bc):
+            fill(layer, spread, past)
+            with mutated([attn_mod], "_bc_attn_enable", bc):
+                for _ in range(2):      # the second step replays the slot
+                    y = attn.forward(x, dict(attn_mode = "flash_attn", cache = layer, block_table = pages[: bsz * used].view(bsz, used),
+                                             cache_seqlens = lens, positions = lens.clone(), causal = True, batch_shape = (bsz, MAX_TOKENS // bsz)))
+            return y.float().cpu()
+
+        ref = run(False)
+        out = run(True)
+        err = _rfn(out, ref)
+        errs.append(err)
+        assert out.isfinite().all() and err < 1.5e-3, f"bsz {bsz}, q_len {q_len}, past {past}, spread {spread}: {err:.1e}"
+    assert len(rdna4_decode._kernels) == 6 and None not in rdna4_decode._kernels.values()    # one per q_len, all compiled
+    print(f"largest error {max(errs):.1e}")
+    attn.unload()
