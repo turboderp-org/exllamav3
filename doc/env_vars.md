@@ -366,10 +366,12 @@ single-kernel absorbed-form prefill for A/B testing.
 
 ### `EXL3_CUDA_PAGED_QUANT` (default: `1`; CUDA)
 
-Decode attention over a quantized K/V cache (`head_dim` 128 or 256, 2 to 8 bits, no sliding window) uses the CUDA
-Flash-Decoding split kernel in `paged_attn_quant.cuh` instead of the Triton one. It is compiled per shape by NVRTC, which
-torch ships, on first use. `1` uses it on `sm_120`, where it was measured, `2` on `sm_90` and later, `0` never. Other
-shapes always use Triton, and so does everything if NVRTC cannot be loaded.
+Attention over a quantized K/V cache (`head_dim` 128 or 256, 2 to 8 bits, no sliding window) uses CUDA kernels instead of
+the Triton ones: `paged_attn_quant.cuh`, a Flash-Decoding split kernel, for decode, and `paged_attn_tiles.cuh`, which
+unpacks the cache in windows of `EXL3_QC_STAGING_PAGES`, for prefill (with `EXL3_QC_STAGING=1`) once more than 512 tokens
+are visible. They are compiled
+per shape by NVRTC, which torch ships, on first use. `1` uses them on `sm_120`, where they were measured, `2` on `sm_90` and
+later, `0` never. Other shapes always use Triton, and so does everything if NVRTC cannot be loaded.
 
 ## EXL3 GEMM / GEMV
 
