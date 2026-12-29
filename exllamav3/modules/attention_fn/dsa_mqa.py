@@ -15,19 +15,26 @@ Scores are recomputed per column block. Packed pools (QC > 0) work in upstream's
 tiles are rotated per 32-group on the latent columns, decode partials stay rotated (the combine rotates back), and
 the prefill epilogue rotates back itself.
 
-Decode grid contract (dsv4_attn.cpp / dsa_attn): (rows * H / BLOCK_H, n_splits), BLOCK_H being the combine's head
-block; a program reads its index modulo H / BLOCK_H as (head group, column block) with (H / HP) * (D / BD) ==
-H / BLOCK_H. m / l are identical in every column block of a head group; column block 0 writes them. The prefill
-kernel takes one program per (query row, head group, column block).
+Decode grid contract (dsv4_attn.cpp / dsa_attn): (rows * cdiv(H, BLOCK_H), n_splits), BLOCK_H being the combine's
+head block; a program reads its index modulo HB_C as (head group, column block) with NHG * (D_out / BD) == HB_C and
+NHG * HP <= HB_C * BLOCK_H. m / l are identical in every column block of a head group; column block 0 writes them.
+The prefill kernel takes one program per (query row, head group, column block).
 
-Not covered (the callers keep the upstream kernels): Q_SPLIT and OUT_LATENT (DSA on MLA), non-power-of-two D,
-head counts the tiling does not divide, D_r == 0.
+Q_SPLIT + OUT_LATENT (DSA on MLA, e.g. Hy4.1-flash / GLM-5.2) is supported with streamed split-q scoring over
+head-major q_c and token-major q_r, optional tail masking (offs_h < H) for non-power-of-two head counts (e.g.
+head-split TP ranks), and HP * BD <= 16384 prefill tiling at 8 warps so RDNA stays at zero scratch spill.
+
+Not covered (the callers keep the upstream kernels): non-power-of-two D_out, D_r == 0, non-MLA shapes where the
+tiling does not divide H, and Q_SPLIT combined with sliding windows / derotation / HPG > 0.
 """
 
+import os
 import triton
 import triton.language as tl
 
 from .triton_paged import _rot_h32
+
+DSA_MQA_MLA = os.environ.get("EXL3_DSA_MQA_MLA", "1") != "0"
 
 
 @triton.jit
@@ -160,6 +167,38 @@ def _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
 
 
 @triton.jit
+def _pool_scores_split(q_c_rows, q_r_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0, valid_h,
+                       D_c: tl.constexpr, D_r: tl.constexpr,
+                       QC: tl.constexpr, HP: tl.constexpr, BN: tl.constexpr,
+                       KC: tl.constexpr, KSTAGES: tl.constexpr, HAS_HEAD_TAIL: tl.constexpr):
+    """Streamed score dot product for Q_SPLIT=1 (head-major q_c, token-major q_r)."""
+    scores = tl.zeros((HP, BN), tl.float32)
+    for kc in tl.range(0, D_c, KC, num_stages = KSTAGES):
+        kcols = kc + kcols0
+        if HAS_HEAD_TAIL:
+            qk = tl.load(q_c_rows + kcols[None, :], mask = valid_h[:, None], other = 0.0)
+        else:
+            qk = tl.load(q_c_rows + kcols[None, :])
+        if QC > 0:
+            qk = _rot_h32(qk, h32, HP, KC)
+        k = _pool_c_tile(pool_c, pool_s, tok, in_range, kcols, kc, D_c, QC, KC)
+        scores = tl.dot(qk, tl.trans(k), acc = scores)
+    if D_r > 0:
+        KC_R: tl.constexpr = KC if D_r >= KC else D_r
+        rcols0 = tl.arange(0, KC_R)
+        for kc in tl.range(0, D_r, KC_R, num_stages = KSTAGES):
+            rcols = kc + rcols0
+            if HAS_HEAD_TAIL:
+                qk = tl.load(q_r_rows + rcols[None, :], mask = valid_h[:, None], other = 0.0)
+            else:
+                qk = tl.load(q_r_rows + rcols[None, :])
+            k = tl.load(pool_r + tok[:, None] * D_r + rcols[None, :],
+                        mask = in_range[:, None], other = 0.0)
+            scores = tl.dot(qk, tl.trans(k), acc = scores)
+    return scores
+
+
+@triton.jit
 def _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e):
     scores = scores * scale_log2e
     scores = tl.where(in_range[None, :], scores, -float("inf"))
@@ -198,8 +237,8 @@ def _dsa_decode_mqa_kernel(
     MULTIROW: tl.constexpr = 0,
     DEBUG_BOUNDS: tl.constexpr = 0,
     DEBUG_PAGES: tl.constexpr = 0,
-    Q_SPLIT: tl.constexpr = 0,     # must be 0
-    OUT_LATENT: tl.constexpr = 0,  # must be 0
+    Q_SPLIT: tl.constexpr = 0,
+    OUT_LATENT: tl.constexpr = 0,
     QC: tl.constexpr = 0,
     HP: tl.constexpr = 32,         # heads per program (MMA M)
     BD: tl.constexpr = 256,        # output columns per program
@@ -207,10 +246,17 @@ def _dsa_decode_mqa_kernel(
     KSTAGES: tl.constexpr = 1,     # software-pipeline depth of the KC loop
 ):
     D: tl.constexpr = D_c + D_r
-    HB_C: tl.constexpr = H // BLOCK_H
-    NDB: tl.constexpr = D // BD
-    tl.static_assert((H // HP) * NDB == HB_C)
-    tl.static_assert(Q_SPLIT == 0 and OUT_LATENT == 0)
+    D_out: tl.constexpr = D_c if OUT_LATENT else D
+    HB_C: tl.constexpr = (H + BLOCK_H - 1) // BLOCK_H
+    NHG: tl.constexpr = (H + HP - 1) // HP
+    NDB: tl.constexpr = D_out // BD
+    HAS_HEAD_TAIL: tl.constexpr = H % HP != 0
+    tl.static_assert(NHG * NDB == HB_C)
+    tl.static_assert(NHG * HP <= HB_C * BLOCK_H)
+    tl.static_assert(not Q_SPLIT or not HAS_WINDOW)
+    if HAS_HEAD_TAIL:
+        tl.static_assert(Q_SPLIT != 0)
+        tl.static_assert(OUT_LATENT != 0)
 
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -223,13 +269,14 @@ def _dsa_decode_mqa_kernel(
     if MULTIROW:
         job = row // SEQ
         loc = row % SEQ
-        q_pos0 = tl.load(q_pos0 + job)
-        win_floor = tl.load(win_floor + job)
-        ring_beg = tl.load(ring_beg + job)
-        pool_len = tl.load(pool_len + job)
-        k_len = tl.load(k_len + job)
-        slot = tl.load(slot_ids + job)
-        ring = ring + slot.to(tl.int64) * ring_stride
+        if not Q_SPLIT:
+            q_pos0 = tl.load(q_pos0 + job)
+            win_floor = tl.load(win_floor + job)
+            ring_beg = tl.load(ring_beg + job)
+            pool_len = tl.load(pool_len + job)
+            k_len = tl.load(k_len + job)
+            slot = tl.load(slot_ids + job)
+            ring = ring + slot.to(tl.int64) * ring_stride
         bt_row = job
         cbase = job * SEQ
     else:
@@ -238,6 +285,7 @@ def _dsa_decode_mqa_kernel(
         bt_row = row
 
     offs_h = hgrp * HP + tl.arange(0, HP)
+    valid_h = offs_h < H
     c0 = dblk * BD
     vcols = c0 + tl.arange(0, BD)
 
@@ -260,7 +308,14 @@ def _dsa_decode_mqa_kernel(
             tl.store(ws_ml + base * 2 + 1, tl.zeros((HP,), tl.float32))
         return
 
-    q_rows = q + (row * H + offs_h)[:, None] * D
+    if Q_SPLIT:
+        q_c_rows = q + (offs_h * ring_stride + row)[:, None] * D_c
+        q_r_rows = ring + (row * H + offs_h)[:, None] * D_r
+        q_rows = q_c_rows
+    else:
+        q_rows = q + (row * H + offs_h)[:, None] * D
+        q_c_rows = q_rows
+        q_r_rows = q_rows
     kcols0 = tl.arange(0, KC)
     LOG2E: tl.constexpr = 1.4426950408889634
     scale_log2e = scale * LOG2E
@@ -356,9 +411,16 @@ def _dsa_decode_mqa_kernel(
                     tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_mqa: entry idx >= pool_len")
                     tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_mqa: pool page OOB")
                 tok = phys.to(tl.int64) * page_size + idx_s % page_size
-            scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
-                                  D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
-            v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
+            if Q_SPLIT:
+                scores = _pool_scores_split(q_c_rows, q_r_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0, valid_h,
+                                            D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES, HAS_HEAD_TAIL)
+            else:
+                scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
+                                      D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
+            if OUT_LATENT:
+                v = _pool_c_tile(pool_c, pool_s, tok, in_range, vcols, c0, D_c, QC, BD)
+            else:
+                v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
             m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
 
     # Partials in the combine's layout: ((row * HB_C + h // BLOCK_H) * S + split) * BLOCK_H
@@ -368,7 +430,7 @@ def _dsa_decode_mqa_kernel(
     if dblk == 0:
         tl.store(ws_ml + base * 2, m_state)
         tl.store(ws_ml + base * 2 + 1, l)
-    tl.store(ws_acc + base[:, None] * D + vcols[None, :], acc)
+    tl.store(ws_acc + base[:, None] * D_out + vcols[None, :], acc)
 
 
 
@@ -402,8 +464,8 @@ def _dsa_prefill_mqa_kernel(
     NC_BLOCK: tl.constexpr = 0,
     NC_CHUNK: tl.constexpr = 0,
     NC_HIST: tl.constexpr = 0,
-    Q_SPLIT: tl.constexpr = 0,     # must be 0
-    OUT_LATENT: tl.constexpr = 0,  # must be 0
+    Q_SPLIT: tl.constexpr = 0,
+    OUT_LATENT: tl.constexpr = 0,
     QC: tl.constexpr = 0,
     HP: tl.constexpr = 32,         # heads per program (MMA M)
     BD: tl.constexpr = 256,        # output columns per program
@@ -411,9 +473,14 @@ def _dsa_prefill_mqa_kernel(
     KSTAGES: tl.constexpr = 1,
 ):
     D: tl.constexpr = D_c + D_r
-    NHG: tl.constexpr = H // HP
-    NDB: tl.constexpr = D // BD
-    tl.static_assert(Q_SPLIT == 0 and OUT_LATENT == 0)
+    D_out: tl.constexpr = D_c if OUT_LATENT else D
+    NHG: tl.constexpr = (H + HP - 1) // HP
+    NDB: tl.constexpr = D_out // BD
+    HAS_HEAD_TAIL: tl.constexpr = H % HP != 0
+    tl.static_assert(not Q_SPLIT or (not HAS_WINDOW and not DEROTATE and HPG == 0))
+    if HAS_HEAD_TAIL:
+        tl.static_assert(Q_SPLIT != 0)
+        tl.static_assert(OUT_LATENT != 0)
 
     pid = tl.program_id(0)
     row = pid // (NHG * NDB)
@@ -422,15 +489,26 @@ def _dsa_prefill_mqa_kernel(
     dblk = sub % NDB
 
     offs_h = hgrp * HP + tl.arange(0, HP)
+    valid_h = offs_h < H
     c0 = dblk * BD
     vcols = c0 + tl.arange(0, BD)
-    q_rows = q + (row * H + offs_h)[:, None] * D
+    if Q_SPLIT:
+        q_c_rows = q + (offs_h * R + row)[:, None] * D_c
+        q_r_rows = ring + (row * H + offs_h)[:, None] * D_r
+        q_rows = q_c_rows
+    else:
+        q_rows = q + (row * H + offs_h)[:, None] * D
+        q_c_rows = q_rows
+        q_r_rows = q_rows
     kcols0 = tl.arange(0, KC)
 
     LOG2E: tl.constexpr = 1.4426950408889634
     scale_log2e = scale * LOG2E
     if HAS_SINKS:
-        m_state = tl.load(sinks + offs_h) * LOG2E
+        if HAS_HEAD_TAIL:
+            m_state = tl.load(sinks + offs_h, mask = valid_h, other = -float("inf")) * LOG2E
+        else:
+            m_state = tl.load(sinks + offs_h) * LOG2E
         l = tl.full((HP,), 1.0, tl.float32)
     else:
         m_state = tl.full((HP,), -float("inf"), tl.float32)
@@ -527,9 +605,16 @@ def _dsa_prefill_mqa_kernel(
                     tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_prefill: entry idx >= pool_len")
                     tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_prefill: pool page OOB")
                 tok = phys.to(tl.int64) * page_size + idx_s % page_size
-            scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
-                                  D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
-            v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
+            if Q_SPLIT:
+                scores = _pool_scores_split(q_c_rows, q_r_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0, valid_h,
+                                            D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES, HAS_HEAD_TAIL)
+            else:
+                scores = _pool_scores(q_rows, pool_c, pool_r, pool_s, h32, tok, in_range, kcols0,
+                                      D, D_c, D_r, QC, HP, BLOCK_N, KC, KSTAGES)
+            if OUT_LATENT:
+                v = _pool_c_tile(pool_c, pool_s, tok, in_range, vcols, c0, D_c, QC, BD)
+            else:
+                v = _pool_tile(pool_c, pool_r, pool_s, tok, in_range, vcols, c0, D_c, D_r, QC, BD)
             m_state, l, acc = _softmax_step(scores, in_range, m_state, l, acc, v, scale_log2e)
 
     # Epilogue: normalize, rotate packed-pool columns back, de-rotate the rope pairs, store
@@ -553,11 +638,17 @@ def _dsa_prefill_mqa_kernel(
             o_e, o_o = tl.split(tl.reshape(o, (HP, BD // 2, 2)))
             o = tl.interleave(o_e * cos - o_o * sin, o_o * cos + o_e * sin)
 
-    if HPG > 0:
-        base_h = (offs_h // HPG) * (R * HPG * D) + row * (HPG * D) + (offs_h % HPG) * D
+    if OUT_LATENT:
+        if HAS_HEAD_TAIL:
+            tl.store(out + (offs_h * R + row)[:, None] * D_c + vcols[None, :], o.to(tl.float16), mask = valid_h[:, None])
+        else:
+            tl.store(out + (offs_h * R + row)[:, None] * D_c + vcols[None, :], o.to(tl.float16))
     else:
-        base_h = (row * H + offs_h) * D
-    tl.store(out + base_h[:, None] + vcols[None, :], o.to(tl.float16))
+        if HPG > 0:
+            base_h = (offs_h // HPG) * (R * HPG * D) + row * (HPG * D) + (offs_h % HPG) * D
+        else:
+            base_h = (row * H + offs_h) * D
+        tl.store(out + base_h[:, None] + vcols[None, :], o.to(tl.float16))
 
 
 # Production tilings (see the kernels): the decode split kernel and the one-shot prefill kernel
@@ -576,15 +667,31 @@ PREFILL_KC = 32
 PREFILL_BLOCK_N = 64
 PREFILL_BLOCK_W = 64
 PREFILL_WARPS = 16
+PREFILL_WARPS_MLA = 8       # MLA (HP * BD == 16384): 8 warps avoids scratch spill
+PREFILL_WARPS_MLA_16 = 4    # MLA (HP == 16, HP * BD <= 8192): 4 warps doubles CU occupancy
 PREFILL_KSTAGES = 1
 
 
-def _decode_tiling(H, D, block_h, hp):
+def prefill_warps(q_split: bool, t) -> int:
+    if not q_split:
+        return PREFILL_WARPS
+    return PREFILL_WARPS_MLA_16 if t[0] <= 16 else PREFILL_WARPS_MLA
+
+
+def _decode_tiling(H, D, block_h, hp, allow_tail = False):
     """(HP, BD) for a combine head block, or None when the decode kernel cannot tile the shape"""
-    if D & (D - 1) or H % block_h or hp > H or H % hp:
+    if D & (D - 1) or hp & (hp - 1) or hp < 16:
         return None
-    hb_c = H // block_h
-    nhg = H // hp
+    if not allow_tail:
+        if H % block_h or hp > H or H % hp:
+            return None
+        hb_c = H // block_h
+        nhg = H // hp
+    else:
+        hb_c = (H + block_h - 1) // block_h
+        nhg = (H + hp - 1) // hp
+        if nhg * hp > hb_c * block_h:
+            return None
     if hb_c % nhg:
         return None
     ndb = hb_c // nhg
@@ -595,14 +702,26 @@ def _decode_tiling(H, D, block_h, hp):
 
 def decode_eligible(consts: dict):
     """(HP, BD) when a _dsa_attn_split_kernel constexpr set (with its BLOCK_H) can run on the MQA decode kernel"""
-    if consts.get("Q_SPLIT", 0) or consts.get("OUT_LATENT", 0):
-        return None
+    q_split = bool(consts.get("Q_SPLIT", 0))
+    out_latent = bool(consts.get("OUT_LATENT", 0))
+    if q_split or out_latent:
+        if not DSA_MQA_MLA or not (q_split and out_latent) or consts.get("HAS_WINDOW", False):
+            return None
     H, D_c, D_r = consts["H"], consts["D_c"], consts["D_r"]
+    D_out = D_c if out_latent else (D_c + D_r)
     if D_r <= 0 or (consts.get("QC", 0) and D_c % 32):
         return None
-    for hp in (min(DECODE_HP, H), 16):
-        if hp <= H:
-            t = _decode_tiling(H, D_c + D_r, consts["BLOCK_H"], hp)
+    if q_split and (D_c % DECODE_KC or (D_r & (D_r - 1)) or D_r < 16):
+        return None
+    allow_tail = q_split and out_latent
+    if allow_tail:
+        hp_max = min(DECODE_HP, max(16, triton.next_power_of_2(H)))
+        candidates = (hp_max, 16) if hp_max != 16 else (16,)
+    else:
+        candidates = (min(DECODE_HP, H), 16)
+    for hp in candidates:
+        if allow_tail or hp <= H:
+            t = _decode_tiling(H, D_out, consts["BLOCK_H"], hp, allow_tail = allow_tail)
             if t is not None:
                 return t
     return None
@@ -618,15 +737,27 @@ def decode_consts(consts: dict, t) -> dict:
 
 def prefill_eligible(consts: dict):
     """(HP, BD) when a _dsa_attn_kernel constexpr set can run on the MQA prefill kernel"""
-    if consts.get("Q_SPLIT", 0) or consts.get("OUT_LATENT", 0):
-        return None
+    q_split = bool(consts.get("Q_SPLIT", 0))
+    out_latent = bool(consts.get("OUT_LATENT", 0))
+    if q_split or out_latent:
+        if (not DSA_MQA_MLA or not (q_split and out_latent) or consts.get("HAS_WINDOW", False)
+                or consts.get("DEROTATE", False) or consts.get("HPG", 0)):
+            return None
     H, D_c, D_r = consts["H"], consts["D_c"], consts["D_r"]
-    D = D_c + D_r
-    if D_r <= 0 or D & (D - 1) or (consts.get("QC", 0) and D_c % 32):
+    D_out = D_c if out_latent else (D_c + D_r)
+    if D_r <= 0 or D_out & (D_out - 1) or (consts.get("QC", 0) and D_c % 32):
         return None
-    hp = min(PREFILL_HP, H)
-    bd = min(PREFILL_BD, D)
-    if H % hp or hp < 16 or D % bd or bd % 32 or D % PREFILL_KC:
+    if q_split and (D_c % PREFILL_KC or (D_r & (D_r - 1)) or D_r < 16):
+        return None
+    allow_tail = q_split and out_latent
+    hp = min(PREFILL_HP, max(16, triton.next_power_of_2(H))) if allow_tail else min(PREFILL_HP, H)
+    if hp & (hp - 1):
+        return None
+    # Keep HP * BD <= 16384 for MLA (Q_SPLIT/OUT_LATENT) so RDNA4 stays at 0 scratch spill
+    # (H=64 -> HP=64, BD=256; H=32/22/20 -> HP=32, BD=512; H=16/12/8 -> HP=16, BD=512)
+    bd_cap = max(128, 16384 // hp) if q_split else PREFILL_BD
+    bd = min(PREFILL_BD, bd_cap, D_out)
+    if (not allow_tail and H % hp) or hp < 16 or D_out % bd or bd % 32 or (not q_split and (D_c + D_r) % PREFILL_KC):
         return None
     return hp, bd
 

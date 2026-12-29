@@ -1,5 +1,6 @@
 import torch
-from ...util.backend import ROCM, DSA_SPLIT_WARPS
+from ...util.backend import ROCM, DSA_SPLIT_WARPS, DSA_MQA
+from . import dsa_mqa
 from ...util.device_copy import to_device
 
 from ...ext import exllamav3_ext as ext
@@ -560,6 +561,13 @@ class BCMLA:
                 dsa_ladder = ((32, 32, 2), (32, 32, 1), (16, 32, 2))
             else:
                 dsa_ladder = ((16, 32, 2),)
+            mqa_probe = dsa_mqa.decode_eligible(dict(
+                H = H, D_c = D_c, D_r = D_r, BLOCK_H = dsa_mqa.DECODE_BLOCK_H,
+                HAS_WINDOW = False, Q_SPLIT = 1, OUT_LATENT = 1,
+                QC = self.k_bits if self.quant else 0,
+            )) if DSA_MQA else None
+            if mqa_probe is not None:
+                dsa_ladder = ((dsa_mqa.DECODE_BLOCK_H, dsa_mqa.DECODE_BLOCK_N, 1),) + dsa_ladder
 
             split_pr32 = ROCM if regime == 2 else pr32
             for idx_cfg, (bh, bn, ns) in enumerate(dsa_ladder):
@@ -583,9 +591,18 @@ class BCMLA:
                     QC = self.k_bits if self.quant else 0,
                 )
                 try:
-                    # ROCm: 8 warps spill far less to scratch on these parts
-                    k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, ns,
-                                                  pointer_range_32 = split_pr32)
+                    mqa = mqa_probe if (idx_cfg == 0 and mqa_probe is not None) else None
+                    if mqa is not None:
+                        sig_mqa = sig_s | {n: "constexpr" for n in ("HP", "BD", "KC", "KSTAGES")}
+                        k_dsa_split = _compile_kernel(
+                            dev, dsa_mqa._dsa_decode_mqa_kernel, sig_mqa,
+                            dsa_mqa.decode_consts(consts_s, mqa), dsa_mqa.DECODE_WARPS, 1,
+                            pointer_range_32 = split_pr32,
+                        )
+                    else:
+                        # ROCm: 8 warps spill far less to scratch on these parts
+                        k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, ns,
+                                                      pointer_range_32 = split_pr32)
                     k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
                                                     pointer_range_32 = ROCM)
                     BLOCK_H = bh

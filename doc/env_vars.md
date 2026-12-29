@@ -217,6 +217,14 @@ way in the top-k regime: six to eight GEMV launches collapse into two. A/B switc
 eager path only; the graphed path (`EXL3_BC_DSA`) builds its own fan and is not affected.
 Layers whose projections mix quantization formats or bitrates decline the fan by themselves.
 
+### `EXL3_DSA_MQA_MLA` (default: `1`)
+
+ROCm: enable the zero-spill MQA-specialized DSA attention kernels (`dsa_mqa.py`) for absorbed
+MLA layers (`Q_SPLIT=1`, `OUT_LATENT=1`, e.g. HyV4Flash and GLM-5.2) in both prefill
+(`dsa_triton.py`) and graphed decode (`bc_mla.py`), including non-power-of-two head counts via
+tail masking. Set to `0` to keep MLA layers on the generic `_dsa_attn_kernel` and
+`_dsa_attn_split_kernel` (non-MLA DSA layers are unaffected).
+
 ### `EXL3_QC_STAGING` (default: `1`)
 
 How quantized K/V caches feed the attention kernels (replaces the former `EXL3_QC_ATTN`). Only
