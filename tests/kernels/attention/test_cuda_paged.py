@@ -1,6 +1,7 @@
 """
 The CUDA kernels for attention over a quantized K/V cache (modules/attention_fn/cuda_paged.py) against the same attention computed
-in fp64 from the unpacked cache. Decode runs through a whole Attention module with synthetic EXL3 weights.
+in fp64 from the unpacked cache. Decode runs through a whole Attention module with synthetic EXL3 weights, prefill through
+paged_attn_triton_prefill, which hands over to the kernels.
 """
 import pytest
 import torch
@@ -12,7 +13,7 @@ from testlib import exl3
 from testlib.checkpoint import module_config
 from testlib.graph import _rfn
 from testlib.parity import mutated
-from testlib.quant_attention import exact_attention
+from testlib.quant_attention import exact_attention, random_chunk
 
 pytestmark = pytest.mark.cuda_only
 MAX_TOKENS = 32768
@@ -29,6 +30,14 @@ def kernels(device, monkeypatch):
     monkeypatch.setattr(cuda_paged, "CUDA_PAGED_QUANT", 2)
     monkeypatch.setattr(cuda_paged, "_kernels", {})
     monkeypatch.setattr(cuda_paged, "_failed", False)
+    build = cuda_paged.compile_image
+
+    def without_calls(*args):
+        """A system call, even one never made, has the driver set aside a stack of gigabytes outside torch's sight"""
+        image = build(*args)
+        assert b"__cuda_syscall" not in image
+        return image
+    monkeypatch.setattr(cuda_paged, "compile_image", without_calls)
     if not cuda_paged.serves(device, 256, 8, 8):
         pytest.skip("needs sm_90 or later")
 
@@ -114,3 +123,44 @@ def test_decode_falls_back(device, tmp_path, monkeypatch):
         check(step(attn, layer, pages, 1, 5, 9000, 0.5, repeat = 2), ref, "Triton")
     assert cuda_paged._failed
     attn.unload()
+
+
+@SHAPES
+@torch.inference_mode()
+def test_prefill(device, monkeypatch, head_dim, n_kv, group, bits):
+    errs = []
+    for window in (16, triton_paged._qc_staging_pages):     # a small one: most of the partials carry over from window to window
+        monkeypatch.setattr(triton_paged, "_qc_staging_pages", window)
+        for case in [
+            (1, 17, 600, 1.0), (1, 40, 5000, 1.0), (1, 100, 8192, 4.0), (1, 300, 4095, 0.01), (1, 700, 9001, 1.0), (1, 700, 9001, 40.0), (1, 1025, 0, 1.0),
+            (2, 33, 9000, 1.0), (2, 300, 8300, 4.0),
+        ]:
+            chunk = random_chunk(device, head_dim, n_kv, group, bits, *case)
+            errs.append(check(triton_paged.paged_attn_triton_prefill(**chunk).float(), exact_attention(**chunk).float(), (window, *case)))
+    assert len(cuda_paged._kernels) == 3 and None not in cuda_paged._kernels.values()       # one per number of warps, all compiled
+    print(f"largest error {max(errs):.1e}")
+
+
+@torch.inference_mode()
+def test_prefill_repeats(device):
+    """The same chunk gives the same bits every time: a race between the tiles' reads and their refill shows here long before it exceeds LIMIT"""
+    for q_len, past, repeat in ((17, 9000, 400), (60, 30000, 150), (100, 9000, 150), (700, 9000, 40)):
+        chunk = random_chunk(device, 256, 4, 6, (6, 5), 1, q_len, past, 1.0)
+        first = triton_paged.paged_attn_triton_prefill(**chunk).clone()
+        differ = sum(((triton_paged.paged_attn_triton_prefill(**chunk) != first).any() for _ in range(repeat)), torch.zeros((), device = device))
+        assert not differ, f"{q_len} new tokens after {past}: {int(differ)} of {repeat} runs differ"
+
+
+@torch.inference_mode()
+def test_prefill_falls_back(device, monkeypatch):
+    """Chunks the kernels do not cover, and all of them if they cannot be built, are left to Triton"""
+    chunk = random_chunk(device, 128, 2, 4, (6, 5), 1, 300, 3000, 0.5)
+    small = random_chunk(device, 128, 2, 4, (6, 5), 1, 100, 200, 0.5)
+    triton_paged.paged_attn_triton_prefill(**chunk, window_size = 1024)
+    with mutated([triton_paged], "_qc_staging", 0):
+        triton_paged.paged_attn_triton_prefill(**chunk)
+    check(triton_paged.paged_attn_triton_prefill(**small).float(), exact_attention(**small).float(), "small")
+    assert not cuda_paged._kernels
+    monkeypatch.setattr(cuda_paged, "compile_image", lambda *_: (_ for _ in ()).throw(RuntimeError("no compiler")))
+    check(triton_paged.paged_attn_triton_prefill(**chunk).float(), exact_attention(**chunk).float(), "Triton")
+    assert cuda_paged._failed
