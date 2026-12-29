@@ -857,6 +857,13 @@ Decode attention over a quantized K/V cache (`head_dim` 128 or 256, 2 to 8 bits,
 Flash-Decoding split kernel in `rocm/attn_decode_rdna4.cuh` instead of the Triton one. It is compiled per shape by
 hipRTC on first use (about 0.4 s). `0` restores the Triton kernel. Other shapes and devices always use Triton.
 
+### `EXL3_ROCM_RDNA4_PREFILL` (default: `1`, ROCm gfx1200 / gfx1201 only)
+
+Prefill attention over a quantized K/V cache (`head_dim` 128 or 256, 2 to 8 bits, no sliding window) uses the HIP kernels in
+`rocm/attn_prefill_rdna4.cuh` instead of the Triton one when at least half of the visible tokens come from before the chunk.
+They unpack the cache in windows of `EXL3_QC_STAGING_PAGES`, need `EXL3_QC_STAGING=1` and are compiled per shape by hipRTC
+on first use. `0` restores the Triton kernel.
+
 ### `EXL3_ROCM_GR_FIN_CPB` (default: auto)
 
 Column quads per block of the gated-residual decode finalize kernel (`gr_finalize_decode_kernel`, 1 to 8 rows) on ROCm. Every block first rebuilds the low-rank activations of all rows from the dots workspace (rows x (rank + streams) floats) before it streams its slice of the up-projection, so with one column quad per block the 640 blocks of a 2560-wide model re-read about 23 MB of dots from L2 at 7 rows, against 6.5 MB of up-projection. With 2 or 4 quads per block (one group of four warps each) the activations are built once per block and shared, which divides those re-reads by 2 or 4. Each output column is still computed by the same arithmetic in the same order, so the output is bit-identical. Unset picks 2 up to 4 rows and 4 above on gfx1201 and keeps one quad per block on other devices (on gfx1200, an RX 9060 XT with Qwen4-35B-A3B, 2 or 4 quads per block made single-row decode about 5 % slower: 75.1 -> 71.2 tokens/s); `1` keeps one quad per block, `2` or `4` fixes the value on any device. CUDA keeps one quad per block.
