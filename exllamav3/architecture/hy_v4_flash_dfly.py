@@ -552,7 +552,7 @@ class HyV4FlashDFlyModel(Model):
 
         if self.use_logit_correction:
             lm = target.modules[target.logit_layer_idx]
-            step_states = state[:, slot_offset : slot_offset + window]
+            step_states = state[:, slot_offset : slot_offset + window].contiguous()
             base_logits = lm.forward(lm.prepare_for_device(step_states, params), params).float()
             vlim = params.get("vocab_limit") or getattr(target.config, "unpadded_vocab_size", target.config.vocab_size)
             base_logits = to_device(base_logits[..., :vlim], head.device)
@@ -579,7 +579,7 @@ class HyV4FlashDFlyModel(Model):
                     conf_in = (
                         torch.cat((slot_h, lc_low.to(slot_h.dtype)), dim = -1)
                         if self.confidence_head_with_lc
-                        else slot_h
+                        else slot_h.contiguous()
                     )
                     conf.append(self.confidence.forward(conf_in, params).float().view(-1, 1))
                 elif export:
