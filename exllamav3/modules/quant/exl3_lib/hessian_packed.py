@@ -108,6 +108,82 @@ def accumulate_(packed: torch.Tensor, x: torch.Tensor, row_mask: torch.Tensor | 
         )
 
 
+@triton.jit
+def _syrk_packed_grouped_kernel(
+    x_ptr, starts_ptr, ends_ptr, out_ptr, n, nb, stride_t, out_stride_e,
+    B: tl.constexpr, BK: tl.constexpr, FLUSH: tl.constexpr, IEEE: tl.constexpr,
+):
+    pid_blk = tl.program_id(0)
+    pid_e = tl.program_id(1)
+    row_start = tl.load(starts_ptr + pid_e)
+    row_end = tl.load(ends_ptr + pid_e)
+    T_e = row_end - row_start
+    if T_e <= 0:
+        return
+
+    bi = 0
+    base = 0
+    for r in range(0, nb):
+        row_len = nb - r
+        take = (pid_blk >= base) & (pid_blk < base + row_len)
+        bi = tl.where(take, r, bi)
+        base = base + row_len
+    base_i = bi * nb - (bi * (bi - 1)) // 2
+    bj = bi + (pid_blk - base_i)
+    offs_i = bi * B + tl.arange(0, B)
+    offs_j = bj * B + tl.arange(0, B)
+    offs_k = tl.arange(0, BK)
+    mask_i = offs_i < n
+    mask_j = offs_j < n
+
+    acc = tl.zeros((B, B), dtype = tl.float32)
+    part = tl.zeros((B, B), dtype = tl.float32)
+    for k0 in range(0, T_e, BK):
+        kk = k0 + offs_k
+        mask_k = kk < T_e
+        rk = row_start + kk
+        a = tl.load(x_ptr + rk[:, None] * stride_t + offs_i[None, :], mask = mask_k[:, None] & mask_i[None, :], other = 0.0)
+        b = tl.load(x_ptr + rk[:, None] * stride_t + offs_j[None, :], mask = mask_k[:, None] & mask_j[None, :], other = 0.0)
+        if IEEE:
+            part = tl.dot(tl.trans(a), b, part, input_precision = "ieee")
+        else:
+            part = tl.dot(tl.trans(a), b, part)
+        if (k0 // BK) % (FLUSH // BK) == (FLUSH // BK) - 1:
+            acc += part
+            part = tl.zeros((B, B), dtype = tl.float32)
+    acc += part
+
+    oi = tl.arange(0, B)
+    out = out_ptr + pid_e.to(tl.int64) * out_stride_e + pid_blk.to(tl.int64) * B * B + oi[:, None] * B + oi[None, :]
+    tl.store(out, tl.load(out) + acc)
+
+
+def accumulate_grouped_(packed_batch: torch.Tensor, x: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor):
+    """Batched equivalent of accumulate_ over E experts in one launch: packed_batch[e] += x[starts[e]:ends[e]]^T x[starts[e]:ends[e]]."""
+    assert packed_batch.dim() == 2 and packed_batch.dtype == torch.float and packed_batch.is_cuda and packed_batch.is_contiguous()
+    assert x.dim() == 2 and starts.dim() == 1 and ends.dim() == 1
+    E, p_numel = packed_batch.shape
+    T, n = x.shape
+    assert p_numel == packed_numel(n), "packed Hessian size"
+    assert starts.shape[0] == E and ends.shape[0] == E
+    if E == 0 or T == 0:
+        return
+    if x.dtype not in (torch.half, torch.bfloat16, torch.float):
+        x = x.float()
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    if starts.dtype != torch.int64 or not starts.is_contiguous():
+        starts = starts.to(torch.int64).contiguous()
+    if ends.dtype != torch.int64 or not ends.is_contiguous():
+        ends = ends.to(torch.int64).contiguous()
+    with torch.cuda.device(packed_batch.device):
+        _syrk_packed_grouped_kernel[(num_blocks(n), E)](
+            x, starts, ends, packed_batch, n, -(-n // PACK_BLOCK), x.stride(0), p_numel,
+            B = PACK_BLOCK, BK = _BK, FLUSH = _FLUSH, IEEE = x.dtype == torch.float,
+            num_warps = _NUM_WARPS, num_stages = _NUM_STAGES,
+        )
+
+
 def unpack(packed: torch.Tensor, n: int) -> torch.Tensor:
     """Full symmetric (n, n) matrix from the block-packed upper triangle, built block row by block row into
     one allocation (the matrices this serves can run to gigabytes)"""

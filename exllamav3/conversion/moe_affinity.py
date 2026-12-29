@@ -20,11 +20,12 @@ softmax router the latter barely distinguishes the selected experts from the res
     BlockSparseMLP.forward), and quantize_gate_up builds the per-expert Hessians from the sample a few experts at a
     time, just before quantizing them: H_e = eps * mean_t p_te * H_shared / N + sum_s p_se x_s x_s^T / n
 """
+import threading
 import torch
 from ..modules.quant.exl3_lib import quantize as exl3_quantize
 from ..modules.quant.exl3_lib.hessian_packed import unpack
 
-EXPERT_BATCH = 16
+EXPERT_BATCH = 64
 ROW_CHUNK = 32768
 
 
@@ -61,6 +62,7 @@ def combine_down(capture_H: dict, eps: float):
     """Fold the affinity-weighted down Hessians into the plain ones. Returns the number of tensors combined."""
     n = 0
     for v in capture_H.values():
+        v.pop("_h_aff_group", None)
         if "H_aff" not in v:
             continue
         s = float(v.pop("aff_sum"))
@@ -74,7 +76,7 @@ def combine_down(capture_H: dict, eps: float):
 
 
 @torch.inference_mode()
-def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quantize_fn, device):
+def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quantize_fn, device, devices = None):
     """
     Quantize the gate and up projections of every block-sparse MLP in module whose capture went through the
     store, each expert against its own affinity-weighted Hessian. quantize_fn(linears, capture_H) quantizes a list
@@ -82,6 +84,7 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
     """
     from ..modules.block_sparse_mlp import BlockSparseMLP
     eps = store["eps"]
+    build_devices = [torch.device(d) for d in devices] if devices else [torch.device(device)]
     done = set()
     for m in module:
         if not isinstance(m, BlockSparseMLP) or m.key not in store["layers"] or not m.gated:
@@ -100,6 +103,7 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
             H_shared = unpack(H_shared, shared["n"])
         H_shared /= shared["count"]
         p_mean = (st["psum"] / st["rows"]).to(device, torch.float)
+        p_mean_list = p_mean.tolist()
         X = torch.cat(st["x"]).to(device)
         S = torch.cat(st["sel"]).to(device)
         W = torch.cat(st["w"]).to(device)
@@ -107,32 +111,105 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
         n = X.shape[0]
         print(f" -- Affinity Hessians: {m.key}, {len(experts)} experts, {n:,} sampled rows, eps {eps}", flush = True)
 
-        for b in range(0, len(experts), EXPERT_BATCH):
-            batch = experts[b : b + EXPERT_BATCH]
+        # Pre-index all (token, weight) pairs by expert ID in one vectorized sort (1 sync instead of E)
+        num_experts_total = len(p_mean_list)
+        S_flat = S.reshape(-1).to(torch.long)
+        W_flat = W.reshape(-1).float().clamp_min_(0)
+        tok_flat = torch.arange(n, device = device, dtype = torch.long).unsqueeze(1).expand_as(S).reshape(-1)
+        valid_mask = (S_flat >= 0) & (S_flat < num_experts_total)
+        if not bool(valid_mask.all()):
+            S_flat = S_flat[valid_mask]
+            W_flat = W_flat[valid_mask]
+            tok_flat = tok_flat[valid_mask]
+        order = torch.argsort(S_flat, stable = False)
+        S_sorted = S_flat.index_select(0, order)
+        tok_sorted = tok_flat.index_select(0, order)
+        w_sorted = W_flat.index_select(0, order)
+        counts = torch.bincount(S_sorted, minlength = num_experts_total).tolist()
+        offsets = [0] * (num_experts_total + 1)
+        acc = 0
+        for idx_e, c in enumerate(counts):
+            acc += c
+            offsets[idx_e + 1] = acc
+        del S, W, S_flat, W_flat, tok_flat, valid_mask, order, S_sorted
+
+        # Dynamic batch size from min free VRAM across build devices (on 96 GiB GPUs, builds all 512 in 1 wave)
+        h_bytes = X.shape[1] * X.shape[1] * 4
+        min_free = None
+        for bd in build_devices:
+            if bd.type == "cuda":
+                free_b, _ = torch.cuda.mem_get_info(bd)
+                min_free = free_b if min_free is None else min(min_free, free_b)
+        if min_free is not None and exl3_quantize.NO_SWAP:
+            avail = max(0, min_free - (16 << 30))
+            per_dev_cap = max(32, min(len(experts), int(avail // max(h_bytes, 1))))
+            batch_size = min(len(experts), per_dev_cap * len(build_devices))
+        else:
+            batch_size = max(EXPERT_BATCH, 64 * len(build_devices))
+
+        for b in range(0, len(experts), batch_size):
+            batch = experts[b : b + batch_size]
+            is_last_wave = (b + batch_size >= len(experts))
+            n_devs = min(len(build_devices), len(batch))
+            shards = [batch[i::n_devs] for i in range(n_devs)]
+            shard_locals = [{} for _ in range(n_devs)]
+            errors = []
+
+            def build_shard(d_idx, dev, shard):
+                try:
+                    with torch.inference_mode():
+                        Xd = X if dev == X.device else X.to(dev)
+                        Hd_shared = H_shared if dev == H_shared.device else H_shared.to(dev)
+                        tok_d = tok_sorted if dev == tok_sorted.device else tok_sorted.to(dev)
+                        w_d = w_sorted if dev == w_sorted.device else w_sorted.to(dev)
+                        d_local = shard_locals[d_idx]
+                        for e, g, u in shard:
+                            s0, s1 = offsets[e], offsets[e + 1]
+                            B = torch.zeros((Xd.shape[1], Xd.shape[1]), dtype = torch.float, device = dev)
+                            for r in range(s0, s1, ROW_CHUNK):
+                                r_end = min(r + ROW_CHUNK, s1)
+                                ri = tok_d[r : r_end]
+                                xc = Xd.index_select(0, ri).float()
+                                wc = w_d[r : r_end].unsqueeze(1)
+                                B.addmm_((xc * wc).T, xc)
+                            H = B.div_(n).add_(Hd_shared, alpha = eps * p_mean_list[e])
+                            qmap = f"{shared_qmap}.aff{e}"
+                            d_local[qmap] = {
+                                "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": dev, "first_key": g.key, "count": 1, "finalized": False,
+                                "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = dev), "device": dev,
+                            }
+                            del B, H
+                        if dev != X.device:
+                            del Xd, Hd_shared, tok_d, w_d
+                except BaseException as exc:
+                    errors.append(exc)
+
+            if n_devs == 1:
+                build_shard(0, build_devices[0], shards[0])
+            else:
+                threads = [
+                    threading.Thread(target = build_shard, args = (d_idx, build_devices[d_idx], shards[d_idx]), daemon = True)
+                    for d_idx in range(n_devs)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+            if errors:
+                raise errors[0]
+
             local = {}
+            for d_local in shard_locals:
+                local.update(d_local)
             sub = []
             saved = []
             for e, g, u in batch:
-                # rows routed to expert e and their routing weights
-                hit = (S == e)
-                rows = hit.any(dim = 1).nonzero().flatten()
-                B = torch.zeros((X.shape[1], X.shape[1]), dtype = torch.float, device = device)
-                for r in range(0, rows.numel(), ROW_CHUNK):
-                    ri = rows[r : r + ROW_CHUNK]
-                    xc = X.index_select(0, ri).float()
-                    wc = (W.index_select(0, ri).float() * hit.index_select(0, ri)).sum(dim = 1, keepdim = True).clamp_min_(0)
-                    B.addmm_((xc * wc).T, xc)
-                H = B.div_(n).add_(H_shared, alpha = eps * p_mean[e].item())
                 qmap = f"{shared_qmap}.aff{e}"
-                # Swapped like the captured Hessians, so the quantization thread moves it to its own device
-                local[qmap] = {
-                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": g.key, "count": 1, "finalized": False,
-                    "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = device), "device": device,
-                }
-                del B, H
                 saved += [(g, g.qmap), (u, u.qmap)]
                 g.qmap = u.qmap = qmap
                 sub += [g, u]
+            if is_last_wave:
+                del X, H_shared, tok_sorted, w_sorted
             try:
                 quantize_fn(sub, local)
             finally:
@@ -140,5 +217,4 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
                     lin.qmap = q
             done.update(id(l) for l in sub)
             del local
-        del X, S, W, H_shared
     return [l for l in linears if id(l) not in done]

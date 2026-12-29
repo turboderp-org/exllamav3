@@ -2161,19 +2161,32 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         no_cap_params = {k: v for k, v in params.items() if k != "capture"}
 
         # Pre-extract routed (expert, token) pairs once across all experts (1 sync instead of E)
-        # so output sensitivity runs a single batched gated_act_slopes over only the routed rows
+        # so output sensitivity and affinity-weighted down Hessians run over only the routed rows
         sens = params.get("capture_sens") if sens_weights is not None else None
         r_counts = None
-        tok_all = exp_all = w_all = g_routed = u_routed = None
-        if sens is not None and len(experts):
-            sw_sel = sens_weights if (len(experts) == sens_weights.shape[1] and
-                                      experts == list(range(len(experts)))) else sens_weights[:, experts]
-            nz = sw_sel.t().nonzero()
+        r_counts_t = None
+        tok_all = exp_all = w_all = w_aff_all = g_routed = u_routed = None
+        if (sens is not None or aff_w is not None) and len(experts):
+            n_exp_full = sens_weights.shape[1] if sens is not None else aff_w.shape[1]
+            full_range = (len(experts) == n_exp_full and experts == list(range(len(experts))))
+            sw_sel = (sens_weights if full_range else sens_weights[:, experts]) if sens is not None else None
+            aw_sel = (aff_w if full_range else aff_w[:, experts]) if aff_w is not None else None
+            if sw_sel is not None and aw_sel is not None:
+                rmask = (sw_sel != 0) | (aw_sel > 0)
+            elif sw_sel is not None:
+                rmask = sw_sel != 0
+            else:
+                rmask = aw_sel > 0
+            nz = rmask.t().nonzero()
             if nz.numel():
                 exp_all = nz[:, 0]
                 tok_all = nz[:, 1]
-                w_all = sw_sel[tok_all, exp_all]
-                r_counts = torch.bincount(exp_all, minlength = len(experts)).tolist()
+                if sw_sel is not None:
+                    w_all = sw_sel[tok_all, exp_all]
+                if aw_sel is not None:
+                    w_aff_all = aw_sel[tok_all, exp_all]
+                r_counts_t = torch.bincount(exp_all, minlength = len(experts))
+                r_counts = r_counts_t.tolist()
 
         # Defer per-expert non-finite row count sync to one .tolist() after the loop
         down_bad = torch.zeros((len(experts),), dtype = torch.long, device = x.device)
@@ -2215,12 +2228,45 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 xc, ups_bc, gates_bc, act_id, float(self.act_limit), float(self.act_limit2), interm_fp32,
                 down_H, down_inf, down_bad, tok_all, r_counts or [], g_routed, u_routed,
             )
+            if aff_w is not None:
+                from .quant.exl3_lib.hessian_packed import accumulate_grouped_
+                first_j = next((j for j, h in enumerate(down_H) if h is not None), None)
+                if first_j is not None:
+                    first_hd = cap[self.downs[experts[first_j]].qmap]
+                    grp = first_hd.get("_h_aff_group")
+                    if grp is None:
+                        h_aff_buf = torch.zeros((len(experts), first_hd["H"].numel()), dtype = torch.float, device = xc.device)
+                        aff_sum_buf = torch.zeros((len(experts),), dtype = torch.float, device = xc.device)
+                        first_hd["_h_aff_group"] = (h_aff_buf, aff_sum_buf)
+                        for j, e in enumerate(experts):
+                            if down_H[j] is not None:
+                                hd = cap[self.downs[e].qmap]
+                                hd["H_aff"] = h_aff_buf[j]
+                                hd["aff_sum"] = aff_sum_buf[j]
+                    else:
+                        h_aff_buf, aff_sum_buf = grp
+                    if g_routed is not None and r_counts_t is not None:
+                        a_routed = torch.empty((g_routed.shape[0], interm_n), dtype = torch.half, device = xc.device)
+                        self.activation_fn_call(g_routed, u_routed, a_routed, self.act_limit)
+                        fin_r = torch.isfinite(a_routed).all(dim = 1)
+                        w_fin = torch.where(fin_r, w_aff_all.to(torch.float).clamp_min(0), w_aff_all.new_zeros((), dtype = torch.float))
+                        w_pos = fin_r & (w_fin > 0)
+                        xw_all = torch.where(
+                            w_pos.unsqueeze(1),
+                            a_routed * w_fin.sqrt().unsqueeze(1).to(a_routed.dtype),
+                            a_routed.new_zeros(()),
+                        )
+                        ends = torch.cumsum(r_counts_t, dim = 0)
+                        starts = ends - r_counts_t
+                        accumulate_grouped_(h_aff_buf, xw_all, starts, ends)
+                        aff_sum_buf.scatter_add_(0, exp_all, w_fin)
+                        del a_routed, fin_r, w_pos, xw_all, w_fin, starts, ends
         else:
             r_off = 0
             for j, e in enumerate(experts):
                 u = self.ups[e].forward(x, no_cap_params)
                 g = self.gates[e].forward(x, no_cap_params)
-                if r_counts is not None:
+                if sens is not None and r_counts is not None:
                     cnt = r_counts[j]
                     if cnt:
                         if g_routed is None:
@@ -2253,7 +2299,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if c:
                     cap[qmap]["count"] += c
 
-        if g_routed is not None:
+        if sens is not None and g_routed is not None:
             capture_out_sensitivity_batched(
                 sens,
                 [self.gates[e] for e in experts],
@@ -2267,7 +2313,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     def _can_capture_cpp(self, x, experts, aff_w) -> bool:
         """True when ext.moe_capture_experts runs the exact same BC_LinearFP16 + C++ activation +
         down Hessian capture without Python inner-loop overhead (zero weight duplication)."""
-        if aff_w is not None or not experts or x.dim() != 2 or x.dtype != torch.half:
+        if not experts or x.dim() != 2 or x.dtype != torch.half:
             return False
         if self.activation_fn not in ("silu", "gelu", "relu2", "swiglu_oai", "swiglu_softcap"):
             return False
