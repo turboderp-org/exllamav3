@@ -7,7 +7,7 @@ from exllamav3.util.progress import ProgressBar
 from exllamav3.util.memory import free_mem
 from exllamav3.util.measures import compute_kl_div, compute_target_log_probs, cosine_error, sqnr
 from exllamav3.util.misc import prepend_hf_chat_context
-from exllamav3 import Config, Model, Tokenizer
+from exllamav3 import Cache, Config, Model, Tokenizer
 from exllamav3.loader import SafetensorsCollection, VariantSafetensorsCollection
 from datasets import load_dataset
 import torch
@@ -419,13 +419,61 @@ def cache_quant_sweep(args):
     print_cqs_tables(results, compands)
 
 
+def _forward_chunked_tail(model, cache, ids: torch.Tensor, chunk_size: int, eval_tail: int, sim_kvq = None):
+    """
+    Run a single sequence (1, total_len) through `model` in cached chunks of `chunk_size` tokens,
+    skipping lm_head on prefix chunks and returning fp16 logits for only the last `eval_tail`
+    tokens. Keeps activation and reference-logit VRAM bounded at arbitrary context lengths.
+    """
+    total_len = ids.shape[1]
+    seq_cap = cache.max_num_tokens
+    tail_start = max(0, total_len - eval_tail)
+    n_prev = model.caps.get("prev_ids", 0)
+    prev = torch.full((1, n_prev), -1, dtype = torch.long) if n_prev else None
+    states = [cache.get_new_state()] if cache.recurrent_layers else None
+    # Pass (16, 16) on reference passes so short tail chunks follow the exact same
+    # _decode_flash_attn_chunk path as quantized passes (skipping BC_Attention graph compiles)
+    eff_kvq = sim_kvq if sim_kvq is not None else (16, 16)
+    logits_parts = []
+    try:
+        for pos in range(0, total_len, chunk_size):
+            end = min(pos + chunk_size, total_len)
+            chunk = ids[:, pos:end]
+            params = {
+                "attn_mode": "flash_attn",
+                "cache": cache,
+                "batch_shape": (1, seq_cap),
+                "past_len": pos,
+                "sim_kvq": eff_kvq,
+            }
+            if states is not None:
+                params["recurrent_states"] = states
+            if n_prev:
+                params["prev_ids"] = prev
+            if end <= tail_start:
+                model.prefill(chunk, params)
+            else:
+                keep = end - max(pos, tail_start)
+                if keep < end - pos:
+                    params["last_tokens_only"] = keep
+                logits_parts.append(model.forward(chunk, params).half())
+            states = params.get("recurrent_states")
+            if n_prev:
+                prev = torch.cat((prev, chunk.cpu()), dim = 1)[:, -n_prev:]
+    finally:
+        if states is not None:
+            cache.release_state(states[0])
+    return logits_parts[0] if len(logits_parts) == 1 else torch.cat(logits_parts, dim = 1)
+
+
 @torch.inference_mode()
 def cache_quant_sweep_fast(args):
     """
     Same sweep as cache_quant_sweep, but both models are loaded whole and the reference logits
     are kept in VRAM, so the B model runs once and the A model loads once for all 49 (98 with
-    compand) cache settings. For models small enough to share the device with rows * length *
-    vocab_size fp16 reference logits.
+    compand) cache settings. For long contexts (length > 8192 or --chunk_size > 0), runs cached
+    chunked prefill and scores only the trailing --eval_tail tokens so activation and reference
+    logit memory stays bounded.
     """
     device = torch.device(args.device)
 
@@ -435,34 +483,55 @@ def cache_quant_sweep_fast(args):
 
     # Dataset
     config_b = Config.from_directory(args.model_b)
-    config_b.override_dynamic_seq_len(2048)
+    config_b.override_dynamic_seq_len(max(2048, args.length))
     tokenizer = Tokenizer.from_config(config_b)
     vocab_size = tokenizer.actual_vocab_size
     all_eval_ids = get_test_tokens(tokenizer, args.rows, args.length, args.length)
     if args.gen_prompt:
         all_eval_ids = prepend_hf_chat_context(tokenizer, all_eval_ids)
-    batches = [ids.to(device) for ids in all_eval_ids.split(args.batch_size)]
+
+    seq_len = all_eval_ids.shape[1]
+    chunk_size = args.chunk_size if args.chunk_size > 0 else (4096 if seq_len > 8192 else 0)
+    use_chunked = chunk_size > 0
+    eval_tail = min(args.eval_tail if args.eval_tail > 0 else chunk_size, seq_len) if use_chunked else seq_len
+    seq_cap = ((seq_len + 255) // 256) * 256 if use_chunked else 0
+    if use_chunked:
+        print(f" -- Chunked cache mode: chunk_size={chunk_size}, eval_tail={eval_tail} (seq_len={seq_len}, cache={seq_cap})")
+        batches = [all_eval_ids[i:i + 1] for i in range(all_eval_ids.shape[0])]
+    else:
+        batches = [ids.to(device) for ids in all_eval_ids.split(args.batch_size)]
+
+    same_model = os.path.realpath(args.model_a) == os.path.realpath(args.model_b)
 
     # Reference logits from model B, kept on the device
     if args.no_reconstruct:
         config_b.infer_params.no_reconstruct = True
     model_b = Model.from_config(config_b)
+    cache_b = Cache(model_b, max_num_tokens = seq_cap) if use_chunked else None
     model_b.load(device = args.device)
     ref_logits = []
     with ProgressBar("Model B reference", len(batches)) as pb:
         for i, ids in enumerate(batches):
-            ref_logits.append(model_b.forward(ids, {}).half())
+            if use_chunked:
+                ref_logits.append(_forward_chunked_tail(model_b, cache_b, ids, chunk_size, eval_tail))
+            else:
+                ref_logits.append(model_b.forward(ids, {}).half())
             pb.update(i + 1)
-    model_b.unload()
-    free_mem()
 
-    # Model A, loaded once for the whole sweep
-    config_a = Config.from_directory(args.model_a)
-    config_a.override_dynamic_seq_len(2048)
-    if args.no_reconstruct:
-        config_a.infer_params.no_reconstruct = True
-    model_a = Model.from_config(config_a)
-    model_a.load(device = args.device)
+    if same_model:
+        model_a, cache_a = model_b, cache_b
+    else:
+        model_b.unload()
+        del cache_b
+        free_mem()
+        # Model A, loaded once for the whole sweep
+        config_a = Config.from_directory(args.model_a)
+        config_a.override_dynamic_seq_len(max(2048, args.length))
+        if args.no_reconstruct:
+            config_a.infer_params.no_reconstruct = True
+        model_a = Model.from_config(config_a)
+        cache_a = Cache(model_a, max_num_tokens = seq_cap) if use_chunked else None
+        model_a.load(device = args.device)
 
     results = {cq_a: {} for cq_a in compands}
     for cq_k in range(2, 9):
@@ -472,7 +541,10 @@ def cache_quant_sweep_fast(args):
                 kl_div_sum = 0.0
                 num_rows = 0
                 for ids, ref in zip(batches, ref_logits):
-                    logits_a = model_a.forward(ids, {"sim_kvq": sim_kvq})
+                    if use_chunked:
+                        logits_a = _forward_chunked_tail(model_a, cache_a, ids, chunk_size, eval_tail, sim_kvq)
+                    else:
+                        logits_a = model_a.forward(ids, {"sim_kvq": sim_kvq})
                     kl_vocab_size = min(vocab_size, logits_a.shape[-1], ref.shape[-1])
                     for j in range(logits_a.shape[0]):
                         kl_div_sum += compute_kl_div(logits_a[j], ref[j], kl_vocab_size).mean().item()
@@ -505,6 +577,8 @@ if __name__ == "__main__":
     parser.add_argument("-cca", "--cache_compand_a", type = float, help = "Compand a value for simulated cache, default: 0.0", default = 0.0)
     parser.add_argument("-cqs", "--cache_quant_sweep", action = "store_true", help = "Sweep all k/v combinations and toggle compand if given, output KLD table")
     parser.add_argument("-cqsf", "--cache_quant_sweep_fast", action = "store_true", help = "Sweep all k/v combinations, preload models")
+    parser.add_argument("-cs", "--chunk_size", type = int, default = 0, help = "Chunk size for cached prefill in -cqsf (0 = auto 4096 when length > 8192, else cacheless)")
+    parser.add_argument("-et", "--eval_tail", type = int, default = 0, help = "Trailing tokens per row to score in chunked -cqsf mode (default: chunk_size)")
     _args = parser.parse_args()
 
     if _args.cache_quant_sweep_fast:

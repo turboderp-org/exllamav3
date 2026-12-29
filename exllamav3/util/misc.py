@@ -275,6 +275,23 @@ def prepend_hf_chat_context(tokenizer, tokens: torch.Tensor, mode: str = "genera
     ]
 
     def render(msgs, **kwargs):
+        # Prefer non-thinking / reasoning_effort="none" so raw evaluation text lands at normal
+        # assistant-content position rather than where a mandatory thinking header is expected.
+        # Templates differ on which kwargs/values they accept (e.g. NemoChonk and DeepSeek-V4
+        # raise on reasoning_effort="none", Hy4.1 expects "no_think"), so fall back cleanly.
+        for extra in (
+            {"enable_thinking": False, "reasoning_effort": "none"},
+            {"enable_thinking": False, "reasoning_effort": "no_think"},
+            {"enable_thinking": False},
+            {"reasoning_effort": "none"},
+            {},
+        ):
+            try:
+                return tokenizer.hf_chat_template(
+                    msgs, add_special_tokens = True, return_tensors = "pt", **extra, **kwargs
+                )
+            except Exception:
+                continue
         return tokenizer.hf_chat_template(msgs, add_special_tokens = True, return_tensors = "pt", **kwargs)
 
     def assistant():
@@ -293,6 +310,19 @@ def prepend_hf_chat_context(tokenizer, tokens: torch.Tensor, mode: str = "genera
         bare = render(messages, add_generation_prompt = False)
         if prefix.shape == bare.shape and torch.equal(prefix, bare):
             prefix = assistant()
+
+    # Templates with mandatory [THINK] blocks and no non-thinking setting (e.g. NemoChonk, which
+    # only allows reasoning_effort in low/high/max) end at [/INST] while still expecting [THINK]
+    # next with ~100% probability. Close an empty think block so appended text is in-distribution.
+    inst_end = tokenizer.single_id("[/INST]")
+    think_open = tokenizer.single_id("[THINK]")
+    think_close = tokenizer.single_id("[/THINK]")
+    if (
+        inst_end is not None and think_open is not None and think_close is not None and
+        prefix.numel() > 0 and int(prefix[0, -1].item()) == inst_end
+    ):
+        prefix = torch.cat((prefix, torch.tensor([[think_open, think_close]], dtype = prefix.dtype)), dim = -1)
+
     prefix = prefix.repeat(tokens.shape[0], 1)
     tokens = torch.cat((prefix, tokens), dim = -1)
     return tokens
