@@ -48,6 +48,8 @@ INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
 # Decode attention over a quantized K/V cache on RDNA4: the HIP split kernel (rocm/attn_decode_rdna4.cuh) instead of Triton's
 RDNA4_DECODE = _env("EXL3_ROCM_RDNA4_DECODE", 0, 1) != "0"
+# Prefill attention over one: the HIP kernels (rocm/attn_prefill_rdna4.cuh) instead of Triton's
+RDNA4_PREFILL = _env("EXL3_ROCM_RDNA4_PREFILL", 0, 1) != "0"
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
