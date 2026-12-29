@@ -1,5 +1,6 @@
 """
-Attention over a quantized K/V cache computed in fp64 from the unpacked cache, the reference for the paged attention kernels
+Attention over a quantized K/V cache computed in fp64 from the unpacked cache, the reference for the paged attention kernels, and random
+chunks for the prefill ones
 """
 import torch
 
@@ -32,3 +33,17 @@ def exact_attention(q, k, v, k_cache, v_cache, block_table, cache_seqlens, causa
         score = torch.einsum("qkgd,tkd->kgqt", q[b].double().view(q_len, kv, -1, hd), read(k_cache, k_scales, k_bits)) * softmax_scale
         out[b] = torch.einsum("kgqt,tkd->qkgd", score.masked_fill(hidden, -torch.inf).softmax(-1), read(v_cache, v_scales, v_bits)).reshape(q_len, heads, hd)
     return out
+
+
+def random_chunk(device, head_dim, n_kv, group, bits, bsz, q_len, past, spread):
+    """Arguments of paged_attn_triton_prefill for a chunk over random cache contents, pages shuffled, the second sequence half as long"""
+    torch.cuda.manual_seed_all(past + q_len)
+    per_seq, groups = -(-(past + q_len) // PAGE_SIZE), n_kv * head_dim // 32
+    words = lambda b: torch.randint(-2 ** 31, 2 ** 31 - 1, (bsz * per_seq, PAGE_SIZE, groups * b), dtype = torch.int32, device = device)
+    scales = lambda: (torch.rand(bsz * per_seq, PAGE_SIZE, groups, device = device) * torch.rand(bsz * per_seq, 1, 1, device = device) * spread).half()
+    return dict(
+        q = torch.randn(bsz, q_len, n_kv * group, head_dim, device = device).half(), k = None, v = None, k_cache = words(bits[0]), v_cache = words(bits[1]),
+        block_table = torch.randperm(bsz * per_seq, device = device, dtype = torch.int32).view(bsz, per_seq),
+        cache_seqlens = torch.tensor([past // (b + 1) for b in range(bsz)], dtype = torch.int32, device = device),
+        causal = True, softmax_scale = head_dim ** -0.5, qc = (scales(), scales(), *bits), pre_appended_len = q_len, n_kv_heads_override = n_kv, max_kv_len = past,
+    )
