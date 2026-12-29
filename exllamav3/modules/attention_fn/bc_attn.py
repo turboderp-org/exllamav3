@@ -8,6 +8,7 @@ from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
 from .smem import smem_limit, halving_ladder
+from . import rdna4_decode
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -526,6 +527,15 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
+    def _rdna4_decode(self, block_rows: int) -> bool:
+        """Whether a causal decode takes the RDNA4 split kernel instead of the Triton one"""
+        from .triton_paged import _normalize_window
+        return (
+            rdna4_decode.serves(self.device, self.head_dim, self.k_bits, self.v_bits, block_rows)
+            and not (self.qsa or self.per_query or self.softcap) and self.hot is None
+            and _normalize_window(self.window_size)[0] < 0
+        )
+
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
         from .triton_paged import decode_row_layout, decode_wide_config
@@ -545,6 +555,8 @@ class BCAttn:
         programs = bsz * kvh * h_blocks
         target = target_mult * _get_sm_count(self.device)
         splits_cap = max(1, min(target // programs, 128))
+        if self._rdna4_decode(block_rows):
+            block_n, splits_cap = rdna4_decode.geometry(self.head_dim, programs, _get_sm_count(self.device))
         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv
 
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
@@ -641,8 +653,10 @@ class BCAttn:
         else:
             sig = sig | {"FP16_QK": "constexpr", "FP16_PV": "constexpr"}
             consts = consts | dict(FP16_QK = fp16_qk, FP16_PV = fp16_pv)
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        k_split = rdna4_decode.compile_split(dev, consts) if causal and self._rdna4_decode(block_rows) else None
+        if k_split is None:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
