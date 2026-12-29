@@ -8,6 +8,7 @@ from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
 from .smem import smem_limit, halving_ladder
+from . import cuda_paged
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -526,7 +527,16 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
-    def _dense_geometry(self, bsz: int, q_len: int):
+    def _cuda_paged(self, causal: bool) -> bool:
+        """Whether decodes take the CUDA split kernel instead of the Triton one"""
+        from .triton_paged import _normalize_window
+        return (
+            causal and cuda_paged.serves(self.device, self.head_dim, self.k_bits, self.v_bits)
+            and not (self.qsa or self.per_query or self.softcap) and self.hot is None
+            and _normalize_window(self.window_size)[0] < 0
+        )
+
+    def _dense_geometry(self, bsz: int, q_len: int, causal: bool):
         import triton
         from .triton_paged import decode_row_layout, decode_wide_config
         hd_pad = triton.next_power_of_2(self.head_dim)
@@ -542,6 +552,10 @@ class BCAttn:
             block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
             block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
             target_mult, fp16_qk, fp16_pv = 2, False, False
+        if self._cuda_paged(causal):
+            rows = q_len * (self.num_q_heads // kvh)
+            block_n, block_rows = cuda_paged.TILE, cuda_paged.decode_rows(rows, self.head_dim)
+            h_blocks, target_mult = triton.cdiv(rows, block_rows), cuda_paged.per_sm(self.device, block_rows, self.head_dim)
         programs = bsz * kvh * h_blocks
         target = target_mult * _get_sm_count(self.device)
         splits_cap = max(1, min(target // programs, 128))
@@ -550,7 +564,7 @@ class BCAttn:
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
         if self.qsa and regime == 1:
             return self._qsa_partial_sizes(bsz * q_len)
-        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len)
+        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len, regime != 2)
         return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
 
     def _static_flat(self, tag: str, numel: int, cap: int, dtype: torch.dtype) -> torch.Tensor:
@@ -590,7 +604,7 @@ class BCAttn:
         hd = self.head_dim
         qh, kvh = self.num_q_heads, self.num_kv_heads
         hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv = \
-            self._dense_geometry(bsz, q_len)
+            self._dense_geometry(bsz, q_len, causal)
         window_left, window_right = _normalize_window(self.window_size)
 
         cache_t = "*i32" if self.quant else "*fp16"
@@ -641,8 +655,13 @@ class BCAttn:
         else:
             sig = sig | {"FP16_QK": "constexpr", "FP16_PV": "constexpr"}
             consts = consts | dict(FP16_QK = fp16_qk, FP16_PV = fp16_pv)
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        if self._cuda_paged(causal):
+            k_split = cuda_paged.compile_decode(dev, consts)
+            if k_split is None:     # and no longer served: again with the Triton kernel's geometry
+                return self._configure(bsz, q_len, causal, regime)
+        else:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
