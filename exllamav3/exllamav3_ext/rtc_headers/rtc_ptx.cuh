@@ -1,0 +1,239 @@
+#pragma once
+
+// Portable bit/byte/warp/tensor/barrier primitives for NVRTC (CUDA sm_75+) and hipRTC (ROCm).
+// Self-contained: zero <cuda/atomic> or system headers.
+
+#include "rtc_types.cuh"
+#include "rtc_fp16.cuh"
+
+// ---- Bit & byte manipulation ---------------------------------------------------------------
+
+// Byte permute with CUDA __byte_perm(lo, hi, sel) semantics:
+// nibbles 0..3 select bytes 0..3 of lo, nibbles 4..7 select bytes 0..3 of hi.
+RTC_INLINE u32 rtc_byte_perm(u32 lo, u32 hi, u32 sel)
+{
+#if RTC_ROCM
+    // AMD v_perm_b32(src0=hi, src1=lo, sel): bytes 0..3 from src1, bytes 4..7 from src0
+    return __builtin_amdgcn_perm(hi, lo, sel);
+#else
+    return __byte_perm(lo, hi, sel);
+#endif
+}
+
+// (a & b) ^ c in one lop3.b32 on CUDA
+RTC_INLINE u32 rtc_lop3_6a(u32 a, u32 b, u32 c)
+{
+#if RTC_ROCM
+    return (a & b) ^ c;
+#else
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0x6a;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#endif
+}
+
+// Low 32 bits of (hi:lo) >> (n & 31)
+RTC_INLINE u32 rtc_shf_r_wrap(u32 lo, u32 hi, u32 n)
+{
+#if RTC_ROCM
+    u64 v = ((u64) hi << 32) | (u64) lo;
+    return (u32) (v >> (n & 31u));
+#else
+    u32 r;
+    asm("shf.r.wrap.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(lo), "r"(hi), "r"(n));
+    return r;
+#endif
+}
+
+// Unsigned 4x8-bit dot-product accumulate: sum_i (u8(a[i]) * u8(b[i])) + c
+RTC_INLINE u32 rtc_dp4a_uu(u32 a, u32 b, u32 c)
+{
+#if RTC_ROCM
+    if (__builtin_amdgcn_is_invocable(__builtin_amdgcn_udot4))
+        return __builtin_amdgcn_udot4(a, b, c, false);
+    if (__builtin_amdgcn_is_invocable(__builtin_amdgcn_sudot4))
+        return (u32) __builtin_amdgcn_sudot4(false, (int) a, false, (int) b, (int) c, false);
+    u32 d = c;
+    RTC_UNROLL for (int i = 0; i < 4; ++i)
+        d += ((a >> (8 * i)) & 0xffu) * ((b >> (8 * i)) & 0xffu);
+    return d;
+#else
+    u32 r;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#endif
+}
+
+// Unsigned-by-signed 4x8-bit dot-product accumulate: sum_i (u8(a[i]) * i8(b[i])) + c
+RTC_INLINE i32 rtc_dp4a_us(u32 a, u32 b, i32 c)
+{
+#if RTC_ROCM
+    if (__builtin_amdgcn_is_invocable(__builtin_amdgcn_sudot4))
+        return __builtin_amdgcn_sudot4(false, (int) a, true, (int) b, c, false);
+    i32 d = c;
+    RTC_UNROLL for (int i = 0; i < 4; ++i)
+        d += (i32) ((a >> (8 * i)) & 0xffu) * (i32) (i8) (b >> (8 * i));
+    return d;
+#else
+    i32 r;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#endif
+}
+
+// Fast base-2 exponential
+RTC_INLINE float rtc_ex2(float x)
+{
+#if RTC_ROCM
+    return __builtin_amdgcn_exp2f(x);
+#else
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#endif
+}
+
+// ---- Warp-level primitives (wave32 on both CUDA and RDNA) ----------------------------------
+
+template <typename T>
+RTC_INLINE T rtc_shfl_xor(T v, int lane_mask)
+{
+#if RTC_ROCM
+    return __shfl_xor(v, lane_mask);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, lane_mask);
+#endif
+}
+
+template <typename T>
+RTC_INLINE T rtc_shfl(T v, int src_lane)
+{
+#if RTC_ROCM
+    return __shfl(v, src_lane);
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane);
+#endif
+}
+
+RTC_INLINE u32 rtc_ballot(bool pred)
+{
+#if RTC_ROCM
+    return __builtin_amdgcn_ballot_w32(pred);
+#else
+    return __ballot_sync(0xffffffffu, pred);
+#endif
+}
+
+// ---- Global memory async copy & device barriers --------------------------------------------
+
+RTC_INLINE void rtc_cp_async_16(void* smem_ptr, const void* glob_ptr)
+{
+#if !RTC_ROCM && (RTC_SM >= 800)
+    u32 smem_addr = (u32) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#else
+    *(uint4*) smem_ptr = *(const uint4*) glob_ptr;
+#endif
+}
+
+RTC_INLINE void rtc_cp_async_commit()
+{
+#if !RTC_ROCM && (RTC_SM >= 800)
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+RTC_INLINE void rtc_cp_async_wait()
+{
+#if !RTC_ROCM && (RTC_SM >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+RTC_INLINE void rtc_barrier_acquire(int* lock, int stage)
+{
+#if RTC_ROCM
+    if (threadIdx.x == 0)
+    {
+        while (__hip_atomic_load(lock, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != stage)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+    if (threadIdx.x == 0)
+    {
+        int state = -1;
+        do
+        {
+            asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n" : "=r"(state) : "l"(lock));
+        }
+        while (state != stage);
+    }
+    __syncthreads();
+#endif
+}
+
+RTC_INLINE void rtc_barrier_release(int* lock, int val, bool reset)
+{
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        if (reset)
+        {
+            __hip_atomic_store(lock, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            return;
+        }
+        __hip_atomic_fetch_add(lock, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+#else
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        if (reset)
+        {
+            *lock = 0;
+            return;
+        }
+        asm volatile("fence.acq_rel.gpu;\n");
+        asm volatile("red.relaxed.gpu.global.add.s32 [%0], %1;\n" :: "l"(lock), "r"(val));
+    }
+#endif
+}
+
+// ---- CUDA Tensor-Core MMA (sm_75 fallback via 2x m16n8k8, sm_80+ native m16n8k16) ----------
+
+#if !RTC_ROCM
+
+RTC_INLINE void rtc_mma_m16n8k16_f32(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2])
+{
+#if RTC_SM75
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#else
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+RTC_INLINE void rtc_mma_m16n8k16_f16(u32 (&c)[2], const u32 (&a)[4], const u32 (&b)[2])
+{
+#if RTC_SM75
+    asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#else
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+#endif

@@ -32,6 +32,8 @@ const CudaDrv& CudaDrv::instance()
             d.module_unload                     = &cuModuleUnload;
             d.module_get_function               = &cuModuleGetFunction;
             d.launch_kernel                     = &cuLaunchKernel;
+            d.launch_cooperative_kernel         = &cuLaunchCooperativeKernel;
+            d.occupancy_max_active_blocks_per_mp = &cuOccupancyMaxActiveBlocksPerMultiprocessor;
             d.graph_kernel_node_get_params      = &cuGraphKernelNodeGetParams;
             d.graph_exec_kernel_node_set_params = &cuGraphExecKernelNodeSetParams;
             return d;
@@ -49,9 +51,11 @@ const CudaDrv& CudaDrv::instance()
         d.module_unload                     = (decltype(&cuModuleUnload))                 drv_sym(lib, DRV_STR(cuModuleUnload));
         d.module_get_function               = (decltype(&cuModuleGetFunction))            drv_sym(lib, DRV_STR(cuModuleGetFunction));
         d.func_set_attribute                = (decltype(&cuFuncSetAttribute))             drv_sym(lib, DRV_STR(cuFuncSetAttribute));
-        d.launch_kernel                     = (decltype(&cuLaunchKernel))                 drv_sym(lib, DRV_STR(cuLaunchKernel));
-        d.graph_kernel_node_get_params      = (decltype(&cuGraphKernelNodeGetParams))     drv_sym(lib, DRV_STR(cuGraphKernelNodeGetParams));
-        d.graph_exec_kernel_node_set_params = (decltype(&cuGraphExecKernelNodeSetParams)) drv_sym(lib, DRV_STR(cuGraphExecKernelNodeSetParams));
+        d.launch_kernel                     = (decltype(&cuLaunchKernel))                              drv_sym(lib, DRV_STR(cuLaunchKernel));
+        d.launch_cooperative_kernel         = (decltype(&cuLaunchCooperativeKernel))                   drv_sym(lib, DRV_STR(cuLaunchCooperativeKernel));
+        d.occupancy_max_active_blocks_per_mp = (decltype(&cuOccupancyMaxActiveBlocksPerMultiprocessor)) drv_sym(lib, DRV_STR(cuOccupancyMaxActiveBlocksPerMultiprocessor));
+        d.graph_kernel_node_get_params      = (decltype(&cuGraphKernelNodeGetParams))                  drv_sym(lib, DRV_STR(cuGraphKernelNodeGetParams));
+        d.graph_exec_kernel_node_set_params = (decltype(&cuGraphExecKernelNodeSetParams))              drv_sym(lib, DRV_STR(cuGraphExecKernelNodeSetParams));
         return d;
         #endif
     }

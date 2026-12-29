@@ -7,6 +7,7 @@
 #include "stloader.h"
 #include "cuda_host.h"
 #include "hadamard.h"
+#include "rtc_kernel.h"
 
 #include "norm.cuh"
 #include "hgemm.cuh"
@@ -453,6 +454,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
     m.def("bighead_attn_workspace_size", &bighead_attn_workspace_size, "bighead_attn_workspace_size");
+
+    py::class_<RTCKernel, std::shared_ptr<RTCKernel>>(m, "RTCKernel")
+        .def(py::init<py::bytes, std::string, int, int, int, int>(),
+             py::arg("image"), py::arg("name"),
+             py::arg("block_x"), py::arg("block_y") = 1, py::arg("block_z") = 1,
+             py::arg("shared_bytes") = 0)
+        .def("launch", &RTCKernel::launch_py,
+             py::arg("grid"), py::arg("args"), py::arg("shared_bytes") = -1)
+        .def("max_active_blocks_per_sm", &RTCKernel::max_active_blocks_per_sm,
+             py::arg("shared_bytes") = -1)
+        .def_readonly("name", &RTCKernel::name)
+        .def_readonly("block_x", &RTCKernel::block_x)
+        .def_readonly("block_y", &RTCKernel::block_y)
+        .def_readonly("block_z", &RTCKernel::block_z)
+        .def_readonly("shared_bytes", &RTCKernel::shared_bytes);
+    m.def("rtc_get_or_compile", &rtc_get_or_compile,
+          py::arg("device_id"), py::arg("cache_key"), py::arg("source_paths"), py::arg("entry_name"),
+          py::arg("defines"), py::arg("options"),
+          py::arg("block_x"), py::arg("block_y") = 1, py::arg("block_z") = 1,
+          py::arg("shared_bytes") = 0);
+    m.def("rtc_clear_cpp_cache", &rtc_clear_cpp_cache);
+    m.def("rtc_cpp_cache_size", &rtc_cpp_cache_size);
+    m.def("rtc_test_graph_replay", &rtc_test_graph_replay,
+          py::arg("kernel"), py::arg("grid"), py::arg("init_args"), py::arg("replay_args"),
+          py::arg("patch_indices"), py::arg("shared_bytes") = -1);
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"

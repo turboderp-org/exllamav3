@@ -931,3 +931,19 @@ def compile_kernel(
             mod = RTCModule(image, device = dev)
             _loaded_modules[img_key] = mod
     return mod.get_kernel(entry_name, block_dim, shared_bytes = shared_bytes)
+
+
+def compile_for_cpp(
+    source_paths: Sequence[str],
+    defines: Sequence[tuple[str, str]],
+    options: Sequence[str],
+    device_id: int,
+) -> bytes:
+    """Entry point invoked by C++ rtc_get_or_compile() on a cold in-process cache miss."""
+    return compile_files(
+        source_paths,
+        defines = dict(defines),
+        options = options,
+        device = device_id,
+    )
+

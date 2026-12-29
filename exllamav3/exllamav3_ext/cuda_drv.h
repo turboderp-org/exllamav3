@@ -20,9 +20,11 @@ struct CudaDrv
 #if !defined(USE_ROCM)
     decltype(&cuFuncSetAttribute)               func_set_attribute;
 #endif
-    decltype(&cuLaunchKernel)                   launch_kernel;
-    decltype(&cuGraphKernelNodeGetParams)       graph_kernel_node_get_params;
-    decltype(&cuGraphExecKernelNodeSetParams)   graph_exec_kernel_node_set_params;
+    decltype(&cuLaunchKernel)                               launch_kernel;
+    decltype(&cuLaunchCooperativeKernel)                    launch_cooperative_kernel;
+    decltype(&cuOccupancyMaxActiveBlocksPerMultiprocessor)  occupancy_max_active_blocks_per_mp;
+    decltype(&cuGraphKernelNodeGetParams)                   graph_kernel_node_get_params;
+    decltype(&cuGraphExecKernelNodeSetParams)               graph_exec_kernel_node_set_params;
 
     static const CudaDrv& instance();
 };

@@ -1,13 +1,18 @@
 """
-Tests for exllamav3.util.rtc: NVRTC / hipRTC discovery, in-memory header VFS,
-process-safe disk cache, parallel precompile, occupancy query, direct Driver-API launch,
-and cross-architecture offline compilation.
+Phase 0 tests for NVRTC / hipRTC runtime compilation:
+- Python exllamav3.util.rtc: library discovery, in-memory header VFS, atomic disk/memory cache,
+  parallel precompile batch, compile error logs, Driver-API launch & occupancy.
+- C++ ext.RTCKernel: Driver-API launch, occupancy query, Graph capture + param-patched replay,
+  and C++ rtc_get_or_compile cold-miss callback + hot C++ cache hit.
+- Self-contained rtc_headers/ (rtc_types, rtc_fp16, rtc_ptx, rtc_codebook):
+  bit-exact EXL3 codebook parity across all 65,536 indices (cb=0, 1, 2), BF16/PTX/MMA checks,
+  and cross-architecture compile-matrix verification (sm_75..sm_120 on CUDA, gfx1030..gfx1201 on ROCm).
 """
 
-import ctypes
 import pytest
 import torch
 
+from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.util import rtc
 
 
@@ -28,6 +33,108 @@ extern "C" __global__ void scale_add(const float* __restrict__ x, float* __restr
     }
 }
 """
+
+_HEADERS_SMOKE_SRC = """
+#include "rtc_types.cuh"
+#include "rtc_fp16.cuh"
+#include "rtc_ptx.cuh"
+#include "rtc_codebook.cuh"
+
+extern "C" __global__ void test_codebook_all(
+    u16* __restrict__ out_single,
+    u32* __restrict__ out_pair,
+    int cb_mode
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < 65536) {
+        rtc_half h;
+        if (cb_mode == 0)      h = rtc_decode_3inst<0>((u32) idx);
+        else if (cb_mode == 1) h = rtc_decode_3inst<1>((u32) idx);
+        else                   h = rtc_decode_3inst<2>((u32) idx);
+        out_single[idx] = rtc_u16_from_h(h);
+    }
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < 32768) {
+        u32 a = (u32)(p * 2), b = (u32)(p * 2 + 1);
+        rtc_half2 h2;
+        if (cb_mode == 0)      h2 = rtc_decode_3inst_2<0>(a, b);
+        else if (cb_mode == 1) h2 = rtc_decode_3inst_2<1>(a, b);
+        else                   h2 = rtc_decode_3inst_2<2>(a, b);
+        out_pair[p] = rtc_u32_from_h2(h2);
+    }
+}
+
+extern "C" __global__ void test_primitives(
+    const u32* __restrict__ a,
+    const u32* __restrict__ b,
+    u32* __restrict__ out_perm,
+    u32* __restrict__ out_shf,
+    u32* __restrict__ out_dp4a_uu,
+    i32* __restrict__ out_dp4a_us,
+    const float* __restrict__ f_in,
+    u16* __restrict__ bf16_out,
+    float* __restrict__ f_roundtrip,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out_perm[i] = rtc_byte_perm(a[i], b[i], 0x5410u);
+    out_shf[i] = rtc_shf_r_wrap(a[i], b[i], (u32)(i & 31));
+    out_dp4a_uu[i] = rtc_dp4a_uu(a[i], b[i], 17u);
+    out_dp4a_us[i] = rtc_dp4a_us(a[i], b[i], -13);
+    u16 bf = rtc_f_to_bf16(f_in[i]);
+    bf16_out[i] = bf;
+    f_roundtrip[i] = rtc_bf16_to_f(bf);
+}
+
+#if !RTC_ROCM
+extern "C" __global__ void test_mma_identity(float* __restrict__ out_c) {
+    // 16x8x16 MMA of all-1.0 fp16 matrices -> every element of C should equal 16.0
+    int lane = threadIdx.x & 31;
+    u32 one2 = rtc_u32_from_h2(rtc_f2_to_h2(1.0f, 1.0f));
+    u32 a[4] = {one2, one2, one2, one2};
+    u32 b[2] = {one2, one2};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    rtc_mma_m16n8k16_f32(c, a, b);
+    int row0 = lane / 4;
+    int col0 = (lane % 4) * 2;
+    out_c[row0 * 8 + col0]           = c[0];
+    out_c[row0 * 8 + col0 + 1]       = c[1];
+    out_c[(row0 + 8) * 8 + col0]     = c[2];
+    out_c[(row0 + 8) * 8 + col0 + 1] = c[3];
+}
+#endif
+"""
+
+
+def _ref_codebook_u16(cb: int) -> torch.Tensor:
+    """Exact CPU reference for EXL3 codebooks cb=0,1,2 across all 65,536 16-bit indices."""
+    import numpy as np
+    idx = np.arange(65536, dtype = np.uint32)
+    if cb == 0:
+        x = (idx * np.uint32(89226354) + np.uint32(64248484))
+        x = (x & np.uint32(0x8fff8fff)) ^ np.uint32(0x3b603b60)
+        lo = (x & np.uint32(0xffff)).astype(np.uint16).view(np.float16)
+        hi = (x >> np.uint32(16)).astype(np.uint16).view(np.float16)
+        res = (lo + hi).view(np.uint16)
+    elif cb == 1:
+        x = idx * np.uint32(0xCBAC1FED)
+        x = (x & np.uint32(0x8fff8fff)) ^ np.uint32(0x3b603b60)
+        lo = (x & np.uint32(0xffff)).astype(np.uint16).view(np.float16)
+        hi = (x >> np.uint32(16)).astype(np.uint16).view(np.float16)
+        res = (lo + hi).view(np.uint16)
+    else:
+        x = idx * np.uint32(0x83DCD12D)
+        b0 = (x & np.uint32(0xff))
+        b1 = ((x >> np.uint32(8)) & np.uint32(0xff))
+        b2 = ((x >> np.uint32(16)) & np.uint32(0xff))
+        b3 = ((x >> np.uint32(24)) & np.uint32(0xff))
+        s = (b0 + b1 + b2 + b3 + np.uint32(0x6400)).astype(np.uint16).view(np.float16)
+        k_inv = np.uint16(0x1eee).view(np.float16)
+        k_bias = np.uint16(0xc931).view(np.float16)
+        # Exact single-rounding FMA in float16
+        res = (s.astype(np.float64) * k_inv.astype(np.float64) + k_bias.astype(np.float64)).astype(np.float16).view(np.uint16)
+    return torch.from_numpy(res.copy())
 
 
 def test_rtc_compile_header_and_launch(device, tmp_path):
@@ -52,11 +159,8 @@ def test_rtc_compile_header_and_launch(device, tmp_path):
     kern.launch(grid, [x, y, 3.25, n])
     torch.cuda.synchronize(device)
 
-    expected = x * 2.5 + 3.25
-    assert torch.allclose(y, expected, atol = 1e-6, rtol = 1e-6)
-
-    occ = kern.max_active_blocks_per_sm()
-    assert occ >= 1
+    assert torch.allclose(y, x * 2.5 + 3.25, atol = 1e-6, rtol = 1e-6)
+    assert kern.max_active_blocks_per_sm() >= 1
 
 
 def test_rtc_disk_and_memory_cache_hits(device, tmp_path):
@@ -64,58 +168,38 @@ def test_rtc_disk_and_memory_cache_hits(device, tmp_path):
     rtc.clear_memory_cache()
     before = rtc.cache_stats()
 
-    # 1. Cold compile -> writes disk cache
     img1 = rtc.compile_image(
-        _KERNEL_SRC,
-        name = "scale_add.cu",
-        defines = {"SCALE": 4.0},
+        _KERNEL_SRC, name = "scale_add.cu", defines = {"SCALE": 4.0},
         headers = {"rtc_test_math.cuh": _HEADER_MATH},
-        device = device,
-        cache_dir = cache_dir,
-        use_cache = True,
+        device = device, cache_dir = cache_dir, use_cache = True,
     )
     after_cold = rtc.cache_stats()
     assert after_cold["compiles"] == before["compiles"] + 1
 
-    # 2. Memory cache hit
     img2 = rtc.compile_image(
-        _KERNEL_SRC,
-        name = "scale_add.cu",
-        defines = {"SCALE": 4.0},
+        _KERNEL_SRC, name = "scale_add.cu", defines = {"SCALE": 4.0},
         headers = {"rtc_test_math.cuh": _HEADER_MATH},
-        device = device,
-        cache_dir = cache_dir,
-        use_cache = True,
+        device = device, cache_dir = cache_dir, use_cache = True,
     )
     after_mem = rtc.cache_stats()
     assert img2 == img1
     assert after_mem["mem_hits"] == after_cold["mem_hits"] + 1
 
-    # 3. Drop memory cache -> disk cache hit (zero recompile)
     rtc.clear_memory_cache()
     img3 = rtc.compile_image(
-        _KERNEL_SRC,
-        name = "scale_add.cu",
-        defines = {"SCALE": 4.0},
+        _KERNEL_SRC, name = "scale_add.cu", defines = {"SCALE": 4.0},
         headers = {"rtc_test_math.cuh": _HEADER_MATH},
-        device = device,
-        cache_dir = cache_dir,
-        use_cache = True,
+        device = device, cache_dir = cache_dir, use_cache = True,
     )
     after_disk = rtc.cache_stats()
     assert img3 == img1
     assert after_disk["disk_hits"] == after_mem["disk_hits"] + 1
     assert after_disk["compiles"] == after_cold["compiles"]
 
-    # 4. Changing a define invalidates the cache key
     img4 = rtc.compile_image(
-        _KERNEL_SRC,
-        name = "scale_add.cu",
-        defines = {"SCALE": 5.0},
+        _KERNEL_SRC, name = "scale_add.cu", defines = {"SCALE": 5.0},
         headers = {"rtc_test_math.cuh": _HEADER_MATH},
-        device = device,
-        cache_dir = cache_dir,
-        use_cache = True,
+        device = device, cache_dir = cache_dir, use_cache = True,
     )
     assert img4 != img1
     assert rtc.cache_stats()["compiles"] == after_cold["compiles"] + 1
@@ -132,7 +216,7 @@ def test_rtc_parallel_precompile_batch(device, tmp_path):
             defines = {"SCALE": float(k)},
             headers = {"rtc_test_math.cuh": _HEADER_MATH},
         )
-        for k in (1, 2, 3, 4, 2, 3)  # includes duplicates to verify dedup
+        for k in (1, 2, 3, 4, 2, 3)
     ]
     imgs = rtc.precompile_batch(specs, device = device, max_workers = 4, cache_dir = cache_dir, use_cache = True)
     assert len(imgs) == 6
@@ -147,19 +231,154 @@ def test_rtc_compile_error_reports_log(device, tmp_path):
         rtc.compile_image(bad_src, name = "broken.cu", device = device, cache_dir = str(tmp_path), use_cache = False)
 
 
-def test_rtc_cross_arch_compile(tmp_path):
-    """NVRTC / hipRTC can cross-compile for multiple target archs without those GPUs attached."""
+def test_cpp_rtc_kernel_launch_and_graph_replay(device, tmp_path):
+    """Verify C++ ext.RTCKernel launch, occupancy, and Graph capture + param-patched replay."""
+    image = rtc.compile_image(
+        _KERNEL_SRC, name = "scale_add.cu", defines = {"SCALE": 3.0},
+        headers = {"rtc_test_math.cuh": _HEADER_MATH},
+        device = device, cache_dir = str(tmp_path / "rtc_cache"), use_cache = True,
+    )
+    with torch.cuda.device(device):
+        k = ext.RTCKernel(image, "scale_add", 128, 1, 1, 0)
+        assert k.max_active_blocks_per_sm() >= 1
+
+        n = 513
+        grid = ((n + 127) // 128, 1, 1)
+        x1 = torch.randn(n, dtype = torch.float32, device = device)
+        y1 = torch.full((n,), -999.0, dtype = torch.float32, device = device)
+        k.launch(grid, [x1, y1, 1.5, n])
+        torch.cuda.synchronize(device)
+        assert torch.allclose(y1, x1 * 3.0 + 1.5, atol = 1e-6)
+
+        # Capture with (x1, y1, bias=1.5), then replay patched to fresh (x2, y2, bias=-2.25)
+        y1_sentinel = torch.full((n,), -777.0, dtype = torch.float32, device = device)
+        x2 = torch.randn(n, dtype = torch.float32, device = device)
+        y2 = torch.empty(n, dtype = torch.float32, device = device)
+        ext.rtc_test_graph_replay(
+            k, grid,
+            [x1, y1_sentinel, 1.5, n],
+            [x2, y2, -2.25, n],
+            [0, 1, 2],  # patch x ptr, y ptr, and float bias scalar
+        )
+        torch.cuda.synchronize(device)
+        assert torch.allclose(y2, x2 * 3.0 - 2.25, atol = 1e-6)
+        # y1_sentinel must not have been written during the patched replay
+        assert (y1_sentinel == -777.0).all()
+
+
+def test_cpp_rtc_get_or_compile_callback(device, tmp_path):
+    """Verify C++ rtc_get_or_compile calls Python on cold miss and hits C++ cache on hot lookup."""
+    src_file = tmp_path / "cb_test.cu"
+    src_file.write_text(
+        'extern "C" __global__ void mul_k(const float* x, float* y, int n) {\n'
+        '    int i = blockIdx.x * blockDim.x + threadIdx.x;\n'
+        '    if (i < n) y[i] = x[i] * (float)(MULT);\n'
+        '}\n'
+    )
+    ext.rtc_clear_cpp_cache()
+    assert ext.rtc_cpp_cache_size() == 0
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    k1 = ext.rtc_get_or_compile(
+        dev_idx, "test_mul_k_7", [str(src_file)], "mul_k",
+        [("MULT", "7")], [], 128, 1, 1, 0,
+    )
+    assert ext.rtc_cpp_cache_size() == 1
+    k2 = ext.rtc_get_or_compile(
+        dev_idx, "test_mul_k_7", [str(src_file)], "mul_k",
+        [("MULT", "7")], [], 128, 1, 1, 0,
+    )
+    assert ext.rtc_cpp_cache_size() == 1
+
+    x = torch.randn(256, dtype = torch.float32, device = device)
+    y = torch.empty_like(x)
+    with torch.cuda.device(device):
+        k2.launch((2, 1, 1), [x, y, 256])
+        torch.cuda.synchronize(device)
+    assert torch.allclose(y, x * 7.0, atol = 1e-6)
+    ext.rtc_clear_cpp_cache()
+
+
+def test_rtc_headers_codebook_and_primitives(device, tmp_path):
+    """Verify rtc_headers/ bit-exact EXL3 codebook (all 65536 indices), PTX, BF16, and MMA."""
+    cache_dir = str(tmp_path / "rtc_cache")
+    image = rtc.compile_image(
+        _HEADERS_SMOKE_SRC, name = "headers_smoke.cu",
+        device = device, cache_dir = cache_dir, use_cache = True,
+    )
+    mod = rtc.RTCModule(image, device = device)
+    try:
+        k_cb = mod.get_kernel("test_codebook_all", 256)
+        for cb in (0, 1, 2):
+            out_s = torch.empty(65536, dtype = torch.uint16, device = device)
+            out_p = torch.empty(32768, dtype = torch.uint32, device = device)
+            k_cb.launch(65536 // 256, [out_s, out_p, cb])
+            torch.cuda.synchronize(device)
+
+            ref_u16 = _ref_codebook_u16(cb)
+            got_s = out_s.cpu()
+            got_p = out_p.cpu().view(torch.uint16)
+            assert torch.equal(got_s, ref_u16), f"cb={cb} single mismatch"
+            assert torch.equal(got_p, ref_u16), f"cb={cb} pair mismatch"
+
+        # Primitives: byte_perm, shf_r_wrap, dp4a_uu, dp4a_us, bf16
+        k_prim = mod.get_kernel("test_primitives", 128)
+        n = 256
+        torch.manual_seed(0)
+        a = torch.randint(0, 2**31, (n,), dtype = torch.int32, device = device).to(torch.uint32)
+        b = torch.randint(0, 2**31, (n,), dtype = torch.int32, device = device).to(torch.uint32)
+        f_in = torch.randn(n, dtype = torch.float32, device = device) * 10.0
+        out_perm = torch.empty(n, dtype = torch.uint32, device = device)
+        out_shf = torch.empty(n, dtype = torch.uint32, device = device)
+        out_uu = torch.empty(n, dtype = torch.uint32, device = device)
+        out_us = torch.empty(n, dtype = torch.int32, device = device)
+        bf_out = torch.empty(n, dtype = torch.uint16, device = device)
+        f_rt = torch.empty(n, dtype = torch.float32, device = device)
+        k_prim.launch((n + 127) // 128, [a, b, out_perm, out_shf, out_uu, out_us, f_in, bf_out, f_rt, n])
+        torch.cuda.synchronize(device)
+
+        # Check BF16 round-trip exact parity with torch.bfloat16
+        ref_bf = f_in.to(torch.bfloat16)
+        assert torch.equal(bf_out.view(torch.bfloat16), ref_bf)
+        assert torch.equal(f_rt, ref_bf.float())
+
+        # Check bit ops on CPU
+        ac, bc = a.cpu().tolist(), b.cpu().tolist()
+        for i in range(n):
+            av, bv = ac[i], bc[i]
+            # byte_perm(av, bv, 0x5410) = lo16(av) | (lo16(bv) << 16)
+            assert out_perm[i].item() == ((av & 0xffff) | ((bv & 0xffff) << 16))
+            assert out_shf[i].item() == ((((bv << 32) | av) >> (i & 31)) & 0xffffffff)
+            uu = 17 + sum(((av >> (8 * k)) & 0xff) * ((bv >> (8 * k)) & 0xff) for k in range(4))
+            assert out_uu[i].item() == uu
+            def s8(v): return v - 256 if v >= 128 else v
+            us = -13 + sum(((av >> (8 * k)) & 0xff) * s8((bv >> (8 * k)) & 0xff) for k in range(4))
+            assert out_us[i].item() == us
+
+        if not rtc.is_rocm():
+            k_mma = mod.get_kernel("test_mma_identity", 32)
+            out_c = torch.zeros(16 * 8, dtype = torch.float32, device = device)
+            k_mma.launch(1, [out_c])
+            torch.cuda.synchronize(device)
+            assert torch.allclose(out_c, torch.full_like(out_c, 16.0), atol = 1e-5)
+    finally:
+        mod.close()
+
+
+def test_rtc_headers_cross_arch_matrix(tmp_path):
+    """Compile all rtc_headers/ across every supported SM/gfx architecture (no GPU hardware needed)."""
     cache_dir = str(tmp_path / "rtc_cache")
     rtc.clear_memory_cache()
-    archs = ("gfx1100", "gfx1201") if rtc.is_rocm() else ("sm_80", "sm_89", "sm_120")
-    for arch in archs:
-        img = rtc.compile_image(
-            _KERNEL_SRC,
-            name = "cross.cu",
-            defines = {"SCALE": 1.5},
-            headers = {"rtc_test_math.cuh": _HEADER_MATH},
-            arch = arch,
-            cache_dir = cache_dir,
-            use_cache = True,
-        )
-        assert len(img) > 0
+    archs = (
+        ("gfx1030", "gfx1100", "gfx1201")
+        if rtc.is_rocm()
+        else ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120")
+    )
+    specs = [
+        rtc.RTCSpec(source = _HEADERS_SMOKE_SRC, name = f"matrix_{a}.cu", arch = a)
+        for a in archs
+    ]
+    imgs = rtc.precompile_batch(specs, cache_dir = cache_dir, use_cache = True)
+    assert len(imgs) == len(archs)
+    for arch, img in zip(archs, imgs):
+        assert len(img) > 0, f"empty image for {arch}"
