@@ -46,7 +46,7 @@ HIP_EXCLUDED_SOURCES = {
     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
     "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
     "exl3_gemv_fp32.cpp",   # CUDA cp.async / dp4a fp32-exact K=1..8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
-    "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
+    "exl3_moe_coop_dp4a.cpp",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
     # Replaced on ROCm by an implementation of the same interface under rocm/
     "exl3_gemv.cpp",        # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)
 }

@@ -56,6 +56,66 @@ RTC_INLINE void rtc_dq_dispatch_pre(
     frag1[1] = rtc_decode_3inst_2<cb>(w6, w7);
 }
 
+template <int cb>
+RTC_INLINE void rtc_decode8(
+    u32 w0, u32 w1, u32 w2, u32 w3,
+    u32 w4, u32 w5, u32 w6, u32 w7,
+    RtcFragB& f0, RtcFragB& f1)
+{
+    f0[0] = rtc_decode_3inst_2<cb>(w0, w1);
+    f0[1] = rtc_decode_3inst_2<cb>(w2, w3);
+    f1[0] = rtc_decode_3inst_2<cb>(w4, w5);
+    f1[1] = rtc_decode_3inst_2<cb>(w6, w7);
+}
+
+template <int cb>
+RTC_INLINE void rtc_dq8_regs_4bits(u32 a, u32 b, RtcFragB& f0, RtcFragB& f1)
+{
+    u32 s, w0, w1, w2, w3, w4, w5, w6, w7;
+    RTC_FSHF_IMM(s, b, a, 20);
+    w7 = b & 0xffffu;
+    RTC_BFE16_IMM(w6, b, 4);
+    RTC_BFE16_IMM(w5, b, 8);
+    RTC_BFE16_IMM(w4, b, 12);
+    RTC_BFE16_IMM(w3, b, 16);
+    w2 = s & 0xffffu;
+    RTC_BFE16_IMM(w1, s, 4);
+    RTC_BFE16_IMM(w0, s, 8);
+    rtc_decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
+}
+
+template <int cb>
+RTC_INLINE void rtc_dq8_regs_2bits(u32 a, u32 b, int t_offset, RtcFragB& f0, RtcFragB& f1)
+{
+    u32 w0, w1, w2, w3, w4, w5, w6, w7;
+    b = rtc_funnelshift_r(b, a, ((~t_offset) & 8) << 1);
+    w7 = b & 0xffffu;
+    RTC_BFE16_IMM(w6, b, 2);
+    RTC_BFE16_IMM(w5, b, 4);
+    RTC_BFE16_IMM(w4, b, 6);
+    RTC_BFE16_IMM(w3, b, 8);
+    RTC_BFE16_IMM(w2, b, 10);
+    RTC_BFE16_IMM(w1, b, 12);
+    RTC_BFE16_IMM(w0, b, 14);
+    rtc_decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
+}
+
+template <int cb>
+RTC_INLINE void rtc_dq8_regs_3bits(u32 a, u32 b, int s2, RtcFragB& f0, RtcFragB& f1)
+{
+    u32 w0, w1, w2, w3, w4, w5, w6, w7;
+    w7 = rtc_funnelshift_r(b, a, s2);
+    w6 = w7 >> 3;
+    w5 = w6 >> 3;
+    w4 = w5 >> 3;
+    w3 = rtc_fshift(b, a, s2 + 12);
+    w2 = w3 >> 3;
+    w1 = w2 >> 3;
+    w0 = w1 >> 3;
+    rtc_decode8<cb>(w0 & 0xffffu, w1 & 0xffffu, w2 & 0xffffu, w3 & 0xffffu,
+                    w4 & 0xffffu, w5 & 0xffffu, w6 & 0xffffu, w7 & 0xffffu, f0, f1);
+}
+
 #if !RTC_ROCM
 RTC_INLINE void rtc_ldsm4(RtcFragA& frag_a, const void* smem_ptr)
 {
@@ -92,5 +152,64 @@ RTC_INLINE void rtc_mma_ab_h(const RtcFragB& a01, const RtcFragB& a23, const Rtc
     rtc_mma_m16n8k16_f16(cv, a, bv);
     c[0].raw = cv[0];
     c[1].raw = cv[1];
+}
+
+#if RTC_SM >= 800
+// mma.m16n8k16 with fp32 accumulator for ROWS <= 8 (rows 8..15 zero-masked and discarded)
+RTC_INLINE void rtc_mma_ab_f32_r8(u32 a0, u32 a2, const RtcFragB& b, float2& c01)
+{
+    float d2, d3;
+    asm(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %10, %11};\n"
+        : "+f"(c01.x), "+f"(c01.y), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(0u), "r"(a2), "r"(0u),
+          "r"(b[0].raw), "r"(b[1].raw), "f"(0.0f), "f"(0.0f)
+    );
+}
+#endif
+
+#else
+// ROCm portable emulation of mma.m16n8k16.f16 matching rocm/ptx_rocm.cuh
+RTC_INLINE float _rtc_dot16_h2(const rtc_half2 (&a)[8], const rtc_half2 (&b)[8])
+{
+    float s = 0.0f;
+    RTC_UNROLL
+    for (int i = 0; i < 8; ++i)
+    {
+        float2 af = rtc_h2_to_f2(a[i]);
+        float2 bf = rtc_h2_to_f2(b[i]);
+        s = fmaf(af.x, bf.x, s);
+        s = fmaf(af.y, bf.y, s);
+    }
+    return s;
+}
+
+RTC_INLINE void rtc_mma_ab_h(const RtcFragB& a01, const RtcFragB& a23, const RtcFragB& b, RtcFragC_h& c)
+{
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    rtc_half2 a_rows[2][8], b_cols[2][8];
+    RTC_UNROLL
+    for (int i = 0; i < 4; ++i)
+    {
+        a_rows[0][i]     = rtc_h2_from_u32(rtc_shfl(a01[0].raw, 4 * g + i));
+        a_rows[0][4 + i] = rtc_h2_from_u32(rtc_shfl(a23[0].raw, 4 * g + i));
+        a_rows[1][i]     = rtc_h2_from_u32(rtc_shfl(a01[1].raw, 4 * g + i));
+        a_rows[1][4 + i] = rtc_h2_from_u32(rtc_shfl(a23[1].raw, 4 * g + i));
+        b_cols[0][i]     = rtc_h2_from_u32(rtc_shfl(b[0].raw, 8 * t + i));
+        b_cols[0][4 + i] = rtc_h2_from_u32(rtc_shfl(b[1].raw, 8 * t + i));
+        b_cols[1][i]     = rtc_h2_from_u32(rtc_shfl(b[0].raw, 8 * t + 4 + i));
+        b_cols[1][4 + i] = rtc_h2_from_u32(rtc_shfl(b[1].raw, 8 * t + 4 + i));
+    }
+    float2 c0 = rtc_h2_to_f2(c[0]);
+    float2 c1 = rtc_h2_to_f2(c[1]);
+    c0.x += _rtc_dot16_h2(a_rows[0], b_cols[0]);
+    c0.y += _rtc_dot16_h2(a_rows[0], b_cols[1]);
+    c1.x += _rtc_dot16_h2(a_rows[1], b_cols[0]);
+    c1.y += _rtc_dot16_h2(a_rows[1], b_cols[1]);
+    c[0] = rtc_f2_to_h2(c0.x, c0.y);
+    c[1] = rtc_f2_to_h2(c1.x, c1.y);
 }
 #endif

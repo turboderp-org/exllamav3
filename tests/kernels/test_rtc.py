@@ -419,6 +419,22 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
             arch = arch, cache_dir = cache_dir, use_cache = True,
         )
         assert len(img_moe) > 0
+        # Tier 1c-ii RTC decode coop MoE cross-arch compile check
+        for kk in (1, 2, 3):
+            img_coop = rtc.compile_files(
+                ["rtc_kernels/exl3_moe_coop.cuh"],
+                defines = {"KERNEL_KIND": kk, "K_BITS": 4, "K_CB": 2, "K_WIDE": 1, "K_HALF": 0},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_coop) > 0
+        if not rtc.is_rocm():
+            for kk in (4, 5):
+                img_dp4a = rtc.compile_files(
+                    ["rtc_kernels/exl3_moe_coop.cuh"],
+                    defines = {"KERNEL_KIND": kk, "K_BITS": 3, "K_HALF": 0, "K_WIDE": 0, "K_BSZ1": 1},
+                    arch = arch, cache_dir = cache_dir, use_cache = True,
+                )
+                assert len(img_dp4a) > 0
         if not rtc.is_rocm():
             img_sk = rtc.compile_files(
                 ["rtc_kernels/exl3_gemm.cuh"],

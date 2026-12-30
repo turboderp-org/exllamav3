@@ -148,6 +148,21 @@ RTC_INLINE float rtc_ldcg_f32(const float* ptr)
 #endif
 }
 
+RTC_INLINE uint2 rtc_ldcg_u2(const uint2* ptr)
+{
+#if RTC_ROCM
+    const u32* p = (const u32*) ptr;
+    return uint2{
+        __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
+    };
+#else
+    uint2 r;
+    asm("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+#endif
+}
+
 RTC_INLINE float4 rtc_ldcg_f4(const float4* ptr)
 {
 #if RTC_ROCM
@@ -250,6 +265,20 @@ RTC_INLINE void rtc_atomic_add_f32(float* ptr, float val)
 #endif
 }
 
+RTC_INLINE i32 rtc_atomic_max_i32(i32* ptr, i32 val)
+{
+    return atomicMax(ptr, val);
+}
+
+RTC_INLINE float rtc_fdiv(float a, float b)
+{
+#if RTC_ROCM
+    return a / b;
+#else
+    return __fdividef(a, b);
+#endif
+}
+
 RTC_INLINE i32 rtc_float2int_rn(float x)
 {
 #if RTC_ROCM
@@ -336,6 +365,16 @@ RTC_INLINE T rtc_shfl_down(T v, int delta)
     return __shfl_down(v, delta, 32);
 #else
     return __shfl_down_sync(0xffffffffu, v, delta);
+#endif
+}
+
+template <typename T>
+RTC_INLINE T rtc_shfl_up(T v, int delta)
+{
+#if RTC_ROCM
+    return __shfl_up(v, delta, 32);
+#else
+    return __shfl_up_sync(0xffffffffu, v, delta);
 #endif
 }
 

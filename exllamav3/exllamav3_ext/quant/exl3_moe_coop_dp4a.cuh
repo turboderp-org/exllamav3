@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <memory>
+#include "../rtc_kernel.h"
 #include "exl3_moe_coop.cuh"
 
 // Register-streaming 4-tile-per-warp FP32-exact dp4a (0x4B000000u IEEE-754 bit-hack) MoE kernels
@@ -11,11 +13,11 @@
 // words per lane -> 100% compile-time immediate bit shifts, 1 __shfl_sync per 32 weights, zero
 // SMEM weight staging, zero shuffle reductions, and uniform-broadcast activation reads.
 //
-// Env override: EXL3_MOE_DP4A=0 disables the path (falls back to exl3_moe_coop_kernel.cuh).
+// Env override: EXL3_MOE_DP4A=0 disables the path (falls back to exl3_moe_coop_a/b_rtc).
 
 struct MoeCoopDp4aKernel
 {
-    void* kernel;
+    std::shared_ptr<RTCKernel> kernel;
     int smem;
     int tcols;      // output columns per block (64 or 128)
     int threads;    // 256

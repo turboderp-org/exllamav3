@@ -1,96 +1,141 @@
-// Fused decode-shaped MoE path (bsz 1..MAX_BSZN): launcher and tensor front end. Kernels in
-// exl3_moe_coop_kernel.cuh, instantiated per (K, codebook) in comp_units/exl3_moe_coop_inst_k*.cu
+// Fused decode-shaped MoE path (bsz 1..MAX_BSZN): pure-C++ launcher and tensor front end.
+// All device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/exl3_moe_coop.cuh.
 
 #include <cuda_fp16.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <map>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "../util.h"
-#include "../util.cuh"
+#include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 #include "exl3_moe_coop.cuh"
 #if !defined(USE_ROCM)
     #include "exl3_gemv_fp32.cuh"
     #include "exl3_moe_coop_dp4a.cuh"
 #endif
-#include "comp_units/exl3_moe_coop_instances.cuh"
 #include "bits_k.cuh"
-#define EXL3_MOE_COOP_DEFINE_ROT
-#include "exl3_moe_coop_kernel.cuh"
 
-// Output rows of a launch without routed slots (top-k 0): the empty sum, plus the shared-expert term
-// when there is one. One warp per (row, 128-column chunk)
-__global__ __launch_bounds__(32)
-void exl3_moe_coop_empty_kernel(const MoeCoopParams p)
+namespace {
+
+constexpr int MOE_COOP_ROWS = 8;
+constexpr int MOE_COOP_SMEM_RED_BYTES = 16 * MOE_COOP_ROWS * MOE_COOP_COLS * 4;  // 16384 B
+
+struct MoeCoopKernel
 {
-    exl3_moe_coop_ns::write_empty_row_chunk(p, blockIdx.x, blockIdx.y, threadIdx.x);
+    std::shared_ptr<RTCKernel> kernel;
+    int smem;
+    int threads;
+};
+
+std::shared_ptr<RTCKernel> moe_coop_empty_kernel(int device)
+{
+    return rtc_get_or_compile(
+        device,
+        "exl3_moe_coop_empty_rtc",
+        {"rtc_kernels/exl3_moe_coop.cuh"},
+        "exl3_moe_coop_empty_rtc",
+        {{"KERNEL_KIND", "0"}},
+        {},
+        32, 1, 1,
+        0
+    );
 }
 
-static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool a_global)
+std::shared_ptr<RTCKernel> moe_coop_rot_kernel(int device)
+{
+    return rtc_get_or_compile(
+        device,
+        "exl3_moe_coop_rot_rtc",
+        {"rtc_kernels/exl3_moe_coop.cuh"},
+        "exl3_moe_coop_rot_rtc",
+        {{"KERNEL_KIND", "1"}},
+        {},
+        MOE_COOP_THREADS, 1, 1,
+        0
+    );
+}
+
+MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool a_global, int device)
 {
     const BitsK bk = bits_from_K(K_);
-    const int K = bk.bits;
     if (bk.half)
-    {
         TORCH_CHECK(cb == 2, "exl3_moe_coop: half-integer bitrates require the mul1 codebook");
-        switch (K)
-        {
-            case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide, a_global);
-            case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide, a_global);
-            default: return exl3_moe_coop_kernel_a_h3(Hi, wide, a_global);
-        }
-    }
-    switch (K)
-    {
-        case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide, a_global);
-        case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide, a_global);
-        case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide, a_global);
-        case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide, a_global);
-        case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide, a_global);
-        case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide, a_global);
-        case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide, a_global);
-        default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide, a_global);
-    }
+    const int threads = wide ? 256 : MOE_COOP_THREADS;
+    const int smem = (a_global ? 0 : Hi) * 2 + MOE_COOP_SMEM_RED_BYTES;
+
+    char key[96];
+    snprintf(key, sizeof(key), "exl3_moe_coop_a_rtc_k%d_h%d_cb%d_w%d",
+             bk.bits, bk.half ? 1 : 0, cb, wide ? 1 : 0);
+
+    std::vector<std::pair<std::string, std::string>> defs = {
+        {"KERNEL_KIND", "2"},
+        {"K_BITS",      std::to_string(bk.bits)},
+        {"K_CB",        std::to_string(cb)},
+        {"K_WIDE",      wide ? "1" : "0"},
+        {"K_HALF",      bk.half ? "1" : "0"},
+    };
+
+    auto k = rtc_get_or_compile(
+        device,
+        key,
+        {"rtc_kernels/exl3_moe_coop.cuh"},
+        "exl3_moe_coop_a_rtc",
+        defs,
+        {},
+        threads, 1, 1,
+        0
+    );
+    return { std::move(k), smem, threads };
 }
 
-static MoeCoopKernel moe_coop_kernel_b(float K_, int cb, bool wide)
+MoeCoopKernel moe_coop_kernel_b(float K_, int cb, bool wide, int device)
 {
     const BitsK bk = bits_from_K(K_);
-    const int K = bk.bits;
     if (bk.half)
-    {
         TORCH_CHECK(cb == 2, "exl3_moe_coop: half-integer bitrates require the mul1 codebook");
-        switch (K)
-        {
-            case 1: return exl3_moe_coop_kernel_b_h1(wide);
-            case 2: return exl3_moe_coop_kernel_b_h2(wide);
-            default: return exl3_moe_coop_kernel_b_h3(wide);
-        }
-    }
-    switch (K)
-    {
-        case 1: return exl3_moe_coop_kernel_b_k1(cb, wide);
-        case 2: return exl3_moe_coop_kernel_b_k2(cb, wide);
-        case 3: return exl3_moe_coop_kernel_b_k3(cb, wide);
-        case 4: return exl3_moe_coop_kernel_b_k4(cb, wide);
-        case 5: return exl3_moe_coop_kernel_b_k5(cb, wide);
-        case 6: return exl3_moe_coop_kernel_b_k6(cb, wide);
-        case 7: return exl3_moe_coop_kernel_b_k7(cb, wide);
-        default: return exl3_moe_coop_kernel_b_k8(cb, wide);
-    }
+    const int threads = wide ? 256 : MOE_COOP_THREADS;
+    const int smem = MOE_COOP_SMEM_RED_BYTES;
+
+    char key[96];
+    snprintf(key, sizeof(key), "exl3_moe_coop_b_rtc_k%d_h%d_cb%d_w%d",
+             bk.bits, bk.half ? 1 : 0, cb, wide ? 1 : 0);
+
+    std::vector<std::pair<std::string, std::string>> defs = {
+        {"KERNEL_KIND", "3"},
+        {"K_BITS",      std::to_string(bk.bits)},
+        {"K_CB",        std::to_string(cb)},
+        {"K_WIDE",      wide ? "1" : "0"},
+        {"K_HALF",      bk.half ? "1" : "0"},
+    };
+
+    auto k = rtc_get_or_compile(
+        device,
+        key,
+        {"rtc_kernels/exl3_moe_coop.cuh"},
+        "exl3_moe_coop_b_rtc",
+        defs,
+        {},
+        threads, 1, 1,
+        0
+    );
+    return { std::move(k), smem, threads };
 }
 
-// Split-k factor: blocks per column chunk, partial outputs summed by the last-arriving block.
-// Measured ineffective.
 // Split-k factor for one stage. The grid is slots x column tiles, which fills the device for a
 // routed launch (bsz x top-k slots) but not for a single-slot launch such as the shared expert
 // (one expert's tiles on a 100+ SM device): split k until there is a block per SM, keeping at
 // least 64 k-slices (1024 columns) per split so the partials and their reduction stay cheap.
 // EXL3_MOE_COOP_KSPLIT forces one factor for every stage (testing)
-static int moe_coop_ksplit_env()
+int moe_coop_ksplit_env()
 {
     static int forced = -2;
     if (forced == -2)
@@ -101,7 +146,7 @@ static int moe_coop_ksplit_env()
     return forced;
 }
 
-static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
+int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
 {
     const int forced = moe_coop_ksplit_env();
     if (forced > 0) return std::min(forced, max_split);
@@ -112,7 +157,7 @@ static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device
 
 // Tile geometry per stage: the wide (128-column, 4-way k-split) tile for long k, the narrow one
 // otherwise. EXL3_MOE_COOP_WIDE = 0 / 1 forces one geometry for every stage (testing)
-static int moe_coop_wide_mode()
+int moe_coop_wide_mode()
 {
     static int mode = -2;
     if (mode == -2)
@@ -123,7 +168,7 @@ static int moe_coop_wide_mode()
     return mode;
 }
 
-static bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int device, bool force_narrow = false)
+bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int device, bool force_narrow = false)
 {
     const int mode = moe_coop_wide_mode();
     if (mode >= 0) return mode != 0;
@@ -133,16 +178,7 @@ static bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int devi
     return kslices >= 256 || (kslices >= 128 && slots >= 32) || wide_blocks >= 2 * sms;
 }
 
-// Dynamic shared memory above the 48 KB default needs an opt-in per kernel (once per process)
-static void moe_coop_smem_optin(void* kernel, int smem)
-{
-    if (smem <= 48 * 1024) return;
-    static std::map<void*, int> done;
-    auto it = done.find(kernel);
-    if (it != done.end() && it->second >= smem) return;
-    cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    done[kernel] = smem;
-}
+}  // namespace
 
 void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int cb, int device, cudaStream_t stream,
                           cudaEvent_t sh_ready_ev)
@@ -155,8 +191,9 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
         if (p.bsz && p.H_out)
         {
-            exl3_moe_coop_empty_kernel<<<dim3(p.bsz, CEIL_DIVIDE(p.H_out, 128)), 32, 0, stream>>>(p);
-            cuda_check(cudaPeekAtLastError());
+            auto k_empty = moe_coop_empty_kernel(device);
+            void* args[] = { (void*) &p };
+            k_empty->launch(p.bsz, CEIL_DIVIDE(p.H_out, 128), 1, args, stream, 0);
         }
         return;
     }
@@ -170,11 +207,10 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     const int nproj = p.gated ? 2 : 1;
     p.a_global = p.bsz > 1;
 
-    void* fn_a = nullptr;
-    void* fn_b = nullptr;
+    std::shared_ptr<RTCKernel> fn_a;
+    std::shared_ptr<RTCKernel> fn_b;
     int smem_a = 0, smem_b = 0;
     int tcols_a = 0, tcols_b = 0;
-    int threads_a = MOE_COOP_THREADS, threads_b = MOE_COOP_THREADS;
 
 #if !defined(USE_ROCM)
     // Use the scalar/dp4a register-streaming path for single-token decode (guaranteed nrows == 1)
@@ -186,9 +222,9 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     {
         const int wide_ov = moe_coop_wide_mode();
         MoeCoopDp4aKernel da = exl3_moe_coop_dp4a_select_a(K_gu, cb, p.Hi, p.I, slots, !p.a_global, device, wide_ov);
-        if (da.kernel) { fn_a = da.kernel; smem_a = da.smem; tcols_a = da.tcols; threads_a = da.threads; }
+        if (da.kernel) { fn_a = std::move(da.kernel); smem_a = da.smem; tcols_a = da.tcols; }
         MoeCoopDp4aKernel db = exl3_moe_coop_dp4a_select_b(K_d, cb, p.I, p.Ho, slots, !p.a_global, device, wide_ov);
-        if (db.kernel) { fn_b = db.kernel; smem_b = db.smem; tcols_b = db.tcols; threads_b = db.threads; }
+        if (db.kernel) { fn_b = std::move(db.kernel); smem_b = db.smem; tcols_b = db.tcols; }
     }
 #endif
 
@@ -196,7 +232,7 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     // (1 run for bsz <= 8); sizing the grid by slots wastes most blocks on immediate exits and
     // under-splits k.
     const int max_runs = (p.a_global && p.n_local == 1)
-        ? CEIL_DIVIDE(slots, exl3_moe_coop_ns::ROWS)
+        ? CEIL_DIVIDE(slots, MOE_COOP_ROWS)
         : slots;
     const bool single_run = (max_runs == 1);
 
@@ -204,18 +240,18 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     {
         const int wide_blocks_a = max_runs * nproj * (p.I / 128);
         const bool wide_a = moe_coop_pick_wide(p.Hi / 16, max_runs, wide_blocks_a, device, single_run && (p.I / 128) * nproj < 16);
-        MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a, p.a_global);
-        fn_a = ka.kernel; smem_a = ka.smem; tcols_a = wide_a ? 128 : MOE_COOP_COLS; threads_a = ka.threads;
+        MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a, p.a_global, device);
+        fn_a = std::move(ka.kernel); smem_a = ka.smem; tcols_a = wide_a ? 128 : MOE_COOP_COLS;
     }
     if (!fn_b)
     {
         const int wide_blocks_b = max_runs * (p.Ho / 128);
         const bool wide_b = moe_coop_pick_wide(p.I / 16, max_runs, wide_blocks_b, device, single_run && (p.Ho / 128) < 32);
-        MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b);
-        fn_b = kb.kernel; smem_b = kb.smem; tcols_b = wide_b ? 128 : MOE_COOP_COLS; threads_b = kb.threads;
+        MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b, device);
+        fn_b = std::move(kb.kernel); smem_b = kb.smem; tcols_b = wide_b ? 128 : MOE_COOP_COLS;
     }
-    moe_coop_smem_optin(fn_a, smem_a);
-    moe_coop_smem_optin(fn_b, smem_b);
+    if (smem_a > 48 * 1024) fn_a->set_max_dynamic_smem((size_t) smem_a);
+    if (smem_b > 48 * 1024) fn_b->set_max_dynamic_smem((size_t) smem_b);
 
     const int base_a = max_runs * nproj * (p.I / tcols_a);
     const int base_b = max_runs * (p.Ho / tcols_b);
@@ -230,13 +266,13 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     {
         const int rot_items = slots * (p.Hi / 128) * nproj;
         const int rot_grid = CEIL_DIVIDE(rot_items, MOE_COOP_THREADS / 32);
-        exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
+        auto k_rot = moe_coop_rot_kernel(device);
+        k_rot->launch(rot_grid, 1, 1, args, stream, 0);
     }
-    cuda_check(cudaLaunchKernel(fn_a, dim3(grid_a), dim3(threads_a), args, smem_a, stream));
+    fn_a->launch(grid_a, 1, 1, args, stream, smem_a);
     // Shared expert runs concurrently on an aux stream when EXL3_MOE_SHARED_STREAM=1; only fn_b reads p.sh_out
     if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
-    cuda_check(cudaLaunchKernel(fn_b, dim3(grid_b), dim3(threads_b), args, smem_b, stream));
-    cuda_check(cudaPeekAtLastError());
+    fn_b->launch(grid_b, 1, 1, args, stream, smem_b);
 }
 
 MoeCoopParams exl3_moe_coop_prepare
@@ -291,7 +327,6 @@ MoeCoopParams exl3_moe_coop_prepare
     p.gu_f32 = gu_u.scalar_type() == at::kFloat;
     if (!p.gu_f32) TORCH_CHECK_DTYPE(gu_u, kHalf);
     TORCH_CHECK(gu_g.scalar_type() == gu_u.scalar_type(), "exl3_moe_coop: gate/up scratch dtype mismatch");
-    // Scratch capacity in slots: the smallest of the per-slot buffers
     const int slots_max = (int) std::min({ had_g.numel() / p.Hi, had_u.numel() / p.Hi, gu_g.numel() / p.I,
                                            gu_u.numel() / p.I, act_out.numel() / p.I, d_out.numel() / p.Ho });
     auto check_scratch = [&] (const at::Tensor& t, int width)
@@ -307,8 +342,6 @@ MoeCoopParams exl3_moe_coop_prepare
     TORCH_CHECK(out.dim() >= 2 && out.stride(-1) == 1, "exl3_moe_coop: out shape");
     TORCH_CHECK(slots_max >= 1 && slots_max <= 256, "exl3_moe_coop: scratch must hold 1..256 slots");
 
-    // Counters: the gate/up stage's block covers every slot the scratch can hold, the down
-    // stage's every token row the output can hold
     const int rows_max = (int) out.size(-2);
     p.slots_max = slots_max;
     p.ctr_a_len = slots_max * (p.I / 128);
@@ -372,7 +405,6 @@ void exl3_moe_coop_run
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int device = x.device().index();
 
-    // Per-call checks kept to what can actually vary between calls
     TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1, "exl3_moe_coop: x must be (bsz, H) with unit column stride");
     p.x = (const half*) x.data_ptr();
     p.x_stride = (int) x.stride(0);
