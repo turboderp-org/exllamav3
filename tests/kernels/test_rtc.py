@@ -611,6 +611,54 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_4a) > 0
+        # Group 4B RTC dense GEMM, INT8 Hadamard GEMM & deterministic routing
+        for path, kk, defs in (
+            ("rtc_kernels/routing_gemm.cuh", 0, {}),
+            ("rtc_kernels/routing_gemm.cuh", 1, {}),
+            ("rtc_kernels/routing_gemm.cuh", 2, {}),
+            ("rtc_kernels/routing_gemm.cuh", 4, {}),
+            ("rtc_kernels/routing_gemm.cuh", 6, {}),
+            ("rtc_kernels/routing_gemm.cuh", 7, {}),
+            ("rtc_kernels/routing.cuh", 0, {}),
+            ("rtc_kernels/routing.cuh", 2, {"K_ACT": 1}),
+            ("rtc_kernels/routing.cuh", 3, {"K_ACT": 0}),
+            ("rtc_kernels/routing.cuh", 4, {"K_FP32": 1}),
+            ("rtc_kernels/routing.cuh", 5, {}),
+            ("rtc_kernels/routing.cuh", 6, {"K_ACT": 1, "K_LOGIT_BIAS": 1}),
+            ("rtc_kernels/routing.cuh", 7, {}),
+            ("rtc_kernels/routing.cuh", 8, {}),
+            ("rtc_kernels/routing.cuh", 13, {}),
+            ("rtc_kernels/routing.cuh", 14, {}),
+            ("rtc_kernels/routing.cuh", 15, {}),
+            ("rtc_kernels/routing.cuh", 17, {}),
+            *(
+                [
+                    ("rtc_kernels/routing.cuh", 9, {"K_RT": 4}),
+                    ("rtc_kernels/routing.cuh", 10, {"K_M": 4}),
+                    ("rtc_kernels/routing.cuh", 11, {"K_U": 8}),
+                    ("rtc_kernels/routing.cuh", 12, {"K_ACT": 1, "K_U": 8}),
+                ]
+                if rtc.is_rocm()
+                else [
+                    ("rtc_kernels/routing.cuh", 1, {"K_OUT_F32": 1, "K_RB": 4, "K_VEC16": 1}),
+                    *(
+                        [
+                            ("rtc_kernels/hgemm_f16acc.cuh", 0, {"K_OUT_F32": 0, "K_TILE_N": 64, "K_TUNED": 1}),
+                            ("rtc_kernels/hgemm_f16acc.cuh", 1, {"K_F16": 1}),
+                            ("rtc_kernels/igemm_had.cuh", 0, {"K_OUT_F32": 0, "K_HAS_SVH": 1}),
+                        ]
+                        if arch != "sm_75"
+                        else []
+                    ),
+                ]
+            ),
+        ):
+            img_4b = rtc.compile_files(
+                [path],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_4b) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

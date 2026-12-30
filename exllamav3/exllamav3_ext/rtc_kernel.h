@@ -34,6 +34,7 @@ struct RTCKernel
     int shared_bytes = 0;
     mutable int cached_occ = -1;
     mutable size_t max_smem_set = 0;
+    mutable bool carveout_set = false;
 
     RTCKernel(const void* image_data, size_t image_size, std::string name,
               int bx, int by, int bz, int shared_bytes);
@@ -47,6 +48,9 @@ struct RTCKernel
 
     // Raise dynamic shared memory limit (and carveout on first raise) on this function.
     void set_max_dynamic_smem(size_t smem) const;
+
+    // Request preferred shared memory carveout percentage (e.g. 100 for max shared on static-SMEM kernels).
+    void set_preferred_smem_carveout(int pct) const;
 
     // Zero-allocation C++ launch: arg_ptrs[i] points to the i-th kernel parameter value.
     CUresult try_launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override = -1) const;

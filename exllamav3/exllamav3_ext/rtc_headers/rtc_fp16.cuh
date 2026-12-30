@@ -100,6 +100,24 @@ RTC_INLINE rtc_half rtc_h_add(rtc_half a, rtc_half b)
     return rtc_half{r};
 }
 
+RTC_INLINE rtc_half rtc_h_sub(rtc_half a, rtc_half b)
+{
+    u16 r;
+    asm("sub.rn.f16 %0, %1, %2;" : "=h"(r) : "h"(a.raw), "h"(b.raw));
+    return rtc_half{r};
+}
+
+RTC_INLINE rtc_half rtc_h_max(rtc_half a, rtc_half b)
+{
+#if RTC_SM >= 800
+    u16 r;
+    asm("max.f16 %0, %1, %2;" : "=h"(r) : "h"(a.raw), "h"(b.raw));
+    return rtc_half{r};
+#else
+    return rtc_f_to_h(rtc_fmaxf(rtc_h_to_f(a), rtc_h_to_f(b)));
+#endif
+}
+
 RTC_INLINE rtc_half rtc_h_mul(rtc_half a, rtc_half b)
 {
     u16 r;
@@ -190,6 +208,12 @@ RTC_INLINE float2 rtc_h2_to_f2(rtc_half2 h)
 }
 
 RTC_INLINE rtc_half rtc_h_add(rtc_half a, rtc_half b) { return _rtc_from_f16(_rtc_to_f16(a) + _rtc_to_f16(b)); }
+RTC_INLINE rtc_half rtc_h_sub(rtc_half a, rtc_half b) { return _rtc_from_f16(_rtc_to_f16(a) - _rtc_to_f16(b)); }
+RTC_INLINE rtc_half rtc_h_max(rtc_half a, rtc_half b)
+{
+    _Float16 fa = _rtc_to_f16(a), fb = _rtc_to_f16(b);
+    return _rtc_from_f16(fa > fb ? fa : fb);
+}
 RTC_INLINE rtc_half rtc_h_mul(rtc_half a, rtc_half b) { return _rtc_from_f16(_rtc_to_f16(a) * _rtc_to_f16(b)); }
 RTC_INLINE rtc_half rtc_h_fma(rtc_half a, rtc_half b, rtc_half c)
 {

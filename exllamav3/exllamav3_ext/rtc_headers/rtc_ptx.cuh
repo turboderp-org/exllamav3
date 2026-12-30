@@ -492,6 +492,15 @@ RTC_INLINE void rtc_sh_atomic_add_i32(i32* ptr, i32 val)
 #endif
 }
 
+RTC_INLINE i32 rtc_sh_atomic_or_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_or(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    return atomicOr(ptr, val);
+#endif
+}
+
 RTC_INLINE void rtc_sh_atomic_add_f32(float* ptr, float val)
 {
 #if RTC_ROCM
@@ -732,6 +741,21 @@ RTC_INLINE u32 rtc_reduce_min_u32(u32 value)
 #endif
 }
 
+RTC_INLINE u32 rtc_reduce_max_u32(u32 value)
+{
+#if !RTC_ROCM && (RTC_SM >= 800)
+    return __reduce_max_sync(0xffffffffu, value);
+#else
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        u32 other = rtc_shfl_xor(value, offset);
+        value = other > value ? other : value;
+    }
+    return value;
+#endif
+}
+
 struct RtcValIdx
 {
     float val;
@@ -790,6 +814,37 @@ RTC_INLINE float rtc_warp_reduce_sum_f(float v)
     RTC_UNROLL
     for (int offset = 16; offset > 0; offset >>= 1)
         v += rtc_shfl_down(v, offset);
+    return v;
+}
+
+RTC_INLINE float rtc_warp_reduce_sum_first_k(float v, int K)
+{
+    int lane_id = (int) threadIdx.x & 31;
+    if (lane_id >= K) v = 0.0f;
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += rtc_shfl_down(v, offset);
+    return rtc_shfl(v, 0);
+}
+
+RTC_INLINE float rtc_warp_reduce_sum_last_k(float v, int K)
+{
+    int lane_id = (int) threadIdx.x & 31;
+    if (lane_id < (32 - K)) v = 0.0f;
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += rtc_shfl_down(v, offset);
+    return rtc_shfl(v, 0);
+}
+
+RTC_INLINE rtc_half rtc_warp_reduce_max_h(rtc_half v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        u32 other_raw = rtc_shfl_down((u32) v.raw, offset);
+        v = rtc_h_max(v, rtc_h_from_u16((u16) other_raw));
+    }
     return v;
 }
 

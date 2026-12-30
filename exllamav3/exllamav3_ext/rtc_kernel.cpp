@@ -126,11 +126,26 @@ void RTCKernel::set_max_dynamic_smem(size_t smem) const
     if (smem == 0 || smem <= max_smem_set) return;
     const CudaDrv& drv = CudaDrv::instance();
     cuda_check_drv(drv.func_set_attribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int) smem));
-    if (max_smem_set == 0)
+    if (!carveout_set)
+    {
         cuda_check_drv(drv.func_set_attribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100));
+        carveout_set = true;
+    }
     max_smem_set = smem;
 #else
     (void) smem;
+#endif
+}
+
+void RTCKernel::set_preferred_smem_carveout(int pct) const
+{
+#if !defined(USE_ROCM)
+    if (carveout_set) return;
+    cuda_check_drv(CudaDrv::instance().func_set_attribute(
+        fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, pct));
+    carveout_set = true;
+#else
+    (void) pct;
 #endif
 }
 
