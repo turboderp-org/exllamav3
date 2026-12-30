@@ -104,7 +104,7 @@ inline void gpu_assert(cudaError_t code, const char *file, int line)
     if (code != cudaSuccess)
     {
 #if defined(USE_ROCM)
-        cudaGetLastError();
+        (void) cudaGetLastError();
         TORCH_CHECK(false, "CUDA error: ", cudaGetErrorString(code), " (", file, ":", line, ")");
 #else
         TORCH_CHECK(false, "CUDA error ", (int) code, " (", file, ":", line, ")");

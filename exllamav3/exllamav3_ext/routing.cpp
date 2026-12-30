@@ -4,6 +4,7 @@
 #include "routing.cuh"
 #include "hgemm.cuh"
 #include "gpu_guard.h"
+#include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
