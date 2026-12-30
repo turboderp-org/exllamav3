@@ -59,6 +59,7 @@
 #include "parallel/barrier.cuh"
 #include "parallel/gather.cuh"
 #include "parallel/all_reduce.cuh"
+#include "parallel/all_reduce_p2p.cuh"
 
 #include "libtorch/gated_delta_net.h"
 #include "libtorch/attention.h"
@@ -99,6 +100,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
+    m.attr("HAS_TP_P2P_AR") = cuda_only;        // pg_all_reduce_p2p, pg_all_reduce_p2p_resid_rmsnorm, pg_all_reduce_p2p_post_rmsnorm
 
     m.def("stloader_read", &stloader_read, "stloader_read");
     m.def("stloader_open_file", &stloader_open_file, "stloader_open_file");
@@ -223,6 +225,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pg_all_reduce_cpu", &pg_all_reduce_cpu, "pg_all_reduce_cpu");
     m.def("pg_all_reduce_direct", &pg_all_reduce_direct, "pg_all_reduce_direct");
     m.def("pg_all_reduce_direct_resid_rmsnorm", &pg_all_reduce_direct_resid_rmsnorm, "pg_all_reduce_direct_resid_rmsnorm");
+    m.attr("P2P_REDUCE_SLOT_BYTES") = P2P_REDUCE_SLOT_BYTES;
+    m.attr("P2P_MAX_RANKS") = P2P_MAX_RANKS;
+    m.def("p2p_arena_bytes", &p2p_arena_bytes, "p2p_arena_bytes");
+    m.def("p2p_canary_offset", &p2p_canary_offset, "p2p_canary_offset");
+    m.def("cuda_p2p_can_access", &cuda_p2p_can_access, "cuda_p2p_can_access");
+    m.def("cuda_p2p_enable_access", &cuda_p2p_enable_access, "cuda_p2p_enable_access");
+    m.def("cuda_p2p_alloc_and_export", [](int device, size_t nbytes) {
+        auto [ptr, handle] = cuda_p2p_alloc_and_export(device, nbytes);
+        return py::make_tuple(ptr, py::bytes(handle));
+    }, "cuda_p2p_alloc_and_export");
+    m.def("cuda_p2p_open_handle", [](int device, py::bytes handle) {
+        return cuda_p2p_open_handle(device, std::string(handle));
+    }, "cuda_p2p_open_handle");
+    m.def("cuda_p2p_close_handle", &cuda_p2p_close_handle, "cuda_p2p_close_handle");
+    m.def("cuda_p2p_free", &cuda_p2p_free, "cuda_p2p_free");
+    m.def("cuda_p2p_push_canary", &cuda_p2p_push_canary, "cuda_p2p_push_canary");
+    m.def("cuda_p2p_verify_canaries", &cuda_p2p_verify_canaries, "cuda_p2p_verify_canaries");
+    m.def("pg_all_reduce_p2p", &pg_all_reduce_p2p, "pg_all_reduce_p2p");
+    m.def("pg_all_reduce_p2p_resid_rmsnorm", &pg_all_reduce_p2p_resid_rmsnorm, "pg_all_reduce_p2p_resid_rmsnorm");
+    m.def("pg_all_reduce_p2p_post_rmsnorm", &pg_all_reduce_p2p_post_rmsnorm, "pg_all_reduce_p2p_post_rmsnorm");
     m.def("run_cpu_reduce_jobs", &run_cpu_reduce_jobs, "run_cpu_reduce_jobs");
     m.def("end_cpu_reduce_jobs", &end_cpu_reduce_jobs, "end_cpu_reduce_jobs");
 

@@ -193,7 +193,7 @@ def run_ranks(program, ranks: list[int], *args, output_rank: int = -1, rank_envs
         sync.close()
         sync.unlink()
         # Segments of a master that did not get to close()
-        for suffix in ("_g", "_b", "_r", "_s", "_ll"):
+        for suffix in ("_g", "_b", "_r", "_s", "_ll", "_d", "_p2p"):
             try:
                 shared_memory.SharedMemory(name = uid + suffix).unlink()
             except FileNotFoundError:

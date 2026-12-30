@@ -219,6 +219,19 @@ def mp_set_fwd_modules(local_context: dict, fwd_modules: list):
     local_context["fwd_modules"] = fwd_modules
 
 
+def _flush_resid_pending(x: torch.Tensor, params: dict, backend) -> None:
+    pending = params.pop("resid_pending", None)
+    pending_ar = params.pop("resid_pending_ar", None)
+    pending_post = params.pop("resid_pending_post_norm", None)
+    if pending is not None:
+        if pending_ar is not None:
+            backend.all_reduce(pending, pending_ar)
+        if pending_post is not None:
+            pending_post.forward(pending, params, residual = x)
+        else:
+            x += pending
+
+
 def mp_model_forward(
     local_context: dict,
     shared_input: dict,
@@ -317,12 +330,7 @@ def mp_model_forward(
         )
         x = module.prepare_for_device(x, params)
         if patched:
-            pending = params.pop("resid_pending", None)
-            pending_ar = params.pop("resid_pending_ar", None)
-            if pending is not None:
-                if pending_ar is not None:
-                    backend.all_reduce(pending, pending_ar)
-                x += pending
+            _flush_resid_pending(x, params, backend)
             if "hc_pending" in params:
                 hc_flush(params)
         x = module.forward(x, params)
@@ -333,12 +341,7 @@ def mp_model_forward(
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
         if at_last_kv:
             params.pop("resid_defer", None)
-            pending = params.pop("resid_pending", None)
-            pending_ar = params.pop("resid_pending_ar", None)
-            if pending is not None:
-                if pending_ar is not None:
-                    backend.all_reduce(pending, pending_ar)
-                x += pending
+            _flush_resid_pending(x, params, backend)
             hc_flush(params)
             backend.end_cpu_reduce_jobs()
             params.pop("_gr_export_next", None)
@@ -346,12 +349,7 @@ def mp_model_forward(
             return None
 
     params.pop("resid_defer", None)
-    pending = params.pop("resid_pending", None)
-    pending_ar = params.pop("resid_pending_ar", None)
-    if pending is not None:
-        if pending_ar is not None:
-            backend.all_reduce(pending, pending_ar)
-        x += pending
+    _flush_resid_pending(x, params, backend)
     hc_flush(params)
     backend.end_cpu_reduce_jobs()
     params.pop("_gr_export_next", None)
