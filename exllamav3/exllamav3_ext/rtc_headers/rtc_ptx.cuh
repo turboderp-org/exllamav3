@@ -337,6 +337,50 @@ RTC_INLINE i32 rtc_float2int_rn(float x)
 #endif
 }
 
+RTC_INLINE i32 rtc_float2int_rd(float x)
+{
+#if RTC_ROCM
+    return (i32) __builtin_floorf(x);
+#else
+    return __float2int_rd(x);
+#endif
+}
+
+// Non-contracted fp32 multiply (prevents FMA contraction across callers under -ffp-contract=fast)
+RTC_INLINE float rtc_fmul_rn(float a, float b)
+{
+#if RTC_ROCM
+    float r = a * b;
+    asm("" : "+v"(r));
+    return r;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+
+RTC_INLINE float rtc_sqrtf(float x)
+{
+#if RTC_ROCM
+    return __builtin_sqrtf(x);
+#else
+    return sqrtf(x);
+#endif
+}
+
+RTC_INLINE float rtc_cbrtf(float x)
+{
+#if RTC_ROCM
+    float ax = rtc_fabsf(x);
+    if (ax == 0.0f) return x;
+    float y = __builtin_amdgcn_exp2f(__builtin_amdgcn_logf(ax) * (1.0f / 3.0f));
+    y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+    y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+    return x < 0.0f ? -y : y;
+#else
+    return cbrtf(x);
+#endif
+}
+
 // Unsigned 4x8-bit dot-product accumulate: sum_i (u8(a[i]) * u8(b[i])) + c
 RTC_INLINE u32 rtc_dp4a_uu(u32 a, u32 b, u32 c)
 {

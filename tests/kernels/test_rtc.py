@@ -467,6 +467,20 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_had) > 0
+        # Tier 2 RTC q_cache & dsv4_pool_quant cross-arch compile check
+        for kk, defs in (
+            (0, {"K_BITS": 4, "K_COMPAND": 1}),
+            (1, {"K_BITS": 4, "K_COMPAND": 1}),
+            (2, {"K_BITS": 4, "V_BITS": 4, "K_COMPAND": 0, "K_WARPS": 4}),
+            (3, {"K_BITS": 4, "V_BITS": 4, "K_COMPAND": 1, "K_WARPS": 8}),
+            (4, {"K_BITS": 4, "K_WARPS": 4}),
+        ):
+            img_qc = rtc.compile_files(
+                ["rtc_kernels/q_cache.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_qc) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
