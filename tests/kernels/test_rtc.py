@@ -493,6 +493,32 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_u) > 0
+        # Group 1B RTC add_act & norm_rope cross-arch compile check
+        for kk, defs in (
+            (0, {"K_TX": 0, "K_TY": 0, "K_TZ": 0}),
+            (1, {"K_FP32": 0}),
+            (2, {}), (3, {}),
+            (4, {"K_ACT": 0, "K_FP32": 0}),
+            (5, {"K_FP32": 1}), (6, {}), (7, {}), (10, {}), (11, {}), (12, {}),
+        ):
+            img_aa = rtc.compile_files(
+                ["rtc_kernels/add_act.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_aa) > 0
+        for kk, defs in (
+            (0, {"K_RES_MODE": 2, "K_TX_FP32": 0, "K_TY_FP32": 0, "K_TW_BF16": 1, "K_TR_FP16": 1}),
+            (1, {"K_TY_FP32": 0, "K_TW_BF16": 1, "K_TG_FP32": 0, "K_THREADS": 32}),
+            (2, {"K_ROPE_MODE": 2, "K_NORM_BF16": 1}),
+            (3, {}),
+        ):
+            img_nr = rtc.compile_files(
+                ["rtc_kernels/norm_rope.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_nr) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

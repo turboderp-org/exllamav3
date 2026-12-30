@@ -381,6 +381,19 @@ RTC_INLINE float rtc_cbrtf(float x)
 #endif
 }
 
+// Accurate sin/cos for arbitrary fp32 angles (two-part 2*pi reduction before __sincosf)
+RTC_INLINE void rtc_sincos_accurate(float x, float* s, float* c)
+{
+#if RTC_ROCM
+    const float k = __builtin_rintf(x * 0.15915494309189535f);
+#else
+    const float k = rintf(x * 0.15915494309189535f);
+#endif
+    float r = fmaf(-k, 6.28318548202514648f, x);
+    r = fmaf(-k, -1.74845553e-7f, r);
+    __sincosf(r, s, c);
+}
+
 // Unsigned 4x8-bit dot-product accumulate: sum_i (u8(a[i]) * u8(b[i])) + c
 RTC_INLINE u32 rtc_dp4a_uu(u32 a, u32 b, u32 c)
 {
@@ -493,6 +506,35 @@ RTC_INLINE u32 rtc_reduce_min_u32(u32 value)
     }
     return value;
 #endif
+}
+
+RTC_INLINE float rtc_warp_reduce_sum_f(float v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += rtc_shfl_down(v, offset);
+    return v;
+}
+
+RTC_INLINE float rtc_block_reduce_sum_broadcast_f(float v, int num_threads)
+{
+    __shared__ float shared[32];
+    int lane_id = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+
+    v = rtc_warp_reduce_sum_f(v);
+    if (lane_id == 0) shared[warp_id] = v;
+    __syncthreads();
+
+    int max_warp_id = num_threads >> 5;
+    if (warp_id == 0)
+    {
+        v = lane_id < max_warp_id ? shared[lane_id] : 0.0f;
+        v = rtc_warp_reduce_sum_f(v);
+        if (lane_id == 0) shared[0] = v;
+    }
+    __syncthreads();
+    return shared[0];
 }
 
 // ---- Global memory async copy & device barriers --------------------------------------------
