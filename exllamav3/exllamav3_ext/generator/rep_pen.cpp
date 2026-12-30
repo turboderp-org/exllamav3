@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "rep_pen.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -25,7 +25,7 @@ void apply_rep_pens
     int decay_range
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(in_logits.device());
+    const Exl3DeviceGuard device_guard(in_logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(out_logits, kFloat);
@@ -71,7 +71,7 @@ void apply_pres_freq_pens
     int decay_range
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(in_logits.device());
+    const Exl3DeviceGuard device_guard(in_logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(out_logits, kFloat);

@@ -3,7 +3,7 @@
 
 #include "broadcast.cuh"
 #include "context.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -30,7 +30,7 @@ void pg_broadcast
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 
@@ -84,7 +84,7 @@ void pg_broadcast_ll
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 

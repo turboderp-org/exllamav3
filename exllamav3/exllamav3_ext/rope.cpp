@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/norm_rope.cuh.
 
 #include "rope.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <cstdint>
@@ -43,7 +43,7 @@ void rope_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+    const Exl3DeviceGuard device_guard(q.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -314,7 +314,7 @@ void l4_scale_q_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+    const Exl3DeviceGuard device_guard(q.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(q, kHalf);

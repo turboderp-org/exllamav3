@@ -4,7 +4,7 @@
 // Kernels live in rtc_kernels/exl3_mgemv_rdna.cuh (backed by rtc_headers/rtc_gemv_rdna_core.cuh).
 
 #include <cuda_fp16.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../../rtc_kernel.h"
 #include "../../util.h"

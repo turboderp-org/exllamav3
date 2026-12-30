@@ -2,7 +2,7 @@
 // Device kernel is runtime-compiled via NVRTC / hipRTC from rtc_kernels/util_kernels.cuh.
 
 #include "histogram.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <memory>
@@ -19,7 +19,7 @@ void histogram
     bool exclusive
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     bool float32;

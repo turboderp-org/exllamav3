@@ -1,9 +1,10 @@
 #include <cuda_fp16.h>
 #include "exl3_gemv.cuh"
 
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 #include "exl3_gemm_contract.cuh"
@@ -301,7 +302,7 @@ void exl3_gemv
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     GemmSpec spec = validate_gemm_contract("exl3_gemv", A, B, C, suh, A_had, svh, mcg, mul1, true);
@@ -309,7 +310,7 @@ void exl3_gemv
     if (spec.is_empty()) return;
     if (!spec.size_k)
     {
-        cuda_check(cudaMemsetAsync(spec.C_ptr, 0, (size_t) spec.size_m * spec.size_n * C.element_size(), stream));
+        exl3_gpu_memset_async(spec.C_ptr, 0, (size_t) spec.size_m * spec.size_n * C.element_size(), stream);
         return;
     }
 
@@ -335,6 +336,4 @@ void exl3_gemv
         true, spec.device, stream, nullptr, true
     );
     TORCH_CHECK(ok, "exl3_gemv: call is not eligible for the GEMV kernel");
-
-    cuda_check(cudaPeekAtLastError());
 }

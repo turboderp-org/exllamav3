@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "dry.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -31,7 +31,7 @@ void dry_penalty
     int match_cap
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(in_logits.device());
+    const Exl3DeviceGuard device_guard(in_logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(out_logits, kFloat);

@@ -25,44 +25,23 @@ _spec = importlib.util.spec_from_file_location(
 cuda_flags = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cuda_flags)
 
-extra_cflags = []
-extra_cuda_cflags = cuda_flags.cuda_cflags(
-    cuda_home = cpp_extension.CUDA_HOME,
-    debug = ext_debug,
-    hip = bool(torch_version.hip),
-) if precompile and torch else []
+hip = bool(torch and torch_version.hip)
 
+extra_cflags = []
 if windows:
     # NOMINMAX: windows.h otherwise defines min/max function-like macros that break every
     # std::min/std::max call site parsed after it (WIN32_LEAN_AND_MEAN does not suppress them).
     # Defined globally so it holds regardless of include order in any TU.
-    # No -std flags here: torch's cpp_extension appends its own (unconditionally on the Windows
-    # nvcc path), and a second -std argument is a fatal nvcc error, not an override.
     extra_cflags += ["/Ox", "/Zc:preprocessor", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"]
-    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-Xcompiler=/Zc:preprocessor"]
     if ext_debug:
         extra_cflags += ["/Zi"]
-        extra_cuda_cflags += []
-elif torch and torch_version.hip:
+elif hip:
     # torch hands the C++ flags to hipcc as well, and -Ofast implies fast-math (see hip_cflags)
     extra_cflags += ["-O3"]
 else:
     extra_cflags += ["-Ofast"]
-    extra_cuda_cflags += []
     if ext_debug:
         extra_cflags += ["-ftime-report", "-DTORCH_USE_CUDA_DSA"]
-        extra_cuda_cflags += []
-
-hip = bool(torch and torch_version.hip)
-
-# nvcc's host compiler; hipcc takes no -ccbin
-if not hip and (cuda_host_cxx := os.environ.get("CUDAHOSTCXX")):
-    extra_cuda_cflags += ["-ccbin", cuda_host_cxx]
-
-extra_compile_args = {
-    "cxx": extra_cflags,
-    "nvcc": extra_cuda_cflags,
-}
 
 library_dir = "exllamav3"
 sources_dir = os.path.join(library_dir, extension_name)
@@ -71,35 +50,45 @@ sources = [
     for path in cuda_flags.extension_sources(sources_dir, hip = hip)
 ]
 
-if hip:
-    cuda_flags.use_rocm_sdk_devel(cpp_extension)
-    extra_cflags += cuda_flags.hip_include_flags(sources_dir)
-    extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
-
-# The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
-# of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
-libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
-
 # Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
 if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
     cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
     print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
 
-setup_kwargs = (
-    {
-        "ext_modules": [
-            cpp_extension.CUDAExtension(
-                extension_name,
-                sources,
-                extra_compile_args=extra_compile_args,
-                libraries=libraries,
-            )
-        ],
+if precompile and torch:
+    if hip:
+        cuda_flags.use_rocm_sdk_devel(cpp_extension)
+        extra_cuda_cflags = cuda_flags.cuda_cflags(
+            cuda_home = cpp_extension.CUDA_HOME,
+            debug = ext_debug,
+            hip = True,
+        )
+        extra_cflags += cuda_flags.hip_include_flags(sources_dir)
+        extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
+        ext_module = cpp_extension.CUDAExtension(
+            extension_name,
+            sources,
+            extra_compile_args = {"cxx": extra_cflags, "nvcc": extra_cuda_cflags},
+            libraries = ["hipblas"],
+        )
+    else:
+        # Pure-C++ CUDA extension: all device kernels compile at runtime via NVRTC, and all CUDA
+        # driver + cuBLAS/cuBLASLt entry points are resolved dynamically at runtime. No nvcc, no
+        # TORCH_CUDA_ARCH_LIST, and no static linkage to libcudart / libcublas / libcublasLt.
+        ext_module = cpp_extension.CppExtension(
+            extension_name,
+            sources,
+            include_dirs = cuda_flags.cuda_include_dirs(cpp_extension),
+            extra_compile_args = {"cxx": extra_cflags},
+            libraries = ["c10_cuda", "torch_cuda"],
+        )
+
+    setup_kwargs = {
+        "ext_modules": [ext_module],
         "cmdclass": {"build_ext": cpp_extension.BuildExtension},
     }
-    if precompile and torch
-    else {}
-)
+else:
+    setup_kwargs = {}
 
 setup(
     verbose=verbose,

@@ -17,7 +17,7 @@
 //   - every matrix is < 2 GB (the kernel forms 32-bit byte offsets)
 // =============================================================================
 
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../rtc_kernel.h"
 #include "wmma_gemm.cuh"

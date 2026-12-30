@@ -1,9 +1,10 @@
 #include <Python.h>
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "mla_attention.h"
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../util.cuh"
 #include "../quant/exl3_gemm.cuh"
 #include "../rope.cuh"
@@ -391,6 +392,7 @@ void BC_MLAttention::run_gr
     auto dbg = [&](const char* tag)
     {
         if (!bcm_debug || graph) return;
+#if defined(USE_ROCM)
         cudaStreamSynchronize(stream);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -399,6 +401,15 @@ void BC_MLAttention::run_gr
             fflush(stdout);
             TORCH_CHECK(false, "BC_MLAttention stage fault, see stdout");
         }
+#else
+        CUresult r = CudaDrv::instance().stream_synchronize((CUstream) stream);
+        if (r != CUDA_SUCCESS)
+        {
+            printf("BC_MLAttention debug: fault after stage %s: %s\n", tag, exl3_drv_error_string(r));
+            fflush(stdout);
+            TORCH_CHECK(false, "BC_MLAttention stage fault, see stdout");
+        }
+#endif
     };
 
     at::Tensor xh_flat = xh.view({-1});
@@ -959,7 +970,7 @@ void BC_MLAttention::run
 )
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     Slot& s = slot(bsz, q_len, regime);

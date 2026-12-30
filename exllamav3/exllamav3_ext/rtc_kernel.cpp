@@ -4,7 +4,7 @@
 #include "cuda_drv.h"
 #include "graph.cuh"
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <c10/util/Exception.h>
 #include <cstdint>
 #include <mutex>
@@ -21,7 +21,7 @@ void init_rtc_kernel(RTCKernel& k, const void* image_data, size_t image_size)
     TORCH_CHECK(k.shared_bytes >= 0, "RTCKernel: shared_bytes must be non-negative");
 
     // Ensure the primary context of the current device is initialized before Driver API calls
-    cudaFree(nullptr);
+    exl3_gpu_ensure_context();
 
     const CudaDrv& drv = CudaDrv::instance();
     cuda_check_drv(drv.module_load_data(&k.mod, image_data));
@@ -247,7 +247,7 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
         image_copy.assign(buf, (size_t) len);
     }
 
-    const at::cuda::CUDAGuard device_guard(device_id);
+    const Exl3DeviceGuard device_guard(device_id);
     std::unique_lock<std::shared_mutex> lock(g_rtc_cache_mu);
     auto it = g_rtc_cache.find(full_key);
     if (it != g_rtc_cache.end())

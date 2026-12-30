@@ -124,11 +124,7 @@ public:
     std::vector<std::tuple<int, int, int, int>> graph_node_sites;
 
     std::vector<cudaGraphNode_t> nodes;
-    std::vector<cudaKernelNodeParams> node_params;
-    // Kernel nodes captured from driver-API launches (Triton cubins) cannot be read through the
-    // runtime API ("invalid device function"); their params live here instead
     std::vector<CUDA_KERNEL_NODE_PARAMS> node_params_drv;
-    std::vector<char> node_is_driver;
     std::vector<void*> current_values;
     std::vector<bool> node_needs_update;
 

@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "sampling_basic.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -43,7 +43,7 @@ void argmax_sample
     int max_logit
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     if (!max_logit) max_logit = (int) logits.size(-1);
@@ -77,7 +77,7 @@ void gumbel_sample
     uint32_t random
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     if (!max_logit) max_logit = (int) logits.size(-1);

@@ -3,7 +3,7 @@
 
 #include "dsa_topk.cuh"
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -15,6 +15,7 @@
 #include <string>
 
 #include "util.h"
+#include "cuda_drv.h"
 #include "graph.cuh"
 #include "rtc_kernel.h"
 
@@ -25,15 +26,6 @@ constexpr int DSA_TOPK_SPLIT_G = 32;
 constexpr int DSA_TOPK_SPLIT_MIN_T = 32768;
 constexpr int DSA_TOPK_SPLIT_MAX_R = 16;
 constexpr int DSA_TOPK_SPLIT_MAX_KPAD = 4096;
-
-inline void dsa_cuda_check(cudaError_t err, const char* where)
-{
-    if (err != cudaSuccess)
-    {
-        cudaGetLastError();
-        TORCH_CHECK(false, where, ": CUDA error: ", cudaGetErrorString(err));
-    }
-}
 
 // Fixed-size per-device candidate workspace: allocated once at first use (warmup precedes
 // graph capture) and never grown, so captured graphs can never hold a dangling pointer.
@@ -230,7 +222,7 @@ void dsa_topk_gr
     bool dynamic_scores
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     const bool f32 = scores.scalar_type() == at::kFloat;
@@ -248,7 +240,7 @@ void dsa_topk_gr
     if (!R || !k_pad) return;
     if (!k)
     {
-        dsa_cuda_check(cudaMemsetAsync(indices.data_ptr(), 0xff, (size_t) R * k_pad * sizeof(int), stream), "dsa_topk");
+        exl3_gpu_memset_async(indices.data_ptr(), 0xff, (size_t) R * k_pad * sizeof(int), stream);
         return;
     }
 
@@ -267,7 +259,7 @@ void dsa_topk_tile
     int64_t idx_offset
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const bool f32 = scores.scalar_type() == at::kFloat;
     TORCH_CHECK(f32 || scores.scalar_type() == at::kHalf, "dsa_topk_tile: scores must be float16 or float32");
@@ -286,10 +278,7 @@ void dsa_topk_tile
     if (!R) return;
     if (!k)
     {
-        dsa_cuda_check(
-            cudaMemset2DAsync((int*) ws_cnt.data_ptr() + slot, ws_cnt.stride(0) * sizeof(int), 0, sizeof(int), R, stream),
-            "dsa_topk_tile"
-        );
+        exl3_gpu_memset_2d_async((int*) ws_cnt.data_ptr() + slot, ws_cnt.stride(0) * sizeof(int), 0, sizeof(int), R, stream);
         return;
     }
 
@@ -345,7 +334,7 @@ void dsa_topk_merge_tiles
     int64_t k
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(ws_idx.device());
+    const Exl3DeviceGuard device_guard(ws_idx.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const bool f32 = ws_scr.scalar_type() == at::kFloat;
     TORCH_CHECK_DTYPE(ws_idx, kInt);
@@ -385,15 +374,9 @@ void dsa_topk_merge_tiles
     if (!k)
     {
         if (k_pad)
-            dsa_cuda_check(
-                cudaMemset2DAsync(out_idx.data_ptr(), out_idx.stride(0) * sizeof(int), 0xff, k_pad * sizeof(int), R, stream),
-                "dsa_topk_merge_tiles"
-            );
+            exl3_gpu_memset_2d_async(out_idx.data_ptr(), out_idx.stride(0) * sizeof(int), 0xff, k_pad * sizeof(int), R, stream);
         if (oc)
-            dsa_cuda_check(
-                cudaMemset2DAsync(oc, oc_stride * sizeof(int), 0, sizeof(int), R, stream),
-                "dsa_topk_merge_tiles"
-            );
+            exl3_gpu_memset_2d_async(oc, oc_stride * sizeof(int), 0, sizeof(int), R, stream);
         return;
     }
 
@@ -439,7 +422,7 @@ void dsa_seq_state_gr
     int compress_rate
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(cache_seqlens.device());
+    const Exl3DeviceGuard device_guard(cache_seqlens.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(cache_seqlens, kInt);

@@ -1,6 +1,6 @@
 #include "ngram.cuh"
 #include <ATen/ops/empty.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <pybind11/pybind11.h>
 #ifndef _WIN32
@@ -1255,7 +1255,7 @@ void ngram_dequant
     bool rotate
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(packed.device());
+    const Exl3DeviceGuard device_guard(packed.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(packed, kShort);

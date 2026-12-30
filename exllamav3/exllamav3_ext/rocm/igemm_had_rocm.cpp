@@ -2,7 +2,7 @@
 // Kernels live in rtc_kernels/igemm_had_rocm.cuh and are compiled on demand via hipRTC.
 
 #include "../hgemm.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../rtc_kernel.h"
 #include "../util.h"
@@ -29,7 +29,7 @@ void igemm_had_dequant
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && y.is_cuda() && row_scales.is_cuda() &&
                 a.device() == b.device() && a.device() == y.device() && a.device() == row_scales.device(),
                 "igemm_had_dequant: all tensors must be on the same CUDA device");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kChar);
@@ -118,7 +118,7 @@ void igemm_recon
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && c.is_cuda() &&
                 a.device() == b.device() && a.device() == c.device(),
                 "igemm_recon: all tensors must be on the same CUDA device");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kChar);

@@ -1,6 +1,6 @@
 #include <Python.h>
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "shared_kv_attention.h"
 #include "../util.h"
@@ -263,7 +263,7 @@ void BC_SharedKVAttention::run
 )
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     Slot& s = slot(bsz, q_len);
     TORCH_CHECK(s.configured, "BC_SharedKVAttention: slot not configured");

@@ -3,7 +3,7 @@
 
 #include <ATen/ATen.h>
 #include "ple.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <pybind11/pybind11.h>
 #include <cstdint>
@@ -32,7 +32,7 @@ void ple_gate_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(out.device());
+    const Exl3DeviceGuard device_guard(out.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(gate, kFloat);
@@ -102,7 +102,7 @@ void ple_forward_streams_fused
 )
 {
     py::gil_scoped_release release;
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
     int64_t bsz = streams.size(0);
     int64_t seq = streams.size(1);
     int64_t H = streams.size(2);
@@ -148,7 +148,7 @@ void ple_forward_streams
 )
 {
     py::gil_scoped_release release;
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
 
     int64_t bsz = streams.size(0);
     int64_t seq = streams.size(1);
@@ -229,7 +229,7 @@ void ple_forward_streams_decode
 )
 {
     py::gil_scoped_release release;
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(streams.dim() == 4 && streams.size(0) == 1 && streams.size(1) >= 1 &&

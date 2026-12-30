@@ -5,10 +5,11 @@
 #include <atomic>
 #include <algorithm>
 #include <condition_variable>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <Python.h>
 #include "util.h"
+#include "cuda_drv.h"
 #include "stloader_cu.cuh"
 #include <cerrno>
 #include <cstring>
@@ -205,7 +206,6 @@ static void pool_worker_main(int thread_idx)
         }
 
         uint8_t* ring = pinned_pool + (size_t) thread_idx * STLOADER_SLOTS_PER_THREAD * STLOADER_SLOT_SIZE;
-        cudaError_t cr;
 
         // The drain loop below leaves the thread's current device on the last synced stream's
         // device without updating the tracker, so it cannot be trusted across batches. Force the
@@ -223,8 +223,13 @@ static void pool_worker_main(int thread_idx)
             // The slot's previous copy must land before the buffer is overwritten
             if (pending[cur_slot])
             {
-                cr = cudaEventSynchronize(events[cur_slot]);
+#if defined(USE_ROCM)
+                cudaError_t cr = cudaEventSynchronize(events[cur_slot]);
                 if (cr != cudaSuccess) { batch_fail(std::string("stloader: event sync failed: ") + cudaGetErrorString(cr)); break; }
+#else
+                CUresult r = CudaDrv::instance().event_synchronize((CUevent) events[cur_slot]);
+                if (r != CUDA_SUCCESS) { batch_fail(std::string("stloader: event sync failed: ") + exl3_drv_error_string(r)); break; }
+#endif
                 pending[cur_slot] = false;
             }
 
@@ -239,8 +244,8 @@ static void pool_worker_main(int thread_idx)
 
             if (job0.device_id != cur_device)
             {
-                cr = cudaSetDevice(job0.device_id);
-                if (cr != cudaSuccess) { batch_fail(std::string("stloader: cudaSetDevice failed: ") + cudaGetErrorString(cr)); break; }
+                std::string serr;
+                if (!exl3_gpu_set_device(job0.device_id, &serr)) { batch_fail("stloader: set_device failed: " + serr); break; }
                 cur_device = job0.device_id;
             }
 
@@ -249,15 +254,23 @@ static void pool_worker_main(int thread_idx)
                 if (p.first == cur_device) { stream = p.second; break; }
             if (!stream)
             {
-                cr = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+#if defined(USE_ROCM)
+                cudaError_t cr = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
                 if (cr != cudaSuccess) { batch_fail(std::string("stloader: stream create failed: ") + cudaGetErrorString(cr)); break; }
+#else
+                CUstream s = nullptr;
+                CUresult r = CudaDrv::instance().stream_create(&s, CU_STREAM_NON_BLOCKING);
+                if (r != CUDA_SUCCESS) { batch_fail(std::string("stloader: stream create failed: ") + exl3_drv_error_string(r)); break; }
+                stream = (cudaStream_t) s;
+#endif
                 streams.push_back({cur_device, stream});
             }
 
             for (size_t ji = run.first_job; ji < run.first_job + run.num_jobs; ++ji)
             {
                 const TensorLoadJob& job = (*jobs)[ji];
-                cr = cudaMemcpyAsync
+#if defined(USE_ROCM)
+                cudaError_t cr = cudaMemcpyAsync
                 (
                     reinterpret_cast<void*>(job.destination),
                     buf + (job.file_offset - run.file_base),
@@ -272,6 +285,29 @@ static void pool_worker_main(int thread_idx)
                     batch_fail(std::string("stloader: H2D copy failed: ") + cudaGetErrorString(cr));
                     break;
                 }
+#else
+                CUresult r = job.bytesize ? CudaDrv::instance().memcpy_htod_async
+                (
+                    static_cast<CUdeviceptr>(job.destination),
+                    buf + (job.file_offset - run.file_base),
+                    job.bytesize,
+                    (CUstream) stream
+                ) : CUDA_SUCCESS;
+                if (r != CUDA_SUCCESS)
+                {
+                    batch_fail(std::string("stloader: H2D copy failed: ") + exl3_drv_error_string(r));
+                    break;
+                }
+                if (job.bf16_to_fp16)
+                {
+                    cudaError_t cr = inplace_bf16_to_fp16_cuda(reinterpret_cast<void*>(job.destination), job.bytesize / 2, stream);
+                    if (cr != cudaSuccess)
+                    {
+                        batch_fail("stloader: bf16_to_fp16 launch failed");
+                        break;
+                    }
+                }
+#endif
             }
             if (batch_failed.load(std::memory_order_acquire)) break;
 
@@ -279,20 +315,27 @@ static void pool_worker_main(int thread_idx)
             // one device)
             if (events[cur_slot] && event_device[cur_slot] != cur_device)
             {
-                cudaEventDestroy(events[cur_slot]);
+                exl3_gpu_event_destroy(events[cur_slot]);
                 events[cur_slot] = nullptr;
             }
             if (!events[cur_slot])
             {
-                cr = cudaEventCreateWithFlags(&events[cur_slot], cudaEventDisableTiming);
+#if defined(USE_ROCM)
+                cudaError_t cr = cudaEventCreateWithFlags(&events[cur_slot], cudaEventDisableTiming);
                 if (cr != cudaSuccess) { batch_fail(std::string("stloader: event create failed: ") + cudaGetErrorString(cr)); break; }
+#else
+                CUevent ev = nullptr;
+                CUresult r = CudaDrv::instance().event_create(&ev, CU_EVENT_DISABLE_TIMING);
+                if (r != CUDA_SUCCESS) { batch_fail(std::string("stloader: event create failed: ") + exl3_drv_error_string(r)); break; }
+                events[cur_slot] = (cudaEvent_t) ev;
+#endif
                 event_device[cur_slot] = cur_device;
             }
-            cr = cudaEventRecord(events[cur_slot], stream);
+#if defined(USE_ROCM)
+            cudaError_t cr = cudaEventRecord(events[cur_slot], stream);
             if (cr != cudaSuccess)
             {
-                int actual_dev = -2;
-                cudaGetDevice(&actual_dev);
+                int actual_dev = exl3_gpu_current_device();
                 batch_fail(std::string("stloader: event record failed: ") + cudaGetErrorString(cr) +
                     " (cur_device=" + std::to_string(cur_device) +
                     " actual=" + std::to_string(actual_dev) +
@@ -301,6 +344,20 @@ static void pool_worker_main(int thread_idx)
                     " slot=" + std::to_string(cur_slot) + ")");
                 break;
             }
+#else
+            CUresult r = CudaDrv::instance().event_record((CUevent) events[cur_slot], (CUstream) stream);
+            if (r != CUDA_SUCCESS)
+            {
+                int actual_dev = exl3_gpu_current_device();
+                batch_fail(std::string("stloader: event record failed: ") + exl3_drv_error_string(r) +
+                    " (cur_device=" + std::to_string(cur_device) +
+                    " actual=" + std::to_string(actual_dev) +
+                    " event_device=" + std::to_string(event_device[cur_slot]) +
+                    " job_device=" + std::to_string(job0.device_id) +
+                    " slot=" + std::to_string(cur_slot) + ")");
+                break;
+            }
+#endif
             pending[cur_slot] = true;
             cur_slot = (cur_slot + 1) % STLOADER_SLOTS_PER_THREAD;
         }
@@ -308,11 +365,17 @@ static void pool_worker_main(int thread_idx)
         // Drain this worker's outstanding copies and conversions before reporting done
         for (auto& p : streams)
         {
-            cr = cudaSetDevice(p.first);
-            if (cr != cudaSuccess) { batch_fail(std::string("stloader: cudaSetDevice failed: ") + cudaGetErrorString(cr)); continue; }
-            cr = cudaStreamSynchronize(p.second);
+            std::string serr;
+            if (!exl3_gpu_set_device(p.first, &serr)) { batch_fail("stloader: set_device failed: " + serr); continue; }
+#if defined(USE_ROCM)
+            cudaError_t cr = cudaStreamSynchronize(p.second);
             if (cr != cudaSuccess)
                 batch_fail(std::string("stloader: stream sync failed: ") + cudaGetErrorString(cr));
+#else
+            CUresult r = CudaDrv::instance().stream_synchronize((CUstream) p.second);
+            if (r != CUDA_SUCCESS)
+                batch_fail(std::string("stloader: stream sync failed: ") + exl3_drv_error_string(r));
+#endif
         }
         for (int i = 0; i < STLOADER_SLOTS_PER_THREAD; ++i)
             pending[i] = false;
@@ -341,16 +404,23 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
 
     if (!pinned_pool)
     {
-        cudaError_t cr = cudaMallocHost
-        (
-            (void**) &pinned_pool,
-            (size_t) STLOADER_THREADS * STLOADER_SLOTS_PER_THREAD * STLOADER_SLOT_SIZE
-        );
+        size_t pool_bytes = (size_t) STLOADER_THREADS * STLOADER_SLOTS_PER_THREAD * STLOADER_SLOT_SIZE;
+#if defined(USE_ROCM)
+        cudaError_t cr = cudaMallocHost((void**) &pinned_pool, pool_bytes);
         if (cr != cudaSuccess)
         {
             pinned_pool = nullptr;
             return std::string("stloader: failed to allocate pinned pool: ") + cudaGetErrorString(cr);
         }
+#else
+        exl3_gpu_ensure_context();
+        CUresult r = CudaDrv::instance().mem_alloc_host((void**) &pinned_pool, pool_bytes);
+        if (r != CUDA_SUCCESS)
+        {
+            pinned_pool = nullptr;
+            return std::string("stloader: failed to allocate pinned pool: ") + exl3_drv_error_string(r);
+        }
+#endif
     }
 
     // Coalesce jobs into runs
@@ -392,23 +462,36 @@ static std::string stloader_cuda_engine(std::vector<TensorLoadJob> const& jobs, 
 
     // Destination tensors were allocated stream-ordered by the caller's framework; sync each
     // involved device once so they are safe to write from the loader's own streams
-    int restore_device = -1;
-    cudaGetDevice(&restore_device);
+    int restore_device = exl3_gpu_current_device();
     std::vector<int> devices;
     for (const TensorLoadJob& job : jobs)
         if (std::find(devices.begin(), devices.end(), job.device_id) == devices.end())
             devices.push_back(job.device_id);
     for (int dev : devices)
     {
-        cudaSetDevice(dev);
+        std::string serr;
+        if (!exl3_gpu_set_device(dev, &serr))
+        {
+            (void) exl3_gpu_set_device(restore_device);
+            return "stloader: set_device failed: " + serr;
+        }
+#if defined(USE_ROCM)
         cudaError_t cr = cudaDeviceSynchronize();
         if (cr != cudaSuccess)
         {
-            cudaSetDevice(restore_device);
+            (void) exl3_gpu_set_device(restore_device);
             return std::string("stloader: device sync failed: ") + cudaGetErrorString(cr);
         }
+#else
+        CUresult r = CudaDrv::instance().ctx_synchronize();
+        if (r != CUDA_SUCCESS)
+        {
+            (void) exl3_gpu_set_device(restore_device);
+            return std::string("stloader: device sync failed: ") + exl3_drv_error_string(r);
+        }
+#endif
     }
-    cudaSetDevice(restore_device);
+    (void) exl3_gpu_set_device(restore_device);
 
     // Reset batch state and wake the pool
     batch_failed.store(false, std::memory_order_release);
@@ -580,7 +663,11 @@ void stloader_close_file(std::vector<uintptr_t> handles)
     std::lock_guard<std::mutex> guard(engine_mutex);
     if (pinned_pool)
     {
+#if defined(USE_ROCM)
         cudaFreeHost(pinned_pool);
+#else
+        (void) CudaDrv::instance().mem_free_host(pinned_pool);
+#endif
         pinned_pool = nullptr;
     }
 }

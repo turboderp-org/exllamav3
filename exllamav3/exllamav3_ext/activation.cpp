@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/add_act.cuh.
 
 #include "activation.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cmath>
 #include <cstdint>
@@ -55,7 +55,7 @@ void act_mul_launch
 {
     act_mul_check(x, y, z);
 
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     bool float_input = x.dtype() == at::kFloat;
@@ -178,7 +178,7 @@ void softcap_swiglu_mul_gr
     act_mul_check(x, y, z);
     TORCH_CHECK(limit_g > 0.0f && limit_u > 0.0f, "softcap_swiglu_mul: both limits must be positive");
 
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     bool float_input = x.dtype() == at::kFloat;
@@ -241,7 +241,7 @@ void xielu_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     bool float_input = x.dtype() == at::kFloat;
@@ -309,7 +309,7 @@ void add_sigmoid_gate_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -360,7 +360,7 @@ void add_sigmoid_gate(const at::Tensor& x, const at::Tensor& y, at::Tensor& z)
 
 void mul_sigmoid__gr(at::Tensor& x, const at::Tensor& y, Graph* graph)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -399,7 +399,7 @@ void mul_sigmoid_(at::Tensor& x, const at::Tensor& y)
 
 void mul_sigmoid_broadcast__gr(at::Tensor& x, const at::Tensor& y, Graph* graph)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -442,7 +442,7 @@ void mul_sigmoid_broadcast_(at::Tensor& x, const at::Tensor& y)
 
 void mul_softplus_broadcast__gr(at::Tensor& x, const at::Tensor& y, Graph* graph)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -492,7 +492,7 @@ void add_sigmoid_gate_proj_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -555,7 +555,7 @@ void deinterleave_qg_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(qg.device());
+    const Exl3DeviceGuard device_guard(qg.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(qg, kHalf);

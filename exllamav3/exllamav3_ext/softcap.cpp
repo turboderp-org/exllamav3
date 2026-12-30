@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/util_kernels.cuh.
 
 #include "softcap.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <memory>
@@ -17,7 +17,7 @@ void softcap
     float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     uint64_t numel = (uint64_t) x.numel();

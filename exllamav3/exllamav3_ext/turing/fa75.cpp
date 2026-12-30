@@ -7,7 +7,7 @@
 #include <ATen/ATen.h>
 #include <c10/util/Optional.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <cstdint>
 
 #include "../rtc_kernel.h"
@@ -22,7 +22,7 @@ constexpr int FA75_NTHREADS = 128;
 
 void fa75_fwd(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor o, double scale, bool causal)
 {
-    const at::cuda::OptionalCUDAGuard guard(q.device());
+    const Exl3DeviceGuard guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(q.dtype() == at::kHalf && k.dtype() == at::kHalf && v.dtype() == at::kHalf && o.dtype() == at::kHalf, "fp16");
@@ -74,7 +74,7 @@ void fa75_fwd(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor o, double sca
 void fa75_fwd_slice(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor partial_o, at::Tensor partial_ml,
                     int64_t n_bh, int64_t bh0, double scale, int64_t offs, bool resume)
 {
-    const at::cuda::OptionalCUDAGuard guard(q.device());
+    const Exl3DeviceGuard guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(q.dtype() == at::kHalf && k.dtype() == at::kHalf && v.dtype() == at::kHalf, "fp16");

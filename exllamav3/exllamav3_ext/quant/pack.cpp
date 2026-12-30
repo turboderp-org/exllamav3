@@ -1,7 +1,7 @@
 // Pure-C++ host launcher for trellis packing/unpacking and sign packing (RTC).
 
 #include "pack.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdio>
 #include <string>
@@ -16,7 +16,7 @@ void pack_trellis
     int K
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(K >= 1 && K <= 8, "pack_trellis: K must be 1..8");
@@ -58,7 +58,7 @@ void unpack_trellis
     int K
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(K >= 1 && K <= 8, "unpack_trellis: K must be 1..8");
@@ -99,7 +99,7 @@ void pack_signs
     at::Tensor unpacked
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(unpacked, kHalf);

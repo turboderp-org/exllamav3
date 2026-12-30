@@ -1,5 +1,5 @@
 #include "hc_mix.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include "util.h"
+#include "cuda_drv.h"
 #include "rtc_kernel.h"
 
 namespace
@@ -361,7 +362,7 @@ int gr_decode_mma_min_r(int device)
     if (device < 0 || device >= GR_MAX_DEVICES) return GR_DECODE_MAX_R + 1;
     if (!cc_known[device])
     {
-        int major = at::cuda::getDeviceProperties(device)->major;
+        int major = exl3_gpu_cc_major(device);
         min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : (GR_DECODE_MAX_R + 1));
         cc_known[device] = true;
     }
@@ -376,10 +377,9 @@ void* gr_get_norm_buf(int device, size_t need_elems)
     std::lock_guard<std::mutex> lk(mu);
     if (caps[device] < need_elems)
     {
-        if (ptrs[device]) cudaFree(ptrs[device]);
+        if (ptrs[device]) exl3_gpu_free(ptrs[device]);
         size_t alloc_elems = std::max(need_elems, (size_t) (8 * 4 * 4096));
-        cudaError_t err = cudaMalloc(&ptrs[device], alloc_elems * sizeof(uint16_t));
-        TORCH_CHECK(err == cudaSuccess, "gr_get_norm_buf: cudaMalloc failed: ", cudaGetErrorString(err));
+        ptrs[device] = exl3_gpu_malloc(alloc_elems * sizeof(uint16_t), "gr_get_norm_buf");
         caps[device] = alloc_elems;
     }
     return ptrs[device];
@@ -442,7 +442,7 @@ void hc_mix_launch
     bool transpose_comb = true
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(streams, kFloat);
@@ -790,7 +790,7 @@ void hc_apply
     c10::optional<at::Tensor> xw
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -858,7 +858,7 @@ void gr_mix
     const c10::optional<at::Tensor>& post_prev
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(streams, kFloat);
@@ -1043,7 +1043,7 @@ void gr_mix_norm_apply
     double eps
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(s3.device());
+    const Exl3DeviceGuard device_guard(s3.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int R = (int) s3.size(0);
     int H = (int) s3.size(1);
@@ -1076,7 +1076,7 @@ void gr_mix_silu_post
     int64_t H_arg
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(dm.device());
+    const Exl3DeviceGuard device_guard(dm.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int R = (int) dm.size(0);
     int M = (int) dm.size(1);
@@ -1102,7 +1102,7 @@ void gr_mix_gate_upx
     at::Tensor mixed_out
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(t_in.device());
+    const Exl3DeviceGuard device_guard(t_in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int R = (int) t_in.size(0);
     int RANK = (int) t_in.size(1);

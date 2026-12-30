@@ -1,9 +1,10 @@
 #include <cuda_fp16.h>
 #include "exl3_gemv_int8.cuh"
 #include "coop_autotune.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 
@@ -199,9 +200,9 @@ static int* gemv_int8_get_ws(int device, size_t ws_ints)
     GemvInt8Workspace& ws = gemv_ws[device];
     if (!ws.ws)
     {
-        c10::cuda::CUDAGuard guard(device);
-        cuda_check(cudaMalloc(&ws.ws, GEMV_INT8_WS_INTS * sizeof(int)));
-        cuda_check(cudaMemset(ws.ws, 0, GEMV_INT8_WS_INTS * sizeof(int)));
+        Exl3DeviceGuard guard(device);
+        ws.ws = (int*) exl3_gpu_malloc(GEMV_INT8_WS_INTS * sizeof(int), "exl3_gemv_int8 ws");
+        exl3_gpu_memset(ws.ws, 0, GEMV_INT8_WS_INTS * sizeof(int));
         ws.ws_ints = GEMV_INT8_WS_INTS;
     }
     return ws.ws;
@@ -348,8 +349,7 @@ bool exl3_gemv_int8
     if (size_n % 256) return false;
     if (size_k % 128) return false;
 
-    int device;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     if (K < 1 || K + (half_k ? 1 : 0) > exl3_gemv_int8_max_k(device)) return false;
     if (DevCtx::instance().get_smem_max(device) < 80 * 1024) return false;
 

@@ -1,5 +1,5 @@
 #include "hc_mix.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -143,7 +143,7 @@ void gr_mix_tiled
     const c10::optional<at::Tensor>& post_prev  // (R, H) float, or none
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    const Exl3DeviceGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(streams, kFloat);

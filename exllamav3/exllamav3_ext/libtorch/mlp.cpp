@@ -1,6 +1,6 @@
 #include <Python.h>
 #include "mlp.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -109,7 +109,7 @@ void BC_GatedMLP::run_bszN
     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
     int graphidx = num_tokens - 1;
 
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const bool active_lora = use_lora && any_lora();
@@ -231,7 +231,7 @@ void BC_MLP::run_bsz1
     bool use_lora
 )
 {
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const bool active_lora = use_lora && any_lora();

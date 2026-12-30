@@ -1,10 +1,11 @@
 #include <Python.h>
 #include <numeric>
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "attention.h"
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../util.cuh"
 #include "../quant/exl3_gemm.cuh"
 #include "../hgemm.cuh"
@@ -996,11 +997,11 @@ void BC_Attention::run_gr
             rms_norm_gr(k2h, v_norm_w, v2h, v_norm_eps, v_norm_constant_bias, v_norm_constant_scale, graph);
         }
         else
-            cuda_check(cudaMemcpyAsync(
+            exl3_gpu_memcpy_d2d_async(
                 v2.data_ptr(), k2.data_ptr(),
                 (size_t) R * num_kv_heads * head_dim * sizeof(half),
-                cudaMemcpyDeviceToDevice, stream
-            ));
+                stream
+            );
     }
     else if (use_mgemm)
     {
@@ -1593,7 +1594,7 @@ void BC_Attention::run
 )
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     Slot& s = slot(bsz, q_len, regime);

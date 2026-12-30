@@ -2,7 +2,7 @@
 // All device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/reconstruct.cuh.
 
 #include "reconstruct.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -66,7 +66,7 @@ void reconstruct_slice
     int64_t n_offset
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const BitsK bk = bits_from_K(K_);
@@ -127,7 +127,7 @@ void reconstruct_had_slice
     int64_t n_offset
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const BitsK bk = bits_from_K(K_);
@@ -180,7 +180,7 @@ void reconstruct_had_batch
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const BitsK bk = bits_from_K(K_);
@@ -233,7 +233,7 @@ void reconstruct_batch
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const BitsK bk = bits_from_K(K_);
@@ -276,7 +276,7 @@ float reconstruct_int8_slice
     int64_t n_offset
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const BitsK bk = bits_from_K(K_);

@@ -1,5 +1,5 @@
 #include <ATen/Tensor.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <array>
@@ -404,7 +404,7 @@ void gated_delta_net_fused_op
     const float beta_scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(mixed_qkvz.device());
+    const Exl3DeviceGuard device_guard(mixed_qkvz.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     uint64_t B = (uint64_t) mixed_qkvz.size(0);
@@ -483,7 +483,7 @@ void gated_delta_net_fused_op_2
     const float beta_scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(b.device());
+    const Exl3DeviceGuard device_guard(b.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(b, kFloat);
@@ -540,7 +540,7 @@ void mamba2_dt_op
     float dt_max
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(dt_raw.device());
+    const Exl3DeviceGuard device_guard(dt_raw.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(dt_raw, kFloat);
@@ -598,7 +598,7 @@ void cuda_recurrent_gated_delta_rule_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(mixed_qkv.device());
+    const Exl3DeviceGuard device_guard(mixed_qkv.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(!graph || slots.has_value(), "cuda_recurrent_gated_delta_rule: graph capture requires slots");
     TORCH_CHECK(!history || (slots.has_value() && slots_in.has_value()),
@@ -762,7 +762,7 @@ void mamba2_fused_op_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(proj.device());
+    const Exl3DeviceGuard device_guard(proj.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(proj, kFloat);
@@ -821,7 +821,7 @@ void cuda_recurrent_mamba2_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(mixed_xbc.device());
+    const Exl3DeviceGuard device_guard(mixed_xbc.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(!graph || slots.has_value(), "cuda_recurrent_mamba2: graph capture requires slots");
     TORCH_CHECK(!history || (slots.has_value() && slots_in.has_value()),
@@ -962,7 +962,7 @@ void cuda_causal_conv1d_update_gr
 )
 {
     TORCH_CHECK(!incremental || history, "cuda_causal_conv1d_update: incremental steps are history steps");
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(!graph || slots.has_value(), "cuda_causal_conv1d_update: graph capture requires slots");
 
@@ -1117,7 +1117,7 @@ void causal_conv1d_into_stack
     int state_offset
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(x.dim() == 3 && x.is_contiguous() && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat),
@@ -1195,7 +1195,7 @@ void gated_delta_net_fused_op_3_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(qkv.device());
+    const Exl3DeviceGuard device_guard(qkv.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(qkv, kFloat);
@@ -1250,7 +1250,7 @@ void gdn_ba_gemv_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -1329,7 +1329,7 @@ void gdn_ba_gate_gemv_gr
     float lower_bound
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -1410,7 +1410,7 @@ void gdn_lowrank_gemv_f_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -1450,7 +1450,7 @@ void kda_gate_op_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(qkv.device());
+    const Exl3DeviceGuard device_guard(qkv.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(qkv, kFloat);
@@ -1504,7 +1504,7 @@ void kda_gate_op_gr
 void batched_conv_rewind(std::vector<ConvRewindJob> const& jobs, int device_index)
 {
     if (jobs.empty()) return;
-    c10::cuda::CUDAGuard device_guard((c10::DeviceIndex) device_index);
+    Exl3DeviceGuard device_guard((c10::DeviceIndex) device_index);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     auto kern = get_batched_conv_rewind_kernel(device_index);
@@ -1540,7 +1540,7 @@ void batched_scan_replay
 )
 {
     if (jobs.empty()) return;
-    c10::cuda::CUDAGuard device_guard((c10::DeviceIndex) device_index);
+    Exl3DeviceGuard device_guard((c10::DeviceIndex) device_index);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(num_k_heads > 0 && num_v_heads % num_k_heads == 0, "batched_scan_replay: bad head counts");
@@ -1656,7 +1656,7 @@ void gdp_ba_gate_op_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(b.device());
+    const Exl3DeviceGuard device_guard(b.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(b, kFloat);
@@ -1738,7 +1738,7 @@ void gdp_pack_qkv_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+    const Exl3DeviceGuard device_guard(q.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(q, kFloat);
@@ -1779,7 +1779,7 @@ void gdp_expand_conv_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(conv_raw.device());
+    const Exl3DeviceGuard device_guard(conv_raw.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(conv_raw, kBFloat16);
@@ -1836,7 +1836,7 @@ void gdp_expand_qkv
     int num_householder
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(conv_raw.device());
+    const Exl3DeviceGuard device_guard(conv_raw.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(conv_raw, kBFloat16);
@@ -1879,7 +1879,7 @@ void gdp_extract_last_step_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(core_attn_out_exp.device());
+    const Exl3DeviceGuard device_guard(core_attn_out_exp.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(core_attn_out_exp, kBFloat16);

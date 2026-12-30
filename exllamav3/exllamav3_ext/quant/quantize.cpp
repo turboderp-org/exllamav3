@@ -3,9 +3,8 @@
 
 #include <cuda_fp16.h>
 #include "quantize.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/ops/empty.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cmath>
@@ -19,6 +18,7 @@
 #include <vector>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 
@@ -73,18 +73,18 @@ bool qt_use_gfx1201(const cudaDeviceProp* props)
            !std::strncmp(arch, "gfx1201", 7) && (arch[7] == 0 || arch[7] == ':');
 }
 #else
-bool qt_use_grouped_cuda(const cudaDeviceProp* props, int L, int shmem)
+bool qt_use_grouped_cuda(int device, int L, int shmem)
 {
-    return !std::getenv("EXL3_QT_OPTIMIZED") && L == 256 && props->major >= 8 &&
-           props->maxThreadsPerBlock >= 1024 && (int) props->sharedMemPerBlockOptin >= shmem;
+    return !std::getenv("EXL3_QT_OPTIMIZED") && L == 256 && exl3_gpu_cc_major(device) >= 8 &&
+           exl3_gpu_max_threads_per_block(device) >= 1024 && exl3_gpu_max_optin_smem(device) >= shmem;
 }
 
-bool qt_use_frac_opt(const cudaDeviceProp* props, int smem)
+bool qt_use_frac_opt(int device, int smem)
 {
     const char* env = std::getenv("EXL3_QT_OPTIMIZED");
     if (env && std::atoi(env) == 0) return false;
-    return props->major >= 8 && props->maxThreadsPerBlock >= QTF_OPT_THREADS &&
-           (int) props->sharedMemPerBlockOptin >= smem;
+    return exl3_gpu_cc_major(device) >= 8 && exl3_gpu_max_threads_per_block(device) >= QTF_OPT_THREADS &&
+           exl3_gpu_max_optin_smem(device) >= smem;
 }
 #endif
 
@@ -176,7 +176,12 @@ std::shared_ptr<RTCKernel> get_qt_frac_opt_rtc(int device, int ka)
 
 const half2* quantize_codebook(int device, int cb, const at::Tensor& input)
 {
-    struct Entry { at::Tensor table; at::cuda::CUDAEvent ready; };
+    struct Entry
+    {
+        at::Tensor table;
+        cudaEvent_t ready = nullptr;
+        ~Entry() { if (ready) exl3_gpu_event_destroy(ready); }
+    };
     thread_local std::map<std::pair<int, int>, Entry> tables;
     auto& entry = tables[{device, cb}];
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -198,9 +203,10 @@ const half2* quantize_codebook(int device, int cb, const at::Tensor& input)
         );
         void* args[] = { &ptr };
         k->launch(256, 1, 1, args, stream.stream(), 0);
-        entry.ready.record(stream);
+        exl3_gpu_event_create(&entry.ready, true);
+        exl3_gpu_event_record(entry.ready, stream.stream());
     }
-    else entry.ready.block(stream);
+    else exl3_gpu_stream_wait_event(stream.stream(), entry.ready);
     c10::cuda::CUDACachingAllocator::recordStream(entry.table.storage().data_ptr(), stream);
     return reinterpret_cast<const half2*>(entry.table.data_ptr());
 }
@@ -239,16 +245,20 @@ bool quantize_tiles_use_optimized(int major, int minor, int K, int cb)
 
 static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 {
-    const auto* props = at::cuda::getDeviceProperties(device);
     const int edges = 65536 >> K;
     bool grouped = false;
 #if defined(USE_ROCM)
+    const auto* props = at::cuda::getDeviceProperties(device);
+    const int major = props->major;
+    const int minor = props->minor;
     grouped = L == 256 && (K != 8 || !tiles || tiles > props->multiProcessorCount) && qt_use_gfx1201(props);
 #else
+    const int major = exl3_gpu_cc_major(device);
+    const int minor = exl3_gpu_cc_minor(device);
     const int opt_shmem = (K == 1 ? 1 : 2) * edges * (int) sizeof(half) + L * (int) sizeof(half) + 64 + 128;
-    grouped = qt_use_grouped_cuda(props, L, opt_shmem);
+    grouped = qt_use_grouped_cuda(device, L, opt_shmem);
 #endif
-    const bool optimized = grouped || quantize_tiles_use_optimized(props->major, props->minor, K, cb);
+    const bool optimized = grouped || quantize_tiles_use_optimized(major, minor, K, cb);
     const int cost_arrays = optimized ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
     const int shmem = cost_arrays * edges * (int) sizeof(half)
         + (optimized && QT_OPTIMIZED_COSTS_ONLY ? 0 : L * (int) sizeof(half) + 64 + 128);
@@ -270,7 +280,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 #if defined(USE_ROCM)
         const int arch = 0;
 #else
-        const int arch = props->major * 100 + props->minor * 10;
+        const int arch = major * 100 + minor * 10;
 #endif
         nt = qt_generic_threads(K, arch);
         const int min_blks = qt_generic_min_blocks(K, nt);
@@ -283,7 +293,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 
 std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
 {
-    const c10::cuda::CUDAGuard device_guard(device);
+    const Exl3DeviceGuard device_guard(device);
     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
     TORCH_CHECK(L == 256 || (qt_row_length_ok(L) && mul1),
                 "quantize_tiles_scratch: tile length must be 256, or an even row length with the mul1 codebook");
@@ -305,7 +315,7 @@ void quantize_tiles
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
+    const Exl3DeviceGuard device_guard(input_tiles.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(input_tiles, 2);
@@ -392,7 +402,7 @@ void quantize_tiles_frac
     int64_t MASK
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
+    const Exl3DeviceGuard device_guard(input_tiles.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DIM(input_tiles, 2);
     const int L = (int) input_tiles.size(1);
@@ -433,7 +443,7 @@ void quantize_tiles_frac
     if (MASK == 0xaaaa && reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0)
     {
         const int opt_smem = qt_frac_opt_smem(KA);
-        if (opt_smem > 0 && qt_use_frac_opt(at::cuda::getDeviceProperties(device), opt_smem))
+        if (opt_smem > 0 && qt_use_frac_opt(device, opt_smem))
         {
             kernel = get_qt_frac_opt_rtc(device, KA);
             shmem = opt_smem;
@@ -471,7 +481,7 @@ void decode
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input_indices.device());
+    const Exl3DeviceGuard device_guard(input_indices.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(input_indices, 2);
@@ -516,7 +526,7 @@ void test_distribution
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(input, kFloat);

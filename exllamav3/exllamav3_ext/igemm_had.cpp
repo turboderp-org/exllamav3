@@ -5,7 +5,7 @@
 
 #include <cublasLt.h>
 #include "hgemm.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -16,6 +16,8 @@
 #include <unordered_map>
 
 #include "util.h"
+#include "cuda_drv.h"
+#include "cublas_drv.h"
 #include "quant/exl3_devctx.cuh"
 #include "rtc_kernel.h"
 
@@ -24,15 +26,6 @@ namespace igemm_had
 
 constexpr int BM = 128, BN = 128;
 constexpr int THREADS = 256;
-
-inline void igh_cuda_check(cudaError_t err, const char* where)
-{
-    if (err != cudaSuccess)
-    {
-        cudaGetLastError();
-        TORCH_CHECK(false, where, ": CUDA error: ", cudaGetErrorString(err));
-    }
-}
 
 inline void igh_cublas_check(cublasStatus_t st, const char* where)
 {
@@ -79,7 +72,7 @@ void igemm_had_dequant
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && y.is_cuda() && row_scales.is_cuda() &&
                 a.device() == b.device() && a.device() == y.device() && a.device() == row_scales.device(),
                 "igemm_had_dequant: all tensors must be on the same CUDA device");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kChar);
@@ -109,10 +102,7 @@ void igemm_had_dequant
     if (!K)
     {
         const size_t es = y.element_size();
-        igemm_had::igh_cuda_check(
-            cudaMemset2DAsync(y.data_ptr(), ldy * es, 0, N * es, M, stream),
-            "igemm_had_dequant"
-        );
+        exl3_gpu_memset_2d_async(y.data_ptr(), ldy * es, 0, N * es, M, stream);
         return;
     }
 
@@ -169,7 +159,7 @@ void igemm_recon
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && c.is_cuda() &&
                 a.device() == b.device() && a.device() == c.device(),
                 "igemm_recon: all tensors must be on the same CUDA device");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kChar);
@@ -197,10 +187,7 @@ void igemm_recon
     if (!size_k)
     {
         const size_t es = c.element_size();
-        igemm_had::igh_cuda_check(
-            cudaMemset2DAsync(c.data_ptr(), c_stride_m * es, 0, size_n * es, size_m, stream),
-            "igemm_recon"
-        );
+        exl3_gpu_memset_2d_async(c.data_ptr(), c_stride_m * es, 0, size_n * es, size_m, stream);
         return;
     }
 
@@ -208,17 +195,18 @@ void igemm_recon
     void* ws = DevCtx::instance().get_ws(device);
     size_t ws_size = WORKSPACE_SIZE;
     cublasLtHandle_t lt = at::cuda::getCurrentCUDABlasLtHandle();
+    const CublasDrv& blas = CublasDrv::instance();
 
     cublasLtMatmulDesc_t desc;
-    igemm_had::igh_cublas_check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32I, CUDA_R_32I), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matmul_desc_create(&desc, CUBLAS_COMPUTE_32I, CUDA_R_32I), "igemm_recon");
     cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
-    igemm_had::igh_cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)), "igemm_recon");
-    igemm_had::igh_cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)), "igemm_recon");
 
     cublasLtMatrixLayout_t layA, layB, layC;
-    igemm_had::igh_cublas_check(cublasLtMatrixLayoutCreate(&layA, CUDA_R_8I, size_k, size_n, size_k), "igemm_recon");
-    igemm_had::igh_cublas_check(cublasLtMatrixLayoutCreate(&layB, CUDA_R_8I, size_k, size_m, size_k), "igemm_recon");
-    igemm_had::igh_cublas_check(cublasLtMatrixLayoutCreate(&layC, CUDA_R_32I, size_n, size_m, (int64_t) c_stride_m), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matrix_layout_create(&layA, CUDA_R_8I, size_k, size_n, size_k), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matrix_layout_create(&layB, CUDA_R_8I, size_k, size_m, size_k), "igemm_recon");
+    igemm_had::igh_cublas_check(blas.lt_matrix_layout_create(&layC, CUDA_R_32I, size_n, size_m, (int64_t) c_stride_m), "igemm_recon");
 
     igemm_had::LtKey key{device, size_m, size_n, size_k, (int) c_stride_m};
     cublasLtMatmulAlgo_t algo;
@@ -235,14 +223,14 @@ void igemm_recon
     if (!have_algo)
     {
         cublasLtMatmulPreference_t pref;
-        igemm_had::igh_cublas_check(cublasLtMatmulPreferenceCreate(&pref), "igemm_recon");
-        igemm_had::igh_cublas_check(cublasLtMatmulPreferenceSetAttribute(
+        igemm_had::igh_cublas_check(blas.lt_matmul_preference_create(&pref), "igemm_recon");
+        igemm_had::igh_cublas_check(blas.lt_matmul_preference_set_attribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_size, sizeof(ws_size)), "igemm_recon");
         cublasLtMatmulHeuristicResult_t heur;
         int ret_cnt = 0;
-        cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+        cublasStatus_t st = blas.lt_matmul_algo_get_heuristic(
             lt, desc, layA, layB, layC, layC, pref, 1, &heur, &ret_cnt);
-        cublasLtMatmulPreferenceDestroy(pref);
+        blas.lt_matmul_preference_destroy(pref);
         TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS && ret_cnt > 0,
                     "igemm_recon: cublasLt heuristic failed (status ", (int) st, ")");
         algo = heur.algo;
@@ -253,7 +241,7 @@ void igemm_recon
 
     int32_t alpha_ = 1;
     int32_t beta_ = 0;
-    cublasStatus_t r = cublasLtMatmul(
+    cublasStatus_t r = blas.lt_matmul(
         lt, desc,
         &alpha_, b.data_ptr(), layA,
                  a.data_ptr(), layB,
@@ -261,10 +249,9 @@ void igemm_recon
                  c.data_ptr(), layC,
         &algo, ws, ws_size, stream
     );
-    cublasLtMatrixLayoutDestroy(layA);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatmulDescDestroy(desc);
+    blas.lt_matrix_layout_destroy(layA);
+    blas.lt_matrix_layout_destroy(layB);
+    blas.lt_matrix_layout_destroy(layC);
+    blas.lt_matmul_desc_destroy(desc);
     igemm_had::igh_cublas_check(r, "igemm_recon");
-    igemm_had::igh_cuda_check(cudaPeekAtLastError(), "igemm_recon");
 }

@@ -1,6 +1,6 @@
 #include <Python.h>
 #include "dsv4_compressor.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -27,7 +27,7 @@ void BC_DSV4Compressor::run_gr
     bool stage_rel
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
 
     int seq = x.size(0);
     TORCH_CHECK(seq <= MAX_QLEN, "BC_DSV4Compressor: seq > MAX_QLEN");

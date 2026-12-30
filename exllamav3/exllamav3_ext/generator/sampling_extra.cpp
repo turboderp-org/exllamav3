@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "sampling_extra.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -25,7 +25,7 @@ void adaptivep_gumbel_noise_f32
     float sharpness
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(probs_in, kFloat);

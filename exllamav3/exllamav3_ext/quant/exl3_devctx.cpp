@@ -1,8 +1,9 @@
 #include <cuda_runtime.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "exl3_devctx.cuh"
 #include "../util.h"
+#include "../cuda_drv.h"
 
 DevCtx& DevCtx::instance()
 {
@@ -14,7 +15,7 @@ int DevCtx::get_num_sms(int device)
 {
     std::lock_guard<std::mutex> lock(mtx);
     if (!num_sms[device])
-        cuda_check(cudaDeviceGetAttribute(&num_sms[device], cudaDevAttrMultiProcessorCount, device));
+        num_sms[device] = exl3_gpu_sm_count(device);
     return num_sms[device];
 }
 
@@ -26,12 +27,12 @@ int DevCtx::get_cc(int device)
 #if defined(USE_ROCM)
         cc[device] = CC_OLD;
 #else
-        cudaDeviceProp prop;
-        cuda_check(cudaGetDeviceProperties(&prop, device));
-        if (prop.major >= 10) cc[device] = CC_BLACKWELL;
-        else if (prop.major >= 9) cc[device] = CC_HOPPER;
-        else if (prop.major >= 8 && prop.minor >= 9) cc[device] = CC_ADA;
-        else if (prop.major >= 8) cc[device] = CC_AMPERE;
+        int major = exl3_gpu_cc_major(device);
+        int minor = exl3_gpu_cc_minor(device);
+        if (major >= 10) cc[device] = CC_BLACKWELL;
+        else if (major >= 9) cc[device] = CC_HOPPER;
+        else if (major >= 8 && minor >= 9) cc[device] = CC_ADA;
+        else if (major >= 8) cc[device] = CC_AMPERE;
         else cc[device] = CC_OLD;
 #endif
     }
@@ -42,11 +43,7 @@ int DevCtx::get_smem_max(int device)
 {
     std::lock_guard<std::mutex> lock(mtx);
     if (!smem_max[device])
-    {
-        int optin = 0;
-        cuda_check(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-        smem_max[device] = optin;
-    }
+        smem_max[device] = exl3_gpu_max_optin_smem(device);
     return smem_max[device];
 }
 
@@ -60,9 +57,8 @@ void* DevCtx::get_ws(int device)
     std::lock_guard<std::mutex> lock(mtx);
     if (!ws[device])
     {
-        c10::cuda::CUDAGuard guard(device);
-        cudaError_t e = cudaMalloc(&ws[device], WORKSPACE_SIZE);
-        TORCH_CHECK(e == cudaSuccess, "exl3 workspace allocation failed on device ", device, ": ", cudaGetErrorString(e));
+        Exl3DeviceGuard guard(device);
+        ws[device] = exl3_gpu_malloc(WORKSPACE_SIZE, "exl3 workspace");
     }
     return ws[device];
 }
@@ -72,16 +68,14 @@ int* DevCtx::get_locks(int device)
     std::lock_guard<std::mutex> lock(mtx);
     if (!locks[device])
     {
-        c10::cuda::CUDAGuard guard(device);
+        Exl3DeviceGuard guard(device);
 #if defined(USE_ROCM)
         size_t size = (MAX_TILES_C + MAX_BARRIERS * 2 + MOE_SCHED_INTS + EXL3_GRID_BARRIER_INTS) * sizeof(int);
 #else
         size_t size = (EXL3_SLOT_OFFSET + EXL3_SLOT_FLOATS) * sizeof(int);
 #endif
-        cudaError_t e = cudaMalloc(&locks[device], size);
-        TORCH_CHECK(e == cudaSuccess, "exl3 lock buffer allocation failed on device ", device, ": ", cudaGetErrorString(e));
-        e = cudaMemset(locks[device], 0, size);
-        TORCH_CHECK(e == cudaSuccess, "exl3 lock buffer memset failed: ", cudaGetErrorString(e));
+        locks[device] = exl3_gpu_malloc(size, "exl3 lock buffer");
+        exl3_gpu_memset(locks[device], 0, size);
     }
     return (int*) locks[device];
 }

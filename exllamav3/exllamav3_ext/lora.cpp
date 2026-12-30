@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/lora.cuh.
 
 #include "lora.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <cstdint>
@@ -10,6 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 #include "util.h"
+#include "cuda_drv.h"
 #include "rtc_kernel.h"
 
 namespace {
@@ -33,8 +34,8 @@ LoraDevInfo get_lora_dev_info(int dev)
     if (it != cache.end()) return it->second;
 
     LoraDevInfo info{};
-    cudaDeviceGetAttribute(&info.major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&info.sm_count, cudaDevAttrMultiProcessorCount, dev);
+    info.major = exl3_gpu_cc_major(dev);
+    info.sm_count = exl3_gpu_sm_count(dev);
     cache[dev] = info;
     return info;
 }
@@ -50,7 +51,7 @@ void lora_a_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -101,7 +102,7 @@ void lora_b_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+    const Exl3DeviceGuard device_guard(y.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(t, kFloat);
@@ -165,7 +166,7 @@ void lora_fused_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
 
     TORCH_CHECK_DTYPE(x, kHalf);
     TORCH_CHECK_DTYPE(a, kHalf);

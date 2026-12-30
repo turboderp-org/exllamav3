@@ -2,7 +2,7 @@
 // All device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/q_cache.cuh.
 
 #include "q_cache.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -102,7 +102,7 @@ void quant_cache_cont_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(in.device());
+    const Exl3DeviceGuard device_guard(in.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     int bsz, bits;
@@ -136,7 +136,7 @@ void dequant_cache_cont
     float compand_a
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(in.device());
+    const Exl3DeviceGuard device_guard(in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(in, kInt);
     TORCH_CHECK_DTYPE(in_scales, kHalf);
@@ -184,7 +184,7 @@ void quant_cache_paged_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
+    const Exl3DeviceGuard device_guard(k_in.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(k_in, kHalf);
@@ -305,7 +305,7 @@ static void dequant_cache_paged_common
     int bonus_len
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
+    const Exl3DeviceGuard device_guard(k_in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(k_in, kInt);

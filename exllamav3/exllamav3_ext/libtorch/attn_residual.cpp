@@ -1,6 +1,6 @@
 #include <Python.h>
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "attn_residual.h"
 #include "../util.h"

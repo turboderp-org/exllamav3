@@ -1,7 +1,7 @@
 // Pure-C++ host launcher for FP16 row-major matmul (cuBLAS/hipBLAS + ROCm narrow-N RTC split-K).
 
 #include "hgemm.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cublas_v2.h>
 #include <limits>
@@ -95,7 +95,7 @@ void hgemm_gemmex_impl
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && c.is_cuda() &&
                 a.device() == b.device() && a.device() == c.device(),
                 "hgemm: all tensors must be on the same CUDA device");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
 
     bool output_fp32 = c.dtype() == at::kFloat;
     bool output_fp16 = c.dtype() == at::kHalf;
@@ -126,7 +126,7 @@ void hgemm_gemmex_impl
     if (!size_k)
     {
         const size_t es = c.element_size();
-        cuda_check(cudaMemset2DAsync(c.data_ptr(), c_stride_m * es, 0, size_n * es, size_m, stream));
+        exl3_gpu_memset_2d_async(c.data_ptr(), c_stride_m * es, 0, size_n * es, size_m, stream);
         return;
     }
 
@@ -135,10 +135,7 @@ void hgemm_gemmex_impl
         return;
 
     if (wmma_gemm_try(a_ptr, b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
-    {
-        cuda_check(cudaPeekAtLastError());
         return;
-    }
 #endif
 
     cublasHandle_t cublas_handle = exl3_cublas_handle(stream);
@@ -146,7 +143,7 @@ void hgemm_gemmex_impl
     float alpha_ = 1.0f;
     float beta_ = 0.0f;
     cudaDataType_t c_type = output_fp32 ? CUDA_R_32F : CUDA_R_16F;
-    auto r = cublasGemmEx
+    auto r = CublasDrv::instance().gemm_ex
     (
         cublas_handle,
         CUBLAS_OP_N, CUBLAS_OP_N,
@@ -158,7 +155,6 @@ void hgemm_gemmex_impl
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
     hgemm_cublas_check(r, "hgemm");
-    cuda_check(cudaPeekAtLastError());
 }
 
 }  // namespace
@@ -171,7 +167,7 @@ void hgemm_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     hgemm_gemmex_impl(a, b, c, stream);
 
@@ -209,7 +205,7 @@ void hgemm_batched
     if (hgemm_f16acc_try(a, w, c)) return;
 #endif
 
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kHalf);
@@ -233,7 +229,7 @@ void hgemm_batched
     if (!batch || !size_m || !size_n) return;
     if (!size_k)
     {
-        cuda_check(cudaMemsetAsync(c.data_ptr(), 0, c.nbytes(), stream));
+        exl3_gpu_memset_async(c.data_ptr(), 0, c.nbytes(), stream);
         return;
     }
 
@@ -241,7 +237,7 @@ void hgemm_batched
 
     float alpha_ = 1.0f;
     float beta_ = 0.0f;
-    auto r = cublasGemmStridedBatchedEx
+    auto r = CublasDrv::instance().gemm_strided_batched_ex
     (
         cublas_handle,
         CUBLAS_OP_N, CUBLAS_OP_N,
@@ -254,5 +250,4 @@ void hgemm_batched
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
     hgemm_cublas_check(r, "hgemm_batched");
-    cuda_check(cudaPeekAtLastError());
 }

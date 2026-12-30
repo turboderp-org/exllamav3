@@ -5,7 +5,7 @@
 #include "context.cuh"
 #include "all_reduce_cpu_avx2.h"
 #include "../avx2_target.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <chrono>
 #include <cstdint>
@@ -151,7 +151,7 @@ void pg_all_reduce_cpu
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 
@@ -256,7 +256,7 @@ void pg_all_reduce_direct
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 
@@ -319,7 +319,7 @@ void pg_all_reduce_direct_resid_rmsnorm
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 

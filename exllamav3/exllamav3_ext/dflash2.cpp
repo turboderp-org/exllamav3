@@ -3,7 +3,7 @@
 
 #include "dflash2.cuh"
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -30,7 +30,7 @@ void dflash2_dynconv
     bool accumulate
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(x, 3);
@@ -114,7 +114,7 @@ void dflash2_selector_walk
     uint32_t seed
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
+    const Exl3DeviceGuard device_guard(unary.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(unary, 3);
@@ -212,7 +212,7 @@ void dflash2_topk
     at::Tensor& indices
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(logits, 3);

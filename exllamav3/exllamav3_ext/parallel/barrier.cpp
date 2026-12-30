@@ -2,7 +2,7 @@
 // Device kernel is runtime-compiled via NVRTC / hipRTC from rtc_kernels/parallel.cuh.
 
 #include "barrier.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -17,7 +17,7 @@ void pg_barrier
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 

@@ -3,12 +3,13 @@
 
 #include "gather.cuh"
 #include "context.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 
 namespace {
@@ -35,9 +36,8 @@ uint32_t* get_gather_grid_barrier(int device)
     std::lock_guard<std::mutex> lk(mu);
     auto it = bufs->find(device);
     if (it != bufs->end()) return it->second;
-    uint32_t* ptr = nullptr;
-    cuda_check(cudaMalloc((void**) &ptr, sizeof(uint32_t)));
-    cuda_check(cudaMemset(ptr, 0, sizeof(uint32_t)));
+    uint32_t* ptr = (uint32_t*) exl3_gpu_malloc(sizeof(uint32_t), "gather_grid_barrier");
+    exl3_gpu_memset(ptr, 0, sizeof(uint32_t));
     (*bufs)[device] = ptr;
     return ptr;
 }
@@ -59,7 +59,7 @@ void pg_gather_small
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 
@@ -120,7 +120,7 @@ void pg_gather
     at::Tensor& abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(this_device);
+    const Exl3DeviceGuard device_guard(this_device);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     pg_check_timeout(ctx);
 

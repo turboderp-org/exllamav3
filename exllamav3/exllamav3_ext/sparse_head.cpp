@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/heads.cuh.
 
 #include "sparse_head.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <cstdint>
@@ -46,7 +46,7 @@ void sparse_head_argmax
     const c10::optional<at::Tensor>& w_scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const bool is_i8 = (w.scalar_type() == at::kChar);

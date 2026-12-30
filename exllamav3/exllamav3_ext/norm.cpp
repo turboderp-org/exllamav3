@@ -3,7 +3,7 @@
 
 #include "norm.cuh"
 #include "graph.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdio>
 #include <memory>
@@ -34,7 +34,7 @@ void rms_norm_impl
     int w_groups = 1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     if (span_heads)
@@ -199,7 +199,7 @@ void gated_rms_norm_gr
     int gate_act
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIV(x, -1, 4);

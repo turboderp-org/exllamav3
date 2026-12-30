@@ -2,7 +2,7 @@
 // Device kernel is runtime-compiled via NVRTC / hipRTC from rtc_kernels/util_kernels.cuh.
 
 #include "dequant_blocks.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -33,7 +33,7 @@ void dequant_blocks
     int64_t block_cols
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(packed.device());
+    const Exl3DeviceGuard device_guard(packed.device());
     TORCH_CHECK_DTYPE(packed, kByte);
     TORCH_CHECK_DTYPE(out, kHalf);
     TORCH_CHECK(packed.dim() == 2 && out.dim() == 2, "dequant_blocks: 2D tensors expected");

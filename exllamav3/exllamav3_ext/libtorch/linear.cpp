@@ -1,6 +1,6 @@
 #include <Python.h>
 #include "linear.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"

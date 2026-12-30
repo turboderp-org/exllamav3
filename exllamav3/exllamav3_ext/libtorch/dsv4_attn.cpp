@@ -1,6 +1,6 @@
 #include <Python.h>
 #include "dsv4_attn.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -313,7 +313,7 @@ void BC_DSV4Attention::run_gr
         {
             int gw = (num_q_heads / o_groups) * D;
             {
-                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                c10::optional<Exl3StreamGuard> sg;
                 if (graph)
                     sg.emplace(c10::cuda::getStreamFromExternal(
                         graph->capture_stream, s.woa_xh.device().index()));
@@ -325,7 +325,7 @@ void BC_DSV4Attention::run_gr
             for (int r = 0; r < seq; ++r)
                 hgemm_gr(vha_mix.value(), src_r.select(0, r), dst_r.select(0, r), graph);
             {
-                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                c10::optional<Exl3StreamGuard> sg;
                 if (graph)
                     sg.emplace(c10::cuda::getStreamFromExternal(
                         graph->capture_stream, s.attn_out_st.device().index()));
@@ -659,7 +659,7 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
         {
             int gw = (num_q_heads / o_groups) * D;
             {
-                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                c10::optional<Exl3StreamGuard> sg;
                 if (graph)
                     sg.emplace(c10::cuda::getStreamFromExternal(
                         graph->capture_stream, s.woa_xh.device().index()));
@@ -671,7 +671,7 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
             for (int r = 0; r < R; ++r)
                 hgemm_gr(vha_mix.value(), src_r.select(0, r), dst_r.select(0, r), graph);
             {
-                c10::optional<c10::cuda::CUDAStreamGuard> sg;
+                c10::optional<Exl3StreamGuard> sg;
                 if (graph)
                     sg.emplace(c10::cuda::getStreamFromExternal(
                         graph->capture_stream, s.attn_out_st.device().index()));
@@ -694,7 +694,7 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
     // to patch). ATen launches on torch's current stream, so during capture it must be
     // redirected to the capture stream explicitly
     {
-        c10::optional<c10::cuda::CUDAStreamGuard> sg;
+        c10::optional<Exl3StreamGuard> sg;
         if (graph)
             sg.emplace(c10::cuda::getStreamFromExternal(
                 graph->capture_stream, s.woa_t_st.device().index()));
@@ -715,7 +715,7 @@ void BC_DSV4BatchAttention::run_gr(const at::Tensor& x, int B, int S, Slot& s, G
 at::Tensor BC_DSV4BatchAttention::run(const at::Tensor& x, int B, int S)
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     Slot& s = slot(B, S);
@@ -744,7 +744,7 @@ at::Tensor BC_DSV4BatchAttention::run(const at::Tensor& x, int B, int S)
 at::Tensor BC_DSV4Attention::run(const at::Tensor& x, int pos, int win_beg, int regime)
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     int seq = (int) x.numel() / hidden_size;

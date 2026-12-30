@@ -1,7 +1,7 @@
 // Pure-C++ host launcher for quant utility kernels (count_inf_nan, count_inf_nan_rows, syrk_packed_add).
 
 #include "util.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 
@@ -22,7 +22,7 @@ void count_inf_nan
     at::Tensor y
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(y, kLong);
     TORCH_CHECK(y.numel() >= 2, "count_inf_nan: y must hold two counters (inf, NaN)");
@@ -59,7 +59,7 @@ void count_inf_nan_rows
     bool zero_bad_inplace
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "count_inf_nan_rows: x must be 2D contiguous");
     TORCH_CHECK_DTYPE(inf_nan, kLong);
@@ -113,7 +113,7 @@ void syrk_packed_add
     at::Tensor gram_scratch
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "syrk_packed_add: x must be 2D contiguous");
     TORCH_CHECK_DTYPE(packed_H, kFloat);
@@ -134,7 +134,7 @@ void syrk_packed_add
     float beta = 0.0f;
     cudaDataType_t x_type = x.dtype() == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
     TORCH_CHECK(x.dtype() == at::kHalf || x.dtype() == at::kFloat, "syrk_packed_add: unsupported dtype");
-    auto r = cublasGemmEx
+    auto r = CublasDrv::instance().gemm_ex
     (
         handle,
         CUBLAS_OP_N, CUBLAS_OP_T,

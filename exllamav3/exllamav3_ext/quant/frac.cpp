@@ -1,7 +1,7 @@
 // Pure-C++ host launcher for fractional-rate trellis packing/unpacking (RTC).
 
 #include "frac.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 
@@ -24,7 +24,7 @@ int frac_bpb(int KA, int64_t MASK)
 
 void pack_trellis_frac(at::Tensor packed, at::Tensor unpacked, int KA, int64_t MASK)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int bpb = frac_bpb(KA, MASK);
     TORCH_CHECK_DIM(packed, 3); TORCH_CHECK_DIM(unpacked, 3);
@@ -56,7 +56,7 @@ void pack_trellis_frac(at::Tensor packed, at::Tensor unpacked, int KA, int64_t M
 
 void unpack_trellis_frac(at::Tensor unpacked, at::Tensor packed, int KA, int64_t MASK)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    const Exl3DeviceGuard device_guard(unpacked.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int bpb = frac_bpb(KA, MASK);
     TORCH_CHECK_DIM(packed, 3); TORCH_CHECK_DIM(unpacked, 3);

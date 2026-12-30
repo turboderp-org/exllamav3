@@ -3,7 +3,7 @@
 
 #include "markov_head.cuh"
 #include "sparse_head.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "util.h"
@@ -122,7 +122,7 @@ void markov_head_step
     at::Tensor& y
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(state.device());
+    const Exl3DeviceGuard device_guard(state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const MarkovHeadWeights w = markov_head_weights(w1, w_step, w_out, b_out);
@@ -172,7 +172,7 @@ void markov_head_walk
     const c10::optional<at::Tensor>& sh_w_scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(state.device());
+    const Exl3DeviceGuard device_guard(state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     const MarkovHeadWeights w = markov_head_weights(w1, w_step, w_out, b_out);

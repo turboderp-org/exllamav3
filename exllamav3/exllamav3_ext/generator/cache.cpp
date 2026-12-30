@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "cache.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <cstdint>
@@ -26,7 +26,7 @@ void cache_rotate
     const at::Tensor& temp
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(cache.device());
+    const Exl3DeviceGuard device_guard(cache.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(cache.dim() >= 2, "cache argument must have dim >= 2");
@@ -78,7 +78,7 @@ void dspark_write_rows
     const at::Tensor& cache_seqlens
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(rows.device());
+    const Exl3DeviceGuard device_guard(rows.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(rows, kHalf);
@@ -129,7 +129,7 @@ void paged_kv_cache_update
     at::Tensor& cache_seqlens
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(k.device());
+    const Exl3DeviceGuard device_guard(k.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(k, kHalf);

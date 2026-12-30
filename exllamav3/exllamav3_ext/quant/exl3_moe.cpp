@@ -1,6 +1,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_moe.cuh"
 #include "exl3_moe_common.cuh"
@@ -284,7 +285,7 @@ void exl3_moe
     const c10::optional<at::Tensor>& order
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
+    const Exl3DeviceGuard device_guard(hidden_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     void* _order = nullptr;
@@ -373,8 +374,7 @@ void exl3_moe
     if (!bsz || !num_experts || !num_active || !max_tokens_per_expert || !hidden_dim) return;
     TORCH_CHECK(concurrency > 0, "exl3_moe: temp buffers hold no expert group");
 
-    int device = 0;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     int num_sms = DevCtx::instance().get_num_sms(device);
     int* locks = DevCtx::instance().get_locks(device);
     int smem_max = DevCtx::instance().get_smem_request(device);
@@ -483,7 +483,6 @@ void exl3_moe
 
         k_fn->set_max_dynamic_smem((size_t) smem_max);
         k_fn->launch(l_group_size, 1, l_num_groups, kernelArgs, stream, k_smem);
-        cuda_check(cudaPeekAtLastError());
     };
 
     const bool all_i8_rates = (K2_gate <= 10 && K2_up <= 10 && K2_down <= 10);
@@ -585,7 +584,6 @@ void exl3_moe
 
     kernel->set_max_dynamic_smem((size_t) smem_max);
     kernel->launch(group_size, 1, num_groups, kernelArgs, stream, smem_max);
-    cuda_check(cudaPeekAtLastError());
 #endif
 }
 
@@ -601,7 +599,7 @@ void exl3_moe_gather
     const at::Tensor& weight_sorted
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(output_state.device());
+    const Exl3DeviceGuard device_guard(output_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(output_state, kFloat);
@@ -657,7 +655,6 @@ void exl3_moe_gather
         (void*) &hidden_dim, (void*) &topk, (void*) &num_experts
     };
     k->launch(tokens, 1, 1, args, stream, 0);
-    cuda_check(cudaPeekAtLastError());
 }
 
 void exl3_moe_rows
@@ -670,7 +667,7 @@ void exl3_moe_rows
     int64_t cmax
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -716,5 +713,4 @@ void exl3_moe_rows
         void* args[] = { &p_x, &p_ts, &p_ss, &p_sc, &p_out, (void*) &segs, (void*) &dim };
         k->launch((int) rows, 1, 1, args, stream, 0);
     }
-    cuda_check(cudaPeekAtLastError());
 }

@@ -6,6 +6,7 @@
 #include "exl3_devctx.cuh"
 #include "bits_k.cuh"
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "../rtc_headers/rtc_moe_fp32_args.cuh"
 
@@ -149,8 +150,8 @@ static int* get_ws(int device)
 {
     if (!fp32_ws[device])
     {
-        cuda_check(cudaMalloc(&fp32_ws[device], WS_WORDS * sizeof(int)));
-        cuda_check(cudaMemset(fp32_ws[device], 0, WS_WORDS * sizeof(int)));
+        fp32_ws[device] = (int*) exl3_gpu_malloc(WS_WORDS * sizeof(int), "exl3_gemv_fp32 ws");
+        exl3_gpu_memset(fp32_ws[device], 0, WS_WORDS * sizeof(int));
     }
     return fp32_ws[device];
 }
@@ -753,7 +754,6 @@ bool exl3_moe_coop_fp32_try_launch
 
     fn_a->launch(nb128_i * nproj * ks_a, 1, 1, args_a, stream, (int) smem_a);
     fn_b->launch(nb128_ho * ks_b, 1, 1, args_b, stream, (int) smem_b);
-    cuda_check(cudaPeekAtLastError());
     return true;
 }
 

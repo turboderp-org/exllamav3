@@ -4,7 +4,7 @@
 #include <cuda_fp16.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 #include "exl3_moe_coop.cuh"
@@ -188,7 +189,7 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     const int slots = p.bsz * p.topk;
     if (!slots)
     {
-        if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
+        if (sh_ready_ev) exl3_gpu_stream_wait_event(stream, sh_ready_ev);
         if (p.bsz && p.H_out)
         {
             auto k_empty = moe_coop_empty_kernel(device);
@@ -271,7 +272,7 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     }
     fn_a->launch(grid_a, 1, 1, args, stream, smem_a);
     // Shared expert runs concurrently on an aux stream when EXL3_MOE_SHARED_STREAM=1; only fn_b reads p.sh_out
-    if (sh_ready_ev) cuda_check(cudaStreamWaitEvent(stream, sh_ready_ev, 0));
+    if (sh_ready_ev) exl3_gpu_stream_wait_event(stream, sh_ready_ev);
     fn_b->launch(grid_b, 1, 1, args, stream, smem_b);
 }
 
@@ -401,7 +402,7 @@ void exl3_moe_coop_run
     cudaEvent_t sh_ready_ev
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int device = x.device().index();
 

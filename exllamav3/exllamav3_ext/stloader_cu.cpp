@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "util.h"
+#include "cuda_drv.h"
 #include "rtc_kernel.h"
 
 namespace {
@@ -73,9 +74,7 @@ cudaError_t inplace_bf16_to_fp16_cuda
     if (!total_threads && !head) return cudaSuccess;
     int blocks = (int) (total_threads ? CEIL_DIVIDE(total_threads, (size_t) 1024) : 1);
 
-    int dev = 0;
-    cudaError_t err = cudaGetDevice(&dev);
-    if (err != cudaSuccess) return err;
+    int dev = exl3_gpu_current_device();
 
     auto k = rtc_get_or_compile(
         dev,

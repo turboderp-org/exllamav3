@@ -3,7 +3,7 @@
 
 #include "routing.cuh"
 #include "hgemm.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -425,7 +425,7 @@ void routing_ds3_group
     const bool bias_on_logits
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(scores, kFloat);
@@ -493,7 +493,7 @@ void routing_gemv_f32
     at::Tensor scores
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     routing_proj_f32(hidden, gate_t, scores, stream);
 }
@@ -513,7 +513,7 @@ void routing_ds3_nogroup
     const c10::optional<at::Tensor>& gate_sb
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(hidden, kHalf);
@@ -567,7 +567,7 @@ void routing_ds3_nogroup_logits
     const int act_fn
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_SHAPES_OPT(bias, 0, scores, 1, 1);
@@ -642,7 +642,7 @@ void moe_split_map
     const int64_t first_cpu_slot
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(sel.device());
+    const Exl3DeviceGuard device_guard(sel.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(sel, kLong);
     TORCH_CHECK_DTYPE(map, kLong);
@@ -692,7 +692,7 @@ void moe_split_issue
     const int64_t first_cpu
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(sel.device());
+    const Exl3DeviceGuard device_guard(sel.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(sel, kLong);
     TORCH_CHECK_DTYPE(y, kHalf);
@@ -751,7 +751,7 @@ void moe_split_collect_add
     const int64_t ho
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+    const Exl3DeviceGuard device_guard(final_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(final_out, kFloat);
     TORCH_CHECK_DTYPE(dev_count, kInt);
@@ -818,7 +818,7 @@ void routing_sel_norm
     const c10::optional<at::Tensor>& gate_sb
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(hidden, kHalf);
@@ -877,7 +877,7 @@ void routing_std
     const c10::optional<at::Tensor>& gate_sb
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(hidden, kHalf);
@@ -936,7 +936,7 @@ void routing_std_logits
     const c10::optional<at::Tensor>& bias
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_SHAPES(scores, 0, topk_indices, 0, 1);

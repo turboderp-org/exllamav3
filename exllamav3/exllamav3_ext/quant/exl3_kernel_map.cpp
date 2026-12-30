@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_kernel_map.cuh"
 #include "exl3_devctx.cuh"
@@ -177,8 +178,7 @@ int select_gemm_shape(int cc, int size_m, int size_k, int size_n, int K, bool mu
     long long eff_k = (long long) size_k * bszm_in;
     long long eff_n = (long long) size_n * bszm_out;
 
-    int device = 0;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     int cu_count = MAX(DevCtx::instance().get_num_sms(device), 1);
 
     int best_shape = 1;
@@ -285,15 +285,13 @@ bool exl3_gemm_shape_compat(int shape_idx, int size_m, int size_k, int size_n, i
     if (size_k % tilesize_k || size_n % tilesize_n) return false;
     if (tilesize_m > 16 && size_m <= tilesize_m / 2) return false;
 
-    int device = 0;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     return exl3_gemm_shape_smem(shape_idx, K, half_k) <= DevCtx::instance().get_smem_request(device);
 }
 
 void exl3_gemm_check_smem(int shape_idx, int K, bool half_k, const char* who)
 {
-    int device = 0;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     int need = exl3_gemm_shape_smem(shape_idx, K, half_k);
     int have = DevCtx::instance().get_smem_request(device);
     TORCH_CHECK(need <= have, who, ": shape ", shape_idx, " at ", K, (half_k ? ".5" : ""),

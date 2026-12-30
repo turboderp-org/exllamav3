@@ -4,11 +4,12 @@
 #include <cstring>
 #include <mutex>
 #include "blocksparse_mlp.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <c10/cuda/CUDAStream.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
 #include "../quant/hadamard.cuh"
@@ -117,10 +118,10 @@ static MoeSharedStreamCtx& moe_shared_stream_ctx(int device)
         std::lock_guard<std::mutex> lock(c.mu);
         if (!c.ready.load(std::memory_order_relaxed))
         {
-            c10::cuda::CUDAGuard g(device);
-            AT_CUDA_CHECK(cudaStreamCreateWithFlags(&c.raw, cudaStreamNonBlocking));
-            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_fork, cudaEventDisableTiming));
-            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
+            Exl3DeviceGuard g(device);
+            exl3_gpu_stream_create_nonblocking(&c.raw);
+            exl3_gpu_event_create(&c.ev_fork, true);
+            exl3_gpu_event_create(&c.ev_join, true);
             c.ready.store(true, std::memory_order_release);
         }
     }
@@ -150,18 +151,17 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
         return nullptr;
 
     cudaEvent_t sh_ready_ev = nullptr;
-    c10::optional<c10::cuda::CUDAStreamGuard> aux_guard;
+    c10::optional<Exl3StreamGuard> aux_guard;
 
     if (moe_shared_stream_use(allow_aux_stream) && out_d_sh)
     {
         int device = y.get_device();
         cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(device).stream();
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(main_stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+        if (!exl3_gpu_stream_is_capturing(main_stream))
         {
             MoeSharedStreamCtx& ctx = moe_shared_stream_ctx(device);
-            AT_CUDA_CHECK(cudaEventRecord(ctx.ev_fork, main_stream));
-            AT_CUDA_CHECK(cudaStreamWaitEvent(ctx.raw, ctx.ev_fork, 0));
+            exl3_gpu_event_record(ctx.ev_fork, main_stream);
+            exl3_gpu_stream_wait_event(ctx.raw, ctx.ev_fork);
             aux_guard.emplace(c10::cuda::getStreamFromExternal(ctx.raw, device));
             sh_ready_ev = ctx.ev_join;
         }
@@ -190,7 +190,7 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
     if (sh_ready_ev)
     {
         cudaStream_t aux_stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
-        AT_CUDA_CHECK(cudaEventRecord(sh_ready_ev, aux_stream));
+        exl3_gpu_event_record(sh_ready_ev, aux_stream);
     }
     return sh_ready_ev;
 }
@@ -225,7 +225,7 @@ void BC_BlockSparseMLP::run_bszN
     int num_tokens = (int) y.size(0);
     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
 
-    c10::cuda::CUDAGuard device_guard(y.device());
+    Exl3DeviceGuard device_guard(y.device());
 
     // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
     // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
@@ -276,7 +276,7 @@ void BC_BlockSparseMLP::run_bszN_routed
     {
         int num_tokens = (int) y.size(0);
         TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
-        c10::cuda::CUDAGuard device_guard(y.device());
+        Exl3DeviceGuard device_guard(y.device());
 
         // Fork the shared expert onto the aux stream BEFORE routing so it overlaps both
         // routing and routed MoE execution, joining on main_stream right before merging.
@@ -357,7 +357,7 @@ bool BC_BlockSparseMLP::run_bszN_rdna
         if (sh_ready_ev)
         {
             cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
-            AT_CUDA_CHECK(cudaStreamWaitEvent(main_stream, sh_ready_ev, 0));
+            exl3_gpu_stream_wait_event(main_stream, sh_ready_ev);
         }
         at::Tensor sh = sh_o.value().view({bsz, -1}).slice(1, 0, H);
         if (shared_gate)
@@ -764,7 +764,7 @@ void BC_BlockSparseMLP::run_single_expert
     TORCH_CHECK(bsz <= TEMP_ROWS_GRAPH);
     int graphidx = bsz - 1;
 
-    c10::cuda::CUDAGuard device_guard(y.device());
+    Exl3DeviceGuard device_guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     if (graph_single[graphidx].disabled || (!graph_single[graphidx].ready && !graph_single[graphidx].ready_to_record))
@@ -820,12 +820,12 @@ static bool single_expert_int8_eligible(int device)
     static bool dev_known[MAX_DEVICES];
     if (device < 0 || device >= MAX_DEVICES) return false;
     if (dev_known[device]) return dev_ok[device] != 0;
-    const auto* prop = at::cuda::getDeviceProperties(device);
 #if defined(USE_ROCM)
+    const auto* prop = at::cuda::getDeviceProperties(device);
     bool ok = (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0) ||
               (std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
 #else
-    bool ok = prop->major >= 8;
+    bool ok = exl3_gpu_cc_major(device) >= 8;
 #endif
     dev_ok[device] = ok ? 1 : 0;
     dev_known[device] = true;
@@ -1017,7 +1017,7 @@ void moe_capture_experts
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.dtype() == at::kHalf,
                 "moe_capture_experts: x must be 2D contiguous fp16");
 
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     const int64_t T = x.size(0);
     const int64_t I = ups[0]->weight.size(1);
     const bool has_sens = tok_all.has_value() && g_routed.has_value() && u_routed.has_value();

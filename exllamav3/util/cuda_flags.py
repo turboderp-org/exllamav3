@@ -6,6 +6,7 @@ library only.
 
 from __future__ import annotations
 import fnmatch
+import glob
 import importlib.util
 import os
 import re
@@ -13,6 +14,62 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
+
+
+def cuda_include_dirs(cpp_extension = None) -> list[str]:
+    """
+    Locate CUDA header directories needed to compile pure-C++ host files against PyTorch's CUDA
+    headers (ATen/cuda/CUDAContext.h, cuda.h, cublas_v2.h, cublasLt.h) without invoking nvcc or
+    linking against libcudart / libcublas. Checks explicit CUDA_HOME/CUDA_PATH first, then
+    torch's CUDA_HOME, then standard system paths and pip-installed nvidia/*/include packages.
+    """
+    dirs: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str | None) -> None:
+        if not path:
+            return
+        real = os.path.realpath(path)
+        if os.path.isdir(real) and real not in seen:
+            seen.add(real)
+            dirs.append(real)
+
+    candidates = [
+        os.environ.get("CUDA_HOME"),
+        os.environ.get("CUDA_PATH"),
+        getattr(cpp_extension, "CUDA_HOME", None) if cpp_extension is not None else None,
+        "/usr/local/cuda",
+        "/opt/cuda",
+    ]
+    for home in candidates:
+        if not home:
+            continue
+        inc = os.path.join(home, "include")
+        if os.path.isfile(os.path.join(inc, "cuda.h")):
+            add(inc)
+            # CUDA 13+ on Linux/Windows may also ship headers under targets/<arch>/include
+            for target_inc in sorted(glob.glob(os.path.join(home, "targets", "*", "include"))):
+                add(target_inc)
+            break
+
+    # Fallback / supplement: pip nvidia-* packages (e.g. nvidia-cu13, nvidia-cuda-runtime-cu12,
+    # nvidia-cublas-cu12, nvidia-cuda-cccl-cu12) if no full toolkit or partial headers
+    has_required = lambda: all(
+        any(os.path.isfile(os.path.join(d, h)) for d in dirs)
+        for h in ("cuda.h", "cuda_runtime_api.h", "cublas_v2.h", "cublasLt.h", "crt/host_defines.h")
+    )
+    if not has_required():
+        for sp in {sysconfig.get_paths().get("purelib"), sysconfig.get_paths().get("platlib")}:
+            if not sp:
+                continue
+            for inc in sorted(glob.glob(os.path.join(sp, "nvidia", "*", "include"))):
+                add(inc)
+        if cpp_extension is not None:
+            for p in cpp_extension.include_paths("cuda"):
+                add(p)
+
+    return dirs
 
 
 def find_nvcc(cuda_home: str | None = None) -> list[str] | None:

@@ -2,7 +2,7 @@
 // All device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/hadamard.cuh.
 
 #include "hadamard.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
@@ -14,6 +14,7 @@
 #include <string>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 
 namespace {
@@ -25,10 +26,10 @@ bool had_device_supports_mma_or_wmma(int dev)
     int v = cached[dev].load(std::memory_order_relaxed);
     if (v == 0)
     {
-        auto* prop = at::cuda::getDeviceProperties(dev);
 #if !defined(USE_ROCM)
-        bool ok = prop && prop->major >= 8;
+        bool ok = exl3_gpu_cc_major(dev) >= 8;
 #else
+        auto* prop = at::cuda::getDeviceProperties(dev);
         bool ok = prop && (std::strncmp(prop->gcnArchName, "gfx11", 5) == 0 ||
                            std::strncmp(prop->gcnArchName, "gfx12", 5) == 0);
 #endif
@@ -173,7 +174,7 @@ void had_r_128
     const float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_SHAPES_FULL(input, output);
@@ -246,7 +247,7 @@ void had_r_128_dual
     const float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input1.device());
+    const Exl3DeviceGuard device_guard(input1.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_SHAPES_FULL(input1, output1);
@@ -340,7 +341,7 @@ void had_r_128_batch
     const float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_SHAPES_FULL(input, output);
@@ -423,7 +424,7 @@ void had_r_128_quant_int8
     const float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(input, 2);
@@ -446,8 +447,7 @@ void had_r_128_quant_int8
     int max_smem = 49152 - 64;
     if (smem > (size_t) max_smem && cols <= 24576)
     {
-        int optin = 0;
-        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        int optin = exl3_gpu_max_optin_smem(dev);
         if (optin >= (int) smem + 64) max_smem = optin - 64;
     }
     if (cols <= 24576 && (int) smem <= max_smem)
@@ -492,7 +492,7 @@ void act_mul_had_r_128_quant_int8
     const float scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(g.device());
+    const Exl3DeviceGuard device_guard(g.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(g, 2);
@@ -525,8 +525,7 @@ void act_mul_had_r_128_quant_int8
     int max_smem = 49152 - 64;
     if (smem > (size_t) max_smem && smem <= 98304)
     {
-        int optin = 0;
-        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        int optin = exl3_gpu_max_optin_smem(dev);
         if (optin >= (int) smem + 64) max_smem = optin - 64;
     }
 
@@ -570,7 +569,7 @@ void had_r_128_dequant_int32
     const float w_scale
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    const Exl3DeviceGuard device_guard(input.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(input, 2);

@@ -2,7 +2,7 @@
 // Device kernel is runtime-compiled via NVRTC / hipRTC from rtc_kernels/q_cache.cuh.
 
 #include "dsv4_pool_quant.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdio>
 #include <memory>
@@ -51,7 +51,7 @@ void dsv4_pool_quant_scatter_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(stage.device());
+    const Exl3DeviceGuard device_guard(stage.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(stage, kHalf);

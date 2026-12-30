@@ -1,6 +1,6 @@
 #include <cuda_fp16.h>
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 
 #include "coop_autotune.cuh"
@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 
@@ -44,7 +45,7 @@ struct ExpandedCandidate
     std::vector<float> samples;
 };
 
-static inline cudaError_t launch_autotune_kernel
+static inline void launch_autotune_kernel
 (
     void* kernel,
     int gx,
@@ -57,18 +58,13 @@ static inline cudaError_t launch_autotune_kernel
     cudaStream_t stream
 )
 {
-    if (is_rtc)
-    {
-        const RTCKernel* k = static_cast<const RTCKernel*>(kernel);
-        if (non_coop)
-            k->launch(gx, 1, gz, kernel_args, stream, (int) csmem);
-        else
-            k->launch_cooperative(gx, 1, gz, kernel_args, stream, (int) csmem);
-        return cudaSuccess;
-    }
+    (void) block_dim;
+    TORCH_CHECK(is_rtc, "CoopKernelAutotuner: only RTC kernels are supported");
+    const RTCKernel* k = static_cast<const RTCKernel*>(kernel);
     if (non_coop)
-        return cudaLaunchKernel(kernel, dim3(gx, 1, gz), dim3(block_dim), kernel_args, csmem, stream);
-    return EXL3_COOP_LAUNCH(kernel, dim3(gx, 1, gz), block_dim, kernel_args, csmem, stream);
+        k->launch(gx, 1, gz, kernel_args, stream, (int) csmem);
+    else
+        k->launch_cooperative(gx, 1, gz, kernel_args, stream, (int) csmem);
 }
 
 struct DiskCacheHeader
@@ -90,9 +86,6 @@ struct DiskCacheRecordV1
 };
 
 std::map<std::pair<int, uint64_t>, CoopAutotuneLaunch> launch_cache;
-
-// Largest MaxDynamicSharedMemorySize set so far, per (device, kernel)
-std::map<std::pair<int, void*>, size_t> smem_limit;
 
 std::mutex disk_mutex;
 bool disk_cache_loaded = false;
@@ -405,13 +398,10 @@ ThrashPlan acquire_thrash_plan
     size_t warm_bytes
 )
 {
-    int device = 0;
-    cuda_check(cudaGetDevice(&device));
+    int device = exl3_gpu_current_device();
 
-    int l2_bytes = 0;
-    cuda_check(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
-    int num_sms = 1;
-    cuda_check(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device));
+    int l2_bytes = exl3_gpu_l2_bytes(device);
+    int num_sms = exl3_gpu_sm_count(device);
     size_t base = (size_t) (l2_bytes > 0 ? l2_bytes : 64 * 1024 * 1024);
     size_t target = base * 2;
 
@@ -459,11 +449,8 @@ ThrashPlan acquire_thrash_plan
     if (collected < base)
     {
         size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
-        {
-            (void) cudaGetLastError();
+        if (!exl3_gpu_mem_get_info(&free_bytes, &total_bytes))
             free_bytes = 0;
-        }
         constexpr size_t HEADROOM = 512ull * 1024 * 1024;
         for (size_t want : { target - collected, base - collected })
         {
@@ -576,10 +563,10 @@ void measure_candidate_sample
     size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
     void** cargs = candidate.kernel_args ? candidate.kernel_args : kernel_args;
     thrash_l2(thrash_plan, stream);
-    cuda_check(cudaEventRecord(start, stream));
+    exl3_gpu_event_record(start, stream);
     for (int i = 0; i < repeats; ++i)
     {
-        cuda_check(launch_autotune_kernel
+        launch_autotune_kernel
         (
             candidate.kernel,
             candidate.num_sms,
@@ -590,22 +577,21 @@ void measure_candidate_sample
             candidate.non_coop,
             candidate.is_rtc,
             stream
-        ));
+        );
         if (debug_autotune())
         {
             fprintf(stderr, "[measure] tag=%d grid=%dx%d block=%d non_coop=%d rep=%d/%d ... ",
                     candidate.tag, candidate.num_sms, candidate.concurrency, candidate.block_dim,
                     (int) candidate.non_coop, i + 1, repeats);
             fflush(stderr);
-            cuda_check(cudaStreamSynchronize(stream));
+            exl3_gpu_stream_sync(stream);
             fprintf(stderr, "ok\n");
         }
     }
-    cuda_check(cudaEventRecord(end, stream));
-    cuda_check(cudaEventSynchronize(end));
+    exl3_gpu_event_record(end, stream);
+    exl3_gpu_event_sync(end);
 
-    float ms = 0.0f;
-    cuda_check(cudaEventElapsedTime(&ms, start, end));
+    float ms = exl3_gpu_event_elapsed_ms(start, end);
     candidate.samples.push_back(ms / (float) repeats);
 }
 
@@ -654,7 +640,7 @@ void measure_stage
             CoopKernelAutotuner::raise_smem_limit(candidate.kernel, csmem, candidate.is_rtc);
 
             // One untimed launch avoids first-use effects from contaminating the first measured round.
-            cuda_check(launch_autotune_kernel
+            launch_autotune_kernel
             (
                 candidate.kernel,
                 candidate.num_sms,
@@ -665,19 +651,19 @@ void measure_stage
                 candidate.non_coop,
                 candidate.is_rtc,
                 stream
-            ));
+            );
             if (debug_autotune())
             {
                 fprintf(stderr, "[autotune probe] tag=%d kernel=%p grid=%dx%dx%d block=%d smem=%zu non_coop=%d ... ",
                         candidate.tag, candidate.kernel, candidate.num_sms, 1, candidate.concurrency,
                         candidate.block_dim, csmem, (int) candidate.non_coop);
                 fflush(stderr);
-                cuda_check(cudaStreamSynchronize(stream));
+                exl3_gpu_stream_sync(stream);
                 fprintf(stderr, "ok\n");
             }
         }
     }
-    if (probe) cuda_check(cudaStreamSynchronize(stream));
+    if (probe) exl3_gpu_stream_sync(stream);
 
     std::vector<int> order(candidates.size());
     std::iota(order.begin(), order.end(), 0);
@@ -915,13 +901,13 @@ CoopAutotuneLaunch tune
     {
         // Flush any dirty L2 lines left by prior caching-allocator reuse of the fallback buffer
         thrash_l2(thrash_plan, stream);
-        cuda_check(cudaStreamSynchronize(stream));
+        exl3_gpu_stream_sync(stream);
     }
 
     cudaEvent_t start;
     cudaEvent_t end;
-    cuda_check(cudaEventCreate(&start));
-    cuda_check(cudaEventCreate(&end));
+    exl3_gpu_event_create(&start);
+    exl3_gpu_event_create(&end);
 
     // When clean L2 eviction is active, time 1 launch per flush so every sample is 100% cold-L2
     // (multiple back-to-back repeats after one flush would hit warm L2 on repeats 1..N-1).
@@ -1045,8 +1031,8 @@ CoopAutotuneLaunch tune
         }
     }
 
-    cuda_check(cudaEventDestroy(start));
-    cuda_check(cudaEventDestroy(end));
+    exl3_gpu_event_destroy(start);
+    exl3_gpu_event_destroy(end);
 
     const ExpandedCandidate& best = candidates[0];
     return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag, best.smem, best.non_coop, best.is_rtc };
@@ -1113,31 +1099,8 @@ void CoopKernelAutotuner::register_ro_tensor(const at::Tensor& tensor)
 void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem, bool is_rtc)
 {
     if (smem == 0) return;
-
-    if (is_rtc)
-    {
-        static_cast<const RTCKernel*>(kernel)->set_max_dynamic_smem(smem);
-        return;
-    }
-
-    int device;
-    cuda_check(cudaGetDevice(&device));
-
-    auto key = std::make_pair(device, kernel);
-    auto it = smem_limit.find(key);
-    bool first = (it == smem_limit.end());
-    if (!first && smem <= it->second) return;
-
-    cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-#if !defined(USE_ROCM)
-    if (first)
-    {
-        // Match the shared-memory carveout across Marlin, Split-K, and GEMV kernels so
-        // interleaving them in a CUDA graph does not trigger SM carveout reconfigurations.
-        cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-    }
-#endif
-    smem_limit[key] = smem;
+    TORCH_CHECK(is_rtc, "CoopKernelAutotuner::raise_smem_limit: only RTC kernels are supported");
+    static_cast<const RTCKernel*>(kernel)->set_max_dynamic_smem(smem);
 }
 
 bool CoopKernelAutotuner::lookup_locked
@@ -1146,8 +1109,7 @@ bool CoopKernelAutotuner::lookup_locked
     CoopAutotuneLaunch* out_launch_config
 )
 {
-    int device = 0;
-    cuda_check(cudaGetDevice(&device));
+    int device = exl3_gpu_current_device();
     hash = salt_hash(hash);
     auto lookup = launch_cache.find({device, hash});
     if (lookup == launch_cache.end()) return false;
@@ -1165,7 +1127,7 @@ void CoopKernelAutotuner::launch_selected
 {
     size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
     raise_smem_limit(launch_config.kernel, csmem, launch_config.is_rtc);
-    cuda_check(launch_autotune_kernel
+    launch_autotune_kernel
     (
         launch_config.kernel,
         launch_config.num_sms,
@@ -1176,7 +1138,7 @@ void CoopKernelAutotuner::launch_selected
         launch_config.non_coop,
         launch_config.is_rtc,
         stream
-    ));
+    );
 }
 
 CoopAutotuneLaunch CoopKernelAutotuner::select
@@ -1194,8 +1156,7 @@ CoopAutotuneLaunch CoopKernelAutotuner::select
 )
 {
     CoopAutotuneLaunch launch_config;
-    int device = 0;
-    cuda_check(cudaGetDevice(&device));
+    int device = exl3_gpu_current_device();
     uint64_t salted_hash = salt_hash(hash);
     auto cache_key = std::make_pair(device, salted_hash);
 

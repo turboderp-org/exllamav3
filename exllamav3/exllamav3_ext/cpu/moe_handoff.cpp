@@ -2,7 +2,7 @@
 #include "moe_mul1.h"
 #include "../routing.cuh"
 
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
 #include <atomic>
@@ -291,7 +291,7 @@ bool exl3_moe_split_issue_fused
     job.kind = MOE_JOB_KIND_COMPUTE_GATED;
     store_release_u32(jobs_tail, tail + 1);
 
-    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+    const Exl3DeviceGuard device_guard(y.device());
     const int dev = y.get_device();
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev).stream();
     if (prev_seq) flag_wait_on(dev, stream, consumed_flag, prev_seq, abort_flag);
@@ -313,7 +313,7 @@ void exl3_moe_split_collect_fused
     uintptr_t abort_flag
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+    const Exl3DeviceGuard device_guard(final_out.device());
     const int dev = final_out.get_device();
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev).stream();
     flag_wait_on(dev, stream, done_flag, seq, abort_flag);

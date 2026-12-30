@@ -2,7 +2,7 @@
 // Device kernel is runtime-compiled via NVRTC / hipRTC from rtc_kernels/util_kernels.cuh.
 
 #include "moe_unswizzle.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -27,7 +27,7 @@ void moe_unswizzle_trellis
     int64_t planar
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(src.device());
+    const Exl3DeviceGuard device_guard(src.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(src.is_cuda() && dst.is_cuda() && src.device() == dst.device(), "moe_unswizzle: tensors must share a CUDA device");
     TORCH_CHECK(src.is_contiguous() && dst.is_contiguous(), "moe_unswizzle: tensors must be contiguous");

@@ -4,7 +4,7 @@
 // Kernels live in rtc_kernels/exl3_gemv_multirow_rdna.cuh.
 
 #include <cuda_fp16.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../../rtc_kernel.h"
 #include "../../util.h"
@@ -616,7 +616,7 @@ void exl3_rocm_moe_decode
     int64_t max_expert
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+    const Exl3DeviceGuard device_guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(y, kHalf);
     TORCH_CHECK_DTYPE(sel, kLong);

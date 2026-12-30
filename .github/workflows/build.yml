@@ -50,36 +50,29 @@ jobs:
 
           oses = ["ubuntu-22.04", "windows-2022"]
           pyvers = ["3.10", "3.11", "3.12", "3.13.3", "3.14"]
-          # Torch 2.12+ ships no cu128 wheels (only cu126/cu130/cu132), so those versions are
-          # built against CUDA 13.2 below
-          torches = ["2.8.0", "2.9.0", "2.10.0", "2.11.0"]
+          # Pure-C++ CUDA extension (all device kernels compile via NVRTC, CUDA Driver & cuBLAS/cuBLASLt
+          # resolved dynamically at runtime): a single +cuda-torch<ver> wheel works across both CUDA 12
+          # and CUDA 13 PyTorch builds! Each job installs whichever PyTorch CUDA index publishes that
+          # Torch version (cu128 for Torch 2.8-2.11, cu132 for Torch 2.12-2.13).
+          torches_cu12 = ["2.8.0", "2.9.0", "2.10.0", "2.11.0"]
           torches_cu13 = ["2.12.0", "2.13.0"]
-          cudaarch = "7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX"
 
           combos = []
 
-          # CUDA 12.8 wheels: full OS x Python x Torch product
-          for os_, pyver, torch in itertools.product(oses, pyvers, torches):
+          for os_, pyver, torch in itertools.product(oses, pyvers, torches_cu12):
               # No Torch 2.11 wheels for Python 3.10/3.11
               if torch == "2.11.0" and pyver in ("3.10", "3.11"):
                   continue
               # Python 3.14 only builds Torch 2.9+
               if pyver == "3.14" and torch == "2.8.0":
                   continue
-              combos.append(dict(os = os_, pyver = pyver, cuda = "12.8.1", rocm = "", torch = torch, cudaarch = cudaarch))
+              combos.append(dict(os = os_, pyver = pyver, cuda = "12.8.1", rocm = "", torch = torch, cudaarch = ""))
 
-          # CUDA 13.2 wheels: Torch 2.11 for Python 3.12+ (cu130 index), Torch 2.12/2.13 for every
-          # Python version (cu132 index, see the dependency step)
-          for os_, pyver in itertools.product(oses, ["3.12", "3.13.3", "3.14"]):
-              combos.append(dict(os = os_, pyver = pyver, cuda = "13.2.0", rocm = "", torch = "2.11.0", cudaarch = cudaarch))
           for os_, pyver, torch in itertools.product(oses, pyvers, torches_cu13):
-              combos.append(dict(os = os_, pyver = pyver, cuda = "13.2.0", rocm = "", torch = torch, cudaarch = cudaarch))
+              combos.append(dict(os = os_, pyver = pyver, cuda = "13.2.0", rocm = "", torch = torch, cudaarch = ""))
 
           # ROCm wheels (Linux): AMD's pip ROCm SDK with its own torch build, one torch per SDK
-          # release and the Python versions TabbyAPI installs. One wheel covers every RDNA
-          # generation through the compiler's family targets (one code object per generation,
-          # loaded on any member chip); CDNA parts run wave64 and are not supported by the
-          # kernels. Kept minimal until the ROCm port has had wider use
+          # release and the Python versions TabbyAPI installs.
           rocm_pyvers = ["3.12", "3.13.3", "3.14"]
           rocmarch = "gfx10-1-generic;gfx10-3-generic;gfx11-generic;gfx12-generic"
           for pyver in rocm_pyvers:
@@ -89,20 +82,17 @@ jobs:
           if target == "windows":
               combos = [c for c in combos if c["os"] == "windows-2022"]
           elif target == "windows_smoke":
-              # Single Windows compile check: one modern combo, one CUDA arch (the wheel is a
-              # build-validation artifact, never released, so arch coverage doesn't matter and
-              # dropping it cuts most of the nvcc time). Upload steps skip this target
-              # regardless of the release input.
-              combos = [dict(os = "windows-2022", pyver = "3.12", cuda = "12.8.1", rocm = "",
-                             torch = "2.11.0", cudaarch = "8.6")]
+              # Single Windows compile check (never released)
+              combos = [dict(os = "windows-2022", pyver = "3.12", cuda = "13.2.0", rocm = "",
+                             torch = "2.13.0", cudaarch = "")]
           elif target == "cu132":
               combos = [c for c in combos if c["cuda"] == "13.2.0"]
           elif target == "torch_212_213":
               # Temporary: just the new Torch 2.12 / 2.13 wheels
               combos = [c for c in combos if c["cuda"] and c["torch"] in torches_cu13]
           elif target == "temp_win_t212":
-              # Temporary: the two Windows CUDA 13.2 / Torch 2.12 wheels still missing from the release
-              combos = [c for c in combos if c["os"] == "windows-2022" and c["cuda"] == "13.2.0"
+              # Temporary: the two Windows Torch 2.12 wheels
+              combos = [c for c in combos if c["os"] == "windows-2022" and c["cuda"]
                         and c["torch"] == "2.12.0" and c["pyver"] in ("3.10", "3.12")]
           elif target == "rocm":
               combos = [c for c in combos if c["rocm"]]
@@ -326,49 +316,29 @@ jobs:
           choco install unzip -y
 
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip" "cuda_cudart.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip" "cuda_nvcc.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.61-archive.zip" "cuda_nvrtc.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip" "libcublas.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.55-archive.zip" "cuda_nvtx.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.55-archive.zip" "cuda_profiler_api.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.8.55-archive.zip" "visual_studio_integration.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.8.57-archive.zip" "cuda_nvprof.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip" "cuda_cccl.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.7.53-archive.zip" "libcusparse.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcusolver/windows-x86_64/libcusolver-windows-x86_64-11.7.2.55-archive.zip" "libcusolver.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.9.55-archive.zip" "libcurand.zip"
-          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.41-archive.zip" "libcufft.zip"
 
           unzip '*.zip' -d "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
           if ($LASTEXITCODE -ne 0) { throw "unzip failed with exit code $LASTEXITCODE" }
 
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_cudart-windows-x86_64-12.8.57-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_nvcc-windows-x86_64-12.8.61-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_nvrtc-windows-x86_64-12.8.61-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libcublas-windows-x86_64-12.8.3.14-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_nvtx-windows-x86_64-12.8.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_profiler_api-windows-x86_64-12.8.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\visual_studio_integration-windows-x86_64-12.8.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_nvprof-windows-x86_64-12.8.57-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\cuda_cccl-windows-x86_64-12.8.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libcusparse-windows-x86_64-12.5.7.53-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libcusolver-windows-x86_64-11.7.2.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libcurand-windows-x86_64-10.3.9.55-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          xcopy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libcufft-windows-x86_64-11.3.3.41-archive\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
-          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($archiveDir in Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" -Directory -Filter '*-archive') {
+            xcopy "$($archiveDir.FullName)\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" /E /I /H /Y
+          }
           echo "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          echo "CUDA_PATH_V12_8=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "CUDA_HOME=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           $required = @(
-            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe",
-            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvrtc64_*.dll",
-            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\lib\x64\cublas.lib",
-            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\lib\x64\cublasLt.lib"
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cuda.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cuda_runtime_api.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cublas_v2.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cublasLt.h"
           )
           foreach ($pattern in $required) {
             if (-not (Get-ChildItem $pattern -ErrorAction SilentlyContinue)) {
-              throw "Missing required CUDA file: $pattern"
+              throw "Missing required CUDA header: $pattern"
             }
           }
 
@@ -419,20 +389,11 @@ jobs:
           $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
           $packages = @(
             "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip",
-            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip",
-            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.2.51-archive.zip",
             "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip",
-            "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip",
-            "libnvptxcompiler/windows-x86_64/libnvptxcompiler-windows-x86_64-13.2.51-archive.zip",
             "libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip",
-            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-13.2.20-archive.zip",
-            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-13.2.20-archive.zip",
-            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-13.2.20-archive.zip",
             "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip",
             "libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.7.9.17-archive.zip",
-            "libcusolver/windows-x86_64/libcusolver-windows-x86_64-12.1.0.51-archive.zip",
-            "libcurand/windows-x86_64/libcurand-windows-x86_64-10.4.2.51-archive.zip",
-            "libcufft/windows-x86_64/libcufft-windows-x86_64-12.2.0.37-archive.zip"
+            "libcusolver/windows-x86_64/libcusolver-windows-x86_64-12.1.0.51-archive.zip"
           )
 
           foreach ($package in $packages) {
@@ -447,25 +408,19 @@ jobs:
             xcopy "$($archiveDir.FullName)\*" "$cudaRoot" /E /I /H /Y
           }
 
-          echo "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "$cudaRoot\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "$cudaRoot\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          echo "CUDA_PATH_V13_2=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "CUDA_HOME=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           $required = @(
-            "$cudaRoot\bin\nvcc.exe",
-            "$cudaRoot\bin\x64\nvrtc64_*.dll",
+            "$cudaRoot\include\cuda.h",
+            "$cudaRoot\include\cuda_runtime_api.h",
             "$cudaRoot\include\crt\host_defines.h",
-            "$cudaRoot\nvvm\bin\cicc.exe",
-            "$cudaRoot\nvvm\bin\x64\nvvm64_*.dll",
-            "$cudaRoot\nvvm\libdevice\libdevice.10.bc",
-            "$cudaRoot\lib\x64\cublas.lib",
-            "$cudaRoot\lib\x64\cublasLt.lib"
+            "$cudaRoot\include\cublas_v2.h",
+            "$cudaRoot\include\cublasLt.h"
           )
           foreach ($pattern in $required) {
             if (-not (Get-ChildItem $pattern -ErrorAction SilentlyContinue)) {
-              throw "Missing required CUDA file: $pattern"
+              throw "Missing required CUDA header: $pattern"
             }
           }
 
@@ -596,15 +551,9 @@ jobs:
 
       - name: Build for CUDA
         if: matrix.cuda != ''
-        # A Windows build against a cold compiler cache runs for hours. Past this limit the step
-        # fails, the cache steps below still run, and a re-run continues from what was compiled
-        timeout-minutes: 300
+        timeout-minutes: 60
         run: |
-          # Ninja's default is nproc + 2 parallel compiles; six nvcc processes over eight architectures
-          # exhaust a 16 GB hosted runner, which starves the runner agent and ends the job with "lost
-          # communication with the server". Bound the parallelism (sccache's nvcc mode adds processes of its
-          # own on Windows) and record the lowest available memory seen during the build
-          $env:MAX_JOBS = if ($IsWindows) { "3" } else { "4" }
+          $env:MAX_JOBS = "4"
           $sampler = Start-Process -FilePath python -ArgumentList "$env:RUNNER_TEMP/memwatch.py", "$env:RUNNER_TEMP/memwatch.txt" -PassThru -NoNewWindow
 
           # --- Spawn the VS shell
@@ -612,9 +561,6 @@ jobs:
             Import-Module 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
             Enter-VsDevShell -VsInstallPath 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools' -DevCmdArguments '-arch=x64 -host_arch=x64'
             $env:DISTUTILS_USE_SDK=1
-            # torch takes this command verbatim for the ninja nvcc rule (nvcc is on PATH from the
-            # CUDA install step; the host compiler from the VS shell)
-            $env:PYTORCH_NVCC = "sccache nvcc"
             # Compile the CPU MoE kernel units with clang-cl instead of MSVC (PR #688)
             $clangCl = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source
             if (-not $clangCl -and (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe')) {
@@ -624,26 +570,11 @@ jobs:
             Write-Host "Using clang-cl for CPU MoE units: $clangCl"
             & $clangCl --version
             $env:EXL3_MOE_CLANG_CL = $clangCl
-          } else {
-            $env:PYTORCH_NVCC = "ccache ${{ steps.cuda-toolkit-Linux.outputs.CUDA_PATH }}/bin/nvcc"
-            # torch < 2.11 writes nvcc's --generate-dependencies-with-compile into the ninja rule for the
-            # depfile. ccache cannot run its preprocessor pass with that option, so every .cu compile ends
-            # in "preprocessing failed" and is never cached (zero hits against a warm cache). The depfile
-            # only serves incremental rebuilds, which a fresh checkout never does, so torch's own switch
-            # for leaving it out (it exists for exactly this, sccache) costs nothing here. torch 2.11
-            # and later use -MD -MF, which ccache takes; their command lines (and caches) stay as they are
-            if ([version]'${{ matrix.torch }}' -lt [version]'2.11.0') {
-              $env:TORCH_EXTENSION_SKIP_NVCC_GEN_DEPENDENCIES = "1"
-            }
           }
 
-          # --- Build wheel
-          $BUILDTAG = "+cu${{ steps.cuda_deps.outputs.CUDA_VERSION_BUILD }}-torch${{ matrix.torch }}"
+          # --- Build unified CUDA-version-independent wheel (+cuda-torch<ver>)
+          $BUILDTAG = "+cuda-torch${{ matrix.torch }}"
           $env:BUILD_TARGET = "cuda"
-          $env:TORCH_CUDA_ARCH_LIST = '${{ matrix.cudaarch }}'
-          # Kernel images must be stored compressed: with every architecture in the list the
-          # uncompressed extension grows past what the Windows loader accepts (issue #413)
-          $env:EXLLAMA_EXT_COMPRESS = "require"
 
           try {
             python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=$BUILDTAG"
@@ -743,6 +674,39 @@ jobs:
 
           Set-Content -Path verify_ext_size.py -Value $verifyScript -Encoding UTF8
           python verify_ext_size.py
+
+      - name: Verify no CUDA runtime or cuBLAS linkage
+        if: runner.os == 'Linux' && matrix.cuda != ''
+        run: |
+          $verifyLink = @'
+          from pathlib import Path
+          import subprocess, tempfile
+          from zipfile import ZipFile
+
+          wheel = next(Path("dist").glob("*.whl"))
+          with tempfile.TemporaryDirectory() as td:
+              with ZipFile(wheel) as zf:
+                  ext_name = next(
+                      n for n in zf.namelist()
+                      if Path(n).name.startswith("exllamav3_ext") and n.endswith(".so")
+                  )
+                  ext_path = Path(zf.extract(ext_name, td))
+              needed = subprocess.check_output(["readelf", "-d", str(ext_path)], text=True)
+              for bad in ("libcudart", "libcublas", "libcublasLt", "libcuda.so"):
+                  if bad in needed:
+                      raise SystemExit(f"Forbidden dynamic dependency {bad} found in {ext_name}:\n{needed}")
+              syms = subprocess.check_output(["nm", "-uD", str(ext_path)], text=True)
+              bad_syms = [
+                  l.strip() for l in syms.splitlines()
+                  if any(k in l for k in ("@libcudart", " U cuda", " U cublas", " U cuLaunch", " U cuModule"))
+              ]
+              if bad_syms:
+                  raise SystemExit("Forbidden undefined CUDA/cuBLAS symbols:\n" + "\n".join(bad_syms))
+              print(f"Verified zero libcudart/libcublas/libcuda dependencies in {ext_name}")
+          '@
+
+          Set-Content -Path verify_ext_link.py -Value $verifyLink -Encoding UTF8
+          python verify_ext_link.py
 
       - name: Import the ROCm wheel
         if: matrix.rocm != ''

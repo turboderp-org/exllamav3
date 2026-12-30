@@ -2,9 +2,10 @@
 #include <cuda_runtime.h>
 #include "exl3_gemm.cuh"
 
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 #include "exl3_kernel_map.cuh"
 #include "bits_k.cuh"
@@ -50,14 +51,14 @@ static uint64_t device_autotune_id(int device)
 
     uint64_t h = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) { h ^= v; h *= 1099511628211ull; };
-    cudaDeviceProp prop {};
-    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
+    std::string name = exl3_gpu_device_name(device);
+    if (!name.empty())
     {
-        for (const char* p = prop.name; *p; ++p) mix((unsigned char) *p);
-        mix((uint64_t) prop.major);
-        mix((uint64_t) prop.minor);
-        mix((uint64_t) prop.multiProcessorCount);
-        mix((uint64_t) prop.l2CacheSize);
+        for (unsigned char ch : name) mix((uint64_t) ch);
+        mix((uint64_t) exl3_gpu_cc_major(device));
+        mix((uint64_t) exl3_gpu_cc_minor(device));
+        mix((uint64_t) exl3_gpu_sm_count(device));
+        mix((uint64_t) exl3_gpu_l2_bytes(device));
     }
     else
         mix((uint64_t) device);
@@ -142,7 +143,7 @@ int exl3_gemm_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     // Optional explicit backend override via EXL3_GEMM_BACKEND (testing / debugging)
@@ -180,7 +181,7 @@ int exl3_gemm_gr
     if (spec.is_empty()) return 0;
     if (!size_k)
     {
-        cuda_check(cudaMemsetAsync(C_ptr, 0, (size_t) size_m * size_n * C.element_size(), stream));
+        exl3_gpu_memset_async(C_ptr, 0, (size_t) size_m * size_n * C.element_size(), stream);
         return 0;
     }
 
@@ -194,7 +195,6 @@ int exl3_gemm_gr
             size_m, size_k, size_n, half_k ? EXL3_HALF_BITS(K) : K, cb, c_fp32, device, stream, graph
         ))
         {
-            cuda_check(cudaPeekAtLastError());
             return 92;
         }
     }
@@ -212,13 +212,11 @@ int exl3_gemm_gr
                                       size_m, size_k, size_n, K, half_k, cb, c_fp32,
                                       device, stream, graph))
         {
-            cuda_check(cudaPeekAtLastError());
             return 94;
         }
         if (mul1 && exl3_gemv_int8_is_forced() &&
             exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
         {
-            cuda_check(cudaPeekAtLastError());
             return 95;
         }
     }
@@ -266,7 +264,6 @@ int exl3_gemm_gr
                 size_m, size_k, size_n, K, cb, c_fp32, device, stream, graph
             ))
             {
-                cuda_check(cudaPeekAtLastError());
                 return 91;
             }
         }
@@ -281,7 +278,6 @@ int exl3_gemm_gr
             ))
             {
                 add_graph_args(gemv_kernel);
-                cuda_check(cudaPeekAtLastError());
                 return 90;
             }
         }
@@ -297,7 +293,6 @@ int exl3_gemm_gr
             ))
             {
                 add_graph_args(gemv_kernel);
-                cuda_check(cudaPeekAtLastError());
                 return 90;
             }
         }
@@ -370,7 +365,6 @@ int exl3_gemm_gr
         if (CoopKernelAutotuner::lookup_locked(autotune_key, &tuned))
         {
             launch_tuned(tuned);
-            cuda_check(cudaPeekAtLastError());
             return tuned.tag;
         }
         std::vector<CoopAutotuneCandidate> candidates;
@@ -585,7 +579,6 @@ int exl3_gemm_gr
             (size_t) A.nbytes()
         );
         launch_tuned(tuned);
-        cuda_check(cudaPeekAtLastError());
         return tuned.tag;
     }
 
@@ -609,7 +602,6 @@ int exl3_gemm_gr
         sk_kernel->set_max_dynamic_smem((size_t) sk_smem);
         sk_kernel->launch(tiles_n, 1, ksplit, kernelArgs, stream, sk_smem);
         add_graph_args(sk_kernel->handle());
-        cuda_check(cudaPeekAtLastError());
         return force_shape_idx;
     }
 #endif
@@ -626,7 +618,6 @@ int exl3_gemm_gr
     kernel->launch_cooperative(num_sms, 1, 1, kernelArgs, stream, smem_max);
     add_graph_args(kernel->handle());
 
-    cuda_check(cudaPeekAtLastError());
     return shape_idx;
 }
 
@@ -672,7 +663,7 @@ std::vector<std::string> exl3_gemm_list_backends
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     GemmSpec spec = validate_gemm_contract("exl3_gemm_list_backends", A, B, C, suh, A_had, svh, mcg, mul1, false);
     std::vector<std::string> out;
     if (spec.is_empty() || spec.size_k == 0) return out;
@@ -760,14 +751,14 @@ int exl3_gemm_run_backend_gr
     if (backend == "auto")
         return exl3_gemm_gr(A, B, C, suh, A_had, svh, 0, mcg, mul1, 0, graph);
 
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     GemmSpec spec = validate_gemm_contract("exl3_gemm_run_backend", A, B, C, suh, A_had, svh, mcg, mul1, false);
     if (spec.is_empty()) return 0;
     if (!spec.size_k)
     {
-        cuda_check(cudaMemsetAsync(spec.C_ptr, 0, (size_t) spec.size_m * spec.size_n * C.element_size(), stream));
+        exl3_gpu_memset_async(spec.C_ptr, 0, (size_t) spec.size_m * spec.size_n * C.element_size(), stream);
         return 0;
     }
 
@@ -840,7 +831,6 @@ int exl3_gemm_run_backend_gr
             spec.has_had(), spec.device, stream, &handle, true);
         TORCH_CHECK(ok, "exl3_gemm_run_backend: gemv is not eligible for this shape");
         add_graph_args(handle);
-        cuda_check(cudaPeekAtLastError());
         return 90;
     }
 
@@ -851,7 +841,6 @@ int exl3_gemm_run_backend_gr
             spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k, spec.cb, spec.c_fp32,
             spec.device, stream, graph);
         TORCH_CHECK(ok, "exl3_gemm_run_backend: gemv_fp32 is not eligible for this shape");
-        cuda_check(cudaPeekAtLastError());
         return 94;
     }
 #endif
@@ -870,7 +859,6 @@ int exl3_gemm_run_backend_gr
             cand.kernel, cand.grid, cand.block_dim, cand.smem, cand.tag, cand.non_coop,
             spec.A_ptr, spec.B_ptr, spec.C_ptr, spec.size_m, spec.size_k, spec.size_n,
             spec.suh_ptr, spec.A_had_ptr, spec.svh_ptr, spec.device, stream, graph);
-        cuda_check(cudaPeekAtLastError());
         return cand.tag;
     }
 
@@ -912,9 +900,9 @@ int exl3_gemm_test_graph_replay
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A0.device());
+    const Exl3DeviceGuard device_guard(A0.device());
     int tag = exl3_gemm_run_backend_gr(backend, A0, B0, C0, suh0, A_had0, svh0, mcg, mul1, nullptr);
-    cuda_check(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()));
+    exl3_gpu_stream_sync(at::cuda::getCurrentCUDAStream().stream());
 
     Graph g;
     g.disabled = false;
@@ -935,7 +923,6 @@ int exl3_gemm_test_graph_replay
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     g.launch(params, stream);
-    cuda_check(cudaPeekAtLastError());
     return tag;
 }
 
@@ -966,7 +953,7 @@ int exl3_mgemm_gr
     int n_div
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(A, kHalf);
@@ -1071,8 +1058,7 @@ int exl3_mgemm_gr
     int size_k = A.size(2);
     int size_n = C.size(2);
 
-    int device = 0;
-    cudaGetDevice(&device);
+    int device = exl3_gpu_current_device();
     int total_sms = DevCtx::instance().get_num_sms(device);
     int smem_max = DevCtx::instance().get_smem_request(device);
     int num_sms = force_num_sms ? force_num_sms : total_sms;
@@ -1105,7 +1091,7 @@ int exl3_mgemm_gr
     if (!MAX(bszm_in, bszm_out) || !B.size(0))
     {
         if (weights)
-            cuda_check(cudaMemsetAsync(C_ptr, 0, (size_t) num_tokens * size_m * size_n * C.element_size(), stream));
+            exl3_gpu_memset_async(C_ptr, 0, (size_t) num_tokens * size_m * size_n * C.element_size(), stream);
         return 0;
     }
 
@@ -1123,7 +1109,6 @@ int exl3_mgemm_gr
             device, stream, graph
         ))
         {
-            cuda_check(cudaPeekAtLastError());
             return 93;
         }
     }
@@ -1139,7 +1124,6 @@ int exl3_mgemm_gr
             device, stream, graph
         ))
         {
-            cuda_check(cudaPeekAtLastError());
             return 0;
         }
     }
@@ -1153,7 +1137,6 @@ int exl3_mgemm_gr
                                    size_m, size_k, size_n, bszm_in, bszm_out,
                                    K, half_k, cb, c_fp32, device, stream, graph))
     {
-        cuda_check(cudaPeekAtLastError());
         return 0;
     }
 #endif
@@ -1214,7 +1197,6 @@ int exl3_mgemm_gr
         if (CoopKernelAutotuner::launch_locked(autotune_key, kernelArgs, smem_max, stream, &tuned))
         {
             add_graph_args(tuned.graph_handle());
-            cuda_check(cudaPeekAtLastError());
             return tuned.tag;
         }
         if (!graph)
@@ -1257,7 +1239,6 @@ int exl3_mgemm_gr
             tuned = CoopKernelAutotuner::launch(autotune_key, candidates, kernelArgs, smem_max, stream, (size_t) size_k * size_n * bszm);
             add_graph_args(tuned.graph_handle());
 
-            cuda_check(cudaPeekAtLastError());
             return tuned.tag;
         }
     }
@@ -1297,7 +1278,6 @@ int exl3_mgemm_gr
     kernel->launch_cooperative(num_sms, 1, concurrency, kernelArgs, stream, smem_max);
     add_graph_args(kernel->handle());
 
-    cuda_check(cudaPeekAtLastError());
     return shape_idx;
 }
 

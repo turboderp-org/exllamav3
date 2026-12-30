@@ -11,7 +11,7 @@ TritonKernel::TritonKernel(py::bytes cubin, std::string _name, int _num_warps, i
 {
     // Ensure the primary context of the current device is initialized and current for the
     // driver API before loading the module
-    cudaFree(nullptr);
+    exl3_gpu_ensure_context();
 
     std::string data = cubin;
     const CudaDrv& drv = CudaDrv::instance();

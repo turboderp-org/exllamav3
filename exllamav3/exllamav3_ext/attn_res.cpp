@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/attn_res.cuh.
 
 #include "attn_res.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <cstdint>
@@ -74,7 +74,7 @@ void attn_res_mix
     float norm_eps
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -153,7 +153,7 @@ void attn_res_mix2
     float rms_eps
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(x, kFloat);
@@ -232,7 +232,7 @@ void attn_res_gate
     const c10::optional<at::Tensor>& rms_m
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(a, kFloat);
@@ -410,7 +410,7 @@ void attn_res_apply
     int push_slot
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+    const Exl3DeviceGuard device_guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(y, kFloat);
@@ -454,7 +454,7 @@ void head_clip_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_FLOAT_HALF(x);
@@ -545,7 +545,7 @@ void row_proj_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_FLOAT_HALF(x);

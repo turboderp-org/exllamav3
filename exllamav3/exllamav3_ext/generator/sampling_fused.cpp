@@ -2,12 +2,13 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/sampling_fused.cuh.
 
 #include "sampling_fused.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include "../util.h"
+#include "../cuda_drv.h"
 #include "../rtc_kernel.h"
 
 namespace {
@@ -72,7 +73,7 @@ void fused_sampler
     const c10::optional<at::Tensor>& histogram
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(logits, 2);
@@ -139,7 +140,7 @@ void fused_sampler
     }
 
     if (!bsz) return;
-    if (hist_ptr) cuda_check(cudaMemsetAsync(hist_ptr, 0, (size_t) bsz * FUSED_SAMPLER_HIST_STRIDE, stream));
+    if (hist_ptr) exl3_gpu_memset_async(hist_ptr, 0, (size_t) bsz * FUSED_SAMPLER_HIST_STRIDE, stream);
 
     const int dev = logits.get_device();
     const int fp16 = is_half ? 1 : 0;
@@ -223,7 +224,7 @@ void fused_rejection_verify
     const c10::optional<at::Tensor>& histogram
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(logits, 2);
@@ -303,7 +304,7 @@ void fused_rejection_verify
         TORCH_CHECK(hist.numel() >= W * FUSED_SAMPLER_HIST_STRIDE, "fused_rejection_verify: histogram too small");
         hist_ptr = (uint8_t*) hist.data_ptr();
         TORCH_CHECK(((uintptr_t) hist_ptr) % 8 == 0, "fused_rejection_verify: histogram must be 8-byte aligned");
-        cuda_check(cudaMemsetAsync(hist_ptr, 0, (size_t) W * FUSED_SAMPLER_HIST_STRIDE, stream));
+        exl3_gpu_memset_async(hist_ptr, 0, (size_t) W * FUSED_SAMPLER_HIST_STRIDE, stream);
     }
 
     const int dev = logits.get_device();
@@ -395,7 +396,7 @@ void apply_logit_bitmask
     const at::Tensor& bitmask
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits_in.device());
+    const Exl3DeviceGuard device_guard(logits_in.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(logits_in, 2);
@@ -439,7 +440,7 @@ void draft_topk_sample
     uint32_t seed
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
+    const Exl3DeviceGuard device_guard(unary.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(unary, 3);

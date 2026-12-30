@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC from rtc_kernels/hgemm_f16acc.cuh.
 
 #include "hgemm.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <cuda_runtime.h>
@@ -16,6 +16,7 @@
 #include <string>
 
 #include "util.h"
+#include "cuda_drv.h"
 #include "quant/exl3_devctx.cuh"
 #include "rtc_kernel.h"
 
@@ -54,17 +55,16 @@ static float probe_ms(int device, bool f16, int blocks, int iters, float* sink, 
     kern->launch(blocks, 1, 1, args, stream);
 
     cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0, stream);
+    exl3_gpu_event_create(&e0);
+    exl3_gpu_event_create(&e1);
+    exl3_gpu_event_record(e0, stream);
     for (int r = 0; r < 3; ++r)
         kern->launch(blocks, 1, 1, args, stream);
-    cudaEventRecord(e1, stream);
-    cudaEventSynchronize(e1);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, e0, e1);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
+    exl3_gpu_event_record(e1, stream);
+    exl3_gpu_event_sync(e1);
+    float ms = exl3_gpu_event_elapsed_ms(e0, e1);
+    exl3_gpu_event_destroy(e0);
+    exl3_gpu_event_destroy(e1);
     return ms;
 }
 
@@ -81,8 +81,7 @@ bool enabled(int device)
 
     int on = 0;
     const char* env = std::getenv("EXL3_HGEMM_F16ACC");
-    int major = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    int major = exl3_gpu_cc_major(device);
     if (major < 8)
         on = 0;
     else if (env && std::strcmp(env, "0") == 0)
@@ -91,16 +90,13 @@ bool enabled(int device)
         on = 1;
     else
     {
-        const at::cuda::CUDAGuard guard(device);
+        const Exl3DeviceGuard guard(device);
         cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
-        int sms = 1;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-        float* sink = nullptr;
-        cudaMalloc(&sink, 256 * sizeof(float));
+        int sms = exl3_gpu_sm_count(device);
+        float* sink = (float*) exl3_gpu_malloc(256 * sizeof(float), "hgemm_f16acc probe");
         float t32 = probe_ms(device, false, sms * 4, 512, sink, stream);
         float t16 = probe_ms(device, true, sms * 4, 512, sink, stream);
-        cudaFree(sink);
-        cudaGetLastError();
+        exl3_gpu_free(sink);
         on = (t32 > 0.0f && t16 > 0.0f && t32 / t16 >= 1.5f) ? 1 : 0;
     }
     g_enabled[device] = on;
@@ -140,12 +136,12 @@ static bool covered(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
         if (a.stride(0) % 8 || b.stride(0) % 8 || c.stride(0) % 2) return false;
         if (a.size(0) > 1 && c.stride(0) < (M - 1) * c.stride(-2) + N) return false;
     }
-    return at::cuda::getDeviceProperties(a.device().index())->major >= 8;
+    return exl3_gpu_cc_major(a.device().index()) >= 8;
 }
 
 static bool tuned_device(int device)
 {
-    return at::cuda::getDeviceProperties(device)->major == 12;
+    return exl3_gpu_cc_major(device) == 12;
 }
 
 static bool narrow_tile(const at::Tensor& a, const at::Tensor& b, bool ragged = false)
@@ -161,18 +157,18 @@ static bool worthwhile(const at::Tensor& a, const at::Tensor& b)
 {
     int device = a.device().index();
     if (device < 0 || device >= MAX_DEVICES) return false;
-    const auto* props = at::cuda::getDeviceProperties(device);
+    const int sm_count = exl3_gpu_sm_count(device);
     int64_t M = a.size(-2), N = b.size(-1), K = a.size(-1);
     int64_t batch = a.dim() == 3 ? a.size(0) : 1;
     if (tuned_device(device) && M >= 64 && M * batch >= MIN_ROWS && N >= 1024 && K >= 512)
     {
         const int tile_n = narrow_tile(a, b) ? 64 : 128;
         int64_t blocks = ((M + BM - 1) / BM) * (N / tile_n) * batch;
-        return blocks * 2 >= props->multiProcessorCount;
+        return blocks * 2 >= sm_count;
     }
     if (M < MIN_ROWS) return false;
     int64_t blocks = ((M + BM - 1) / BM) * (N / BN) * batch;
-    return blocks >= props->multiProcessorCount;
+    return blocks >= sm_count;
 }
 
 static void launch_config
@@ -240,10 +236,10 @@ static void launch_config
 static void launch(bool out_f32, const at::Tensor& a, const at::Tensor& b, const at::Tensor& c,
                    cudaStream_t stream, const at::Tensor* tiles = nullptr)
 {
-    const auto* props = at::cuda::getDeviceProperties(a.device().index());
-    if (props->major == 8 && props->minor == 9)
+    int dev = a.device().index();
+    if (exl3_gpu_cc_major(dev) == 8 && exl3_gpu_cc_minor(dev) == 9)
         launch_config(out_f32, 64, true, a, b, c, stream, tiles);
-    else if (!tuned_device(a.device().index()))
+    else if (!tuned_device(dev))
         launch_config(out_f32, 128, false, a, b, c, stream, tiles);
     else if (narrow_tile(a, b, tiles != nullptr))
         launch_config(out_f32, 64, true, a, b, c, stream, tiles);
@@ -266,7 +262,7 @@ static bool covered_ragged(const at::Tensor& a, const at::Tensor& b, const at::T
     const uintptr_t output_alignment = c.dtype() == at::kFloat ? 8 : 4;
     if (((uintptr_t) a.data_ptr() & 15) || ((uintptr_t) b.data_ptr() & 15) ||
         ((uintptr_t) c.data_ptr() & (output_alignment - 1))) return false;
-    return at::cuda::getDeviceProperties(a.device().index())->major >= 8;
+    return exl3_gpu_cc_major(a.device().index()) >= 8;
 }
 
 }  // namespace f16acc
@@ -275,7 +271,7 @@ bool hgemm_f16acc_try(const at::Tensor& a, const at::Tensor& b, at::Tensor& c)
 {
     if (!f16acc::covered(a, b, c) || !f16acc::worthwhile(a, b)) return false;
     if (!f16acc::enabled(a.device().index())) return false;
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     f16acc::launch(c.dtype() == at::kFloat, a, b, c, stream);
     return true;
@@ -290,7 +286,7 @@ void hgemm_f16acc(at::Tensor a, at::Tensor b, at::Tensor c)
         return;
     }
     TORCH_CHECK(f16acc::covered(a, b, c), "hgemm_f16acc: unsupported device, shape, strides or alignment (Ampere+, K % 64, N % 128; 16-byte input and vector-aligned output)");
-    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    const Exl3DeviceGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     f16acc::launch(c.dtype() == at::kFloat, a, b, c, stream);
 }
@@ -326,7 +322,7 @@ void hgemm_ragged(at::Tensor a, at::Tensor b, at::Tensor c, const std::vector<in
             }
             row += counts[e];
         }
-        const at::cuda::OptionalCUDAGuard device_guard(a.device());
+        const Exl3DeviceGuard device_guard(a.device());
         cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
         at::Tensor tiles_host = at::empty({num_tiles, 4}, at::TensorOptions().dtype(at::kInt));
         std::memcpy(tiles_host.data_ptr(), table.data(), table.size() * sizeof(int));

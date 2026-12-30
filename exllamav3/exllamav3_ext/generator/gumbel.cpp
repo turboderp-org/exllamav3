@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/gen_misc.cuh.
 
 #include "gumbel.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -21,7 +21,7 @@ void gumbel_noise_f16
     uint32_t random
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(logits_in, kHalf);
@@ -55,7 +55,7 @@ void gumbel_noise_f32
     uint32_t random
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(logits_in, kFloat);
@@ -89,7 +89,7 @@ void gumbel_noise_log
     uint32_t random
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(logits.device());
+    const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(probs, kFloat);

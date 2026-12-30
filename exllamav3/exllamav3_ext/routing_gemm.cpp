@@ -3,7 +3,7 @@
 
 #include "routing.cuh"
 #include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -11,6 +11,7 @@
 #include <string>
 
 #include "util.h"
+#include "cuda_drv.h"
 #include "rtc_kernel.h"
 
 namespace {
@@ -52,8 +53,7 @@ bool routing_gemm_det_fits(const at::Tensor& hidden, const at::Tensor& gate_i8, 
     if (!hidden.is_contiguous() || !gate_i8.is_contiguous() || !gate_sb.is_contiguous() || !scores.is_contiguous()) return false;
     if (((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_i8.data_ptr()) & 15) return false;
     const int K = (int) hidden.size(-1);
-    int cc_major = 0;
-    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, hidden.get_device());
+    int cc_major = exl3_gpu_cc_major(hidden.get_device());
     if (cc_major < 8) return false;
     return K % 16 == 0 && gate_i8.dim() == 3 && gate_i8.size(0) == 2 && gate_i8.size(2) == K && gate_sb.numel() == gate_i8.size(1);
 }
@@ -166,7 +166,7 @@ void routing_gemm_det
     at::Tensor scores
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
+    const Exl3DeviceGuard device_guard(scores.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(routing_gemm_det_fits(hidden, gate_i8, gate_sb, scores), "routing_gemm_det: half activations, (2, E, K) int8 gate, fp32 scales, contiguous and 16-byte aligned, K % 16 == 0");
     routing_gemm_det_(hidden, gate_i8, gate_sb, scores, stream);
@@ -179,7 +179,7 @@ void det_quant_weight
     at::Tensor w_s
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(w.device());
+    const Exl3DeviceGuard device_guard(w.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(w, kHalf);
     TORCH_CHECK(w.dim() == 2 && w.is_contiguous() && w_i8.is_contiguous() && w_s.is_contiguous(), "det_quant_weight: layout");
@@ -229,7 +229,7 @@ void det_quant_upx
     at::Tensor w_s
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(upx.device());
+    const Exl3DeviceGuard device_guard(upx.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(upx, kHalf);
     TORCH_CHECK_DTYPE(w_i8, kChar);
@@ -264,7 +264,7 @@ void det_quant_upx
 
 void det_math_test(const at::Tensor& x, at::Tensor y)
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int n = (int) x.numel();
     TORCH_CHECK(y.numel() == 3 * n, "det_math_test: y must hold 3 x n");

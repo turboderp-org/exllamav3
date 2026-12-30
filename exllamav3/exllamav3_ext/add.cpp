@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/add_act.cuh.
 
 #include "add.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -27,7 +27,7 @@ void add_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    const Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     uint64_t numel_x = (uint64_t) x.numel();
@@ -100,7 +100,7 @@ void copy2d_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(src.device());
+    const Exl3DeviceGuard device_guard(src.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK(src.dim() == 2 && dst.dim() == 2, "copy2d: tensors must be 2D");
@@ -153,7 +153,7 @@ void moe_bias_add_gr
     int num_tokens
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(interm.device());
+    const Exl3DeviceGuard device_guard(interm.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(interm, kHalf);
@@ -200,7 +200,7 @@ void moe_bias_add_weighted_gr
     Graph* graph
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(out.device());
+    const Exl3DeviceGuard device_guard(out.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(out, kFloat);

@@ -1,7 +1,7 @@
 #include <Python.h>
 #include <cstdlib>
 #include "gated_delta_net.h"
-#include <c10/cuda/CUDAGuard.h>
+#include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -462,8 +462,6 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 graph
             );
 #endif
-            if (conv_fused)
-                AT_CUDA_CHECK(cudaPeekAtLastError());
         }
         if (!conv_fused)
         {
@@ -679,7 +677,7 @@ void BC_GatedDeltaNetSplit::run_bszN
 )
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     int bsz = (int) x.size(0);
@@ -980,7 +978,7 @@ void BC_Mamba2::run_bszN
 )
 {
     py::gil_scoped_release release;
-    c10::cuda::CUDAGuard device_guard(x.device());
+    Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     int bsz = (int) x.size(0);

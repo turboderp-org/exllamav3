@@ -2,7 +2,7 @@
 // Device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/dsv4_compress.cuh.
 
 #include "dsv4_compress.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +28,7 @@ void dsv4_ring_append_gr
     const c10::optional<at::Tensor>& slot_ids
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(kv.device());
+    const Exl3DeviceGuard device_guard(kv.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(kv, kHalf);
     TORCH_CHECK_DTYPE(ring, kHalf);
@@ -111,7 +111,7 @@ void dsv4_compress_gr
     bool stage_rel
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(kv_new.device());
+    const Exl3DeviceGuard device_guard(kv_new.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(kv_new, kHalf);

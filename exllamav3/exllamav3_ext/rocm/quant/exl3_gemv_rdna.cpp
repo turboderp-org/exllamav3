@@ -6,7 +6,7 @@
 #include <cuda_fp16.h>
 #include "../../quant/exl3_gemv.cuh"
 
-#include <c10/cuda/CUDAGuard.h>
+#include "../../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "../../rtc_kernel.h"
 #include "../../util.h"
@@ -275,7 +275,7 @@ void exl3_gemv
     bool mul1
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    const Exl3DeviceGuard device_guard(A.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DIM(B, 3);
