@@ -1338,10 +1338,28 @@ force the CPU helper path everywhere.
 
 ### `EXL3_TP_FUSED_AR_NORM` (default: `1`)
 
-Fuse direct GPU-SHM decode all-reduces in `TransformerBlock` with the following residual add and
-`RMSNorm` (`x += reduced; y = rms_norm(x)`) into a single kernel, eliminating the intermediate
-residual-add and norm launches on standard pre-norm blocks. Requires `EXL3_TP_DIRECT_AR=1`. Set
-to `0` to run direct all-reduce and `RMSNorm` as separate launches.
+Fuse direct decode/verify all-reduces in `TransformerBlock` with adjacent `RMSNorm` layers into a
+single kernel: on pre-norm blocks, `x += reduced; y = rms_norm(x)`; on sandwich-norm blocks
+(with CUDA IPC P2P enabled), `x += post_norm(reduced); y = next_pre_norm(x)`. Requires
+`EXL3_TP_DIRECT_AR=1`. Set to `0` to run all-reduce and `RMSNorm` as separate launches.
+
+### `EXL3_TP_P2P_AR` (default: `1`)
+
+Enable direct GPU-to-GPU CUDA IPC P2P all-reduce on 2-4 GPU CUDA topologies where full-mesh peer
+access is available and passes a live GPU P2P write-canary check at startup (e.g. NVLink or
+P2P-capable PCIe). Each rank allocates an 8-slot x 512 KB VRAM ring (~8 MB/GPU for 2 GPUs),
+pushes 16-byte-vectorized wire slices directly into peer VRAM, and polls local VRAM flags,
+accelerating decode, speculative verification (up to 512 KB single-shot), and chunked prefill in
+the native backend without bouncing through host RAM. Automatically disabled on ROCm, non-P2P or
+partial-P2P topologies, when `EXL3_TP_DIRECT_AR=0`, or when `EXLLAMA_NO_P2P_COPY=1`. Set to `0`
+to force the host-SHM direct / CPU helper paths.
+
+### `EXL3_TP_NCCL_P2P` (default: `1`)
+
+NCCL backend only: when `EXL3_TP_P2P_AR=1` succeeds on all ranks, route small decode/verify
+all-reduces (up to 512 KB wire) and fused `AllReduce + RMSNorm` launches through the direct CUDA
+IPC P2P kernels while keeping NCCL for larger prefill payloads. Set to `0` to keep all NCCL
+all-reduces on `torch.distributed.all_reduce`.
 
 ### `EXL3_TP_NCCL_FP32` (default: `0`)
 

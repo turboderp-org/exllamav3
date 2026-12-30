@@ -22,6 +22,9 @@ _nccl_fp32 = os.environ.get("EXL3_TP_NCCL_FP32", "0") != "0"
 _direct_ar_env = os.environ.get("EXL3_TP_DIRECT_AR", "1") != "0"
 _fused_ar_norm_env = os.environ.get("EXL3_TP_FUSED_AR_NORM", "1") != "0"
 _no_fp16_wire_env = os.environ.get("EXL3_TP_NO_FP16_WIRE", "0") != "0"
+_no_p2p_copy_env = os.environ.get("EXLLAMA_NO_P2P_COPY") not in (None, "0")
+_p2p_ar_env = os.environ.get("EXL3_TP_P2P_AR", "1") != "0"
+_p2p_nccl_env = os.environ.get("EXL3_TP_NCCL_P2P", "1") != "0"
 # 17 slots (16 devices + accumulator) x 2MB: 8 ring stages of the 256KB reduce chunk size
 SHBUF_SIZE_R = 17 * 8 * 256 * 1024
 SHBUF_SIZE_S = 16 * 1024
@@ -29,6 +32,17 @@ SHBUF_SIZE_LL = 16 * 1024
 # Direct GPU-SHM ring: 8 slots x 128KB per participating rank (must match DIRECT_REDUCE_* in context.cuh)
 DIRECT_REDUCE_SLOTS = 8
 DIRECT_REDUCE_SLOT_BYTES = 128 * 1024
+# Direct NVLink / CUDA IPC P2P handshake shared-memory layout (4 KB, independent of PGContext)
+P2P_SHM_SIZE = 4096
+P2P_SHM_MAGIC = 0x50325031  # "P2P1"
+P2P_HANDLE_BYTES = 64
+P2P_OFF_HANDLES = 64        # [4][64] raw cudaIpcMemHandle_t bytes
+P2P_OFF_CAN = 320           # u32[4]: 1=can_access, 2=no
+P2P_OFF_ALLOC = 384         # u32[4]: 1=exported, 2=failed
+P2P_OFF_CANARY_PUSH = 448   # u32[4]: 1=pushed, 2=failed
+P2P_OFF_CANARY_OK = 512     # u32[4]: 1=verified, 2=failed
+P2P_OFF_CLOSE1 = 576        # u32[4]: 1=stream synced before close_handle
+P2P_OFF_CLOSE2 = 640        # u32[4]: 1=peer handles closed before cudaFree
 # MAX_CPU_REDUCE = SHBUF_SIZE_R // 17 // 256 * 256
 
 class TPBackend:
@@ -43,6 +57,9 @@ class TPBackend:
         raise NotImplementedError()
 
     def supports_fused_ar_rmsnorm(self, x: torch.Tensor) -> bool:
+        return False
+
+    def supports_fused_ar_post_rmsnorm(self, x: torch.Tensor) -> bool:
         return False
 
     def can_direct_all_reduce(self, tensor: torch.Tensor) -> bool:
@@ -128,6 +145,7 @@ class TPBackendNCCL(TPBackend):
             rank = self.rank,
             world_size = self.world_size,
             init_method = init_method,
+            device_id = torch.device("cuda", device),
         )
         self.mp_warmup_nccl(device)
         self.fallback = TPBackendNative(
@@ -139,6 +157,11 @@ class TPBackendNCCL(TPBackend):
             uuid,
             shbuf_size
         )
+        # When direct NVLink / CUDA IPC P2P is verified on all ranks, route small/decode/spec-verify
+        # all-reduces and fused AllReduce+Residual+RMSNorm through P2P (zero NCCL launch tax) while
+        # keeping NCCL for large multi-MB prefill tensors.
+        self._use_p2p = bool(_p2p_nccl_env and self.fallback.p2p_enabled)
+        self.direct_max_wire = self.fallback.direct_max_wire if self._use_p2p else 0
 
 
     def mp_warmup_nccl(self, device):
@@ -173,7 +196,56 @@ class TPBackendNCCL(TPBackend):
         # dist.broadcast(tensor, src = src_rank)
 
 
+    def supports_fused_ar_rmsnorm(self, x: torch.Tensor) -> bool:
+        return self._use_p2p and self.fallback.supports_fused_ar_rmsnorm(x)
+
+    def supports_fused_ar_post_rmsnorm(self, x: torch.Tensor) -> bool:
+        return self._use_p2p and self.fallback.supports_fused_ar_post_rmsnorm(x)
+
+    def can_direct_all_reduce(self, tensor: torch.Tensor) -> bool:
+        return self._use_p2p and self.fallback.can_direct_all_reduce(tensor)
+
+    @property
+    def _defer_collect(self) -> bool:
+        return self._use_p2p and self.fallback._defer_collect
+
+    def arm_defer_all_reduce(self, armed: bool):
+        if self._use_p2p:
+            self.fallback.arm_defer_all_reduce(armed)
+
+    def try_defer_all_reduce(self, tensor: torch.Tensor, contribution: bool) -> bool:
+        return self._use_p2p and self.fallback.try_defer_all_reduce(tensor, contribution)
+
+    def take_deferred_all_reduce(self):
+        return self.fallback.take_deferred_all_reduce() if self._use_p2p else None
+
+    def all_reduce_resid_rmsnorm(
+        self,
+        partial_y: torch.Tensor,
+        residual_x: torch.Tensor,
+        norm,
+        contribution: bool = True,
+        out_dtype: torch.dtype = torch.half,
+    ) -> torch.Tensor:
+        return self.fallback.all_reduce_resid_rmsnorm(partial_y, residual_x, norm, contribution, out_dtype)
+
+    def all_reduce_post_rmsnorm(
+        self,
+        partial_y: torch.Tensor,
+        residual_x: torch.Tensor,
+        post_norm,
+        next_norm = None,
+        contribution: bool = True,
+        out_dtype: torch.dtype = torch.half,
+    ) -> torch.Tensor | None:
+        return self.fallback.all_reduce_post_rmsnorm(
+            partial_y, residual_x, post_norm, next_norm, contribution, out_dtype
+        )
+
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+        if self._use_p2p and not (tensor.dtype == torch.float32 and _nccl_fp32) and self.fallback.can_direct_all_reduce(tensor):
+            self.fallback.all_reduce(tensor, contribution)
+            return
         # fp32 payloads normally go over a bf16 wire like the native backend; EXL3_TP_NCCL_FP32=1
         # reduces them in fp32 (A/B testing of the wire rounding)
         if tensor.dtype == torch.float32 and not _nccl_fp32:
@@ -273,6 +345,7 @@ class TPBackendNative(TPBackend):
         self.shm_s_name = uuid + "_s"
         self.shm_ll_name = uuid + "_ll"
         self.shm_d_name = uuid + "_d"
+        self.shm_p2p_name = uuid + "_p2p"
         self.device = device
         self.max_num_devices = max(active_devices) + 1
         self.active_devices = active_devices
@@ -283,6 +356,27 @@ class TPBackendNative(TPBackend):
         self.master = master
         self.cpu = cpu
         self.cpu_is_pinned = False
+
+        # Direct CUDA IPC P2P state (initialized after SHM setup on CUDA ranks only)
+        self._p2p_wanted = bool(
+            _direct_ar_env and
+            _p2p_ar_env and
+            not _no_p2p_copy_env and
+            not self.cpu and
+            getattr(ext, "HAS_TP_P2P_AR", False) and
+            2 <= self.world_size <= getattr(ext, "P2P_MAX_RANKS", 0) and
+            not torch.version.hip
+        )
+        self.shm_p2p = None
+        self.buf_p2p = None
+        self.p2p_enabled = False
+        self.p2p_local_ptr = 0
+        self.p2p_peer_ptrs = []
+        self.p2p_p0 = 0
+        self.p2p_p1 = 0
+        self.p2p_p2 = 0
+        self.p2p_p3 = 0
+        self.p2p_stage = 0
 
         # Direct GPU-SHM decode all-reduce bypasses the CPU helper process for small world sizes:
         # for 2 GPUs each GPU reads/writes 1x payload (same PCIe traffic, zero CPU hop); for 3-4 GPUs
@@ -334,6 +428,12 @@ class TPBackendNative(TPBackend):
             if self.shm_d is not None:
                 self.buf_d = np.ndarray((size_d,), dtype = np.uint8, buffer = self.shm_d.buf)
                 self.buf_d[:] = 0
+            if self._p2p_wanted:
+                self.shm_p2p = shared_memory.SharedMemory(create = True, size = P2P_SHM_SIZE, name = self.shm_p2p_name)
+                log_tp(device, f"Created SHM: {self.shm_p2p_name}, {P2P_SHM_SIZE} bytes")
+                self.buf_p2p = np.ndarray((P2P_SHM_SIZE,), dtype = np.uint8, buffer = self.shm_p2p.buf)
+                self.buf_p2p[:] = 0
+                np.ndarray((1,), dtype = np.uint32, buffer = self.shm_p2p.buf, offset = 0)[0] = P2P_SHM_MAGIC
         else:
             self.shm_g = None
             self.shm_b = None
@@ -341,6 +441,7 @@ class TPBackendNative(TPBackend):
             self.shm_s = None
             self.shm_ll = None
             self.shm_d = None
+            self.shm_p2p = None
             deadline = time.time() + 15
             log_tp(device, f"Opening SHMs")
             first_fnf = True
@@ -364,6 +465,9 @@ class TPBackendNative(TPBackend):
                     if size_d and self.shm_d is None:
                         self.shm_d = shared_memory.SharedMemory(name = self.shm_d_name)
                         log_tp(device, f"Opened SHM {self.shm_d_name}")
+                    if self._p2p_wanted and self.shm_p2p is None:
+                        self.shm_p2p = shared_memory.SharedMemory(name = self.shm_p2p_name)
+                        log_tp(device, f"Opened SHM {self.shm_p2p_name}")
                     break
                 except (FileNotFoundError, ValueError):
                     # ValueError ("cannot mmap an empty file"): the master has created the name but not sized it yet
@@ -445,8 +549,146 @@ class TPBackendNative(TPBackend):
             log_tp(device, f"Initializing global context")
             ext.pg_init_context(self.ptr_g)
 
+        # Direct NVLink / CUDA IPC P2P handshake (over shm_p2p, independent of PGContext)
+        if self._p2p_wanted and self.shm_p2p is not None:
+            self._init_p2p()
+
+
+    def _p2p_u32_slot(self, offset: int) -> np.ndarray:
+        return np.ndarray((self.world_size,), dtype = np.uint32, buffer = self.shm_p2p.buf, offset = offset)
+
+    def _p2p_barrier_status(self, offset: int, my_val: int, timeout: float = 15.0) -> list[int] | None:
+        arr = self._p2p_u32_slot(offset)
+        arr[self.rank] = my_val
+        deadline = time.monotonic() + timeout
+        while True:
+            vals = [int(arr[r]) for r in range(self.world_size)]
+            if all(v != 0 for v in vals):
+                return vals
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.0005)
+
+    def _p2p_cleanup_handles(self, sync_stream: bool = False, sync_close: bool = True, timeout: float = 5.0):
+        if sync_stream and (self.p2p_enabled or self.p2p_local_ptr or self.p2p_peer_ptrs):
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                pass
+            if self.shm_p2p is not None:
+                self._p2p_barrier_status(P2P_OFF_CLOSE1, 1, timeout = timeout)
+        for r, ptr in enumerate(self.p2p_peer_ptrs):
+            if ptr and r != self.rank:
+                ext.cuda_p2p_close_handle(self.device, ptr)
+        self.p2p_peer_ptrs = []
+        if sync_close and self.shm_p2p is not None:
+            self._p2p_barrier_status(P2P_OFF_CLOSE2, 1, timeout = timeout)
+        if self.p2p_local_ptr:
+            ext.cuda_p2p_free(self.device, self.p2p_local_ptr)
+            self.p2p_local_ptr = 0
+        self.p2p_p0 = self.p2p_p1 = self.p2p_p2 = self.p2p_p3 = 0
+        self.p2p_enabled = False
+
+    def _init_p2p(self):
+        # Wait for master to finish zeroing shm_p2p before reading any handshake fields
+        magic_arr = np.ndarray((1,), dtype = np.uint32, buffer = self.shm_p2p.buf, offset = 0)
+        deadline = time.monotonic() + 15.0
+        while int(magic_arr[0]) != P2P_SHM_MAGIC:
+            if time.monotonic() > deadline:
+                log_tp(self.device, "P2P init: timeout waiting for shm_p2p magic")
+                return
+            time.sleep(0.0005)
+
+        self.buf_p2p = np.ndarray((P2P_SHM_SIZE,), dtype = np.uint8, buffer = self.shm_p2p.buf)
+
+        # Phase 1: Verify full-mesh peer access across all participating GPUs
+        can_all = all(
+            ext.cuda_p2p_can_access(self.device, d)
+            for d in self.sorted_devices if d != self.device
+        )
+        vals = self._p2p_barrier_status(P2P_OFF_CAN, 1 if can_all else 2)
+        if vals is None or not all(v == 1 for v in vals):
+            log_tp(self.device, f"P2P init: peer access unavailable across mesh ({vals}); using SHM fallback")
+            return
+
+        # Phase 2: Enable peer access, allocate raw CUDA VRAM arena, export 64-byte IPC handle
+        arena_bytes = ext.p2p_arena_bytes(self.world_size)
+        canary_off = ext.p2p_canary_offset(self.world_size)
+        alloc_ok = False
+        try:
+            for d in self.sorted_devices:
+                if d != self.device:
+                    if not ext.cuda_p2p_enable_access(self.device, d):
+                        raise RuntimeError(f"cudaDeviceEnablePeerAccess({self.device}->{d}) failed")
+            local_ptr, handle_bytes = ext.cuda_p2p_alloc_and_export(self.device, arena_bytes)
+            if len(handle_bytes) != P2P_HANDLE_BYTES:
+                ext.cuda_p2p_free(self.device, local_ptr)
+                raise RuntimeError(f"Unexpected IPC handle size {len(handle_bytes)}")
+            self.p2p_local_ptr = local_ptr
+            h_off = P2P_OFF_HANDLES + self.rank * P2P_HANDLE_BYTES
+            self.buf_p2p[h_off : h_off + P2P_HANDLE_BYTES] = np.frombuffer(handle_bytes, dtype = np.uint8)
+            alloc_ok = True
+        except Exception as e:
+            log_tp(self.device, f"P2P init: alloc/export failed: {e}")
+
+        vals = self._p2p_barrier_status(P2P_OFF_ALLOC, 1 if alloc_ok else 2)
+        if vals is None or not all(v == 1 for v in vals):
+            self._p2p_cleanup_handles(sync_stream = False, sync_close = False)
+            log_tp(self.device, f"P2P init: alloc/export consensus failed ({vals}); using SHM fallback")
+            return
+
+        # Phase 3: Open all peers' IPC handles and execute live GPU-to-GPU P2P canary write
+        push_ok = False
+        try:
+            peer_ptrs = [0] * self.world_size
+            for r in range(self.world_size):
+                if r == self.rank:
+                    peer_ptrs[r] = self.p2p_local_ptr
+                else:
+                    h_off = P2P_OFF_HANDLES + r * P2P_HANDLE_BYTES
+                    h_bytes = bytes(self.buf_p2p[h_off : h_off + P2P_HANDLE_BYTES])
+                    peer_ptrs[r] = ext.cuda_p2p_open_handle(self.device, h_bytes)
+            self.p2p_peer_ptrs = peer_ptrs
+            push_ok = ext.cuda_p2p_push_canary(
+                self.device, self.world_size, self.rank, self.p2p_peer_ptrs, canary_off
+            )
+        except Exception as e:
+            log_tp(self.device, f"P2P init: open/canary push failed: {e}")
+
+        vals = self._p2p_barrier_status(P2P_OFF_CANARY_PUSH, 1 if push_ok else 2)
+        if vals is None or not all(v == 1 for v in vals):
+            self._p2p_cleanup_handles(sync_stream = False, sync_close = vals is not None, timeout = 2.0)
+            log_tp(self.device, f"P2P init: canary push consensus failed ({vals}); using SHM fallback")
+            return
+
+        # Phase 4: Verify all peers' P2P-written canaries arrived intact in our local VRAM
+        verify_ok = ext.cuda_p2p_verify_canaries(
+            self.device, self.world_size, self.p2p_local_ptr, canary_off
+        )
+        vals = self._p2p_barrier_status(P2P_OFF_CANARY_OK, 1 if verify_ok else 2)
+        if vals is None or not all(v == 1 for v in vals):
+            self._p2p_cleanup_handles(sync_stream = False, sync_close = vals is not None, timeout = 2.0)
+            log_tp(self.device, f"P2P init: canary verify failed ({vals}); using SHM fallback")
+            return
+
+        self.p2p_enabled = True
+        self.p2p_p0 = self.p2p_peer_ptrs[0] if self.world_size > 0 else 0
+        self.p2p_p1 = self.p2p_peer_ptrs[1] if self.world_size > 1 else 0
+        self.p2p_p2 = self.p2p_peer_ptrs[2] if self.world_size > 2 else 0
+        self.p2p_p3 = self.p2p_peer_ptrs[3] if self.world_size > 3 else 0
+        if _direct_ar_env:
+            self.direct_max_wire = ext.P2P_REDUCE_SLOT_BYTES
+        log_tp(
+            self.device,
+            f"P2P init: enabled direct NVLink/IPC all-reduce "
+            f"(world={self.world_size}, slot={ext.P2P_REDUCE_SLOT_BYTES // 1024}KB, "
+            f"arena={arena_bytes / (1024 * 1024):.2f}MB/gpu)"
+        )
+
 
     def close(self):
+        if self.p2p_enabled or self.p2p_local_ptr or self.p2p_peer_ptrs:
+            self._p2p_cleanup_handles(sync_stream = True, sync_close = True, timeout = 5.0)
         if not self.cpu:
             log_tp(self.device, f"Host unregister G")
             cuda_host_unregister(self.ptr_g)
@@ -474,6 +716,10 @@ class TPBackendNative(TPBackend):
         if self.shm_d is not None:
             self.shm_d.close()
             log_tp(self.device, f"Closed {self.shm_d_name}")
+        if self.shm_p2p is not None:
+            self.buf_p2p = None
+            self.shm_p2p.close()
+            log_tp(self.device, f"Closed {self.shm_p2p_name}")
         if self.master:
             log_tp(self.device, f"Master unlink G")
             self.shm_g.unlink()
@@ -488,6 +734,9 @@ class TPBackendNative(TPBackend):
             if self.shm_d is not None:
                 log_tp(self.device, f"Master unlink D")
                 self.shm_d.unlink()
+            if self.shm_p2p is not None:
+                log_tp(self.device, f"Master unlink P2P")
+                self.shm_p2p.unlink()
 
 
     def fwd_barrier(self):
@@ -527,7 +776,7 @@ class TPBackendNative(TPBackend):
         n = tensor.numel()
         if n == 0 or (n & 7) != 0 or n * 2 > self.direct_max_wire:
             return False
-        if not tensor.is_contiguous():
+        if not tensor.is_contiguous() or (tensor.data_ptr() & 15) != 0:
             return False
         dt = tensor.dtype
         if dt == torch.half and _no_fp16_wire_env:
@@ -540,9 +789,13 @@ class TPBackendNative(TPBackend):
         n = x.numel()
         return (
             n > 0 and n * 2 <= self.direct_max_wire and
-            x.is_contiguous() and (x.shape[-1] & 7) == 0 and
+            x.is_contiguous() and (x.data_ptr() & 15) == 0 and
+            (x.shape[-1] & 7) == 0 and
             x.dtype in (torch.float, torch.half)
         )
+
+    def supports_fused_ar_post_rmsnorm(self, x: torch.Tensor) -> bool:
+        return self.p2p_enabled and self.supports_fused_ar_rmsnorm(x)
 
     def arm_defer_all_reduce(self, armed: bool):
         self._defer_collect = armed
@@ -561,7 +814,35 @@ class TPBackendNative(TPBackend):
         self._deferred_collect = None
         return d
 
+    def _can_p2p_all_reduce(self, tensor: torch.Tensor) -> bool:
+        if not self.p2p_enabled:
+            return False
+        n = tensor.numel()
+        if n == 0 or (n & 7) != 0 or not tensor.is_contiguous() or (tensor.data_ptr() & 15) != 0:
+            return False
+        dt = tensor.dtype
+        if dt == torch.half and _no_fp16_wire_env:
+            return False
+        return dt in (torch.float, torch.half, torch.bfloat16)
+
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+        if self._can_p2p_all_reduce(tensor):
+            self.p2p_stage = ext.pg_all_reduce_p2p(
+                self.ptr_g,
+                self.dev_g,
+                self.world_size,
+                self.rank,
+                self.device,
+                tensor,
+                contribution,
+                self.p2p_p0,
+                self.p2p_p1,
+                self.p2p_p2,
+                self.p2p_p3,
+                self.p2p_stage,
+                self.abort_flag,
+            )
+            return
         if self.can_direct_all_reduce(tensor):
             stage = self.direct_stage
             self.direct_stage = (stage + 1) & 0x7fffffff
@@ -601,6 +882,29 @@ class TPBackendNative(TPBackend):
         out_dtype: torch.dtype = torch.half,
     ) -> torch.Tensor:
         y_norm = torch.empty(partial_y.shape, dtype = out_dtype, device = partial_y.device)
+        if self.p2p_enabled:
+            self.p2p_stage = ext.pg_all_reduce_p2p_resid_rmsnorm(
+                self.ptr_g,
+                self.dev_g,
+                self.world_size,
+                self.rank,
+                self.device,
+                partial_y,
+                residual_x,
+                norm.weight,
+                y_norm,
+                norm.rms_norm_eps,
+                norm.constant_bias,
+                norm.constant_scale,
+                contribution,
+                self.p2p_p0,
+                self.p2p_p1,
+                self.p2p_p2,
+                self.p2p_p3,
+                self.p2p_stage,
+                self.abort_flag,
+            )
+            return y_norm
         stage = self.direct_stage
         self.direct_stage = (stage + 1) & 0x7fffffff
         ext.pg_all_reduce_direct_resid_rmsnorm(
@@ -622,6 +926,55 @@ class TPBackendNative(TPBackend):
             self.abort_flag,
         )
         return y_norm
+
+
+    def all_reduce_post_rmsnorm(
+        self,
+        partial_y: torch.Tensor,
+        residual_x: torch.Tensor,
+        post_norm,
+        next_norm = None,
+        contribution: bool = True,
+        out_dtype: torch.dtype = torch.half,
+    ) -> torch.Tensor | None:
+        if next_norm is not None:
+            y_next = torch.empty(partial_y.shape, dtype = out_dtype, device = partial_y.device)
+            pre_w = next_norm.weight
+            pre_eps = next_norm.rms_norm_eps
+            pre_bias = next_norm.constant_bias
+            pre_scale = next_norm.constant_scale
+        else:
+            y_next = None
+            pre_w = None
+            pre_eps = 1e-6
+            pre_bias = 0.0
+            pre_scale = 1.0
+        self.p2p_stage = ext.pg_all_reduce_p2p_post_rmsnorm(
+            self.ptr_g,
+            self.dev_g,
+            self.world_size,
+            self.rank,
+            self.device,
+            partial_y,
+            residual_x,
+            post_norm.weight,
+            post_norm.rms_norm_eps,
+            post_norm.constant_bias,
+            post_norm.constant_scale,
+            pre_w,
+            y_next,
+            pre_eps,
+            pre_bias,
+            pre_scale,
+            contribution,
+            self.p2p_p0,
+            self.p2p_p1,
+            self.p2p_p2,
+            self.p2p_p3,
+            self.p2p_stage,
+            self.abort_flag,
+        )
+        return y_next
 
 
     def gather(
