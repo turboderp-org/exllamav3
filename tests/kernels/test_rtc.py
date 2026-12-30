@@ -676,6 +676,40 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_4c) > 0
+        # Group 4D Part 1: RTC hyperconnections & GatedResidual (hc_mix_tiled, hc_mix)
+        for path, defs in (
+            ("rtc_kernels/hc_mix_tiled.cuh", {"KERNEL_KIND": 0, "K_NB": 2, "K_FOLD_APPLY": 1, "K_Y_FP32": 0}),
+            ("rtc_kernels/hc_mix_tiled.cuh", {"KERNEL_KIND": 1}),
+            ("rtc_kernels/hc_mix_tiled.cuh", {"KERNEL_KIND": 2}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 0, "K_H": 4, "K_M": 24, "K_FN_HALF": 1}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 1, "K_H": 4, "K_M": 24, "K_FN_HALF": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 2, "K_H": 4, "K_M": 24, "K_FN_HALF": 1, "K_Y_FP32": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 3, "K_H": 4, "K_M": 24, "K_HEAD": 0, "K_HALF_OUT": 1, "K_NORM": 1}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 4, "K_H": 4, "K_Y_FP32": 0, "K_HAS_COMB": 1, "K_XW": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 5, "K_H": 4, "K_WEIGHTED": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 7, "K_H": 4, "K_HALF_OUT": 1}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 8, "K_H": 4, "K_BLOCK_T": 64, "K_UNROLL": 5, "K_RB": 1, "K_WEIGHTED": 0, "K_FOLD_APPLY": 1, "K_Y_FP32": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 9, "K_H": 4, "K_BLOCK_T": 128, "K_JB": 4, "K_RB": 4, "K_WEIGHTED": 0, "K_FOLD_APPLY": 1, "K_Y_FP32": 0}),
+            ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 10, "K_H": 4, "K_UNROLL": 5, "K_RB": 4, "K_HALF_OUT": 1, "K_FOLD_APPLY": 1, "K_Y_FP32": 0, "K_CPB": 1}),
+            *(
+                [("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 6, "K_H": 4, "K_RB": 4, "K_NI": 2, "K_WEIGHTED": 0})]
+                if rtc.is_rocm()
+                else [
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 11, "K_H": 4, "K_WEIGHTED": 0, "K_FOLD_APPLY": 1, "K_Y_FP32": 0}),
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 12, "K_H": 4, "K_NWARPS": 8}),
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 13, "K_H": 4, "K_HALF_OUT": 1}),
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 14, "K_HAS_APPLY": 1, "K_Y_FP32": 0}),
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 15}),
+                    ("rtc_kernels/hc_mix.cuh", {"KERNEL_KIND": 16}),
+                ]
+            ),
+        ):
+            img_4d1 = rtc.compile_files(
+                [path],
+                defines = defs,
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_4d1) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
