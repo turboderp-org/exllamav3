@@ -277,12 +277,43 @@ RTC_INLINE i32 rtc_atomic_add_acq_rel_i32(i32* ptr, i32 val)
 #endif
 }
 
+RTC_INLINE i32 rtc_ld_relaxed_i32(const i32* ptr)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    i32 r;
+    asm volatile("ld.global.relaxed.gpu.s32 %0, [%1];\n" : "=r"(r) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE i32 rtc_ld_acquire_i32(const i32* ptr)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    i32 r;
+    asm volatile("ld.global.acquire.gpu.s32 %0, [%1];\n" : "=r"(r) : "l"(ptr) : "memory");
+    return r;
+#endif
+}
+
 RTC_INLINE void rtc_st_relaxed_i32(i32* ptr, i32 val)
 {
 #if RTC_ROCM
     __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #else
     asm volatile("st.global.relaxed.gpu.s32 [%0], %1;\n" :: "l"(ptr), "r"(val));
+#endif
+}
+
+RTC_INLINE void rtc_st_release_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    asm volatile("st.global.release.gpu.s32 [%0], %1;\n" :: "l"(ptr), "r"(val) : "memory");
 #endif
 }
 
@@ -506,6 +537,28 @@ RTC_INLINE u32 rtc_reduce_min_u32(u32 value)
     }
     return value;
 #endif
+}
+
+struct RtcValIdx
+{
+    float val;
+    int idx;
+};
+
+RTC_INLINE RtcValIdx rtc_warp_reduce_argmax(RtcValIdx v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        float other_val = rtc_shfl_down(v.val, offset);
+        int other_idx = rtc_shfl_down(v.idx, offset);
+        if (other_val > v.val)
+        {
+            v.val = other_val;
+            v.idx = other_idx;
+        }
+    }
+    return v;
 }
 
 RTC_INLINE float rtc_warp_reduce_sum_f(float v)

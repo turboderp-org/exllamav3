@@ -519,6 +519,28 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_nr) > 0
+        # Group 1C RTC heads & lora cross-arch compile check
+        for kk, defs in (
+            (0, {}), (1, {}),
+            (2, {"K_M": 2, "K_KS1": 1}), (3, {"K_M": 4, "K_KS1": 0}),
+            (4, {}), (5, {}), (6, {}), (7, {}),
+        ):
+            img_hd = rtc.compile_files(
+                ["rtc_kernels/heads.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_hd) > 0
+        for kk, defs in (
+            (0, {}), (1, {"K_Y_FP32": 0}), (1, {"K_Y_FP32": 1}),
+            *([] if rtc.is_rocm() else [(2, {"K_M_TILES": 1, "K_Y_FP32": 0}), (2, {"K_M_TILES": 2, "K_Y_FP32": 1})]),
+        ):
+            img_lr = rtc.compile_files(
+                ["rtc_kernels/lora.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_lr) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

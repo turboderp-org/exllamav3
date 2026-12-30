@@ -1,4 +1,3 @@
-#include <cuda_fp16.h>
 #include "ngram.cuh"
 #include <ATen/ops/empty.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -14,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -24,7 +24,7 @@
 #include <condition_variable>
 #include <atomic>
 #include "util.h"
-#include "util.cuh"
+#include "rtc_kernel.h"
 
 namespace py = pybind11;
 
@@ -1245,85 +1245,6 @@ void ngram_gather_wait_cpu(int64_t handle)
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
 
-__global__ __launch_bounds__(MAX_RING_DIM)
-void ngram_dequant_kernel
-(
-    const int16_t* __restrict__ packed,   // (U, 1 + dim * K / 16)
-    const int32_t* __restrict__ heads,    // (U) row of aux per ring, or null for ring index mod num_heads
-    const half* __restrict__ aux,         // (num_heads, dim) bias, or signs when rotating; may be null
-    void* __restrict__ out,               // (U, dim), half or float: element type must match f32
-    const int K,
-    const int words,                      // 1 + dim * K / 16
-    const int num_heads,
-    const bool rotate,
-    const bool f32
-)
-{
-    const int r = blockIdx.x;
-    const int i = threadIdx.x;
-    const int dim = blockDim.x;
-
-    extern __shared__ float sf[];
-    uint16_t* sw = (uint16_t*) (sf + dim);
-    if (i < words) sw[i] = (uint16_t) packed[(size_t) r * words + i];
-    __syncthreads();
-
-    float scale = __half2float(__ushort_as_half(sw[0]));
-
-    // stream bit m of element i lives at ring position ((i - m / K) mod dim) * K + m % K
-    uint32_t state = 0;
-    #pragma unroll 4
-    for (int m = 0; m < 16; ++m)
-    {
-        int pos = i - m / K;
-        if (pos < 0) pos += dim;
-        int sb = pos * K + m % K;
-        uint32_t bit = (sw[1 + (sb >> 4)] >> (sb & 15)) & 1;
-        state |= bit << m;
-    }
-
-    // mul1 codebook value, rounded to fp16 like the cached table
-    uint32_t prod = state * MUL1;
-    float h = 1024.0f + (float) ((prod & 0xff) + ((prod >> 8) & 0xff) +
-                                 ((prod >> 16) & 0xff) + ((prod >> 24) & 0xff));
-    float k_inv = __half2float(__ushort_as_half(0x1eee));
-    float k_bias = __half2float(__ushort_as_half(0xc931));
-    float v = __half2float(__float2half_rn(h * k_inv + k_bias)) * scale;
-
-    float a = 0.0f;
-    if (aux)
-    {
-        // The loader validates the bias row count against the head count; the bound here keeps a
-        // bad head id from reading outside aux regardless (issue #525)
-        int head = heads ? heads[r] : r % num_heads;
-        head = max(0, min(head, num_heads - 1));
-        a = __half2float(aux[(size_t) head * dim + i]);
-    }
-
-    if (rotate)
-    {
-        // Walsh-Hadamard transform across the block, one butterfly stage per bit of the index
-        sf[i] = v;
-        __syncthreads();
-        for (int s = 1; s < dim; s <<= 1)
-        {
-            float lo = sf[i & ~s];
-            float hi = sf[i | s];
-            __syncthreads();
-            sf[i] = (i & s) ? lo - hi : lo + hi;
-            __syncthreads();
-        }
-        v = sf[i] * (1.0f / sqrtf((float) dim));
-        if (aux) v *= a;
-    }
-    else v += a;
-
-    if (f32)
-        ((float*) out)[(size_t) r * dim + i] = v;
-    else
-        ((half*) out)[(size_t) r * dim + i] = __float2half_rn(v);
-}
-
 void ngram_dequant
 (
     const at::Tensor& packed,                   // (U, 1 + dim * K / 16) int16 CUDA
@@ -1359,18 +1280,29 @@ void ngram_dequant
     }
     if (!U || !dim) return;
 
-    size_t smem = dim * sizeof(float) + ((words + 1) & ~1) * sizeof(uint16_t);
-    ngram_dequant_kernel<<<(unsigned int) U, dim, smem, stream>>>
-    (
-        (const int16_t*) packed.data_ptr(),
-        heads ? (const int32_t*) heads->data_ptr() : nullptr,
-        aux ? (const half*) aux->data_ptr() : nullptr,
-        out.data_ptr(),
-        (int) K,
-        words,
-        aux ? (int) aux->size(0) : 1,
-        rotate,
-        out.scalar_type() == at::kFloat
+    char key[48];
+    snprintf(key, sizeof(key), "ngram_dequant_d%d", dim);
+    auto k = rtc_get_or_compile(
+        packed.get_device(),
+        key,
+        {"rtc_kernels/heads.cuh"},
+        "ngram_dequant_rtc",
+        {{"KERNEL_KIND", "7"}},
+        {},
+        dim, 1, 1,
+        0
     );
-    cuda_check(cudaPeekAtLastError());
+
+    const int16_t* packed_p = (const int16_t*) packed.data_ptr();
+    const int32_t* heads_p = heads ? (const int32_t*) heads->data_ptr() : nullptr;
+    const void* aux_p = aux ? aux->data_ptr() : nullptr;
+    void* out_p = out.data_ptr();
+    int k_i = (int) K;
+    int num_heads = aux ? (int) aux->size(0) : 1;
+    int rot_i = rotate ? 1 : 0;
+    int f32_i = (out.scalar_type() == at::kFloat) ? 1 : 0;
+    size_t smem = (size_t) dim * sizeof(float) + (size_t) ((words + 1) & ~1) * sizeof(uint16_t);
+
+    void* args[] = { &packed_p, &heads_p, &aux_p, &out_p, &k_i, &words, &num_heads, &rot_i, &f32_i };
+    k->launch((int) U, 1, 1, args, stream, (int) smem);
 }
