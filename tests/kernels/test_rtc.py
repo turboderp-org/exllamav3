@@ -481,6 +481,18 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_qc) > 0
+        # Group 1A RTC util_kernels cross-arch compile check
+        for kk, defs in (
+            (0, {}), (1, {}), (2, {}), (3, {"K_FP32": 0}),
+            (4, {"K_Q": 8}), (5, {"K_FMT": 0, "K_SCALE_E8M0": 1, "K_HAS_SCALE": 1, "K_SRC_T": 0}),
+            (6, {}), (7, {"K_FP32": 0}),
+        ):
+            img_u = rtc.compile_files(
+                ["rtc_kernels/util_kernels.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_u) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

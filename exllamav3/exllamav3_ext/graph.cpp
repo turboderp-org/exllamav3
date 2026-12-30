@@ -1,23 +1,18 @@
+// Pure-C++ CUDA Graph capture / parameter-patching / replay manager (converted from graph.cu).
+
 #include <Python.h>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include "graph.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
-//#include <torch/extension.h>
 #include "util.h"
-#include "util.cuh"
 #include "cuda_drv.h"
 #include "quant/exl3_devctx.cuh"
 #include "cublas_handle.cuh"
 
-//#define GRAPHDEBUG 1
-
-// EXL3_GRAPHS=0 disables graph capture everywhere: every graphed site then runs its C++ launch sequence
-// eagerly on each call (the same kernels in the same order, as on the uncaptured first run). Default off
-// on ROCm: the HIP runtime launches a graph node no faster than a plain kernel, so replay only saves the
-// per-kernel host submission, which is within noise of the per-graph submission; meanwhile every
-// instantiated exec holds a 2 MB device kernarg pool that grows with each parameter update until the
-// exec is destroyed. On CUDA the graphs are kept, where they are measurably faster
 static bool graphs_disabled()
 {
     static const bool v = [] {
@@ -61,11 +56,7 @@ Graph::~Graph()
 cudaStream_t Graph::capture_begin()
 {
     TORCH_CHECK(!capture_stream && !capture_active, "Graph: capture already active");
-    // Surface an earlier asynchronous fault before starting a new capture.
     AT_CUDA_CHECK(cudaDeviceSynchronize());
-    // The thread's cuBLAS handle (and torch's workspace for it) must exist before capture: a slot
-    // warmed on another thread (the loader's) may capture on this one, and creating the handle
-    // allocates, which a thread-local capture forbids. A no-op once the handle exists
     (void) at::cuda::getCurrentCUDABlasHandle();
     try
     {
@@ -84,7 +75,6 @@ cudaStream_t Graph::capture_begin()
 
 void Graph::capture_abort() noexcept
 {
-    // End even an invalidated capture. Preserve the original exception if cleanup fails.
     if (capture_stream)
     {
         if (capture_active)
@@ -119,41 +109,33 @@ void Graph::capture_end()
     TORCH_CHECK(capture_stream && capture_active, "Graph: no active capture");
     try
     {
-        // End capture. An invalidated capture is still ended by this call.
         cudaError_t end_status = cudaStreamEndCapture(capture_stream, &graph);
         capture_active = false;
         AT_CUDA_CHECK(end_status);
         AT_CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
-        //inspect_graph();
 
-        // Get graph nodes
         size_t num_nodes;
         AT_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &num_nodes));
         nodes.resize(num_nodes);
         AT_CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &num_nodes));
 
-        // Store copies of all node param structures
         node_params.resize(num_nodes);
         node_params_drv.resize(num_nodes);
         node_is_driver.resize(num_nodes);
         node_needs_update.resize(num_nodes);
-        for (int i = 0; i < num_nodes; ++i)
+        for (size_t i = 0; i < num_nodes; ++i)
             node_needs_update[i] = false;
 
-        int n = 0;
-        int c = 0;
+        size_t n = 0;
+        size_t c = 0;
         while (c < graph_sites.size())
         {
             TORCH_CHECK(n < num_nodes, "Graph recording failed");
             cudaGraphNodeType t{};
             AT_CUDA_CHECK(cudaGraphNodeGetType(nodes[n], &t));
 
-            // Node type: kernel
             if (t == cudaGraphNodeTypeKernel)
             {
-                // Nodes captured from driver-API launches (Triton cubins) can't be read through the
-                // runtime API; fall back to the driver API for those. The func handle recorded via
-                // record_param is the CUfunction in that case, so matching works the same way
                 void* node_func;
                 node_is_driver[n] = 0;
                 cudaError_t e = cudaGraphKernelNodeGetParams(nodes[n], &node_params[n]);
@@ -167,7 +149,7 @@ void Graph::capture_end()
                     node_func = (void*) node_params_drv[n].func;
                 }
 
-                for(; c < graph_sites.size(); c++)
+                for (; c < graph_sites.size(); c++)
                 {
                     void* func = std::get<0>(graph_sites[c]);
                     if (func != node_func) break;
@@ -176,7 +158,7 @@ void Graph::capture_end()
                     int param_offset = std::get<2>(graph_sites[c]);
                     int param_size   = std::get<3>(graph_sites[c]);
 
-                    graph_node_sites.push_back(std::tuple<int, int, int, int>(n, param_id, param_offset, param_size));
+                    graph_node_sites.push_back(std::tuple<int, int, int, int>((int) n, param_id, param_offset, param_size));
                     if (param_id == GP_end) { c++; break; }
                 }
             }
@@ -184,18 +166,11 @@ void Graph::capture_end()
             n++;
             if (c == graph_sites.size()) break;
             if (n == num_nodes) TORCH_CHECK(false, "Graph recording failed");
-        };
+        }
 
-        // Destroy capture stream
         AT_CUDA_CHECK(cudaStreamDestroy(capture_stream));
         capture_stream = nullptr;
-
-        // Graph is ready
         ready = true;
-
-        #ifdef GRAPHDEBUG
-            printf("End graph capture, num_nodes=%d, graph_sites.size()=%d\n", num_nodes, graph_sites.size());
-        #endif
     }
     catch (...)
     {
@@ -216,8 +191,8 @@ void Graph::launch(std::vector<PPTR> params, cudaStream_t stream)
         (void) exl3_cublas_handle(stream);
     }
 
-    int p = 0;
-    int n = 0;
+    size_t p = 0;
+    size_t n = 0;
     while (true)
     {
         if (std::get<1>(graph_node_sites[n]) == std::get<0>(params[p]))
@@ -247,17 +222,17 @@ void Graph::launch(std::vector<PPTR> params, cudaStream_t stream)
         if (n == graph_node_sites.size()) TORCH_CHECK(false, "Graph update failed");
     }
 
-    for (int n = 0; n < nodes.size(); ++n)
+    for (size_t i = 0; i < nodes.size(); ++i)
     {
-        if (!node_needs_update[n]) continue;
-        if (node_is_driver[n])
+        if (!node_needs_update[i]) continue;
+        if (node_is_driver[i])
         {
-            CUresult r = CudaDrv::instance().graph_exec_kernel_node_set_params((CUgraphExec) graph_exec, (CUgraphNode) nodes[n], &node_params_drv[n]);
+            CUresult r = CudaDrv::instance().graph_exec_kernel_node_set_params((CUgraphExec) graph_exec, (CUgraphNode) nodes[i], &node_params_drv[i]);
             TORCH_CHECK(r == CUDA_SUCCESS, "Graph node parameter update failed (driver), CUresult ", (int) r);
         }
         else
-            cuda_check(cudaGraphExecKernelNodeSetParams(graph_exec, nodes[n], &node_params[n]));
-        node_needs_update[n] = false;
+            cuda_check(cudaGraphExecKernelNodeSetParams(graph_exec, nodes[i], &node_params[i]));
+        node_needs_update[i] = false;
     }
 
     cuda_check(cudaGraphLaunch(graph_exec, stream));
@@ -265,34 +240,31 @@ void Graph::launch(std::vector<PPTR> params, cudaStream_t stream)
 
 void Graph::inspect_graph()
 {
-    // Get the number of nodes in the graph
     size_t numNodes;
     cudaGraphGetNodes(graph, nullptr, &numNodes);
 
-    // Get the nodes in the graph
-    std::vector<cudaGraphNode_t> nodes(numNodes);
-    cudaGraphGetNodes(graph, nodes.data(), &numNodes);
-    DBGI((int) nodes.size());
+    std::vector<cudaGraphNode_t> gnodes(numNodes);
+    cudaGraphGetNodes(graph, gnodes.data(), &numNodes);
+    DBGI((int) gnodes.size());
 
-    // Inspect each node
     for (size_t i = 0; i < numNodes; ++i)
     {
         cudaGraphNodeType nodeType;
-        cudaGraphNodeGetType(nodes[i], &nodeType);
+        cudaGraphNodeGetType(gnodes[i], &nodeType);
 
         if (nodeType == cudaGraphNodeTypeKernel)
         {
             cudaKernelNodeParams nodeParams;
-            cudaGraphKernelNodeGetParams(nodes[i], &nodeParams);
+            cudaGraphKernelNodeGetParams(gnodes[i], &nodeParams);
             std::cout << "Kernel node " << i << ":" << std::endl;
             std::cout << "  Function pointer: " << nodeParams.func << std::endl;
             std::cout << "  Grid dimensions: (" << nodeParams.gridDim.x << ", " << nodeParams.gridDim.y << ", " << nodeParams.gridDim.z << ")" << std::endl;
             std::cout << "  Block dimensions: (" << nodeParams.blockDim.x << ", " << nodeParams.blockDim.y << ", " << nodeParams.blockDim.z << ")" << std::endl;
             std::cout << "  Shared memory: " << nodeParams.sharedMemBytes << " bytes" << std::endl;
-
-        } else {
+        }
+        else
+        {
             std::cout << "Node " << i << " is not a kernel node." << std::endl;
         }
     }
 }
-
