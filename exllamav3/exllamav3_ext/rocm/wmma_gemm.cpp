@@ -1,42 +1,32 @@
 // =============================================================================
-// wmma_gemm.cu -- routing and config selection for the WMMA GEMM backend
+// wmma_gemm.cpp -- Pure-C++ routing and hipRTC dispatch for the WMMA GEMM backend
 // =============================================================================
 //
-// See wmma_gemm.cuh for the backend. Called at the top of hgemm_gemmex_impl
-// (hgemm.cu) after the narrow-N GEMV; returns false to leave the call to hipBLAS.
+// See wmma_gemm.cuh and rtc_kernels/wmma_gemm_rdna.cuh for the backend. Called at the top
+// of hgemm_gemmex_impl (hgemm.cpp) after the narrow-N GEMV; returns false to leave the call
+// to hipBLAS.
 //
 // Routed only when all of these hold (anything else falls back, never errors):
 //   - EXL3_ROCM_WMMA_GEMM != 0 (default 1); for fp16 output also EXL3_ROCM_WMMA_GEMM_F16 != 0
 //   - the device's gcnArchName has a table (gfx1151; gfx1100/gfx1101 via gfx1100's)
-//   - the selected table entry's route flag for the output dtype is set (only shapes where
-//     WMMA beats hipBLAS), and m >= the table's min_m (512 for an untuned
-//     table). EXL3_ROCM_WMMA_GEMM=2 skips these two policy checks (every eligible call runs
-//     here: correctness tests); EXL3_ROCM_WMMA_GEMM_CFG=<i> also pins config i (tuning).
-//   - m >= EXL3_ROCM_WMMA_GEMM_MIN_M (default 9, i.e. above the m <= 8 narrow/GEMV regime;
-//     lower it only to exercise the kernel's edge handling in tests)
+//   - the selected table entry's route flag for the output dtype is set, and m >= table->min_m.
+//     EXL3_ROCM_WMMA_GEMM=2 skips these two policy checks; EXL3_ROCM_WMMA_GEMM_CFG=<i> pins cfg i.
+//   - m >= EXL3_ROCM_WMMA_GEMM_MIN_M (default 9)
 //   - C rows packed (c_stride_m == n); A and B are packed by hgemm's own contract
-//   - A, B, C base pointers 16-byte aligned, n % 8 == 0 and k % block_k == 0 for the chosen
-//     config: every vector load is then 16-byte aligned and every K tile is whole. The
-//     kernel's loads are bounded only by the matrix allocation, so a partial K tile would
-//     read the next row of A (multiplied by zeros from B's out-of-range rows: finite A gives
-//     the right answer, but an inf/NaN there would leak into a neighbouring row). Rows past
-//     M and columns past N are handled by the kernel: out-of-allocation loads return zero
-//     and the unaligned-epilogue variant bounds-checks every store.
+//   - A, B, C base pointers 16-byte aligned, n % 8 == 0 and k % block_k == 0 for the chosen cfg
 //   - every matrix is < 2 GB (the kernel forms 32-bit byte offsets)
-//
-// The env switches are read on every call (getenv, no caching) so one process can switch
-// them; the cost is negligible next to a GEMM launch.
 // =============================================================================
 
-#include <cuda_fp16.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "../rtc_kernel.h"
 #include "wmma_gemm.cuh"
 #include "wmma_gemm_table.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 
 #define EXL3_WMMA_MAX_DEVICES 64
 
@@ -47,7 +37,6 @@ static int wmma_env_int(const char* name, int dflt)
 }
 
 // Arch bit of a device (0 = no table), from gcnArchName with any ":feature" suffix removed.
-// Cached per device; torch caches the properties themselves.
 static int wmma_arch_bit(int device)
 {
     static int cache[EXL3_WMMA_MAX_DEVICES];
@@ -70,7 +59,6 @@ static int wmma_arch_bit(int device)
 
 // rocm_wmma_gemm's find_best_config for one layout: exact (M, N, K) hit, else among the
 // entries with the closest K, the one with the smallest (dM^2 + dN^2), ties to the larger M.
-// Returns an entry index.
 static int wmma_select(const Exl3WmmaEntry* t, int len, int m, int n, int k)
 {
     for (int i = 0; i < len; ++i)
@@ -90,8 +78,6 @@ static int wmma_select(const Exl3WmmaEntry* t, int len, int m, int n, int k)
         double dm = (double) m - t[i].m;
         double dn = (double) n - t[i].n;
         double d = dm * dm + dn * dn;
-        // tie (m halfway between two tuned M): take the larger M, whose tile fits the grid;
-        // the library takes the first (smaller) entry, which is slower
         if (d < best_d || (d == best_d && best >= 0 && t[i].m > t[best].m)) { best_d = d; best = i; }
     }
     return best;
@@ -99,8 +85,8 @@ static int wmma_select(const Exl3WmmaEntry* t, int len, int m, int n, int k)
 
 static bool wmma_gemm_try_impl
 (
-    const half* a_ptr,
-    const half* b_ptr,
+    const void* a_ptr,
+    const void* b_ptr,
     void* c_ptr,
     bool output_fp32,
     int size_m,
@@ -108,7 +94,7 @@ static bool wmma_gemm_try_impl
     int size_n,
     int64_t c_stride_m,
     int device,
-    hipStream_t stream,
+    cudaStream_t stream,
     int* cfg_out
 )
 {
@@ -138,7 +124,7 @@ static bool wmma_gemm_try_impl
     if (ei < 0) return false;
     const Exl3WmmaEntry& entry = table->entries[ei];
     int ci = entry.cfg;
-    const int force_cfg = wmma_env_int("EXL3_ROCM_WMMA_GEMM_CFG", -1);  // tuning aid: pin a config index
+    const int force_cfg = wmma_env_int("EXL3_ROCM_WMMA_GEMM_CFG", -1);
     const int n_cfgs = (int) (sizeof(exl3_wmma_cfgs) / sizeof(exl3_wmma_cfgs[0]));
     if (force_cfg >= 0 && force_cfg < n_cfgs) ci = force_cfg;
     else if (mode != 2)
@@ -147,7 +133,7 @@ static bool wmma_gemm_try_impl
         if (!(entry.route & (output_fp32 ? 1 : 2))) return false;
     }
     const Exl3WmmaCfg& cfg = exl3_wmma_cfgs[ci];
-    if (!(cfg.arch_mask & bit)) return false;  // never launch a stub compiled without a body
+    if (!(cfg.arch_mask & bit)) return false;
 
     const int block_k = cfg.k_slices * 16;
     if (size_k % block_k) return false;
@@ -155,15 +141,41 @@ static bool wmma_gemm_try_impl
     const int block_n = cfg.warps_n * cfg.warp_tile_n * 16;
     const bool aligned = (size_m % block_m == 0) && (size_n % block_n == 0);
 
-    cfg.launch(c_ptr, a_ptr, b_ptr, size_m, size_n, size_k, output_fp32, aligned, stream);
+    char key[96];
+    snprintf(key, sizeof(key), "wmma_gemm_rdna_c%d_f%d_a%d", ci, output_fp32 ? 1 : 0, aligned ? 1 : 0);
+    auto kern = rtc_get_or_compile(
+        device,
+        key,
+        {"rtc_kernels/wmma_gemm_rdna.cuh"},
+        "wmma_gemm_rdna_rtc",
+        {
+            {"K_OUT_FP32", output_fp32 ? "1" : "0"},
+            {"K_WM",       std::to_string(cfg.warps_m)},
+            {"K_WN",       std::to_string(cfg.warps_n)},
+            {"K_TM",       std::to_string(cfg.warp_tile_m)},
+            {"K_TN",       std::to_string(cfg.warp_tile_n)},
+            {"K_KS",       std::to_string(cfg.k_slices)},
+            {"K_SB",       std::to_string(cfg.single_buffer)},
+            {"K_SW",       std::to_string(cfg.swizzle)},
+            {"K_BITS",     std::to_string(cfg.bits)},
+            {"K_AL",       aligned ? "1" : "0"},
+        },
+        {},
+        32 * cfg.warps_m * cfg.warps_n, 1, 1,
+        0
+    );
+
+    const int grid_x = ((size_m + block_m - 1) / block_m) * ((size_n + block_n - 1) / block_n);
+    void* args[] = { &c_ptr, &a_ptr, &b_ptr, &size_m, &size_n, &size_k };
+    kern->launch(grid_x, 1, 1, args, stream);
     *cfg_out = ci;
     return true;
 }
 
 bool wmma_gemm_try
 (
-    const half* a_ptr,
-    const half* b_ptr,
+    const void* a_ptr,
+    const void* b_ptr,
     void* c_ptr,
     bool output_fp32,
     int size_m,
@@ -171,13 +183,12 @@ bool wmma_gemm_try
     int size_n,
     int64_t c_stride_m,
     int device,
-    hipStream_t stream
+    cudaStream_t stream
 )
 {
     int ci = -1;
     bool r = wmma_gemm_try_impl(a_ptr, b_ptr, c_ptr, output_fp32, size_m, size_k, size_n, c_stride_m,
                                 device, stream, &ci);
-    // EXL3_ROCM_WMMA_GEMM_TRACE=1: one stderr line per hgemm call with m > 8 (debug aid)
     if (size_m > 8 && wmma_env_int("EXL3_ROCM_WMMA_GEMM_TRACE", 0))
     {
         if (r) fprintf(stderr, "[wmma_gemm] m=%d n=%d k=%d out=%s -> wmma cfg %d\n",

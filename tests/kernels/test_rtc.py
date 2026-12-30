@@ -731,6 +731,30 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_4d2) > 0
+        if rtc.is_rocm():
+            # Group 5A: ROCm INT8 WMMA GEMM + RDNA3 WMMA GEMM
+            for defs in (
+                {"KERNEL_KIND": 0, "K_BM": 64, "K_MWARPS": 2, "K_NWARPS": 4, "K_OUT_F32": 0, "K_HAS_SVH": 1},
+                {"KERNEL_KIND": 0, "K_BM": 128, "K_MWARPS": 4, "K_NWARPS": 2, "K_OUT_F32": 1, "K_HAS_SVH": 0},
+                {"KERNEL_KIND": 1, "K_BM": 64, "K_MWARPS": 2, "K_NWARPS": 4, "K_CHECK_KN": 1},
+            ):
+                img_ig = rtc.compile_files(
+                    ["rtc_kernels/igemm_had_rocm.cuh"],
+                    defines = defs,
+                    arch = arch, cache_dir = cache_dir, use_cache = True,
+                )
+                assert len(img_ig) > 0
+            if arch in ("gfx1100", "gfx1151"):
+                for out_fp32 in (0, 1):
+                    img_wg = rtc.compile_files(
+                        ["rtc_kernels/wmma_gemm_rdna.cuh"],
+                        defines = {
+                            "K_OUT_FP32": out_fp32, "K_WM": 2, "K_WN": 2, "K_TM": 4, "K_TN": 4,
+                            "K_KS": 2, "K_SB": 1, "K_SW": 8, "K_BITS": 128, "K_AL": 1,
+                        },
+                        arch = arch, cache_dir = cache_dir, use_cache = True,
+                    )
+                    assert len(img_wg) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

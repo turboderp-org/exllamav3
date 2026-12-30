@@ -4,52 +4,30 @@
 #pragma once
 #include "wmma_gemm.cuh"
 
-void exl3_wmma_launch_c0(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c1(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c2(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c3(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c4(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c5(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c6(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c7(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c8(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c9(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c10(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c11(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c12(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c13(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c14(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c15(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c16(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c17(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c18(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c19(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-void exl3_wmma_launch_c20(void*, const half*, const half*, int, int, int, bool, bool, hipStream_t);
-
-// warps_m, warps_n, warp_tile_m, warp_tile_n, k_slices, single_buffer, swizzle, bits, arch_mask, launcher
+// warps_m, warps_n, warp_tile_m, warp_tile_n, k_slices, single_buffer, swizzle, bits, arch_mask
 static const Exl3WmmaCfg exl3_wmma_cfgs[21] =
 {
-    { 1, 2, 3, 4, 2, 1, 8, 256, 1, exl3_wmma_launch_c0 },
-    { 1, 2, 4, 3, 4, 1, 8, 256, 3, exl3_wmma_launch_c1 },
-    { 1, 4, 4, 2, 2, 0, 8, 128, 3, exl3_wmma_launch_c2 },
-    { 1, 4, 8, 2, 2, 1, 8, 128, 3, exl3_wmma_launch_c3 },
-    { 1, 8, 3, 4, 2, 1, 8, 256, 1, exl3_wmma_launch_c4 },
-    { 1, 8, 6, 2, 2, 1, 8, 128, 1, exl3_wmma_launch_c5 },
-    { 1, 8, 8, 2, 1, 0, 8, 128, 1, exl3_wmma_launch_c6 },
-    { 2, 1, 3, 2, 1, 1, 8, 128, 1, exl3_wmma_launch_c7 },
-    { 2, 1, 3, 4, 2, 1, 8, 128, 1, exl3_wmma_launch_c8 },
-    { 2, 1, 4, 4, 1, 1, 8, 256, 1, exl3_wmma_launch_c9 },
-    { 2, 2, 4, 4, 2, 1, 8, 128, 3, exl3_wmma_launch_c10 },
-    { 2, 2, 4, 4, 2, 1, 8, 256, 2, exl3_wmma_launch_c11 },
-    { 2, 4, 3, 2, 2, 1, 8, 128, 3, exl3_wmma_launch_c12 },
-    { 2, 4, 3, 4, 2, 1, 8, 128, 1, exl3_wmma_launch_c13 },
-    { 2, 4, 8, 2, 1, 1, 8, 256, 3, exl3_wmma_launch_c14 },
-    { 2, 4, 8, 2, 4, 1, 8, 128, 3, exl3_wmma_launch_c15 },
-    { 2, 8, 3, 4, 2, 1, 8, 128, 1, exl3_wmma_launch_c16 },
-    { 4, 2, 1, 2, 2, 0, 8, 128, 3, exl3_wmma_launch_c17 },
-    { 4, 2, 4, 3, 2, 1, 8, 256, 3, exl3_wmma_launch_c18 },
-    { 4, 4, 4, 3, 4, 1, 8, 256, 1, exl3_wmma_launch_c19 },
-    { 8, 2, 2, 6, 4, 1, 8, 128, 1, exl3_wmma_launch_c20 },
+    { 1, 2, 3, 4, 2, 1, 8, 256, 1 },
+    { 1, 2, 4, 3, 4, 1, 8, 256, 3 },
+    { 1, 4, 4, 2, 2, 0, 8, 128, 3 },
+    { 1, 4, 8, 2, 2, 1, 8, 128, 3 },
+    { 1, 8, 3, 4, 2, 1, 8, 256, 1 },
+    { 1, 8, 6, 2, 2, 1, 8, 128, 1 },
+    { 1, 8, 8, 2, 1, 0, 8, 128, 1 },
+    { 2, 1, 3, 2, 1, 1, 8, 128, 1 },
+    { 2, 1, 3, 4, 2, 1, 8, 128, 1 },
+    { 2, 1, 4, 4, 1, 1, 8, 256, 1 },
+    { 2, 2, 4, 4, 2, 1, 8, 128, 3 },
+    { 2, 2, 4, 4, 2, 1, 8, 256, 2 },
+    { 2, 4, 3, 2, 2, 1, 8, 128, 3 },
+    { 2, 4, 3, 4, 2, 1, 8, 128, 1 },
+    { 2, 4, 8, 2, 1, 1, 8, 256, 3 },
+    { 2, 4, 8, 2, 4, 1, 8, 128, 3 },
+    { 2, 8, 3, 4, 2, 1, 8, 128, 1 },
+    { 4, 2, 1, 2, 2, 0, 8, 128, 3 },
+    { 4, 2, 4, 3, 2, 1, 8, 256, 3 },
+    { 4, 4, 4, 3, 4, 1, 8, 256, 1 },
+    { 8, 2, 2, 6, 4, 1, 8, 128, 1 },
 };
 
 // gfx1151: 532 shapes, library + local tuning. M, N, K, config, route (1 = fp32 out, 2 = fp16 out)

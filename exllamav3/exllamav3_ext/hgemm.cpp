@@ -134,7 +134,7 @@ void hgemm_gemmex_impl
     if (hgemm_narrow_try(a_ptr, b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
         return;
 
-    if (wmma_gemm_try((const half*) a_ptr, (const half*) b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
+    if (wmma_gemm_try(a_ptr, b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
     {
         cuda_check(cudaPeekAtLastError());
         return;
