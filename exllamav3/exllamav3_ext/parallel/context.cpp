@@ -1,10 +1,16 @@
+// Pure-C++ host implementation of PGContext initialization and timeout check.
+
+#include <cstddef>
 #include <cstring>
-#include <cuda_fp16.h>
 #include "context.cuh"
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
 #include "../util.h"
-#include "../util.cuh"
+
+static_assert(offsetof(PGContext, barrier_arrive) == 80, "PGContext layout drift");
+static_assert(offsetof(PGContext, broadcast_ll_epoch) == 576, "PGContext layout drift");
+static_assert(offsetof(PGContext, cpusum_stage_cpu) == 11072, "PGContext layout drift");
+static_assert(offsetof(PGContext, direct_stage_rank) == 11136, "PGContext layout drift");
+static_assert(offsetof(PGContext, reduce_jobs) == 12160, "PGContext layout drift");
+static_assert(sizeof(PGContext) == 12160 + 16 * MAX_REDUCE_JOBS, "PGContext size drift");
 
 void pg_init_context(uintptr_t ctx)
 {
@@ -44,12 +50,14 @@ void pg_check_timeout(uintptr_t ctx)
     PGContext* ctx_ptr = (PGContext*) ctx;
     if (ctx_ptr->sync_timeout)
     {
-        #if defined(USE_ROCM)
-            const char* name = ctx_ptr->sync_timeout_name;
-            TORCH_CHECK(false, "Synchronization timeout in kernel: ",
-                        name[0] ? name : "<unknown>");
-        #else
+        const char* name = ctx_ptr->sync_timeout_name;
+        if (name[0])
+        {
+            TORCH_CHECK(false, "Synchronization timeout in kernel: ", name);
+        }
+        else
+        {
             TORCH_CHECK(false, "Synchronization timeout");
-        #endif
+        }
     }
 }

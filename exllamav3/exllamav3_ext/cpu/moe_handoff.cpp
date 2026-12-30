@@ -10,7 +10,7 @@
 #include <cstring>
 #include <thread>
 
-#include "../ptx.cuh"
+#include "../rtc_kernel.h"
 
 #ifdef __linux__
 #include <dlfcn.h>
@@ -25,42 +25,55 @@
 #define MOE_SLEEP_MAX 2048
 
 // -------------------------------------------------------------------------------------------
-//   GPU flag kernels
+//   GPU flag kernels (RTC fallback when stream memory operations are unavailable or disabled)
 // -------------------------------------------------------------------------------------------
 
-// Fallback for when the stream memory operations are unavailable or disabled
-__global__ void moe_flag_write_kernel(moe_flag_t* flag, moe_flag_t value)
+namespace {
+
+void launch_moe_flag_write_rtc(int device, cudaStream_t stream, uintptr_t flag, int64_t value)
 {
-#if MOE_FLAG_BITS == 64
-    stg_release_sys_u64(flag, value);
-#else
-    stg_release_sys_u32(flag, value);
-#endif
+    auto k = rtc_get_or_compile(
+        device,
+        MOE_FLAG_BITS == 64 ? "moe_flag_write_64" : "moe_flag_write_32",
+        {"rtc_kernels/parallel.cuh"},
+        "moe_flag_write_rtc",
+        {
+            {"KERNEL_KIND", "10"},
+            {"K_BITS",      MOE_FLAG_BITS == 64 ? "64" : "32"},
+        },
+        {},
+        1, 1, 1,
+        0
+    );
+    void* flag_p = (void*) flag;
+    uint64_t val = (uint64_t) value;
+    void* args[] = { &flag_p, &val };
+    k->launch(1, 1, 1, args, stream);
 }
 
-// Fallback for when the stream memory operations are unavailable or disabled
-__global__ void moe_flag_wait_kernel(moe_flag_t* flag, moe_flag_t value, uint32_t* abort_flag)
+void launch_moe_flag_wait_rtc(int device, cudaStream_t stream, uintptr_t flag, int64_t value, uintptr_t abort_flag)
 {
-    uint64_t sleep = MOE_SLEEP_MIN;
-    uint64_t waited = 0;
-    while (true)
-    {
-#if MOE_FLAG_BITS == 64
-        if (ldg_acquire_sys_u64(flag) >= value) return;
-#else
-        uint32_t v = (uint32_t) ldg_acquire_sys_u32(flag);
-        if ((int32_t)(v - value) >= 0) return;
-#endif
-        __nanosleep(sleep);
-        waited += sleep;
-        if (sleep < MOE_SLEEP_MAX) sleep <<= 1;
-        if (waited > MOE_WAIT_TIMEOUT_NS)
+    auto k = rtc_get_or_compile(
+        device,
+        MOE_FLAG_BITS == 64 ? "moe_flag_wait_64" : "moe_flag_wait_32",
+        {"rtc_kernels/parallel.cuh"},
+        "moe_flag_wait_rtc",
         {
-            stg_release_sys_u32(abort_flag, 1);
-            return;
-        }
-    }
+            {"KERNEL_KIND", "11"},
+            {"K_BITS",      MOE_FLAG_BITS == 64 ? "64" : "32"},
+        },
+        {},
+        1, 1, 1,
+        0
+    );
+    void* flag_p = (void*) flag;
+    uint64_t val = (uint64_t) value;
+    uint32_t* abort_p = (uint32_t*) abort_flag;
+    void* args[] = { &flag_p, &val, &abort_p };
+    k->launch(1, 1, 1, args, stream);
 }
+
+}  // namespace
 
 // Stream memory operations: same semantics as the flag kernels (CU_STREAM_WAIT_VALUE_GEQ is
 // documented as the cyclic comparison (int32_t)(*addr - value) >= 0, identical to the kernel's
@@ -164,7 +177,7 @@ void exl3_moe_flag_write(uintptr_t flag, int64_t value)
 #endif
         g_memops_ok.store(false, std::memory_order_relaxed);
     }
-    moe_flag_write_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value));
+    launch_moe_flag_write_rtc(at::cuda::current_device(), stream, flag, value);
 }
 
 void exl3_moe_flag_wait(uintptr_t flag, int64_t value, uintptr_t abort_flag)
@@ -188,12 +201,7 @@ void exl3_moe_flag_wait(uintptr_t flag, int64_t value, uintptr_t abort_flag)
 #endif
         g_memops_ok.store(false, std::memory_order_relaxed);
     }
-    moe_flag_wait_kernel<<<1, 1, 0, stream>>>
-    (
-        reinterpret_cast<moe_flag_t*>(flag),
-        static_cast<moe_flag_t>(value),
-        reinterpret_cast<uint32_t*>(abort_flag)
-    );
+    launch_moe_flag_wait_rtc(at::cuda::current_device(), stream, flag, value, abort_flag);
 }
 
 // ---- fused split issue / collect -----------------------------------------------------------
@@ -207,7 +215,7 @@ void exl3_moe_flag_wait(uintptr_t flag, int64_t value, uintptr_t abort_flag)
 
 namespace {
 
-inline void flag_write_on(cudaStream_t stream, uintptr_t flag, int64_t value)
+inline void flag_write_on(int device, cudaStream_t stream, uintptr_t flag, int64_t value)
 {
     MemOps& m = memops();
     if (m.resolved && g_memops_enabled.load(std::memory_order_relaxed)
@@ -220,10 +228,10 @@ inline void flag_write_on(cudaStream_t stream, uintptr_t flag, int64_t value)
 #endif
         g_memops_ok.store(false, std::memory_order_relaxed);
     }
-    moe_flag_write_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value));
+    launch_moe_flag_write_rtc(device, stream, flag, value);
 }
 
-inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uintptr_t abort_flag)
+inline void flag_wait_on(int device, cudaStream_t stream, uintptr_t flag, int64_t value, uintptr_t abort_flag)
 {
     MemOps& m = memops();
     if (m.resolved && g_memops_enabled.load(std::memory_order_relaxed)
@@ -236,8 +244,7 @@ inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uin
 #endif
         g_memops_ok.store(false, std::memory_order_relaxed);
     }
-    moe_flag_wait_kernel<<<1, 1, 0, stream>>>(
-        reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value), reinterpret_cast<uint32_t*>(abort_flag));
+    launch_moe_flag_wait_rtc(device, stream, flag, value, abort_flag);
 }
 
 } // namespace
@@ -285,10 +292,11 @@ bool exl3_moe_split_issue_fused
     store_release_u32(jobs_tail, tail + 1);
 
     const at::cuda::OptionalCUDAGuard device_guard(y.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
-    if (prev_seq) flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
+    const int dev = y.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev).stream();
+    if (prev_seq) flag_wait_on(dev, stream, consumed_flag, prev_seq, abort_flag);
     moe_split_issue(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu);
-    flag_write_on(stream, data_ready_flag, seq);
+    flag_write_on(dev, stream, data_ready_flag, seq);
     return true;
 }
 
@@ -306,12 +314,13 @@ void exl3_moe_split_collect_fused
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
-    flag_wait_on(stream, done_flag, seq, abort_flag);
+    const int dev = final_out.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev).stream();
+    flag_wait_on(dev, stream, done_flag, seq, abort_flag);
     moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho);
     // Consumption is published AFTER the readback on this same stream: the slot's next tenant
     // (possibly issuing from another device) gates on it
-    flag_write_on(stream, consumed_flag, seq);
+    flag_write_on(dev, stream, consumed_flag, seq);
 }
 
 // ---- child worker loop --------------------------------------------------------------------

@@ -566,6 +566,22 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_fs) > 0
+        # Group 3 RTC parallel collectives & MoE handoff cross-arch compile check
+        for kk, defs in (
+            (0, {}), (1, {}),
+            (2, {"K_PRODUCER": 1, "K_WIDE": 1}), (3, {"K_PRODUCER": 0, "K_WIDE": 0}),
+            (4, {}), (5, {}),
+            (6, {"K_DTYPE": 1}), (7, {"K_DTYPE": 0}),
+            (8, {"K_DTYPE": 1, "K_NRANKS": 2}), (9, {"K_DTYPE": 2, "K_NRANKS": 4}),
+            (10, {"K_BITS": 64 if rtc.is_rocm() else 32}),
+            (11, {"K_BITS": 64 if rtc.is_rocm() else 32}),
+        ):
+            img_pg = rtc.compile_files(
+                ["rtc_kernels/parallel.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_pg) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

@@ -256,6 +256,136 @@ RTC_INLINE void rtc_threadfence()
 #endif
 }
 
+RTC_INLINE void rtc_threadfence_system()
+{
+    __threadfence_system();
+}
+
+// System-scope & uncached global memory ops (cross-GPU / host pinned memory)
+RTC_INLINE void rtc_stg_wt_u32(u32* p, u32 v)
+{
+#if RTC_ROCM
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(p), "r"(v));
+#endif
+}
+
+RTC_INLINE u32 rtc_ldg_cv_u32(const u32* p)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    u32 v;
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#endif
+}
+
+RTC_INLINE uint4 rtc_ldg_cv_u128(const uint4* p)
+{
+#if RTC_ROCM
+    const u32* q = (const u32*) p;
+    return uint4{
+        rtc_ldg_cv_u32(q + 0),
+        rtc_ldg_cv_u32(q + 1),
+        rtc_ldg_cv_u32(q + 2),
+        rtc_ldg_cv_u32(q + 3)
+    };
+#else
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#endif
+}
+
+RTC_INLINE u32 rtc_ldg_acquire_sys_u32(const u32* p)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    u32 v;
+    asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#endif
+}
+
+RTC_INLINE u64 rtc_ldg_acquire_sys_u64(const u64* p)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    u64 v;
+    asm volatile("ld.global.acquire.sys.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#endif
+}
+
+RTC_INLINE void rtc_stg_release_sys_u32(u32* p, u32 v)
+{
+#if RTC_ROCM
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("st.global.release.sys.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#endif
+}
+
+RTC_INLINE void rtc_stg_release_sys_u64(u64* p, u64 v)
+{
+#if RTC_ROCM
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("st.global.release.sys.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#endif
+}
+
+RTC_INLINE u64 rtc_globaltimer_ns()
+{
+#if RTC_ROCM
+    return (u64) wall_clock64() * 10ull;
+#else
+    u64 t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+RTC_INLINE void rtc_nanosleep(u32 ns)
+{
+#if RTC_ROCM
+    (void) ns;
+    __builtin_amdgcn_s_sleep(1);
+#else
+    asm volatile("nanosleep.u32 %0;" :: "r"(ns));
+#endif
+}
+
+RTC_INLINE int rtc_popc(u32 x)
+{
+#if RTC_ROCM
+    return __builtin_popcount(x);
+#else
+    return __popc(x);
+#endif
+}
+
+RTC_INLINE int rtc_ffs(u32 x)
+{
+#if RTC_ROCM
+    return __builtin_ffs((int) x);
+#else
+    return __ffs((int) x);
+#endif
+}
+
+RTC_INLINE int rtc_nth_set_bit(u32 mask, int n)
+{
+    u32 m = mask;
+    for (int k = 1; k < n; ++k) m &= (m - 1u);
+    return rtc_ffs(m) - 1;
+}
+
 RTC_INLINE i32 rtc_atomic_add_i32(i32* ptr, i32 val)
 {
 #if RTC_ROCM
