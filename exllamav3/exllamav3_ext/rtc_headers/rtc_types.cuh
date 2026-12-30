@@ -56,12 +56,14 @@ using u32 = unsigned int;
 #if RTC_ROCM
     #define RTC_INF __builtin_inff()
     RTC_INLINE float rtc_fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
+    RTC_INLINE float rtc_fminf(float a, float b) { return __builtin_fminf(a, b); }
     RTC_INLINE float rtc_fabsf(float x)          { return __builtin_fabsf(x); }
     RTC_INLINE float rtc_int_as_float(i32 x)     { return __builtin_bit_cast(float, x); }
     RTC_INLINE i32   rtc_float_as_int(float x)   { return __builtin_bit_cast(i32, x); }
 #else
     #define RTC_INF __int_as_float(0x7f800000)
     RTC_INLINE float rtc_fmaxf(float a, float b) { return fmaxf(a, b); }
+    RTC_INLINE float rtc_fminf(float a, float b) { return fminf(a, b); }
     RTC_INLINE float rtc_fabsf(float x)          { return fabsf(x); }
     RTC_INLINE float rtc_int_as_float(i32 x)     { return __int_as_float(x); }
     RTC_INLINE i32   rtc_float_as_int(float x)   { return __float_as_int(x); }

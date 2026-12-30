@@ -446,6 +446,27 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
             arch = arch, cache_dir = cache_dir, use_cache = True,
         )
         assert len(img_qm) > 0
+        # Tier 1d-ii RTC reconstruct & hadamard cross-arch compile check
+        for kk in (0, 2, 4):
+            img_rec = rtc.compile_files(
+                ["rtc_kernels/reconstruct.cuh"],
+                defines = {"KERNEL_KIND": kk, "K_BITS": 4, "K_CB": 2, "K_HALF": 0},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_rec) > 0
+        for kk, defs in (
+            (0, {"K_PRE": 1, "K_POST": 0, "K_EVEN": 1, "K_WARPS": 8}),
+            (3, {"K_FP32": 0, "K_PRE": 1, "K_POST": 0, "K_WARPS": 8}),
+            (6, {"K_PRE": 1}),
+            (9, {"K_ACT": 0, "K_FP32": 0, "K_PRE": 1}),
+            (11, {"K_OUT_FP32": 0, "K_POST": 1, "K_WARPS": 8}),
+        ):
+            img_had = rtc.compile_files(
+                ["rtc_kernels/hadamard.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_had) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(

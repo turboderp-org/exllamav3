@@ -405,7 +405,7 @@ void quantize_tiles_frac
     TORCH_CHECK_DTYPE(temp_costs, kHalf);
     TORCH_CHECK_DTYPE(temp_edges, kShort);
     TORCH_CHECK(KA >= 1 && KA <= 3, "quantize_tiles_frac: no instance for KA = ", KA);
-    TORCH_CHECK(MASK >= 0 && MASK <= 0xFFFF, "quantize_tiles_frac: MASK must be 16 bits");
+    TORCH_CHECK(MASK == 0xAAAA, "quantize_tiles_frac: no instance for MASK = ", MASK);
     const int edges_max = 65536 >> KA;
     TORCH_CHECK_DIM(temp_costs, 3);
     TORCH_CHECK_SIZE(temp_costs, 1, 2);

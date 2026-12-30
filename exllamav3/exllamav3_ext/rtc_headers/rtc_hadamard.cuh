@@ -175,14 +175,36 @@ RTC_INLINE void rtc_had_fh_r_128_inner
     ((rtc_half4*) output_ptr)[t] = o;
 }
 
-#if !RTC_ROCM && (RTC_SM >= 800)
-// Zero-shuffle warp Tensor Core Sylvester H_128 (2 independent H_128 blocks per 256-elem warp tile).
-// Stage 1 applies H_16/4 (mag = 0.25f, exact power-of-2); Stage 2 applies H_8 (mag = 1.0f) into fp32.
+RTC_INLINE rtc_half2 rtc_shuffle_had_h2x32(rtc_half2 v, int lane_id)
+{
+    RTC_UNROLL
+    for (int i = 1; i < 32; i <<= 1)
+    {
+        rtc_half2 pv = rtc_h2_from_u32(rtc_shfl_xor(v.raw, i));
+        i32 sfm = -(i32)(i16)(lane_id & i) >> 31;
+        v.raw ^= ((u32) sfm & 0x80008000u);
+        v = rtc_h2_add(v, pv);
+    }
+    return v;
+}
+
 RTC_INLINE u32 rtc_had_pack_h2(float a, float b)
 {
     return rtc_f2_to_h2(a, b).raw;
 }
 
+RTC_INLINE uint4 rtc_had_mul_u4_h2(uint4 v, uint4 sc)
+{
+    return make_uint4(
+        rtc_h2_mul(rtc_h2_from_u32(v.x), rtc_h2_from_u32(sc.x)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.y), rtc_h2_from_u32(sc.y)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.z), rtc_h2_from_u32(sc.z)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.w), rtc_h2_from_u32(sc.w)).raw);
+}
+
+#if !RTC_ROCM && (RTC_SM >= 800)
+// Zero-shuffle warp Tensor Core Sylvester H_128 (2 independent H_128 blocks per 256-elem warp tile).
+// Stage 1 applies H_16/4 (mag = 0.25f, exact power-of-2); Stage 2 applies H_8 (mag = 1.0f) into fp32.
 RTC_INLINE float4 rtc_had_mma_m16n8k16_zero(uint2 a_ps, u32 b0, u32 b1)
 {
     float4 d;
@@ -190,6 +212,19 @@ RTC_INLINE float4 rtc_had_mma_m16n8k16_zero(uint2 a_ps, u32 b0, u32 b1)
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
         : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
         : "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.y),
+          "r"(b0), "r"(b1),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    return d;
+}
+
+RTC_INLINE float4 rtc_had_mma_m16n8k16_ab_zero(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1)
+{
+    float4 d;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+        : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
           "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
     return d;
@@ -212,15 +247,6 @@ RTC_INLINE uint2 rtc_had_sylvester_mma_ps_128(int lane)
     return make_uint2(p, s);
 }
 
-RTC_INLINE uint4 rtc_had_mul_u4_h2(uint4 v, uint4 sc)
-{
-    return make_uint4(
-        rtc_h2_mul(rtc_h2_from_u32(v.x), rtc_h2_from_u32(sc.x)).raw,
-        rtc_h2_mul(rtc_h2_from_u32(v.y), rtc_h2_from_u32(sc.y)).raw,
-        rtc_h2_mul(rtc_h2_from_u32(v.z), rtc_h2_from_u32(sc.z)).raw,
-        rtc_h2_mul(rtc_h2_from_u32(v.w), rtc_h2_from_u32(sc.w)).raw);
-}
-
 RTC_INLINE uint4 rtc_had_mma_128_tile(uint4 raw, uint2 h0_ps, uint2 h1_ps, float mma_scale)
 {
     const float4 u = rtc_had_mma_m16n8k16_zero(h0_ps, raw.x, raw.y);
@@ -232,6 +258,34 @@ RTC_INLINE uint4 rtc_had_mma_128_tile(uint4 raw, uint2 h0_ps, uint2 h1_ps, float
         rtc_had_pack_h2(b.x * mma_scale, b.y * mma_scale),
         rtc_had_pack_h2(a.z * mma_scale, a.w * mma_scale),
         rtc_had_pack_h2(b.z * mma_scale, b.w * mma_scale));
+}
+
+RTC_INLINE uint4 rtc_had_mma_128_tile_amax(
+    uint4 raw, uint2 h0_ps, uint2 h1_ps, float mma_scale, float& amax, bool valid)
+{
+    const float4 u = rtc_had_mma_m16n8k16_zero(h0_ps, raw.x, raw.y);
+    const float4 w = rtc_had_mma_m16n8k16_zero(h0_ps, raw.z, raw.w);
+    const float4 a = rtc_had_mma_m16n8k16_zero(h1_ps, rtc_had_pack_h2(u.x, u.y), rtc_had_pack_h2(w.x, w.y));
+    const float4 b = rtc_had_mma_m16n8k16_zero(h1_ps, rtc_had_pack_h2(u.z, u.w), rtc_had_pack_h2(w.z, w.w));
+    const float a0 = a.x * mma_scale;
+    const float a1 = a.y * mma_scale;
+    const float a2 = a.z * mma_scale;
+    const float a3 = a.w * mma_scale;
+    const float b0 = b.x * mma_scale;
+    const float b1 = b.y * mma_scale;
+    const float b2 = b.z * mma_scale;
+    const float b3 = b.w * mma_scale;
+    if (valid)
+    {
+        const float m0 = rtc_fmaxf(rtc_fmaxf(rtc_fabsf(a0), rtc_fabsf(a1)), rtc_fmaxf(rtc_fabsf(a2), rtc_fabsf(a3)));
+        const float m1 = rtc_fmaxf(rtc_fmaxf(rtc_fabsf(b0), rtc_fabsf(b1)), rtc_fmaxf(rtc_fabsf(b2), rtc_fabsf(b3)));
+        amax = rtc_fmaxf(amax, rtc_fmaxf(m0, m1));
+    }
+    return make_uint4(
+        rtc_had_pack_h2(a0, a1),
+        rtc_had_pack_h2(b0, b1),
+        rtc_had_pack_h2(a2, a3),
+        rtc_had_pack_h2(b2, b3));
 }
 #endif
 
