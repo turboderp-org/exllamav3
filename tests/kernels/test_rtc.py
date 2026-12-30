@@ -396,7 +396,28 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
             arch = arch, cache_dir = cache_dir, use_cache = True,
         )
         assert len(img_sq) > 0 and len(img_coop) > 0
+        # Tier 1b RTC kernels cross-arch compile check (GEMM, MGEMM, and CUDA Split-K)
+        tm, tk, tn, shs, frs = (16, 16, 256, 3, 3) if rtc.is_rocm() else (16, 32, 128, 4, 3)
+        for kk in (0, 1):
+            img_gemm = rtc.compile_files(
+                ["rtc_kernels/exl3_gemm.cuh"],
+                defines = {
+                    "KERNEL_KIND": kk, "K_BITS": 4, "K_HALF": 0, "K_C_FP32": 0, "K_CB": 2,
+                    "K_TM": tm, "K_TK": tk, "K_TN": tn, "K_SH_STAGES": shs, "K_FRAG_STAGES": frs,
+                },
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_gemm) > 0
         if not rtc.is_rocm():
+            img_sk = rtc.compile_files(
+                ["rtc_kernels/exl3_gemm.cuh"],
+                defines = {
+                    "KERNEL_KIND": 2, "K_BITS": 4, "K_HALF": 0, "K_C_FP32": 0, "K_CB": 2,
+                    "K_TN": 256, "K_KSTEP": 4, "K_SH_STAGES": 3, "K_THREADS": 128, "K_MIN_BLKS": 3,
+                },
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_sk) > 0
             img_gemv = rtc.compile_files(
                 ["rtc_kernels/exl3_gemv.cuh"],
                 defines = {"BITS": 4, "C_FP32": 0, "CB": 2, "MMODE": 0, "CFG": 0, "SMEM_STAGE": 0, "HALF": 0, "BOUND": 1},

@@ -174,3 +174,63 @@ RTC_INLINE void rtc_had_fh_r_128_inner
 
     ((rtc_half4*) output_ptr)[t] = o;
 }
+
+#if !RTC_ROCM && (RTC_SM >= 800)
+// Zero-shuffle warp Tensor Core Sylvester H_128 (2 independent H_128 blocks per 256-elem warp tile).
+// Stage 1 applies H_16/4 (mag = 0.25f, exact power-of-2); Stage 2 applies H_8 (mag = 1.0f) into fp32.
+RTC_INLINE u32 rtc_had_pack_h2(float a, float b)
+{
+    return rtc_f2_to_h2(a, b).raw;
+}
+
+RTC_INLINE float4 rtc_had_mma_m16n8k16_zero(uint2 a_ps, u32 b0, u32 b1)
+{
+    float4 d;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+        : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+        : "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.x), "r"(a_ps.y),
+          "r"(b0), "r"(b1),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    return d;
+}
+
+template <bool First>
+RTC_INLINE uint2 rtc_had_sylvester_mma_ps_128(int lane)
+{
+    constexpr float mag = First ? 0.25f : 1.0f;
+    constexpr u32 keep = First ? 0u : 4u;
+    const u32 m = (u32) lane >> 2;
+    const u32 k = ((u32) lane & 3u) << 1;
+    const u32 neg = (__popc(m & k & ~keep) & 1u) * 0x80008000u;
+    u32 p = rtc_had_pack_h2(mag, mag) ^ neg ^ ((m & 1u) << 31);
+    u32 s = p ^ 0x80008000u;
+    if constexpr (keep != 0u)
+    {
+        if ((m ^ k) & keep) p = s = 0u;
+    }
+    return make_uint2(p, s);
+}
+
+RTC_INLINE uint4 rtc_had_mul_u4_h2(uint4 v, uint4 sc)
+{
+    return make_uint4(
+        rtc_h2_mul(rtc_h2_from_u32(v.x), rtc_h2_from_u32(sc.x)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.y), rtc_h2_from_u32(sc.y)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.z), rtc_h2_from_u32(sc.z)).raw,
+        rtc_h2_mul(rtc_h2_from_u32(v.w), rtc_h2_from_u32(sc.w)).raw);
+}
+
+RTC_INLINE uint4 rtc_had_mma_128_tile(uint4 raw, uint2 h0_ps, uint2 h1_ps, float mma_scale)
+{
+    const float4 u = rtc_had_mma_m16n8k16_zero(h0_ps, raw.x, raw.y);
+    const float4 w = rtc_had_mma_m16n8k16_zero(h0_ps, raw.z, raw.w);
+    const float4 a = rtc_had_mma_m16n8k16_zero(h1_ps, rtc_had_pack_h2(u.x, u.y), rtc_had_pack_h2(w.x, w.y));
+    const float4 b = rtc_had_mma_m16n8k16_zero(h1_ps, rtc_had_pack_h2(u.z, u.w), rtc_had_pack_h2(w.z, w.w));
+    return make_uint4(
+        rtc_had_pack_h2(a.x * mma_scale, a.y * mma_scale),
+        rtc_had_pack_h2(b.x * mma_scale, b.y * mma_scale),
+        rtc_had_pack_h2(a.z * mma_scale, a.w * mma_scale),
+        rtc_had_pack_h2(b.z * mma_scale, b.w * mma_scale));
+}
+#endif

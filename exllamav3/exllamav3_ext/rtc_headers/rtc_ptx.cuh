@@ -101,7 +101,9 @@ RTC_INLINE u32 rtc_ldcs_u32(const u32* ptr)
 RTC_INLINE uint2 rtc_ldcs_u2(const uint2* ptr)
 {
 #if RTC_ROCM
-    return __builtin_nontemporal_load(ptr);
+    using u32x2 = u32 __attribute__((ext_vector_type(2)));
+    u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(ptr));
+    return uint2{v.x, v.y};
 #else
     uint2 r;
     asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
@@ -112,7 +114,9 @@ RTC_INLINE uint2 rtc_ldcs_u2(const uint2* ptr)
 RTC_INLINE uint4 rtc_ldcs_u4(const uint4* ptr)
 {
 #if RTC_ROCM
-    return __builtin_nontemporal_load(ptr);
+    using u32x4 = u32 __attribute__((ext_vector_type(4)));
+    u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
+    return uint4{v.x, v.y, v.z, v.w};
 #else
     uint4 r;
     asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -295,6 +299,16 @@ RTC_INLINE T rtc_shfl(T v, int src_lane)
 #endif
 }
 
+template <typename T>
+RTC_INLINE T rtc_shfl_down(T v, int delta)
+{
+#if RTC_ROCM
+    return __shfl_down(v, delta, 32);
+#else
+    return __shfl_down_sync(0xffffffffu, v, delta);
+#endif
+}
+
 RTC_INLINE u32 rtc_ballot(bool pred)
 {
 #if RTC_ROCM
@@ -385,28 +399,31 @@ RTC_INLINE void rtc_barrier_release(int* lock, int val, bool reset)
 }
 
 // Self-resetting 1-word sense-reversing whole-grid barrier (zero <cooperative_groups.h>).
-// Barrier word must be initialized to 0 once before first use; safe across odd or even sync
-// counts and varying gridDim.x between launches.
+// Works for 1D, 2D, and 3D grids. Barrier word must be initialized to 0 once before first use;
+// safe across odd or even sync counts and varying grid dimensions between launches.
 RTC_INLINE void rtc_grid_sync(u32* barrier)
 {
-    if (gridDim.x <= 1)
+    const u32 nblocks = (u32) gridDim.x * (u32) gridDim.y * (u32) gridDim.z;
+    if (nblocks <= 1u)
     {
         __syncthreads();
         return;
     }
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
     __syncthreads();
     if (threadIdx.x == 0)
     {
-        const u32 nb = (blockIdx.x == 0)
-            ? (0x80000000u - (u32) (gridDim.x - 1))
+        const bool is_zero = (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0);
+        const u32 nb = is_zero
+            ? (0x80000000u - (nblocks - 1u))
             : 1u;
 #if RTC_ROCM
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         u32 old = __hip_atomic_fetch_add(barrier, nb, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         u32 old_sense = old & 0x80000000u;
         while ((__hip_atomic_load(barrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & 0x80000000u) == old_sense)
             __builtin_amdgcn_s_sleep(1);
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #else
         u32 old;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n"
@@ -422,11 +439,80 @@ RTC_INLINE void rtc_grid_sync(u32* barrier)
 #endif
     }
     __syncthreads();
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#endif
 }
 
-// ---- CUDA Tensor-Core MMA (sm_75 fallback via 2x m16n8k8, sm_80+ native m16n8k16) ----------
+// Inter-block group barrier (counter + sense pair per group_id; zero <cuda/atomic>).
+RTC_INLINE void rtc_group_barrier(int group_id, int group_size, int* barrier_counters_sense)
+{
+    if (group_size <= 1)
+    {
+        __syncthreads();
+        return;
+    }
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        int* counter = barrier_counters_sense + group_id * 2;
+        int* sense   = barrier_counters_sense + group_id * 2 + 1;
+#if RTC_ROCM
+        int old_sense = __hip_atomic_load(sense, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        int old = __hip_atomic_fetch_add(counter, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (old == group_size - 1)
+        {
+            __hip_atomic_store(counter, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(sense, 1 - old_sense, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        else
+        {
+            while (__hip_atomic_load(sense, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == old_sense)
+                __builtin_amdgcn_s_sleep(1);
+        }
+#else
+        int old_sense;
+        asm volatile("ld.global.relaxed.gpu.s32 %0, [%1];\n" : "=r"(old_sense) : "l"(sense));
+        int old;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;\n" : "=r"(old) : "l"(counter) : "memory");
+        if (old == group_size - 1)
+        {
+            asm volatile("st.global.relaxed.gpu.s32 [%0], 0;\n" :: "l"(counter));
+            asm volatile("st.global.release.gpu.s32 [%0], %1;\n" :: "l"(sense), "r"(1 - old_sense) : "memory");
+        }
+        else
+        {
+            int cur;
+            do
+            {
+                asm volatile("ld.global.acquire.gpu.s32 %0, [%1];\n" : "=r"(cur) : "l"(sense) : "memory");
+                if (cur == old_sense) asm volatile("nanosleep.u32 32;\n");
+            }
+            while (cur == old_sense);
+        }
+#endif
+    }
+    __syncthreads();
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#endif
+}
+
+// ---- CUDA Tensor-Core MMA & ldmatrix (sm_75 fallback via 2x m16n8k8, sm_80+ native m16n8k16)
 
 #if !RTC_ROCM
+
+RTC_INLINE void rtc_ldsm4_raw(u32 (&a)[4], const void* smem_ptr)
+{
+    u32 smem = (u32) __cvta_generic_to_shared(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(smem)
+    );
+}
 
 RTC_INLINE void rtc_mma_m16n8k16_f32(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2])
 {
