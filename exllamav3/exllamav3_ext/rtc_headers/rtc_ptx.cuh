@@ -45,6 +45,106 @@ RTC_INLINE u32 rtc_shf_r_wrap(u32 lo, u32 hi, u32 n)
 #endif
 }
 
+RTC_INLINE u32 rtc_funnelshift_r(u32 lo, u32 hi, u32 n)
+{
+#if RTC_ROCM
+    return rtc_shf_r_wrap(lo, hi, n);
+#else
+    return __funnelshift_r(lo, hi, n);
+#endif
+}
+
+RTC_INLINE u32 rtc_fshift(u32 b, u32 a, int shift)
+{
+    u64 merged = ((u64) a << 32) | (u64) b;
+    return (u32) (merged >> shift);
+}
+
+template <int POS>
+RTC_INLINE u32 rtc_bfe16_const(u32 src)
+{
+#if RTC_ROCM
+    return (src >> POS) & 0xffffu;
+#else
+    if constexpr (POS == 0) return src & 0xffffu;
+    else if constexpr (POS == 16) return src >> 16;
+    else if constexpr (POS == 8) return __byte_perm(src, 0u, 0x7721u);
+    else
+    {
+        u32 dst;
+        asm("bfe.u32 %0, %1, %2, 16;" : "=r"(dst) : "r"(src), "n"(POS));
+        return dst;
+    }
+#endif
+}
+
+#if RTC_ROCM
+    #define RTC_FSHF_IMM(dst, lo, hi, s) ((dst) = rtc_shf_r_wrap((lo), (hi), (s)))
+    #define RTC_BFE16_IMM(dst, src, pos) ((dst) = ((src) >> (pos)) & 0xffffu)
+#else
+    #define RTC_FSHF_IMM(dst, lo, hi, s) asm("shf.r.wrap.b32 %0, %1, %2, " #s ";" : "=r"(dst) : "r"(lo), "r"(hi))
+    #define RTC_BFE16_IMM(dst, src, pos) asm("bfe.u32 %0, %1, " #pos ", 16;" : "=r"(dst) : "r"(src))
+#endif
+
+// Streaming (evict-first) and L2-coherent (L1/L0-bypassing) global loads
+RTC_INLINE u32 rtc_ldcs_u32(const u32* ptr)
+{
+#if RTC_ROCM
+    return __builtin_nontemporal_load(ptr);
+#else
+    u32 r;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(r) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE i32 rtc_ldcg_i32(const i32* ptr)
+{
+#if RTC_ROCM
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    i32 r;
+    asm("ld.global.cg.s32 %0, [%1];" : "=r"(r) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE void rtc_syncwarp()
+{
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+#else
+    __syncwarp();
+#endif
+}
+
+RTC_INLINE void rtc_threadfence()
+{
+#if RTC_ROCM
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "agent");
+#else
+    __threadfence();
+#endif
+}
+
+RTC_INLINE i32 rtc_atomic_add_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return atomicAdd(ptr, val);
+#endif
+}
+
+RTC_INLINE i32 rtc_float2int_rn(float x)
+{
+#if RTC_ROCM
+    return (i32) __builtin_rintf(x);
+#else
+    return __float2int_rn(x);
+#endif
+}
+
 // Unsigned 4x8-bit dot-product accumulate: sum_i (u8(a[i]) * u8(b[i])) + c
 RTC_INLINE u32 rtc_dp4a_uu(u32 a, u32 b, u32 c)
 {
@@ -202,6 +302,46 @@ RTC_INLINE void rtc_barrier_release(int* lock, int val, bool reset)
         asm volatile("red.relaxed.gpu.global.add.s32 [%0], %1;\n" :: "l"(lock), "r"(val));
     }
 #endif
+}
+
+// Self-resetting 1-word sense-reversing whole-grid barrier (zero <cooperative_groups.h>).
+// Barrier word must be initialized to 0 once before first use; safe across odd or even sync
+// counts and varying gridDim.x between launches.
+RTC_INLINE void rtc_grid_sync(u32* barrier)
+{
+    if (gridDim.x <= 1)
+    {
+        __syncthreads();
+        return;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        const u32 nb = (blockIdx.x == 0)
+            ? (0x80000000u - (u32) (gridDim.x - 1))
+            : 1u;
+#if RTC_ROCM
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        u32 old = __hip_atomic_fetch_add(barrier, nb, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        u32 old_sense = old & 0x80000000u;
+        while ((__hip_atomic_load(barrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & 0x80000000u) == old_sense)
+            __builtin_amdgcn_s_sleep(1);
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+        u32 old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n"
+                     : "=r"(old) : "l"(barrier), "r"(nb) : "memory");
+        u32 old_sense = old & 0x80000000u;
+        u32 cur;
+        do
+        {
+            asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n"
+                         : "=r"(cur) : "l"(barrier) : "memory");
+        }
+        while ((cur & 0x80000000u) == old_sense);
+#endif
+    }
+    __syncthreads();
 }
 
 // ---- CUDA Tensor-Core MMA (sm_75 fallback via 2x m16n8k8, sm_80+ native m16n8k16) ----------

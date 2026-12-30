@@ -18,6 +18,7 @@
 #include "../util.cuh"
 #include "../util.h"
 #include "../compat.cuh"
+#include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 
 //#define CACHEDEBUG 1
@@ -38,6 +39,7 @@ struct ExpandedCandidate
     int tag;
     int smem;
     bool non_coop;
+    bool is_rtc;
     void** kernel_args;
     float latency_penalty;
     float latency;
@@ -53,9 +55,19 @@ static inline cudaError_t launch_autotune_kernel
     void** kernel_args,
     size_t csmem,
     bool non_coop,
+    bool is_rtc,
     cudaStream_t stream
 )
 {
+    if (is_rtc)
+    {
+        const RTCKernel* k = static_cast<const RTCKernel*>(kernel);
+        if (non_coop)
+            k->launch(gx, 1, gz, kernel_args, stream, (int) csmem);
+        else
+            k->launch_cooperative(gx, 1, gz, kernel_args, stream, (int) csmem);
+        return cudaSuccess;
+    }
     if (non_coop)
         return cudaLaunchKernel(kernel, dim3(gx, 1, gz), dim3(block_dim), kernel_args, csmem, stream);
     return EXL3_COOP_LAUNCH(kernel, dim3(gx, 1, gz), block_dim, kernel_args, csmem, stream);
@@ -294,7 +306,8 @@ bool launch_from_disk_cache
             record.concurrency,
             record.tag,
             candidate.smem,
-            candidate.non_coop
+            candidate.non_coop,
+            candidate.is_rtc
         };
         #ifdef CACHEDEBUG
         printf
@@ -585,6 +598,7 @@ void measure_candidate_sample
             cargs,
             csmem,
             candidate.non_coop,
+            candidate.is_rtc,
             stream
         ));
         if (debug_autotune())
@@ -647,7 +661,7 @@ void measure_stage
         {
             size_t csmem = candidate.smem >= 0 ? (size_t) candidate.smem : smem;
             void** cargs = candidate.kernel_args ? candidate.kernel_args : kernel_args;
-            CoopKernelAutotuner::raise_smem_limit(candidate.kernel, csmem);
+            CoopKernelAutotuner::raise_smem_limit(candidate.kernel, csmem, candidate.is_rtc);
 
             // One untimed launch avoids first-use effects from contaminating the first measured round.
             cuda_check(launch_autotune_kernel
@@ -659,6 +673,7 @@ void measure_stage
                 cargs,
                 csmem,
                 candidate.non_coop,
+                candidate.is_rtc,
                 stream
             ));
             if (debug_autotune())
@@ -719,7 +734,7 @@ static void push_unique_sms
     {
         if (e.tag == base.tag && e.num_sms == num_sms && e.concurrency == concurrency) return;
     }
-    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base.smem, false, base.kernel_args, base.latency_penalty, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base.smem, false, base.is_rtc, base.kernel_args, base.latency_penalty, 0.0f, {} });
 }
 
 static void push_unique_ksplit
@@ -737,7 +752,7 @@ static void push_unique_ksplit
     {
         if (e.tag == base.tag && e.num_sms == gx && e.concurrency == ksplit) return;
     }
-    out.push_back({ base.kernel, base.block_dim, gx, ksplit, base.tag, base.smem, true, base.kernel_args, base.latency_penalty, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, gx, ksplit, base.tag, base.smem, true, base.is_rtc, base.kernel_args, base.latency_penalty, 0.0f, {} });
 }
 
 static void push_unique_fixed
@@ -752,7 +767,7 @@ static void push_unique_fixed
     {
         if (e.tag == base.tag && e.num_sms == gx && e.concurrency == 1) return;
     }
-    out.push_back({ base.kernel, base.block_dim, gx, 1, base.tag, base.smem, base.non_coop, base.kernel_args, base.latency_penalty, 0.0f, {} });
+    out.push_back({ base.kernel, base.block_dim, gx, 1, base.tag, base.smem, base.non_coop, base.is_rtc, base.kernel_args, base.latency_penalty, 0.0f, {} });
 }
 
 // Structural grid candidates for one shape: instead of stepping num_sms by 2 across the whole GPU,
@@ -1044,10 +1059,15 @@ CoopAutotuneLaunch tune
     cuda_check(cudaEventDestroy(end));
 
     const ExpandedCandidate& best = candidates[0];
-    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag, best.smem, best.non_coop };
+    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag, best.smem, best.non_coop, best.is_rtc };
 }
 
 }  // namespace
+
+void* CoopAutotuneLaunch::graph_handle() const
+{
+    return is_rtc ? static_cast<const RTCKernel*>(kernel)->handle() : kernel;
+}
 
 void CoopKernelAutotuner::register_ro_tensor(const at::Tensor& tensor)
 {
@@ -1100,9 +1120,15 @@ void CoopKernelAutotuner::register_ro_tensor(const at::Tensor& tensor)
 // The attribute is a single value per kernel and the last write wins, while one kernel can launch with
 // different requests (ROCm sizes the request per call, exl3_gemm.cu). The limit is only ever raised, so
 // every size a kernel has launched with stays valid, also for launches replayed from a graph
-void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem)
+void CoopKernelAutotuner::raise_smem_limit(void* kernel, size_t smem, bool is_rtc)
 {
     if (smem == 0) return;
+
+    if (is_rtc)
+    {
+        static_cast<const RTCKernel*>(kernel)->set_max_dynamic_smem(smem);
+        return;
+    }
 
     int device;
     cuda_check(cudaGetDevice(&device));
@@ -1146,7 +1172,7 @@ void CoopKernelAutotuner::launch_selected
 )
 {
     size_t csmem = launch_config.smem >= 0 ? (size_t) launch_config.smem : smem;
-    raise_smem_limit(launch_config.kernel, csmem);
+    raise_smem_limit(launch_config.kernel, csmem, launch_config.is_rtc);
     cuda_check(launch_autotune_kernel
     (
         launch_config.kernel,
@@ -1156,6 +1182,7 @@ void CoopKernelAutotuner::launch_selected
         kernel_args,
         csmem,
         launch_config.non_coop,
+        launch_config.is_rtc,
         stream
     ));
 }

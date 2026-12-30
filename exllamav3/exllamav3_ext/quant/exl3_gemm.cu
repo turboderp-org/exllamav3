@@ -10,6 +10,7 @@ namespace cg = cooperative_groups;
 #include "exl3_gemm_kernel.cuh"      // selects the backend's inner and shape table (CUDA MMA / RDNA WMMA)
 #include "bits_k.cuh"
 #include "exl3_devctx.cuh"
+#include "exl3_gemm_contract.cuh"
 #include "exl3_gemv.cuh"
 #include "exl3_gemv_int8.cuh"
 #if !defined(USE_ROCM)
@@ -159,37 +160,20 @@ int exl3_gemm_gr
     const at::cuda::OptionalCUDAGuard device_guard(A.device());
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
-    TORCH_CHECK_DIM(B, 3);
-    // The kernel takes B's row pitch from its shape, not its strides, so a strided view (e.g. a column slice of
-    // a wider B) passes the shape checks and reads the wrong tiles
-    TORCH_CHECK(B.is_contiguous(), "exl3_gemm: B must be contiguous");
-    TORCH_CHECK_SHAPES(A, -1, B, 0, 16);
-    TORCH_CHECK_SHAPES(C, -1, B, 1, 16);
-    // TORCH_CHECK_SHAPES(A, 0, C, 0, 1);
-    TORCH_CHECK_DTYPE(A, kHalf);
-    TORCH_CHECK_DTYPE(B, kShort);
-    bool c_fp32 = C.dtype() == at::kFloat;
-    if (!c_fp32) TORCH_CHECK_DTYPE(C, kHalf);
-
-    // Get SU, optionally
-    const half* suh_ptr = (const half*) OPTPTR(suh);
-    half* A_had_ptr = nullptr;
-    if (suh_ptr)
+    // Optional explicit backend override via EXL3_GEMM_BACKEND (testing / debugging)
+    if (force_shape_idx <= 0 && force_num_sms <= 0)
     {
-        // TORCH_CHECK_SHAPES(suh.value(), 0, A, 1, 1);
-        A_had_ptr = (half*) OPTPTR(A_had);
-        // TORCH_CHECK(A_had_ptr, "Must supply A_had with suh");
-        // TORCH_CHECK_SHAPES_FULL(A_had.value(), A);
+        if (const char* env_backend = std::getenv("EXL3_GEMM_BACKEND"); env_backend && env_backend[0])
+            return exl3_gemm_run_backend_gr(env_backend, A, B, C, suh, A_had, svh, mcg, mul1, graph);
     }
 
-    // Get SV, optionally
-    const half* svh_ptr = (const half*) OPTPTR(svh);
-    // if (svh_ptr)
-        // TORCH_CHECK_SHAPES(svh.value(), 0, B, 1, 16);
+    GemmSpec spec = validate_gemm_contract("exl3_gemm", A, B, C, suh, A_had, svh, mcg, mul1, false);
+    const bool c_fp32 = spec.c_fp32;
+    const half* suh_ptr = spec.suh_ptr;
+    half* A_had_ptr = spec.A_had_ptr;
+    const half* svh_ptr = spec.svh_ptr;
+    const int device = spec.device;
 
-    // Device properties
-    int device;
-    cudaGetDevice(&device);
     int num_sms = force_num_sms ? force_num_sms : DevCtx::instance().get_num_sms(device);
 #if defined(USE_ROCM)
     // ROCm launches the grid-synchronizing kernels as plain kernels (coop_autotune.cuh), so a forced grid larger
@@ -202,31 +186,18 @@ int exl3_gemm_gr
     // request would fail the launch there. Ask for what this device actually permits.
     int smem_max = DevCtx::instance().get_smem_request(device);
 
-    // Dispatch. 16 * K uint16 per tile for integer K; half-integer bitrates (K + 0.5, mul1 only) carry 16 * K + 8
-    const int tile_u16 = B.size(2);
-    const bool half_k = (tile_u16 % 16) != 0;
-    int K = tile_u16 / 16;
-    TORCH_CHECK(!half_k || (tile_u16 % 16 == 8 && mul1), "exl3_gemm: half-integer bitrates require the mul1 codebook");
-    TORCH_CHECK(K >= 1 && K <= 8, "exl3_gemm: trellis tile width must encode 1..8 bits per weight");
-    const half* A_ptr = (const half*) A.data_ptr();
-    const uint16_t* B_ptr = (const uint16_t*) B.data_ptr();
-    void* C_ptr = (void*) C.data_ptr();
-
-    int size_m = 1;
-    int dim = A.dim();
-    for (int d = 0; d < dim - 1; ++d) size_m *= A.size(d);
-    int size_k = A.size(-1);
-    int size_n = B.size(1) * 16;
-    TORCH_CHECK(C.numel() >= (int64_t) size_m * size_n, "exl3_gemm: C must hold one output row per row of A");
-
-    // Select kernel
-    TORCH_CHECK(!(mcg && mul1), "Specified both mcg and mul1")
-    int cb = 0;
-    if (mcg) cb = 1;
-    if (mul1) cb = 2;
+    const bool half_k = spec.half_k;
+    const int K = spec.K;
+    const half* A_ptr = spec.A_ptr;
+    const uint16_t* B_ptr = spec.B_ptr;
+    void* C_ptr = spec.C_ptr;
+    int size_m = spec.size_m;
+    int size_k = spec.size_k;
+    int size_n = spec.size_n;
+    const int cb = spec.cb;
 
     // No rows or no output columns: nothing to compute. Empty reduction (k = 0): the product is zero
-    if (!size_m || !size_n) return 0;
+    if (spec.is_empty()) return 0;
     if (!size_k)
     {
         cuda_check(cudaMemsetAsync(C_ptr, 0, (size_t) size_m * size_n * C.element_size(), stream));
@@ -427,7 +398,7 @@ int exl3_gemm_gr
             }
 #endif
             CoopKernelAutotuner::launch_selected(cfg, kernelArgs, smem_max, stream);
-            add_graph_args((void*) cfg.kernel);
+            add_graph_args(cfg.graph_handle());
         };
 
         CoopAutotuneLaunch tuned;
@@ -498,10 +469,11 @@ int exl3_gemm_gr
             void* gemv_kernel = nullptr;
             int gemv_block_dim = 0;
             int gemv_grid = 0;
+            bool gemv_is_rtc = false;
             if (exl3_gemv_get_candidate(
                 size_m, size_k, size_n, K, half_k, cb, c_fp32,
                 suh_ptr && A_had_ptr && svh_ptr, device,
-                &gemv_kernel, &gemv_block_dim, &gemv_grid))
+                &gemv_kernel, &gemv_block_dim, &gemv_grid, &gemv_is_rtc))
             {
                 candidates.push_back
                 ({
@@ -516,7 +488,10 @@ int exl3_gemm_gr
                     false,
                     0,
                     0,
-                    true
+                    true,
+                    nullptr,
+                    1.0f,
+                    gemv_is_rtc
                 });
             }
         }
@@ -627,7 +602,8 @@ int exl3_gemm_gr
                 1,
                 true,
                 int8_args,
-                int8_cand.lossy ? 1.01f : 1.0f
+                int8_cand.lossy ? 1.01f : 1.0f,
+                int8_cand.is_rtc
             });
         }
 #endif
@@ -738,6 +714,287 @@ int exl3_gemm
         force_num_sms,
         nullptr
     );
+}
+
+std::vector<std::string> exl3_gemm_list_backends
+(
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const c10::optional<at::Tensor>& suh,
+    const c10::optional<at::Tensor>& A_had,
+    const c10::optional<at::Tensor>& svh,
+    bool mcg,
+    bool mul1
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    GemmSpec spec = validate_gemm_contract("exl3_gemm_list_backends", A, B, C, suh, A_had, svh, mcg, mul1, false);
+    std::vector<std::string> out;
+    if (spec.is_empty() || spec.size_k == 0) return out;
+
+    const int smem_max = DevCtx::instance().get_smem_request(spec.device);
+
+    // Regular cooperative GEMM
+    for (int s = 1; s <= EXL3_GEMM_NUM_SHAPES; ++s)
+    {
+        if (exl3_gemm_shape_compat(s, spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k) &&
+            get_gemm_kernel_ptr(spec.K, s, spec.c_fp32, spec.cb, spec.half_k) != nullptr)
+        {
+            out.push_back("gemm_regular");
+            break;
+        }
+    }
+
+#if !defined(USE_ROCM)
+    // Split-K non-coop GEMM
+    if (spec.size_m <= 16 && (spec.size_k % 128) == 0 && spec.suh_ptr && spec.svh_ptr)
+    {
+        for (int sk_idx = 1; sk_idx <= EXL3_SPLITK_NUM_SHAPES; ++sk_idx)
+        {
+            int tn = exl3_splitk_tilesize_n[sk_idx];
+            if (spec.size_n % tn != 0) continue;
+            if (exl3_splitk_shape_smem(sk_idx, spec.K, spec.half_k) > smem_max) continue;
+            if (spec.size_n / tn > MAX_TILES_C) continue;
+            if (get_splitk_kernel_ptr(spec.K, sk_idx, spec.c_fp32, spec.cb, spec.half_k) != nullptr)
+            {
+                out.push_back("splitk");
+                break;
+            }
+        }
+    }
+
+    // QTIP-style small-m GEMV (RTC)
+    if (spec.has_had() && spec.size_m <= 8 && (spec.size_k % 128) == 0 && (spec.size_n % 128) == 0)
+    {
+        bool k_ok = spec.half_k ? (spec.K >= 1 && spec.K <= 3 && spec.cb == 2)
+                                : (spec.K >= 2 && spec.K <= 4 && (spec.K == 4 || spec.cb != 0));
+        if (k_ok) out.push_back("gemv");
+    }
+
+    // FP32-exact mul1 GEMV
+    if (spec.size_m == 1)
+    {
+        GemvFp32Candidate fp32_cand;
+        if (exl3_gemv_fp32_get_candidate(
+            spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k, spec.cb, spec.c_fp32,
+            spec.suh_ptr != nullptr, spec.svh_ptr != nullptr, spec.device, &fp32_cand))
+        {
+            out.push_back("gemv_fp32");
+        }
+    }
+#endif
+
+    // Fused int8-activation GEMV (RTC, CUDA & ROCm): sq (K <= 6 / half 1..3) and coop (K <= 8 / half 1..3)
+    if (spec.cb == 2 && spec.has_had() && (spec.size_n % 256) == 0 && (spec.size_k % 128) == 0 &&
+        DevCtx::instance().get_smem_max(spec.device) >= 80 * 1024)
+    {
+        if (spec.size_m <= 2 && (spec.half_k ? (spec.K >= 1 && spec.K <= 3) : (spec.K >= 1 && spec.K <= 6)))
+        {
+            out.push_back("gemv_int8_sq");
+            out.push_back("gemv_int8_sq_res");
+        }
+        if (spec.half_k ? (spec.K >= 1 && spec.K <= 3) : (spec.K >= 1 && spec.K <= 8))
+        {
+            out.push_back("gemv_int8_coop");
+            out.push_back("gemv_int8_coop_res");
+        }
+    }
+
+    return out;
+}
+
+int exl3_gemm_run_backend_gr
+(
+    const std::string& backend,
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const c10::optional<at::Tensor>& suh,
+    const c10::optional<at::Tensor>& A_had,
+    const c10::optional<at::Tensor>& svh,
+    bool mcg,
+    bool mul1,
+    Graph* graph
+)
+{
+    if (backend == "auto")
+        return exl3_gemm_gr(A, B, C, suh, A_had, svh, 0, mcg, mul1, 0, graph);
+
+    const at::cuda::OptionalCUDAGuard device_guard(A.device());
+    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+    GemmSpec spec = validate_gemm_contract("exl3_gemm_run_backend", A, B, C, suh, A_had, svh, mcg, mul1, false);
+    if (spec.is_empty()) return 0;
+    if (!spec.size_k)
+    {
+        cuda_check(cudaMemsetAsync(spec.C_ptr, 0, (size_t) spec.size_m * spec.size_n * C.element_size(), stream));
+        return 0;
+    }
+
+    int* locks = DevCtx::instance().get_locks(spec.device);
+    void* kernelArgs[] =
+    {
+        (void*) &spec.A_ptr,
+        (void*) &spec.B_ptr,
+        (void*) &spec.C_ptr,
+        (void*) &spec.size_m,
+        (void*) &spec.size_k,
+        (void*) &spec.size_n,
+        (void*) &locks,
+        (void*) &spec.suh_ptr,
+        (void*) &spec.A_had_ptr,
+        (void*) &spec.svh_ptr
+    };
+    auto add_graph_args = [&](void* kernel_ptr)
+    {
+        if (graph)
+        {
+            graph->record_param(kernel_ptr, GP_gemm_A, 0);
+            graph->record_param(kernel_ptr, GP_gemm_B_trellis, 1);
+            graph->record_param(kernel_ptr, GP_gemm_C, 2);
+            graph->record_param(kernel_ptr, GP_gemm_B_suh, 7);
+            graph->record_param(kernel_ptr, GP_gemm_A_had, 8);
+            graph->record_param(kernel_ptr, GP_gemm_B_svh, 9);
+            graph->record_param(kernel_ptr, GP_end, 0);
+        }
+    };
+
+    if (backend == "gemm_regular")
+    {
+        for (int s = 1; s <= EXL3_GEMM_NUM_SHAPES; ++s)
+        {
+            if (exl3_gemm_shape_compat(s, spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k) &&
+                get_gemm_kernel_ptr(spec.K, s, spec.c_fp32, spec.cb, spec.half_k) != nullptr)
+            {
+                return exl3_gemm_gr(A, B, C, suh, A_had, svh, s, mcg, mul1, 0, graph);
+            }
+        }
+        TORCH_CHECK(false, "exl3_gemm_run_backend: gemm_regular is not eligible for this shape");
+    }
+
+#if !defined(USE_ROCM)
+    if (backend == "splitk")
+    {
+        int smem_max = DevCtx::instance().get_smem_request(spec.device);
+        for (int sk_idx = 1; sk_idx <= EXL3_SPLITK_NUM_SHAPES; ++sk_idx)
+        {
+            int tn = exl3_splitk_tilesize_n[sk_idx];
+            if (spec.size_n % tn != 0) continue;
+            if (exl3_splitk_shape_smem(sk_idx, spec.K, spec.half_k) > smem_max) continue;
+            if (spec.size_n / tn > MAX_TILES_C) continue;
+            if (get_splitk_kernel_ptr(spec.K, sk_idx, spec.c_fp32, spec.cb, spec.half_k) != nullptr)
+                return exl3_gemm_gr(A, B, C, suh, A_had, svh, EXL3_SPLITK_TAG_BASE + sk_idx, mcg, mul1, 0, graph);
+        }
+        TORCH_CHECK(false, "exl3_gemm_run_backend: splitk is not eligible for this shape");
+    }
+
+    if (backend == "gemv")
+    {
+        void* handle = nullptr;
+        bool ok = exl3_gemv_try_launch(
+            kernelArgs, spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k, spec.cb, spec.c_fp32,
+            spec.has_had(), spec.device, stream, &handle, true);
+        TORCH_CHECK(ok, "exl3_gemm_run_backend: gemv is not eligible for this shape");
+        add_graph_args(handle);
+        cuda_check(cudaPeekAtLastError());
+        return 90;
+    }
+
+    if (backend == "gemv_fp32")
+    {
+        bool ok = exl3_gemv_fp32_try_launch(
+            spec.A_ptr, spec.B_ptr, spec.C_ptr, spec.suh_ptr, spec.A_had_ptr, spec.svh_ptr,
+            spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k, spec.cb, spec.c_fp32,
+            spec.device, stream, graph);
+        TORCH_CHECK(ok, "exl3_gemm_run_backend: gemv_fp32 is not eligible for this shape");
+        cuda_check(cudaPeekAtLastError());
+        return 94;
+    }
+#endif
+
+    if (backend == "gemv_int8_sq" || backend == "gemv_int8_sq_res" ||
+        backend == "gemv_int8_coop" || backend == "gemv_int8_coop_res")
+    {
+        bool force_coop = (backend == "gemv_int8_coop" || backend == "gemv_int8_coop_res");
+        bool residual = (backend == "gemv_int8_sq_res" || backend == "gemv_int8_coop_res");
+        GemvInt8Candidate cand;
+        bool ok = exl3_gemv_int8_get_variant(
+            spec.size_m, spec.size_k, spec.size_n, spec.K, spec.half_k, spec.cb == 2,
+            spec.c_fp32, spec.has_had(), force_coop, residual, spec.device, &cand);
+        TORCH_CHECK(ok, "exl3_gemm_run_backend: ", backend, " is not eligible for this shape");
+        exl3_gemv_int8_launch_tuned(
+            cand.kernel, cand.grid, cand.block_dim, cand.smem, cand.tag, cand.non_coop,
+            spec.A_ptr, spec.B_ptr, spec.C_ptr, spec.size_m, spec.size_k, spec.size_n,
+            spec.suh_ptr, spec.A_had_ptr, spec.svh_ptr, spec.device, stream, graph);
+        cuda_check(cudaPeekAtLastError());
+        return cand.tag;
+    }
+
+    TORCH_CHECK(false, "exl3_gemm_run_backend: unknown backend '", backend, "'");
+}
+
+int exl3_gemm_run_backend
+(
+    const std::string& backend,
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const c10::optional<at::Tensor>& suh,
+    const c10::optional<at::Tensor>& A_had,
+    const c10::optional<at::Tensor>& svh,
+    bool mcg,
+    bool mul1
+)
+{
+    return exl3_gemm_run_backend_gr(backend, A, B, C, suh, A_had, svh, mcg, mul1, nullptr);
+}
+
+int exl3_gemm_test_graph_replay
+(
+    const std::string& backend,
+    const at::Tensor& A0,
+    const at::Tensor& B0,
+    at::Tensor& C0,
+    const c10::optional<at::Tensor>& suh0,
+    const c10::optional<at::Tensor>& A_had0,
+    const c10::optional<at::Tensor>& svh0,
+    const at::Tensor& A1,
+    const at::Tensor& B1,
+    at::Tensor& C1,
+    const c10::optional<at::Tensor>& suh1,
+    const c10::optional<at::Tensor>& A_had1,
+    const c10::optional<at::Tensor>& svh1,
+    bool mcg,
+    bool mul1
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(A0.device());
+    // Warm up outside capture so RTC compilation, autotuning, and workspace init complete first
+    int tag = exl3_gemm_run_backend_gr(backend, A0, B0, C0, suh0, A_had0, svh0, mcg, mul1, nullptr);
+    cuda_check(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()));
+
+    Graph g;
+    g.disabled = false;
+    {
+        GraphCapture cap(g);
+        tag = exl3_gemm_run_backend_gr(backend, A0, B0, C0, suh0, A_had0, svh0, mcg, mul1, &g);
+        cap.finish();
+    }
+
+    std::vector<PPTR> params;
+    params.emplace_back(GP_gemm_A, (void*) A1.data_ptr());
+    params.emplace_back(GP_gemm_B_trellis, (void*) B1.data_ptr());
+    params.emplace_back(GP_gemm_C, (void*) C1.data_ptr());
+    if (suh1.has_value())   params.emplace_back(GP_gemm_B_suh, (void*) suh1->data_ptr());
+    if (A_had1.has_value()) params.emplace_back(GP_gemm_A_had, (void*) A_had1->data_ptr());
+    if (svh1.has_value())   params.emplace_back(GP_gemm_B_svh, (void*) svh1->data_ptr());
+    params.emplace_back(GP_end, nullptr);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    g.launch(params, stream);
+    cuda_check(cudaPeekAtLastError());
+    return tag;
 }
 
 /*

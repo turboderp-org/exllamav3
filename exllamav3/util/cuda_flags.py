@@ -48,7 +48,7 @@ HIP_EXCLUDED_SOURCES = {
     "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
     "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
     # Replaced on ROCm by an implementation of the same interface under rocm/
-    "exl3_gemv.cu",         # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)
+    "exl3_gemv.cpp",        # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)
     # The GEMM kernel map, MoE host, comp units and MoE instance units are shared: the kernel headers select
     # the backend's inner (quant/exl3_gemm_kernel.cuh, quant/comp_units/exl3_moe_inst_common.cuh) and the
     # shape table / dispatch carry USE_ROCM arms. The M-tiled MoE instances exist for the CUDA kernel only

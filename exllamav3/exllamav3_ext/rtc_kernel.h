@@ -1,16 +1,17 @@
 #pragma once
 
-#include <ATen/Tensor.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-namespace py = pybind11;
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+#if defined(PYBIND11_VERSION_MAJOR)
+namespace py = pybind11;
+#endif
 
 // Runtime-compiled (NVRTC / hipRTC) kernel loaded via the CUDA/HIP Driver API.
 //
@@ -32,19 +33,27 @@ struct RTCKernel
     int block_z = 1;
     int shared_bytes = 0;
     mutable int cached_occ = -1;
+    mutable size_t max_smem_set = 0;
 
     RTCKernel(const void* image_data, size_t image_size, std::string name,
               int bx, int by, int bz, int shared_bytes);
+#if defined(PYBIND11_VERSION_MAJOR)
     RTCKernel(py::bytes image, std::string name, int bx, int by, int bz, int shared_bytes);
+#endif
     ~RTCKernel();
 
     RTCKernel(const RTCKernel&) = delete;
     RTCKernel& operator=(const RTCKernel&) = delete;
 
+    // Raise dynamic shared memory limit (and carveout on first raise) on this function.
+    void set_max_dynamic_smem(size_t smem) const;
+
     // Zero-allocation C++ launch: arg_ptrs[i] points to the i-th kernel parameter value.
+    CUresult try_launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override = -1) const;
     void launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override = -1) const;
 
     // Cooperative grid launch (on ROCm, launches as a normal kernel sized to resident occupancy).
+    CUresult try_launch_cooperative(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override = -1) const;
     void launch_cooperative(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override = -1) const;
 
     // Maximum active blocks per SM/CU for this kernel's block_dim and shared_bytes.
@@ -52,8 +61,10 @@ struct RTCKernel
 
     void* handle() const { return (void*) fn; }
 
+#if defined(PYBIND11_VERSION_MAJOR)
     // Python convenience launcher for unit tests: accepts Tensor, int, float args.
     void launch_py(std::tuple<int, int, int> grid, py::sequence args, int shared_override = -1) const;
+#endif
 };
 
 // C++ lookup-or-compile cache backed by exllamav3.util.rtc.compile_for_cpp on cold misses only.
@@ -73,6 +84,7 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
 void rtc_clear_cpp_cache();
 size_t rtc_cpp_cache_size();
 
+#if defined(PYBIND11_VERSION_MAJOR)
 // Unit-test helper: captures `kernel` into a Graph with `init_args`, records `patch_indices`
 // (slot indices in `init_args` that are Tensor pointers), and replays with `replay_args`.
 void rtc_test_graph_replay
@@ -84,3 +96,4 @@ void rtc_test_graph_replay
     const std::vector<int>& patch_indices,
     int shared_override = -1
 );
+#endif

@@ -94,6 +94,7 @@ union half_uint16
     __device__ half_uint16() : as_uint16(0) {}
 };
 
+#ifndef cuda_check
 // Raise (with a Python stack trace) rather than exit: every entry point is a Python binding. A
 // non-sticky error is consumed first, so a caller that catches the exception doesn't see the same
 // error again from the next unrelated CUDA call
@@ -106,6 +107,7 @@ inline void gpu_assert(cudaError_t code, const char *file, int line)
         TORCH_CHECK(false, "CUDA error: ", cudaGetErrorString(code), " (", file, ":", line, ")");
     }
 }
+#endif
 
 inline const char* cublasGetErrorString(cublasStatus_t status) {
     switch (status) {

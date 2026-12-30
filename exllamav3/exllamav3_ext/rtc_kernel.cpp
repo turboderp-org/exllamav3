@@ -28,7 +28,7 @@ void init_rtc_kernel(RTCKernel& k, const void* image_data, size_t image_size)
     cuda_check_drv(drv.module_get_function(&k.fn, k.mod, k.name.c_str()));
 #if !defined(USE_ROCM)
     if (k.shared_bytes > 48 * 1024)
-        cuda_check_drv(drv.func_set_attribute(k.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.shared_bytes));
+        k.set_max_dynamic_smem((size_t) k.shared_bytes);
 #endif
 }
 
@@ -120,40 +120,60 @@ RTCKernel::~RTCKernel()
     if (mod) CudaDrv::instance().module_unload(mod);
 }
 
-void RTCKernel::launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
+void RTCKernel::set_max_dynamic_smem(size_t smem) const
+{
+#if !defined(USE_ROCM)
+    if (smem == 0 || smem <= max_smem_set) return;
+    const CudaDrv& drv = CudaDrv::instance();
+    cuda_check_drv(drv.func_set_attribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int) smem));
+    if (max_smem_set == 0)
+        cuda_check_drv(drv.func_set_attribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100));
+    max_smem_set = smem;
+#else
+    (void) smem;
+#endif
+}
+
+CUresult RTCKernel::try_launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
 {
     const int sb = shared_override >= 0 ? shared_override : shared_bytes;
-    cuda_check_drv(
-        CudaDrv::instance().launch_kernel(
-            fn,
-            (unsigned int) gx, (unsigned int) gy, (unsigned int) gz,
-            (unsigned int) block_x, (unsigned int) block_y, (unsigned int) block_z,
-            (unsigned int) sb,
-            stream,
-            arg_ptrs,
-            nullptr
-        )
+    return CudaDrv::instance().launch_kernel(
+        fn,
+        (unsigned int) gx, (unsigned int) gy, (unsigned int) gz,
+        (unsigned int) block_x, (unsigned int) block_y, (unsigned int) block_z,
+        (unsigned int) sb,
+        stream,
+        arg_ptrs,
+        nullptr
     );
 }
 
-void RTCKernel::launch_cooperative(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
+void RTCKernel::launch(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
+{
+    cuda_check_drv(try_launch(gx, gy, gz, arg_ptrs, stream, shared_override));
+}
+
+CUresult RTCKernel::try_launch_cooperative(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
 {
     const int sb = shared_override >= 0 ? shared_override : shared_bytes;
 #if defined(USE_ROCM)
     // ROCm launches grid-synchronizing kernels as regular kernels sized to resident occupancy
-    launch(gx, gy, gz, arg_ptrs, stream, sb);
+    return try_launch(gx, gy, gz, arg_ptrs, stream, sb);
 #else
-    cuda_check_drv(
-        CudaDrv::instance().launch_cooperative_kernel(
-            fn,
-            (unsigned int) gx, (unsigned int) gy, (unsigned int) gz,
-            (unsigned int) block_x, (unsigned int) block_y, (unsigned int) block_z,
-            (unsigned int) sb,
-            stream,
-            arg_ptrs
-        )
+    return CudaDrv::instance().launch_cooperative_kernel(
+        fn,
+        (unsigned int) gx, (unsigned int) gy, (unsigned int) gz,
+        (unsigned int) block_x, (unsigned int) block_y, (unsigned int) block_z,
+        (unsigned int) sb,
+        stream,
+        arg_ptrs
     );
 #endif
+}
+
+void RTCKernel::launch_cooperative(int gx, int gy, int gz, void** arg_ptrs, cudaStream_t stream, int shared_override) const
+{
+    cuda_check_drv(try_launch_cooperative(gx, gy, gz, arg_ptrs, stream, shared_override));
 }
 
 int RTCKernel::max_active_blocks_per_sm(int shared_override) const

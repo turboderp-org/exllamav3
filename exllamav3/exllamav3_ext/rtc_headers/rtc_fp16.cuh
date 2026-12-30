@@ -16,8 +16,15 @@ struct alignas(4) rtc_half2
     u32 raw;
 };
 
+struct alignas(8) rtc_half4
+{
+    rtc_half2 x;
+    rtc_half2 y;
+};
+
 static_assert(sizeof(rtc_half) == 2 && alignof(rtc_half) == 2, "rtc_half layout");
 static_assert(sizeof(rtc_half2) == 4 && alignof(rtc_half2) == 4, "rtc_half2 layout");
+static_assert(sizeof(rtc_half4) == 8 && alignof(rtc_half4) == 8, "rtc_half4 layout");
 
 RTC_INLINE rtc_half  rtc_h_from_u16(u16 bits)   { return rtc_half{bits}; }
 RTC_INLINE u16       rtc_u16_from_h(rtc_half h) { return h.raw; }
@@ -179,6 +186,9 @@ RTC_INLINE rtc_half2 rtc_h2_fma(rtc_half2 a, rtc_half2 b, rtc_half2 c)
 #endif
 
 // ---- Portable BF16 <-> FP32 (works on sm_75+ and all ROCm targets) -------------------------
+
+RTC_INLINE float rtc_h2_lo_f(rtc_half2 h) { return rtc_h_to_f(rtc_h2_lo(h)); }
+RTC_INLINE float rtc_h2_hi_f(rtc_half2 h) { return rtc_h_to_f(rtc_h2_hi(h)); }
 
 RTC_INLINE float rtc_bf16_to_f(u16 bits)
 {

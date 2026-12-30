@@ -1,6 +1,20 @@
 #pragma once
 
 #include <chrono>
+#include <cuda_runtime.h>
+#include <c10/util/Exception.h>
+
+#ifndef cuda_check
+inline void gpu_assert(cudaError_t code, const char *file, int line)
+{
+    if (code != cudaSuccess)
+    {
+        cudaGetLastError();
+        TORCH_CHECK(false, "CUDA error: ", cudaGetErrorString(code), " (", file, ":", line, ")");
+    }
+}
+#define cuda_check(ans) { gpu_assert((ans), __FILE__, __LINE__); }
+#endif
 
 #define CEIL_DIVIDE(x, size) (((x) + (size) - 1) / (size))
 #define MIN(x, y) ((x) < (y) ? (x) : (y))

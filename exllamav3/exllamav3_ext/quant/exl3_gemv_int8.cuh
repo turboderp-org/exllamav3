@@ -6,11 +6,11 @@
 #include "../graph.cuh"
 
 // Fused int8-activation GEMV for mul1 (cb 2) tensors: single launch covering input Hadamard,
-// activation quantization, dp4a GEMV and output Hadamard. EXL3_INT8_GEMV=2 (default on CUDA) is
-// the plain int8 mode (competes inside CoopKernelAutotuner at m == 1), =1 the error-feedback
-// residual mode (~15-16 bit effective activation precision), =0 disables the path, =3 forces
-// plain int8 ahead of the autotuner at m == 1. Tensors outside the mul1 codebook are unaffected.
-// See benchmarks/exl3_m1_bench (variants 15-18) for derivation, microbenchmarks and profiling.
+// activation quantization, dp4a GEMV and output Hadamard, compiled at runtime via NVRTC/hipRTC
+// from rtc_kernels/exl3_gemv_int8.cuh.
+// EXL3_INT8_GEMV=2 (default on CUDA) is the plain int8 mode (competes inside CoopKernelAutotuner
+// at m == 1), =1 the error-feedback residual mode (~15-16 bit effective activation precision),
+// =0 disables the path, =3 forces plain int8 ahead of the autotuner at m == 1.
 
 int exl3_gemv_int8_mode();
 bool exl3_gemv_int8_enabled();
@@ -30,6 +30,7 @@ struct GemvInt8Candidate
     int tag = 0;            // 95 = sq (non_coop), 96 = coop
     bool non_coop = false;
     bool lossy = false;     // true for plain int8 (mode >= 2), false for residual (mode == 1)
+    bool is_rtc = true;
 };
 
 bool exl3_gemv_int8_get_candidate
@@ -42,6 +43,23 @@ bool exl3_gemv_int8_get_candidate
     bool mul1,
     bool c_fp32,
     bool has_had,
+    int device,
+    GemvInt8Candidate* out
+);
+
+// Explicit variant query for test harness / backend registry (force_coop=false -> sq, true -> coop)
+bool exl3_gemv_int8_get_variant
+(
+    int size_m,
+    int size_k,
+    int size_n,
+    int K,
+    bool half_k,
+    bool mul1,
+    bool c_fp32,
+    bool has_had,
+    bool force_coop,
+    bool residual,
     int device,
     GemvInt8Candidate* out
 );

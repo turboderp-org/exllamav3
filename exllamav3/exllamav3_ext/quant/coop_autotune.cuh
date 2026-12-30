@@ -37,6 +37,8 @@ struct CoopAutotuneCandidate
     void** kernel_args = nullptr;
     // Optional tie-breaking latency multiplier (e.g. >1.0 for lossy kernels so exact kernels win ties)
     float latency_penalty = 1.0f;
+    // True when `kernel` points to a const RTCKernel (launched via CUDA/HIP Driver API)
+    bool is_rtc = false;
 };
 
 struct CoopAutotuneLaunch
@@ -48,6 +50,10 @@ struct CoopAutotuneLaunch
     int tag;
     int smem = -1;
     bool non_coop = false;
+    bool is_rtc = false;
+
+    // Kernel handle suitable for Graph::record_param (CUfunction for RTC kernels, host fn ptr otherwise)
+    void* graph_handle() const;
 };
 
 class CoopKernelAutotuner
@@ -59,7 +65,7 @@ public:
 
     // Raise the kernel's dynamic shared memory limit on the current device to at least smem. Every launch of a
     // kernel the autotuner also launches has to set the limit through here, never directly
-    static void raise_smem_limit(void* kernel, size_t smem);
+    static void raise_smem_limit(void* kernel, size_t smem, bool is_rtc = false);
 
     static bool lookup_locked
     (

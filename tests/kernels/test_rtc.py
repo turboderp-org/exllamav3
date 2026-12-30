@@ -366,7 +366,7 @@ def test_rtc_headers_codebook_and_primitives(device, tmp_path):
 
 
 def test_rtc_headers_cross_arch_matrix(tmp_path):
-    """Compile all rtc_headers/ across every supported SM/gfx architecture (no GPU hardware needed)."""
+    """Compile all rtc_headers/ and Tier 1a RTC kernels across every supported SM/gfx architecture."""
     cache_dir = str(tmp_path / "rtc_cache")
     rtc.clear_memory_cache()
     archs = (
@@ -382,3 +382,58 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
     assert len(imgs) == len(archs)
     for arch, img in zip(archs, imgs):
         assert len(img) > 0, f"empty image for {arch}"
+
+    # Tier 1a RTC kernels cross-arch compile check
+    for arch in archs:
+        img_sq = rtc.compile_files(
+            ["rtc_kernels/exl3_gemv_int8.cuh"],
+            defines = {"BITS": 4, "M_ROWS": 1, "C_FP32": 0, "RESIDUAL": 0, "HALF": 0, "IS_COOP": 0},
+            arch = arch, cache_dir = cache_dir, use_cache = True,
+        )
+        img_coop = rtc.compile_files(
+            ["rtc_kernels/exl3_gemv_int8.cuh"],
+            defines = {"BITS": 7, "M_ROWS": 1, "C_FP32": 1, "RESIDUAL": 1, "HALF": 0, "IS_COOP": 1},
+            arch = arch, cache_dir = cache_dir, use_cache = True,
+        )
+        assert len(img_sq) > 0 and len(img_coop) > 0
+        if not rtc.is_rocm():
+            img_gemv = rtc.compile_files(
+                ["rtc_kernels/exl3_gemv.cuh"],
+                defines = {"BITS": 4, "C_FP32": 0, "CB": 2, "MMODE": 0, "CFG": 0, "SMEM_STAGE": 0, "HALF": 0, "BOUND": 1},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_gemv) > 0
+
+
+def test_rtc_grid_sync_odd_and_even(device, tmp_path):
+    """Verify sense-reversing rtc_grid_sync across odd & even sync counts and varying grid sizes."""
+    src = """
+    #include "rtc_ptx.cuh"
+    extern "C" __global__ void grid_sync_test(u32* barrier, int* buf, int n_syncs) {
+        int b = blockIdx.x;
+        int g = gridDim.x;
+        for (int s = 0; s < n_syncs; ++s) {
+            if (threadIdx.x == 0) buf[s * g + b] = (s + 1) * 100 + b;
+            rtc_grid_sync(barrier);
+            if (threadIdx.x == 0) {
+                int sum = 0;
+                for (int i = 0; i < g; ++i) sum += buf[s * g + i];
+                buf[(n_syncs + s) * g + b] = sum;
+            }
+            if (s + 1 < n_syncs) rtc_grid_sync(barrier);
+        }
+    }
+    """
+    image = rtc.compile_image(src, name = "grid_sync_test.cu", device = device, cache_dir = str(tmp_path), use_cache = False)
+    with torch.cuda.device(device):
+        k = ext.RTCKernel(image, "grid_sync_test", 128, 1, 1, 0)
+        barrier = torch.zeros(1, dtype = torch.uint32, device = device)
+        # Exercise odd (1, 3) and even (2) sync counts back-to-back with different grid sizes
+        for g, n_syncs in ((1, 3), (4, 1), (8, 3), (6, 2), (12, 1), (3, 4)):
+            buf = torch.zeros(2 * n_syncs * g, dtype = torch.int32, device = device)
+            k.launch((g, 1, 1), [barrier, buf, n_syncs])
+            torch.cuda.synchronize(device)
+            for s in range(n_syncs):
+                expected = g * (s + 1) * 100 + g * (g - 1) // 2
+                got = buf[(n_syncs + s) * g : (n_syncs + s + 1) * g].cpu().tolist()
+                assert got == [expected] * g, f"g={g}, n_syncs={n_syncs}, s={s}: {got} != {expected}"
