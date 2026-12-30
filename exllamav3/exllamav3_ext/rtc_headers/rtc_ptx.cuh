@@ -483,6 +483,15 @@ RTC_INLINE void rtc_sh_atomic_add_u32(u32* ptr, u32 val)
 #endif
 }
 
+RTC_INLINE void rtc_sh_atomic_add_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    atomicAdd(ptr, val);
+#endif
+}
+
 RTC_INLINE void rtc_sh_atomic_add_f32(float* ptr, float val)
 {
 #if RTC_ROCM

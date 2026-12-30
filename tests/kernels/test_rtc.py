@@ -582,6 +582,35 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_pg) > 0
+        # Group 4A RTC arch-specific kernels (dflash2, dsv4_compress, ple, dsa_topk, attn_res)
+        for path, kk, defs in (
+            ("rtc_kernels/dflash2.cuh", 0, {"K_TX_FP32": 0, "K_TB_BF16": 1, "K_TO_FP32": 1, "K_ACCUM": 1}),
+            ("rtc_kernels/dflash2.cuh", 1, {"K_TG_FP32": 0, "K_TC_BF16": 1}),
+            ("rtc_kernels/dflash2.cuh", 2, {"K_FP32": 0, "K_K": 16, "K_E": 16}),
+            ("rtc_kernels/dsv4_compress.cuh", 0, {}),
+            ("rtc_kernels/dsv4_compress.cuh", 1, {}),
+            ("rtc_kernels/dsv4_compress.cuh", 2, {}),
+            ("rtc_kernels/ple.cuh", 0, {}),
+            ("rtc_kernels/ple.cuh", 1, {"K_W_BF16": 1, "K_HAS_CONV": 1}),
+            ("rtc_kernels/dsa_topk.cuh", 0, {"K_VEC": 1, "K_FP32": 0}),
+            ("rtc_kernels/dsa_topk.cuh", 1, {"K_VEC": 1, "K_FP32": 1}),
+            ("rtc_kernels/dsa_topk.cuh", 2, {"K_FP32": 0}),
+            ("rtc_kernels/dsa_topk.cuh", 3, {}),
+            ("rtc_kernels/attn_res.cuh", 0, {"K_NORM": 1}),
+            ("rtc_kernels/attn_res.cuh", 1, {}),
+            ("rtc_kernels/attn_res.cuh", 2, {}),
+            ("rtc_kernels/attn_res.cuh", 3, {}),
+            ("rtc_kernels/attn_res.cuh", 4, {"K_NORM": 1}),
+            ("rtc_kernels/attn_res.cuh", 5, {}),
+            ("rtc_kernels/attn_res.cuh", 6, {"K_FP16": 1, "K_BANK": 1}),
+            ("rtc_kernels/attn_res.cuh", 7, {"K_FP16": 1}),
+        ):
+            img_4a = rtc.compile_files(
+                [path],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_4a) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
