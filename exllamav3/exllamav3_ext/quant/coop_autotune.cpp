@@ -89,7 +89,7 @@ struct DiskCacheRecordV1
     uint32_t reserved1;
 };
 
-std::map<uint64_t, CoopAutotuneLaunch> launch_cache;
+std::map<std::pair<int, uint64_t>, CoopAutotuneLaunch> launch_cache;
 
 // Largest MaxDynamicSharedMemorySize set so far, per (device, kernel)
 std::map<std::pair<int, void*>, size_t> smem_limit;
@@ -1146,8 +1146,10 @@ bool CoopKernelAutotuner::lookup_locked
     CoopAutotuneLaunch* out_launch_config
 )
 {
+    int device = 0;
+    cuda_check(cudaGetDevice(&device));
     hash = salt_hash(hash);
-    auto lookup = launch_cache.find(hash);
+    auto lookup = launch_cache.find({device, hash});
     if (lookup == launch_cache.end()) return false;
     if (out_launch_config) *out_launch_config = lookup->second;
     return true;
@@ -1192,20 +1194,23 @@ CoopAutotuneLaunch CoopKernelAutotuner::select
 )
 {
     CoopAutotuneLaunch launch_config;
+    int device = 0;
+    cuda_check(cudaGetDevice(&device));
     uint64_t salted_hash = salt_hash(hash);
+    auto cache_key = std::make_pair(device, salted_hash);
 
     if (lookup_locked(hash, &launch_config))
         return launch_config;
 
     if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
     {
-        launch_cache[salted_hash] = launch_config;
+        launch_cache[cache_key] = launch_config;
         return launch_config;
     }
 
     {
         launch_config = tune(candidates, kernel_args, smem, stream, numel_B, exclude_ptr, exclude_bytes, warm_ptr, warm_bytes);
-        auto inserted = launch_cache.emplace(salted_hash, launch_config);
+        auto inserted = launch_cache.emplace(cache_key, launch_config);
         launch_config = inserted.first->second;
     }
     store_disk_cache(salted_hash, launch_config);
