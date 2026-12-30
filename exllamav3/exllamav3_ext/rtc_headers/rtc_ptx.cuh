@@ -220,6 +220,36 @@ RTC_INLINE i32 rtc_atomic_add_i32(i32* ptr, i32 val)
 #endif
 }
 
+RTC_INLINE i32 rtc_atomic_add_acq_rel_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_add(ptr, val, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    i32 old;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n"
+                 : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+    return old;
+#endif
+}
+
+RTC_INLINE void rtc_st_relaxed_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    asm volatile("st.global.relaxed.gpu.s32 [%0], %1;\n" :: "l"(ptr), "r"(val));
+#endif
+}
+
+RTC_INLINE void rtc_atomic_add_f32(float* ptr, float val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    atomicAdd(ptr, val);
+#endif
+}
+
 RTC_INLINE i32 rtc_float2int_rn(float x)
 {
 #if RTC_ROCM

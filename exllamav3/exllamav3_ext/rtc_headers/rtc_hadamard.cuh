@@ -234,3 +234,185 @@ RTC_INLINE uint4 rtc_had_mma_128_tile(uint4 raw, uint2 h0_ps, uint2 h1_ps, float
         rtc_had_pack_h2(b.z * mma_scale, b.w * mma_scale));
 }
 #endif
+
+// ---- Fused MoE Hadamard helpers (matches quant/hadamard_inner.cuh) -------------------------
+
+#define RTC_ACT_SILU                 0
+#define RTC_ACT_GELU                 1
+#define RTC_ACT_RELU2_NOGATE         2
+#define RTC_ACT_SOFTCAP              5
+#define RTC_ACT_CLAMPED_RELU2_NOGATE 6
+
+// Fused op: o <- in_had(act(out_had(g), out_had(u))) * pre_scale_d
+RTC_INLINE void rtc_had_hf_r_128_guad_inner
+(
+    const rtc_half* __restrict__ input_ptr_g,
+    const rtc_half* __restrict__ input_ptr_u,
+    rtc_half* __restrict__ output_ptr,
+    const rtc_half* __restrict__ post_scale_g,
+    const rtc_half* __restrict__ post_scale_u,
+    const rtc_half* __restrict__ pre_scale_d,
+    const float r_scale,
+    const float act_limit,
+    const float act_limit2,
+    const int act_function
+)
+{
+    const int t = threadIdx.x & 31;
+    const int i = blockIdx.y * 32 + t;
+
+    auto had = [&](rtc_half4 v)
+    {
+        float v0 = rtc_h2_lo_f(v.x);
+        float v1 = rtc_h2_hi_f(v.x);
+        float v2 = rtc_h2_lo_f(v.y);
+        float v3 = rtc_h2_hi_f(v.y);
+        float s0 = v0 + v1;
+        float d0 = v0 - v1;
+        float s1 = v2 + v3;
+        float d1 = v2 - v3;
+        float h0 = s0 + s1;
+        float h1 = d0 + d1;
+        float h2 = s0 - s1;
+        float h3 = d0 - d1;
+        rtc_shuffle_had_f4x32(h0, h1, h2, h3, t);
+        rtc_half4 o;
+        o.x = rtc_f2_to_h2(h0 * r_scale, h1 * r_scale);
+        o.y = rtc_f2_to_h2(h2 * r_scale, h3 * r_scale);
+        return o;
+    };
+
+    rtc_half4 vu = had(((const rtc_half4*) input_ptr_u)[t]);
+    rtc_half4 scales_u = ((const rtc_half4*) post_scale_u)[i];
+    vu.x = rtc_h2_mul(vu.x, scales_u.x);
+    vu.y = rtc_h2_mul(vu.y, scales_u.y);
+
+    float u0 = rtc_h2_lo_f(vu.x), u1 = rtc_h2_hi_f(vu.x);
+    float u2 = rtc_h2_lo_f(vu.y), u3 = rtc_h2_hi_f(vu.y);
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+
+    if (act_function != RTC_ACT_RELU2_NOGATE && act_function != RTC_ACT_CLAMPED_RELU2_NOGATE)
+    {
+        rtc_half4 vg = had(((const rtc_half4*) input_ptr_g)[t]);
+        rtc_half4 scales_g = ((const rtc_half4*) post_scale_g)[i];
+        vg.x = rtc_h2_mul(vg.x, scales_g.x);
+        vg.y = rtc_h2_mul(vg.y, scales_g.y);
+        g0 = rtc_h2_lo_f(vg.x); g1 = rtc_h2_hi_f(vg.x);
+        g2 = rtc_h2_lo_f(vg.y); g3 = rtc_h2_hi_f(vg.y);
+    }
+
+    auto apply_act = [&](float& g, float& u)
+    {
+        if (act_function == RTC_ACT_SILU)
+        {
+            g = g / (1.0f + __expf(-g));
+        }
+        else if (act_function == RTC_ACT_GELU)
+        {
+            constexpr float c = 0.797884560803f;
+            g = 0.5f * g * (1.0f + rtc_tanh_approx(c * (g + 0.044715f * g * g * g)));
+        }
+        else if (act_function == RTC_ACT_RELU2_NOGATE)
+        {
+            g = u > 0.0f ? u : 0.0f;
+        }
+        else if (act_function == RTC_ACT_CLAMPED_RELU2_NOGATE)
+        {
+            float r = u > 0.0f ? act_limit * tanhf(u / act_limit) : 0.0f;
+            g = u = r;
+        }
+        else if (act_function == RTC_ACT_SOFTCAP)
+        {
+            g = act_limit * tanhf(g / act_limit) / (1.0f + __expf(-g));
+            u = act_limit2 * tanhf(u / act_limit2);
+        }
+
+        if (act_limit != 0.0f && act_function != RTC_ACT_SOFTCAP && act_function != RTC_ACT_CLAMPED_RELU2_NOGATE)
+        {
+            if (u < -act_limit) u = -act_limit;
+            if (u >  act_limit) u =  act_limit;
+            if (g >  act_limit) g =  act_limit;
+        }
+        g = g * u;
+    };
+
+    apply_act(g0, u0);
+    apply_act(g1, u1);
+    apply_act(g2, u2);
+    apply_act(g3, u3);
+
+    rtc_half4 vg;
+    vg.x = rtc_f2_to_h2(g0, g1);
+    vg.y = rtc_f2_to_h2(g2, g3);
+
+    rtc_half4 scales_d = ((const rtc_half4*) pre_scale_d)[i];
+    vg.x = rtc_h2_mul(vg.x, scales_d.x);
+    vg.y = rtc_h2_mul(vg.y, scales_d.y);
+
+    vg = had(vg);
+    ((rtc_half4*) output_ptr)[t] = vg;
+}
+
+// Fused op: o += float(out_had(i)) (ATOMIC=true) or o = float(out_had(i)) (ATOMIC=false).
+// sh_base must point to at least (blockDim.x / 32) * 128 floats of shared memory.
+template <bool ATOMIC>
+RTC_INLINE void rtc_had_hf_r_128_d_inner
+(
+    const rtc_half* __restrict__ input_ptr,
+    float* __restrict__ output_ptr,
+    const rtc_half* __restrict__ post_scale,
+    const float r_scale,
+    float* sh_base
+)
+{
+    const int t = threadIdx.x & 31;
+    rtc_half4 v = ((const rtc_half4*) input_ptr)[t];
+
+    float v0 = rtc_h2_lo_f(v.x);
+    float v1 = rtc_h2_hi_f(v.x);
+    float v2 = rtc_h2_lo_f(v.y);
+    float v3 = rtc_h2_hi_f(v.y);
+    float s0 = v0 + v1;
+    float d0 = v0 - v1;
+    float s1 = v2 + v3;
+    float d1 = v2 - v3;
+    float h0 = s0 + s1;
+    float h1 = d0 + d1;
+    float h2 = s0 - s1;
+    float h3 = d0 - d1;
+
+    rtc_shuffle_had_f4x32(h0, h1, h2, h3, t);
+    h0 *= r_scale;
+    h1 *= r_scale;
+    h2 *= r_scale;
+    h3 *= r_scale;
+
+    const int i = blockIdx.y * 32 + t;
+    rtc_half4 scales = ((const rtc_half4*) post_scale)[i];
+    h0 *= rtc_h2_lo_f(scales.x);
+    h1 *= rtc_h2_hi_f(scales.x);
+    h2 *= rtc_h2_lo_f(scales.y);
+    h3 *= rtc_h2_hi_f(scales.y);
+
+    const int warp_id = threadIdx.x >> 5;
+    float* sh = sh_base + warp_id * 128;
+    sh[t * 4 + 0] = h0;
+    sh[t * 4 + 1] = h1;
+    sh[t * 4 + 2] = h2;
+    sh[t * 4 + 3] = h3;
+    rtc_syncwarp();
+    if constexpr (ATOMIC)
+    {
+        rtc_atomic_add_f32(output_ptr +  0 + t, sh[ 0 + t]);
+        rtc_atomic_add_f32(output_ptr + 32 + t, sh[32 + t]);
+        rtc_atomic_add_f32(output_ptr + 64 + t, sh[64 + t]);
+        rtc_atomic_add_f32(output_ptr + 96 + t, sh[96 + t]);
+    }
+    else
+    {
+        output_ptr[ 0 + t] = sh[ 0 + t];
+        output_ptr[32 + t] = sh[32 + t];
+        output_ptr[64 + t] = sh[64 + t];
+        output_ptr[96 + t] = sh[96 + t];
+    }
+}

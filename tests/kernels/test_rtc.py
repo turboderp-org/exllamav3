@@ -408,6 +408,17 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_gemm) > 0
+        # Tier 1c-i RTC fused MoE cross-arch compile check
+        img_moe = rtc.compile_files(
+            ["rtc_kernels/exl3_moe.cuh"],
+            defines = {
+                "KERNEL_KIND": 0, "K_GATE": 4, "K_HALF_G": 0, "K_UP": 4, "K_HALF_U": 0,
+                "K_DOWN": 4, "K_HALF_D": 0, "K_CB": 2, "K_MTILE": 16, "K_NTILE": 256,
+                "K_PIPE": 1 if rtc.is_rocm() else 0, "K_PIPE_I8": 0,
+            },
+            arch = arch, cache_dir = cache_dir, use_cache = True,
+        )
+        assert len(img_moe) > 0
         if not rtc.is_rocm():
             img_sk = rtc.compile_files(
                 ["rtc_kernels/exl3_gemm.cuh"],
