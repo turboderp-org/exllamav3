@@ -659,6 +659,23 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_4b) > 0
+        # Group 4C RTC attention & Turing fa75
+        for path, defs in (
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 0, "K_D": 512}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 1, "K_G": 8}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 2, "K_G": 16}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 3}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 4, "K_D": 128, "K_G": 4}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 5, "K_D": 256, "K_G": 8}),
+            ("rtc_kernels/attention.cuh", {"KERNEL_KIND": 6, "K_D": 128}),
+            *([] if rtc.is_rocm() else [("rtc_kernels/fa75.cuh", {})]),
+        ):
+            img_4c = rtc.compile_files(
+                [path],
+                defines = defs,
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_4c) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
