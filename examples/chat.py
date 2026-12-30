@@ -614,7 +614,7 @@ def main(args):
         if stop_reason == "loop_detected":
             print(f"\n{col_error} !! Loop detected, generation stopped.{col_default}")
 
-        if show_tps and r:
+        if show_tps and r and "prompt_tokens" in r:
             prompt_tokens = r["prompt_tokens"]
             cached_tokens = r["cached_tokens"]
             new_ctx_tokens = prompt_tokens - cached_tokens

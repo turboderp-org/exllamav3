@@ -970,6 +970,7 @@ int exl3_mgemm_gr
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(A, kHalf);
+    TORCH_CHECK_DTYPE(A_had, kHalf);
     TORCH_CHECK_DTYPE(B, kLong);
     TORCH_CHECK_DTYPE(suh, kLong);
     TORCH_CHECK_DTYPE(svh, kLong);

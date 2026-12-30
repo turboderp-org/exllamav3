@@ -920,7 +920,7 @@ class GatedMLP(Module):
             if mgu is not None or can_separate:
                 out_f = mgu.out_features if mgu is not None else g0.out_features
                 self.bsz1_pa_args = [
-                    (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
+                    (device, (2, MAX_BSZN, self.hidden_size), torch.half, "gu"),
                     (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
@@ -1117,7 +1117,7 @@ class GatedMLP(Module):
 
             else:
                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                guh = torch.empty((2, bsz * q_len, dim), dtype = self.interm_dtype, device = x.device)
+                guh = torch.empty((2, bsz * q_len, dim), dtype = torch.half, device = x.device)
                 gu = torch.empty((2, bsz * q_len, self.multi_gu[s].out_features), dtype = self.interm_dtype, device = x.device)
                 ext.exl3_mgemm(
                     xv,

@@ -736,8 +736,8 @@ void BC_BlockSparseMLP::run_single_expert_gr
     }
 
     // A_had must not alias A (autotune relaunches on the first call); the gate slice is free
-    // after the activation
-    at::Tensor gi_scratch = interm_gu.slice(0, 0, bsz);
+    // after the activation (view as half when interm_gu is fp32)
+    at::Tensor gi_scratch = interm_gu.slice(0, 0, bsz).view(at::kHalf);
     exl3_gemm_gr
     (
         ai,
