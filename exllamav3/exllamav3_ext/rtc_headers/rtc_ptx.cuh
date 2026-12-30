@@ -163,6 +163,36 @@ RTC_INLINE uint2 rtc_ldcg_u2(const uint2* ptr)
 #endif
 }
 
+RTC_INLINE uint4 rtc_ldcg_u4(const uint4* ptr)
+{
+#if RTC_ROCM
+    return *ptr;
+#else
+    uint4 r;
+    asm("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE float rtc_ldg_f32(const float* ptr)
+{
+#if RTC_ROCM
+    return *ptr;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+RTC_INLINE rtc_half2 rtc_ldg_h2(const rtc_half2* ptr)
+{
+#if RTC_ROCM
+    return *ptr;
+#else
+    return rtc_h2_from_u32(__ldg((const u32*) ptr));
+#endif
+}
+
 RTC_INLINE float4 rtc_ldcg_f4(const float4* ptr)
 {
 #if RTC_ROCM
@@ -263,6 +293,25 @@ RTC_INLINE void rtc_atomic_add_f32(float* ptr, float val)
 #else
     atomicAdd(ptr, val);
 #endif
+}
+
+RTC_INLINE void rtc_atomic_add_u64(u64* ptr, u64 val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    atomicAdd((unsigned long long*) ptr, (unsigned long long) val);
+#endif
+}
+
+RTC_INLINE u32 rtc_brev(u32 v)
+{
+    return __brev(v);
+}
+
+RTC_INLINE u32 rtc_swap16(u32 v)
+{
+    return (v >> 16) | (v << 16);
 }
 
 RTC_INLINE i32 rtc_atomic_max_i32(i32* ptr, i32 val)
@@ -384,6 +433,21 @@ RTC_INLINE u32 rtc_ballot(bool pred)
     return __builtin_amdgcn_ballot_w32(pred);
 #else
     return __ballot_sync(0xffffffffu, pred);
+#endif
+}
+
+RTC_INLINE u32 rtc_reduce_min_u32(u32 value)
+{
+#if !RTC_ROCM && (RTC_SM >= 800)
+    return __reduce_min_sync(0xffffffffu, value);
+#else
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        u32 other = rtc_shfl_xor(value, offset);
+        value = other < value ? other : value;
+    }
+    return value;
 #endif
 }
 

@@ -1,19 +1,8 @@
-#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <cooperative_groups.h>
-namespace cg = cooperative_groups;
 #include "exl3_devctx.cuh"
 #include "../util.h"
-#include "../util.cuh"
-
-//DevCtx::DevCtc()
-//{
-//    int num_sms[MAX_DEVICES] = {};
-//    int cc[MAX_DEVICES] = {};
-//    void* locks[MAX_DEVICES] = {};
-//    std::mutex mtx;
-//}
 
 DevCtx& DevCtx::instance()
 {
@@ -35,10 +24,6 @@ int DevCtx::get_cc(int device)
     if (!cc[device])
     {
 #if defined(USE_ROCM)
-        // HIP reports the gfx generation as the major version (gfx11 -> 11), which the NVIDIA thresholds
-        // below would read as Blackwell. Until RDNA devices get classes of their own, they take the
-        // conservative host-side choices of the oldest class (the device code is unaffected: the
-        // EXL3_SM75 gate in arch.cuh is compile-time and off for HIP)
         cc[device] = CC_OLD;
 #else
         cudaDeviceProp prop;
@@ -58,10 +43,6 @@ int DevCtx::get_smem_max(int device)
     std::lock_guard<std::mutex> lock(mtx);
     if (!smem_max[device])
     {
-        // The driver value, unclamped: this is a device capability, and callers that only need
-        // "what may I request for an EXL3 kernel" clamp to SMEM_MAX themselves (see
-        // get_smem_request). Clamping here would have made an sm_86 device indistinguishable
-        // from a 90 KB one and dragged it onto the Turing code paths.
         int optin = 0;
         cuda_check(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
         smem_max[device] = optin;

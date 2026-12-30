@@ -142,6 +142,27 @@ RTC_INLINE rtc_half2 rtc_h2_fma(rtc_half2 a, rtc_half2 b, rtc_half2 c)
     return rtc_half2{r};
 }
 
+RTC_INLINE bool rtc_h_lt(rtc_half a, rtc_half b)
+{
+    u32 r;
+    asm("{ .reg .pred p; setp.lt.f16 p, %1, %2; selp.u32 %0, 1, 0, p; }"
+        : "=r"(r) : "h"(a.raw), "h"(b.raw));
+    return r != 0u;
+}
+
+RTC_INLINE rtc_half2 rtc_h2_min(rtc_half2 a, rtc_half2 b)
+{
+#if RTC_SM >= 800
+    u32 r;
+    asm("min.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a.raw), "r"(b.raw));
+    return rtc_half2{r};
+#else
+    u32 lo = (a.raw & 0xffffu) < (b.raw & 0xffffu) ? (a.raw & 0xffffu) : (b.raw & 0xffffu);
+    u32 hi = (a.raw & 0xffff0000u) < (b.raw & 0xffff0000u) ? (a.raw & 0xffff0000u) : (b.raw & 0xffff0000u);
+    return rtc_half2{lo | hi};
+#endif
+}
+
 #else
 
 // ---- ROCm / hipRTC _Float16 / ext_vector_type(2) -------------------------------------------
@@ -183,12 +204,29 @@ RTC_INLINE rtc_half2 rtc_h2_fma(rtc_half2 a, rtc_half2 b, rtc_half2 c)
     return _rtc_from_v2(__builtin_elementwise_fma(_rtc_to_v2(a), _rtc_to_v2(b), _rtc_to_v2(c)));
 }
 
+RTC_INLINE bool rtc_h_lt(rtc_half a, rtc_half b)
+{
+    return _rtc_to_f16(a) < _rtc_to_f16(b);
+}
+
+RTC_INLINE rtc_half2 rtc_h2_min(rtc_half2 a, rtc_half2 b)
+{
+    using u16x2 = u16 __attribute__((ext_vector_type(2)));
+    u16x2 r = __builtin_elementwise_min(__builtin_bit_cast(u16x2, a.raw), __builtin_bit_cast(u16x2, b.raw));
+    return rtc_half2{__builtin_bit_cast(u32, r)};
+}
+
 #endif
 
 // ---- Portable BF16 <-> FP32 (works on sm_75+ and all ROCm targets) -------------------------
 
 RTC_INLINE float rtc_h2_lo_f(rtc_half2 h) { return rtc_h_to_f(rtc_h2_lo(h)); }
 RTC_INLINE float rtc_h2_hi_f(rtc_half2 h) { return rtc_h_to_f(rtc_h2_hi(h)); }
+
+RTC_INLINE bool rtc_isinf_h(rtc_half h) { return (h.raw & 0x7fffu) == 0x7c00u; }
+RTC_INLINE bool rtc_isnan_h(rtc_half h) { return (h.raw & 0x7fffu) > 0x7c00u; }
+RTC_INLINE bool rtc_isinf_f(float f)    { return (__float_as_uint(f) & 0x7fffffffu) == 0x7f800000u; }
+RTC_INLINE bool rtc_isnan_f(float f)    { return (__float_as_uint(f) & 0x7fffffffu) > 0x7f800000u; }
 
 RTC_INLINE float rtc_bf16_to_f(u16 bits)
 {

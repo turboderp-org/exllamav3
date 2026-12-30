@@ -15,9 +15,7 @@
 #include <numeric>
 #include <vector>
 
-#include "../util.cuh"
 #include "../util.h"
-#include "../compat.cuh"
 #include "../rtc_kernel.h"
 #include "exl3_devctx.cuh"
 
@@ -379,29 +377,6 @@ void store_disk_cache(uint64_t hash, const CoopAutotuneLaunch& launch_config)
 std::mutex ro_pool_mutex;
 std::vector<c10::weak_intrusive_ptr<c10::TensorImpl>> ro_pool[MAX_DEVICES];
 
-__device__ uint32_t g_l2_thrash_sink;
-
-__global__ void thrash_l2_read_kernel(const uint4* __restrict__ ptr, size_t count_u4)
-{
-    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    size_t stride = (size_t) gridDim.x * blockDim.x;
-    uint32_t acc = 0;
-    for (; idx < count_u4; idx += stride)
-    {
-#if defined(USE_ROCM)
-        uint4 v = ptr[idx];
-#else
-        uint4 v = __ldcg(ptr + idx);
-#endif
-        acc ^= v.x ^ v.y ^ v.z ^ v.w;
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        acc ^= __shfl_xor_sync(0xffffffffu, acc, off);
-    if ((threadIdx.x & 31) == 0 && acc == 0x13579bdfu)
-        g_l2_thrash_sink = acc;
-}
-
 struct ThrashRegion
 {
     const void* ptr = nullptr;
@@ -415,6 +390,7 @@ struct ThrashPlan
     const void* warm_ptr = nullptr;     // activation tensor A to re-warm in L2 after evicting B
     size_t warm_bytes = 0;
     size_t target_bytes = 0;
+    int device = 0;
     int num_sms = 1;
     bool used_fallback_alloc = false;
 
@@ -443,6 +419,7 @@ ThrashPlan acquire_thrash_plan
     plan.warm_ptr = warm_ptr;
     plan.warm_bytes = warm_bytes;
     plan.target_bytes = target;
+    plan.device = device;
     plan.num_sms = MAX(num_sms, 1);
 
     size_t collected = 0;
@@ -514,6 +491,16 @@ ThrashPlan acquire_thrash_plan
 void thrash_l2(const ThrashPlan& plan, cudaStream_t stream)
 {
     if (plan.regions.empty()) return;
+    auto k = rtc_get_or_compile(
+        plan.device,
+        "thrash_l2_read_rtc",
+        {"rtc_kernels/quant_misc.cuh"},
+        "thrash_l2_read_rtc",
+        {{"KERNEL_KIND", "8"}},
+        {},
+        256, 1, 1,
+        0
+    );
     size_t remaining = plan.target_bytes;
     constexpr int BLOCK = 256;
     const int max_grid = plan.num_sms * 4;
@@ -526,11 +513,13 @@ void thrash_l2(const ThrashPlan& plan, cudaStream_t stream)
         if (skip >= r.bytes) continue;
         size_t avail = r.bytes - skip;
         size_t take = MIN(avail, remaining);
-        size_t count_u4 = take >> 4;
+        uint64_t count_u4 = (uint64_t) (take >> 4);
         if (count_u4 == 0) continue;
-        int grid = (int) MIN((size_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
-        thrash_l2_read_kernel<<<grid, BLOCK, 0, stream>>>((const uint4*) aligned, count_u4);
-        remaining -= count_u4 << 4;
+        int grid = (int) MIN((uint64_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
+        const void* ptr = (const void*) aligned;
+        void* args[] = { &ptr, &count_u4 };
+        k->launch(grid, 1, 1, args, stream, 0);
+        remaining -= (size_t) (count_u4 << 4);
     }
     // Re-warm the small activation tensor A in L2 so timing matches real inference (where A was
     // just produced by the prior norm/activation op and sits hot in L2 while weights B are cold).
@@ -541,15 +530,16 @@ void thrash_l2(const ThrashPlan& plan, cudaStream_t stream)
         size_t skip = (size_t) (aligned - p);
         if (skip < plan.warm_bytes)
         {
-            size_t count_u4 = (plan.warm_bytes - skip) >> 4;
+            uint64_t count_u4 = (uint64_t) ((plan.warm_bytes - skip) >> 4);
             if (count_u4 > 0)
             {
-                int grid = (int) MIN((size_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
-                thrash_l2_read_kernel<<<grid, BLOCK, 0, stream>>>((const uint4*) aligned, count_u4);
+                int grid = (int) MIN((uint64_t) max_grid, (count_u4 + BLOCK - 1) / BLOCK);
+                const void* ptr = (const void*) aligned;
+                void* args[] = { &ptr, &count_u4 };
+                k->launch(grid, 1, 1, args, stream, 0);
             }
         }
     }
-    cuda_check(cudaPeekAtLastError());
 }
 
 float trimmed_mean(std::vector<float>& samples)
