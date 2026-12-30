@@ -30,6 +30,7 @@ struct GemvFp32Candidate
     size_t smem = 0;
     int* ws = nullptr;
     int ksplit = 0;
+    bool is_rtc = true;
 };
 
 bool exl3_gemv_fp32_get_candidate

@@ -90,7 +90,7 @@ class LinearEXL3:
 
         self._fused_reconstruct = None
         self._fused_reconstruct_min_rows = 1024
-        self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
+        self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), torch.half)
         # K is the bitrate (int, or float for the half-integer rates); the C++ side decomposes it
         self.bc = ext.BC_LinearEXL3(
             self.trellis,

@@ -565,7 +565,8 @@ int exl3_gemm_gr
                 1,
                 true,
                 fp32_args,
-                1.0f
+                1.0f,
+                fp32_cand.is_rtc
             });
         }
 

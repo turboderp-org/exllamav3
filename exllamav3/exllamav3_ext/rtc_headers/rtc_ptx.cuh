@@ -86,7 +86,7 @@ RTC_INLINE u32 rtc_bfe16_const(u32 src)
     #define RTC_BFE16_IMM(dst, src, pos) asm("bfe.u32 %0, %1, " #pos ", 16;" : "=r"(dst) : "r"(src))
 #endif
 
-// Streaming (evict-first) and L2-coherent (L1/L0-bypassing) global loads
+// Streaming (evict-first) and L2-coherent (L1/L0-bypassing) global loads/stores
 RTC_INLINE u32 rtc_ldcs_u32(const u32* ptr)
 {
 #if RTC_ROCM
@@ -98,6 +98,29 @@ RTC_INLINE u32 rtc_ldcs_u32(const u32* ptr)
 #endif
 }
 
+RTC_INLINE uint2 rtc_ldcs_u2(const uint2* ptr)
+{
+#if RTC_ROCM
+    return __builtin_nontemporal_load(ptr);
+#else
+    uint2 r;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE uint4 rtc_ldcs_u4(const uint4* ptr)
+{
+#if RTC_ROCM
+    return __builtin_nontemporal_load(ptr);
+#else
+    uint4 r;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
+    return r;
+#endif
+}
+
 RTC_INLINE i32 rtc_ldcg_i32(const i32* ptr)
 {
 #if RTC_ROCM
@@ -105,6 +128,63 @@ RTC_INLINE i32 rtc_ldcg_i32(const i32* ptr)
 #else
     i32 r;
     asm("ld.global.cg.s32 %0, [%1];" : "=r"(r) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE float rtc_ldcg_f32(const float* ptr)
+{
+#if RTC_ROCM
+    u32 u = __hip_atomic_load((const u32*) ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    return __builtin_bit_cast(float, u);
+#else
+    float r;
+    asm("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE float4 rtc_ldcg_f4(const float4* ptr)
+{
+#if RTC_ROCM
+    const u32* p = (const u32*) ptr;
+    return float4{
+        __builtin_bit_cast(float, __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+        __builtin_bit_cast(float, __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+        __builtin_bit_cast(float, __hip_atomic_load(p + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+        __builtin_bit_cast(float, __hip_atomic_load(p + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT))
+    };
+#else
+    float4 r;
+    asm("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr));
+    return r;
+#endif
+}
+
+RTC_INLINE void rtc_stcg_f4(float4* ptr, float4 v)
+{
+#if RTC_ROCM
+    u32* p = (u32*) ptr;
+    __hip_atomic_store(p + 0, __builtin_bit_cast(u32, v.x), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(p + 1, __builtin_bit_cast(u32, v.y), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(p + 2, __builtin_bit_cast(u32, v.z), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(p + 3, __builtin_bit_cast(u32, v.w), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#endif
+}
+
+RTC_INLINE float rtc_tanh_approx(float x)
+{
+#if RTC_ROCM
+    float e = __expf(-2.0f * __builtin_fabsf(x));
+    float y = (1.0f - e) / (1.0f + e);
+    return x < 0.0f ? -y : y;
+#else
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
 #endif
 }

@@ -403,6 +403,16 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_gemv) > 0
+            for kk, bits, fc in ((0, 4, 0), (1, 4, 1), (2, 6, 0), (3, 6, 0)):
+                img_fp32 = rtc.compile_files(
+                    ["rtc_kernels/exl3_gemv_fp32.cuh"],
+                    defines = {
+                        "KERNEL_KIND": kk, "BITS": bits, "M_ROWS": 1,
+                        "C_FP32": 0, "FUSE_CONV": fc,
+                    },
+                    arch = arch, cache_dir = cache_dir, use_cache = True,
+                )
+                assert len(img_fp32) > 0
 
 
 def test_rtc_grid_sync_odd_and_even(device, tmp_path):
