@@ -710,6 +710,27 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_4d1) > 0
+        # Group 4D Part 2: RTC GDN / Mamba2 / KDA / GDP / CausalConv1d (final CUDA .cu!)
+        for defs in (
+            {"KERNEL_KIND": 0, "K_MAX_HEAD_DIM": 128},
+            {"KERNEL_KIND": 3, "K_MAX_HEAD_DIM": 128, "K_MODE": 1, "K_V_SPLIT": 1, "K_MAMBA2": 1, "K_STATE_HALF": 1},
+            {"KERNEL_KIND": 4, "K_MODE": 0, "K_V_SPLIT": 4, "K_CHANNELWISE": 1, "K_STATE_HALF": 1},
+            {"KERNEL_KIND": 6, "K_V_SPLIT": 4, "K_CHANNELWISE": 0, "K_STATE_HALF": 0},
+            {"KERNEL_KIND": 8, "K_ACT": 1, "K_HISTORY": 1, "K_INCREMENTAL": 1, "K_TX": 0, "K_TS": 0, "K_TW": 0, "K_TO": 0, "K_TOKEN_MAJOR": 0, "K_DYN": 0},
+            {"KERNEL_KIND": 9, "K_TX": 1, "K_TO": 1, "K_DYN": 1, "K_STACK": 0},
+            {"KERNEL_KIND": 12, "K_ROWS": 4},
+            {"KERNEL_KIND": 14, "K_ROWS": 4, "K_ALOG_BF16": 1},
+            {"KERNEL_KIND": 16, "K_ALOG_BF16": 1},
+            {"KERNEL_KIND": 17},
+            {"KERNEL_KIND": 18, "K_DT_BF16": 1, "K_ALOG_BF16": 0},
+            {"KERNEL_KIND": 20, "K_VEC8": 1},
+        ):
+            img_4d2 = rtc.compile_files(
+                ["rtc_kernels/gdn.cuh"],
+                defines = defs,
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_4d2) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
