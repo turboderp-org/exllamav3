@@ -755,6 +755,24 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                         arch = arch, cache_dir = cache_dir, use_cache = True,
                     )
                     assert len(img_wg) > 0
+            # Group 5B: ROCm RDNA GEMV / mGEMV / multi-row GEMV / fused MoE decode
+            for path, defs in (
+                ("rtc_kernels/exl3_gemv_rdna.cuh", {"KERNEL_KIND": 0}),
+                ("rtc_kernels/exl3_gemv_rdna.cuh", {"KERNEL_KIND": 3, "K_BITS": 4, "K_C_FP32": 0, "K_CB": 2, "K_WARPS": 8}),
+                ("rtc_kernels/exl3_gemv_rdna.cuh", {"KERNEL_KIND": 5, "K_BITS": 6, "K_C_FP32": 1, "K_CB": 1, "K_WARPS": 8}),
+                ("rtc_kernels/exl3_mgemv_rdna.cuh", {"KERNEL_KIND": 1, "K_BITS": 4, "K_C_FP32": 0, "K_CB": 2, "K_WARPS": 8}),
+                ("rtc_kernels/exl3_gemv_multirow_rdna.cuh", {"KERNEL_KIND": 3, "K_BITS": 18, "K_C_FP32": 0, "K_CB": 2, "K_WARPS": 4, "K_M": 4}),
+                ("rtc_kernels/exl3_gemv_multirow_rdna.cuh", {"KERNEL_KIND": 5, "K_BITS": 4, "K_WARPS": 8, "K_M": 2}),
+                ("rtc_kernels/exl3_gemv_multirow_rdna.cuh", {"KERNEL_KIND": 6}),
+                ("rtc_kernels/exl3_gemv_multirow_rdna.cuh", {"KERNEL_KIND": 7}),
+                ("rtc_kernels/exl3_gemv_multirow_rdna.cuh", {"KERNEL_KIND": 9, "K_BITS": 19, "K_C_FP32": 1, "K_CB": 2, "K_WARPS": 4}),
+            ):
+                img_5b = rtc.compile_files(
+                    [path],
+                    defines = defs,
+                    arch = arch, cache_dir = cache_dir, use_cache = True,
+                )
+                assert len(img_5b) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
