@@ -335,6 +335,60 @@ RTC_INLINE void rtc_atomic_add_u64(u64* ptr, u64 val)
 #endif
 }
 
+RTC_INLINE void rtc_sh_atomic_add_u64(u64* ptr, u64 val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    atomicAdd((unsigned long long*) ptr, (unsigned long long) val);
+#endif
+}
+
+RTC_INLINE void rtc_sh_atomic_add_u32(u32* ptr, u32 val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    atomicAdd(ptr, val);
+#endif
+}
+
+RTC_INLINE void rtc_sh_atomic_add_f32(float* ptr, float val)
+{
+#if RTC_ROCM
+    __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    atomicAdd(ptr, val);
+#endif
+}
+
+RTC_INLINE i32 rtc_sh_atomic_min_i32(i32* ptr, i32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_min(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    return atomicMin(ptr, val);
+#endif
+}
+
+RTC_INLINE u32 rtc_sh_atomic_max_u32(u32* ptr, u32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_max(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    return atomicMax(ptr, val);
+#endif
+}
+
+RTC_INLINE u32 rtc_sh_atomic_min_u32(u32* ptr, u32 val)
+{
+#if RTC_ROCM
+    return __hip_atomic_fetch_min(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    return atomicMin(ptr, val);
+#endif
+}
+
 RTC_INLINE u32 rtc_brev(u32 v)
 {
     return __brev(v);
@@ -561,11 +615,62 @@ RTC_INLINE RtcValIdx rtc_warp_reduce_argmax(RtcValIdx v)
     return v;
 }
 
+RTC_INLINE RtcValIdx rtc_block_reduce_argmax(RtcValIdx v, int num_threads)
+{
+    __shared__ RtcValIdx shared[32];
+    int lane_id = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+
+    v = rtc_warp_reduce_argmax(v);
+    if (lane_id == 0) shared[warp_id] = v;
+    __syncthreads();
+
+    int max_warp_id = num_threads >> 5;
+    if (warp_id == 0)
+    {
+        v = lane_id < max_warp_id ? shared[lane_id] : RtcValIdx{-RTC_INF, 0};
+        v = rtc_warp_reduce_argmax(v);
+    }
+    __syncthreads();
+    return v;
+}
+
+RTC_INLINE float rtc_warp_reduce_max_f(float v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        float other = rtc_shfl_down(v, offset);
+        v = rtc_fmaxf(v, other);
+    }
+    return v;
+}
+
 RTC_INLINE float rtc_warp_reduce_sum_f(float v)
 {
     RTC_UNROLL
     for (int offset = 16; offset > 0; offset >>= 1)
         v += rtc_shfl_down(v, offset);
+    return v;
+}
+
+RTC_INLINE float rtc_block_reduce_sum_f(float v, int num_threads)
+{
+    __shared__ float shared[32];
+    int lane_id = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+
+    v = rtc_warp_reduce_sum_f(v);
+    if (lane_id == 0) shared[warp_id] = v;
+    __syncthreads();
+
+    int max_warp_id = num_threads >> 5;
+    if (warp_id == 0)
+    {
+        v = lane_id < max_warp_id ? shared[lane_id] : 0.0f;
+        v = rtc_warp_reduce_sum_f(v);
+    }
+    __syncthreads();
     return v;
 }
 

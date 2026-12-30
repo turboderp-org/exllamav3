@@ -541,6 +541,31 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
                 arch = arch, cache_dir = cache_dir, use_cache = True,
             )
             assert len(img_lr) > 0
+        # Group 2 RTC generator cache/penalty/sampling cross-arch compile check
+        for kk, defs in (
+            (0, {"K_ELEM_BYTES": 16}), (1, {}), (2, {}),
+            (3, {"K_FP16": 1}), (4, {"K_FP16": 1}), (5, {"K_FP16": 0}),
+            (6, {}), (7, {}), (8, {}), (9, {}), (10, {}), (11, {}),
+        ):
+            img_gm = rtc.compile_files(
+                ["rtc_kernels/gen_misc.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_gm) > 0
+        for kk, defs in (
+            (0, {"K_FP16": 1}), (1, {"K_FP16": 1}), (2, {"K_FP16": 0}), (3, {}),
+            (4, {"K_FP16": 1, "K_MODE": 3}), (5, {}),
+            (6, {"K_FP16": 1, "K_MODE": 3}), (7, {"K_FP16": 1, "K_MODE": 3}),
+            (8, {"K_FP16": 1, "K_MODE": 3}), (9, {}),
+            (10, {"K_FP16": 1}), (11, {}),
+        ):
+            img_fs = rtc.compile_files(
+                ["rtc_kernels/sampling_fused.cuh"],
+                defines = {"KERNEL_KIND": kk, **defs},
+                arch = arch, cache_dir = cache_dir, use_cache = True,
+            )
+            assert len(img_fs) > 0
         if not rtc.is_rocm():
             for kk in (4, 5):
                 img_dp4a = rtc.compile_files(
