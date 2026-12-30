@@ -3,6 +3,8 @@
 // Runtime-compiled (NVRTC) non-cooperative Split-K EXL3 GEMM kernel for M <= 16.
 // Zero system headers; matches quant/exl3_gemm_splitk.cuh bit-for-bit.
 
+#include "rtc_types.cuh"
+
 #if !RTC_ROCM
 
 #include "rtc_compat.cuh"

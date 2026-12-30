@@ -3,6 +3,8 @@
 // Runtime-compiled (hipRTC) pipelined INT8 WMMA MoE GEMM mainloop for RDNA3/4.
 // Zero system/HIP headers; matches rocm/quant/exl3_moe_inner_i8_rdna.cuh.
 
+#include "rtc_types.cuh"
+
 #if RTC_ROCM
 
 #include "rtc_kernels/exl3_moe_inner_rdna.cuh"

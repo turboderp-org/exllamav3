@@ -3,6 +3,8 @@
 // Runtime-compiled (NVRTC) CUDA Tensor-Core inner loop for EXL3 GEMM / MGEMM.
 // Zero system headers; uses rtc_compat.cuh primitives.
 
+#include "rtc_types.cuh"
+
 #if !RTC_ROCM
 
 #include "rtc_compat.cuh"

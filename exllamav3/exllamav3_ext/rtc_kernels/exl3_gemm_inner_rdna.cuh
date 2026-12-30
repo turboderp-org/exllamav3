@@ -4,6 +4,8 @@
 // Zero system/HIP headers; supports gfx12 (native 8-half WMMA), gfx11 (native 16-half WMMA),
 // and gfx1030 (wave32 shuffle emulation).
 
+#include "rtc_types.cuh"
+
 #if RTC_ROCM
 
 #include "rtc_compat.cuh"

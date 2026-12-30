@@ -3,6 +3,8 @@
 // Runtime-compiled (hipRTC) pipelined FP16 WMMA MoE GEMM mainloop for RDNA.
 // Zero system/HIP headers; matches rocm/quant/exl3_moe_inner_rdna.cuh.
 
+#include "rtc_types.cuh"
+
 #if RTC_ROCM
 
 #include "rtc_rdna_tiles.cuh"

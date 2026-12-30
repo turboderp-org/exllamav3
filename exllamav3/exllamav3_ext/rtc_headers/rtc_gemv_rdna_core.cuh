@@ -3,6 +3,8 @@
 // Self-contained RDNA GEMV / multi-row GEMV / multi-matrix GEMV device core for hipRTC.
 // Zero system/HIP headers; mirrors rocm/quant/exl3_gemv_{kernel,tiles}_rdna.cuh.
 
+#include "rtc_types.cuh"
+
 #if RTC_ROCM
 
 #include "rtc_rdna_tiles.cuh"

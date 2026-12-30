@@ -457,6 +457,10 @@ def _build_options(
     if rocm:
         if not any(o.startswith("--offload-arch=") for o in opts):
             opts.insert(0, f"--offload-arch={arch}")
+        if not any(o.startswith("-O") for o in opts):
+            opts.append("-O3")
+        if "-fgpu-flush-denormals-to-zero" not in opts:
+            opts.append("-fgpu-flush-denormals-to-zero")
         if _debug_enabled() and "-g" not in opts:
             opts.append("-g")
     else:

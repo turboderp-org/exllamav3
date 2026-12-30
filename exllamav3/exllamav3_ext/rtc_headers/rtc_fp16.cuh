@@ -175,9 +175,9 @@ RTC_INLINE rtc_half2 rtc_h2_min(rtc_half2 a, rtc_half2 b)
     asm("min.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a.raw), "r"(b.raw));
     return rtc_half2{r};
 #else
-    u32 lo = (a.raw & 0xffffu) < (b.raw & 0xffffu) ? (a.raw & 0xffffu) : (b.raw & 0xffffu);
-    u32 hi = (a.raw & 0xffff0000u) < (b.raw & 0xffff0000u) ? (a.raw & 0xffff0000u) : (b.raw & 0xffff0000u);
-    return rtc_half2{lo | hi};
+    float2 fa = rtc_h2_to_f2(a);
+    float2 fb = rtc_h2_to_f2(b);
+    return rtc_f2_to_h2(rtc_fminf(fa.x, fb.x), rtc_fminf(fa.y, fb.y));
 #endif
 }
 
@@ -235,9 +235,9 @@ RTC_INLINE bool rtc_h_lt(rtc_half a, rtc_half b)
 
 RTC_INLINE rtc_half2 rtc_h2_min(rtc_half2 a, rtc_half2 b)
 {
-    using u16x2 = u16 __attribute__((ext_vector_type(2)));
-    u16x2 r = __builtin_elementwise_min(__builtin_bit_cast(u16x2, a.raw), __builtin_bit_cast(u16x2, b.raw));
-    return rtc_half2{__builtin_bit_cast(u32, r)};
+    rtc_f16x2_v fa = _rtc_to_v2(a), fb = _rtc_to_v2(b);
+    rtc_f16x2_v r = {fa.x < fb.x ? fa.x : fb.x, fa.y < fb.y ? fa.y : fb.y};
+    return _rtc_from_v2(r);
 }
 
 #endif

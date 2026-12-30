@@ -13,8 +13,13 @@
 RTC_INLINE u32 rtc_byte_perm(u32 lo, u32 hi, u32 sel)
 {
 #if RTC_ROCM
-    // AMD v_perm_b32(src0=hi, src1=lo, sel): bytes 0..3 from src1, bytes 4..7 from src0
-    return __builtin_amdgcn_perm(hi, lo, sel);
+    // CUDA __byte_perm packs 4 byte-selectors in 4 nibbles (0..3 -> lo, 4..7 -> hi).
+    // AMD v_perm_b32(src0=hi, src1=lo, sel) packs them in 4 bytes (0..3 -> src1=lo, 4..7 -> src0=hi).
+    u32 amd_sel = (sel & 0x000fu)
+                | ((sel & 0x00f0u) << 4)
+                | ((sel & 0x0f00u) << 8)
+                | ((sel & 0xf000u) << 12);
+    return __builtin_amdgcn_perm(hi, lo, amd_sel);
 #else
     return __byte_perm(lo, hi, sel);
 #endif
@@ -166,7 +171,13 @@ RTC_INLINE uint2 rtc_ldcg_u2(const uint2* ptr)
 RTC_INLINE uint4 rtc_ldcg_u4(const uint4* ptr)
 {
 #if RTC_ROCM
-    return *ptr;
+    const u32* p = (const u32*) ptr;
+    return uint4{
+        __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
+    };
 #else
     uint4 r;
     asm("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"

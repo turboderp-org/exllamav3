@@ -25,7 +25,14 @@ void init_rtc_kernel(RTCKernel& k, const void* image_data, size_t image_size)
 
     const CudaDrv& drv = CudaDrv::instance();
     cuda_check_drv(drv.module_load_data(&k.mod, image_data));
-    cuda_check_drv(drv.module_get_function(&k.fn, k.mod, k.name.c_str()));
+    CUresult fn_res = drv.module_get_function(&k.fn, k.mod, k.name.c_str());
+    if (fn_res != CUDA_SUCCESS)
+    {
+        const char* msg = exl3_drv_error_string(fn_res);
+        fprintf(stderr, "CUDA driver error %d (%s) looking up kernel '%s': %s %d\n",
+                (int) fn_res, msg, k.name.c_str(), __FILE__, __LINE__);
+        TORCH_CHECK(false, "CUDA driver error ", (int) fn_res, " (", msg, ") looking up kernel '", k.name, "'");
+    }
 #if !defined(USE_ROCM)
     if (k.shared_bytes > 48 * 1024)
         k.set_max_dynamic_smem((size_t) k.shared_bytes);

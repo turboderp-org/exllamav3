@@ -3,6 +3,8 @@
 // Self-contained RDNA tile-plan & exact-integer trellis pair decoder for hipRTC.
 // Zero <hip/hip_runtime.h> or system headers; matches rocm/quant/exl3_gemv_tiles_rdna.cuh.
 
+#include "rtc_types.cuh"
+
 #if RTC_ROCM
 
 #include "rtc_compat.cuh"
