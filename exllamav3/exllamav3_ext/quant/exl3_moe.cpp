@@ -85,13 +85,14 @@ const RTCKernel* get_moe_kernel_rtc(
     ).get();
 }
 
-const RTCKernel* get_moe_gather_kernel_rtc(int device, bool vec, int threads)
+const RTCKernel* get_moe_gather_kernel_rtc(int device, bool vec, int threads, bool scratch_fp16)
 {
     char key[64];
-    snprintf(key, sizeof(key), "exl3_moe_gather_rtc_v%d_t%d", vec ? 1 : 0, threads);
+    snprintf(key, sizeof(key), "exl3_moe_gather_rtc_v%d_t%d_h%d", vec ? 1 : 0, threads, scratch_fp16 ? 1 : 0);
     std::vector<std::pair<std::string, std::string>> defs = {
-        {"KERNEL_KIND", "1"},
-        {"K_VEC",       vec ? "1" : "0"},
+        {"KERNEL_KIND",    "1"},
+        {"K_VEC",          vec ? "1" : "0"},
+        {"K_SCRATCH_FP16", scratch_fp16 ? "1" : "0"},
     };
     return rtc_get_or_compile(
         device, key, {"rtc_kernels/exl3_moe.cuh"}, "exl3_moe_gather_rtc",
@@ -604,7 +605,9 @@ void exl3_moe_gather
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(output_state, kFloat);
-    TORCH_CHECK_DTYPE(output_scratch, kFloat);
+    const bool scratch_fp16 = output_scratch.dtype() == at::kHalf;
+    TORCH_CHECK(scratch_fp16 || output_scratch.dtype() == at::kFloat,
+                "exl3_moe_gather: output_scratch must be float32 or float16");
     TORCH_CHECK_DTYPE(flat_expert, kLong);
     TORCH_CHECK_DTYPE(inv_order, kLong);
     TORCH_CHECK_DTYPE(expert_start, kLong);
@@ -628,9 +631,10 @@ void exl3_moe_gather
     TORCH_CHECK(slot_base.size(0) >= num_experts && expert_start.size(0) >= num_experts, "exl3_moe_gather: table sizes");
     TORCH_CHECK(topk <= MOE_GATHER_MAX_TOPK, "exl3_moe_gather: top-k too large");
 
+    const size_t scr_align = scratch_fp16 ? 8 : 16;
     const bool vec = (hidden_dim % 4 == 0)
         && ((uintptr_t) output_state.data_ptr() % 16 == 0)
-        && ((uintptr_t) output_scratch.data_ptr() % 16 == 0);
+        && ((uintptr_t) output_scratch.data_ptr() % scr_align == 0);
 
     int raw_threads = vec ? MAX(MIN(hidden_dim / 4, 512), MAX(32, topk))
                           : MAX(MIN(hidden_dim, 512), MAX(32, topk));
@@ -640,7 +644,7 @@ void exl3_moe_gather
     else if (raw_threads > 64)  threads = 128;
 
     int device = output_state.get_device();
-    const RTCKernel* k = get_moe_gather_kernel_rtc(device, vec, threads);
+    const RTCKernel* k = get_moe_gather_kernel_rtc(device, vec, threads, scratch_fp16);
 
     void* p_out = output_state.data_ptr();
     void* p_scr = output_scratch.data_ptr();
