@@ -46,6 +46,24 @@ INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 # INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
 INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
+# Runtime-compiled (NVRTC) paged attention kernels on CUDA sm_80+ (rtc_kernels/paged_attn_quant.cuh,
+# paged_attn_tiles.cuh). 1: default heuristic (decode sm_80+ except HD=128 rows>=128; prefill HD=256
+# on sm_80+); 2: force across all supported shapes (testing); 0: Triton.
+CUDA_PAGED_QUANT = int(_env("EXL3_CUDA_PAGED_QUANT", 1, 0))
+# FP16 paged prefill via paged_attn_tiles.cuh (1: HD=256 on sm_80+; 2: HD=128 and 256; 0: Triton)
+CUDA_PAGED_FP16_PREFILL = int(_env("EXL3_CUDA_PAGED_FP16_PREFILL", 1, 0))
+
+# Runtime-compiled (hipRTC) paged attention kernels on ROCm RDNA3/4 (gfx11*, gfx12*):
+# rtc_kernels/attn_decode_rdna.cuh and attn_prefill_rdna.cuh. Legacy EXL3_ROCM_RDNA4_* aliases honored.
+# RDNA_PREFILL: 1 enables HD=128/256 on gfx12* and HD=256 q_len<256 on gfx11*; 2 forces all shapes; 0: Triton.
+RDNA_DECODE = (
+    _env("EXL3_ROCM_RDNA_DECODE", 0, _env("EXL3_ROCM_RDNA4_DECODE", 0, 1)) != "0"
+)
+RDNA_PREFILL = int(
+    _env("EXL3_ROCM_RDNA_PREFILL", 0, _env("EXL3_ROCM_RDNA4_PREFILL", 0, 1))
+)
+RDNA_FP16_PREFILL = int(_env("EXL3_ROCM_RDNA_FP16_PREFILL", 0, 1))
+
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
 # tile instances apply to it

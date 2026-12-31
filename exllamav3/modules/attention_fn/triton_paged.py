@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from . import cuda_paged, rdna_paged
 from .common import AttnArgs, get_non_causal_span_arglist
 from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder, device_capability
 from ...util.backend import ROCM, gfx_arch, attn_decode_config
@@ -1855,6 +1856,44 @@ def paged_attn_triton_decode(
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
         h32 = _get_h32(q.device)
+        if (
+            k is None and kv_append_len == q_len and not per_query
+            and block_n is None and num_splits is None and num_warps is None and num_stages is None
+            and q.dtype == torch.float16 and out.dtype == torch.float16
+            and k_scales.dtype == torch.float16 and v_scales.dtype == torch.float16
+            and q.is_contiguous() and out.is_contiguous()
+            and k_cache.is_contiguous() and v_cache.is_contiguous()
+            and k_scales.is_contiguous() and v_scales.is_contiguous()
+        ):
+            sinks_arg = sinks if has_sinks else None
+            if not ROCM and cuda_paged.serves_decode(
+                q.device, head_dim, qck, qcv,
+                q_len = q_len, n_q_heads = n_q_heads, n_kv_heads = n_kv_heads,
+                page_size = page_size, causal = bool(causal),
+                window_left = window_left, window_right = window_right, softcap = float(softcap or 0.0),
+            ):
+                with torch.cuda.device(q.device):
+                    done = cuda_paged.decode_eager(
+                        q, k_cache, v_cache, k_scales, v_scales, block_table, cache_seqlens,
+                        qck, qcv, n_kv_heads, float(softmax_scale), bool(causal),
+                        window_left, float(softcap or 0.0), sinks_arg, max_kv_len, out,
+                    )
+                if done is not None:
+                    return done
+            elif ROCM and rdna_paged.serves_decode(
+                q.device, head_dim, qck, qcv, decode_row_layout(q_len, n_q_heads // n_kv_heads, hd_pad)[0],
+                q_len = q_len, n_q_heads = n_q_heads, n_kv_heads = n_kv_heads,
+                page_size = page_size, causal = bool(causal),
+                window_left = window_left, window_right = window_right,
+            ):
+                with torch.cuda.device(q.device):
+                    done = rdna_paged.decode_eager(
+                        q, k_cache, v_cache, k_scales, v_scales, block_table, cache_seqlens,
+                        qck, qcv, n_kv_heads, float(softmax_scale), bool(causal),
+                        window_left, float(softcap or 0.0), sinks_arg, max_kv_len, out,
+                    )
+                if done is not None:
+                    return done
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
@@ -3166,6 +3205,91 @@ def paged_attn_triton_prefill(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     window_left, window_right = _normalize_window(window_size)
+
+    # Runtime-compiled windowed prefill (CUDA sm_80+ and ROCm RDNA3/4) for quantized and FP16 caches
+    _rtc_pf_common = (
+        new_kv_mode == 0 and kv_append_len == q_len and rel_bias is None
+        and (sinks is None or (isinstance(sinks, torch.Tensor) and sinks.ndim == 1))
+        and block_m is None and block_n is None and num_warps is None and num_stages is None and num_splits is None
+        and q.dtype == torch.float16 and out.dtype == torch.float16
+        and q.is_contiguous() and out.is_contiguous()
+        and k_cache.is_contiguous() and v_cache.is_contiguous()
+    )
+    if _rtc_pf_common and qc is not None:
+        k_scales_r, v_scales_r, qck_r, qcv_r = qc
+        if (
+            _qc_staging == 1 and k is None
+            and k_scales_r.dtype == torch.float16 and v_scales_r.dtype == torch.float16
+            and k_scales_r.is_contiguous() and v_scales_r.is_contiguous()
+        ):
+            sinks_r, has_sinks_r = _prep_sinks(sinks, n_q_heads, q) if sinks is not None else (None, False)
+            sinks_arg = sinks_r if has_sinks_r else None
+            if not ROCM and cuda_paged.serves_prefill(
+                q.device, head_dim, qck_r, qcv_r,
+                q_len = q_len, page_size = page_size, causal = bool(causal),
+                window_left = window_left, window_right = window_right,
+            ):
+                with torch.cuda.device(q.device):
+                    done = cuda_paged.prefill(
+                        q, k_cache, v_cache, k_scales_r, v_scales_r, block_table, cache_seqlens,
+                        qck_r, qcv_r, n_kv_heads, float(softmax_scale), max_kv_len, out,
+                        causal = bool(causal), window_left = window_left,
+                        softcap = float(softcap or 0.0), sinks = sinks_arg,
+                        staging_pages = staging_pages,
+                    )
+                if done is not None:
+                    return done
+            elif ROCM and rdna_paged.serves_prefill(
+                q.device, head_dim, qck_r, qcv_r,
+                q_len = q_len, page_size = page_size, causal = bool(causal),
+                window_left = window_left, window_right = window_right,
+            ):
+                with torch.cuda.device(q.device):
+                    done = rdna_paged.prefill(
+                        q, k_cache, v_cache, k_scales_r, v_scales_r, block_table, cache_seqlens,
+                        qck_r, qcv_r, n_kv_heads, float(softmax_scale), max_kv_len, out,
+                        causal = bool(causal), window_left = window_left,
+                        softcap = float(softcap or 0.0), sinks = sinks_arg,
+                        staging_pages = staging_pages,
+                    )
+                if done is not None:
+                    return done
+    elif _rtc_pf_common and qc is None and k_cache.dtype == torch.float16 and v_cache.dtype == torch.float16:
+        rtc_mod = None
+        if not ROCM and cuda_paged.serves_prefill(
+            q.device, head_dim, 0, 0,
+            q_len = q_len, page_size = page_size, causal = bool(causal),
+            window_left = window_left, window_right = window_right,
+        ):
+            rtc_mod = cuda_paged
+        elif ROCM and rdna_paged.serves_prefill(
+            q.device, head_dim, 0, 0,
+            q_len = q_len, page_size = page_size, causal = bool(causal),
+            window_left = window_left, window_right = window_right,
+        ):
+            rtc_mod = rdna_paged
+        if rtc_mod is not None:
+            sinks_r, has_sinks_r = _prep_sinks(sinks, n_q_heads, q) if sinks is not None else (None, False)
+            sinks_arg = sinks_r if has_sinks_r else None
+            with torch.cuda.device(q.device):
+                if k is not None and kv_append_len:
+                    _paged_kv_update(
+                        k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1],
+                        bsz, kv_append_len, n_kv_heads, page_size, head_dim,
+                    )
+                done = rtc_mod.prefill(
+                    q, k_cache, v_cache, q, q, block_table, cache_seqlens,
+                    0, 0, n_kv_heads, float(softmax_scale), max_kv_len, out,
+                    causal = bool(causal), window_left = window_left,
+                    softcap = float(softcap or 0.0), sinks = sinks_arg,
+                    staging_pages = staging_pages,
+                )
+            if done is not None:
+                return done
+            # If prefill declined (e.g. short context <= 512 tokens) after appending k/v, avoid double-append below
+            if k is not None and kv_append_len:
+                k = None
+                v = None
 
     staging_slices = None
     if qc is not None:

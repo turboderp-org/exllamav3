@@ -8,6 +8,7 @@ from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
 from .smem import smem_limit, halving_ladder
+from . import cuda_paged, rdna_paged
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -526,7 +527,29 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
-    def _dense_geometry(self, bsz: int, q_len: int):
+    def _rtc_decode_backend(self, q_len: int, causal: bool, block_rows: int = 16) -> str | None:
+        """Return 'cuda', 'rdna', or None for the runtime-compiled quantized decode split kernel."""
+        if not self.quant or self.qsa or self.per_query or self.hot is not None:
+            return None
+        from .triton_paged import _normalize_window
+        wl, wr = _normalize_window(self.window_size)
+        if not ROCM and cuda_paged.serves_decode(
+            self.device, self.head_dim, self.k_bits, self.v_bits,
+            q_len = q_len, n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+            page_size = PAGE_SIZE, causal = causal,
+            window_left = wl, window_right = wr, softcap = float(self.softcap or 0.0),
+        ):
+            return "cuda"
+        if ROCM and rdna_paged.serves_decode(
+            self.device, self.head_dim, self.k_bits, self.v_bits, block_rows,
+            q_len = q_len, n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+            page_size = PAGE_SIZE, causal = causal,
+            window_left = wl, window_right = wr,
+        ):
+            return "rdna"
+        return None
+
+    def _dense_geometry(self, bsz: int, q_len: int, causal: bool = True):
         import triton
         from .triton_paged import decode_row_layout, decode_wide_config
         hd_pad = triton.next_power_of_2(self.head_dim)
@@ -542,15 +565,25 @@ class BCAttn:
             block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
             block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
             target_mult, fp16_qk, fp16_pv = 2, False, False
+        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows)
+        if rtc_backend == "cuda":
+            rows = q_len * (self.num_q_heads // kvh)
+            block_n, block_rows = cuda_paged.TILE, cuda_paged.decode_rows(rows, self.head_dim)
+            h_blocks = triton.cdiv(rows, block_rows)
+            target_mult = cuda_paged.per_sm(self.device, block_rows, self.head_dim)
         programs = bsz * kvh * h_blocks
         target = target_mult * _get_sm_count(self.device)
         splits_cap = max(1, min(target // programs, 128))
+        if rtc_backend == "rdna":
+            block_n, splits_cap = rdna_paged.decode_geometry(
+                self.device, self.head_dim, programs, _get_sm_count(self.device)
+            )
         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv
 
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
         if self.qsa and regime == 1:
             return self._qsa_partial_sizes(bsz * q_len)
-        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len)
+        hd_pad, _, _, _, block_rows, programs, splits_cap, _, _ = self._dense_geometry(bsz, q_len, regime != 2)
         return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
 
     def _static_flat(self, tag: str, numel: int, cap: int, dtype: torch.dtype) -> torch.Tensor:
@@ -590,7 +623,7 @@ class BCAttn:
         hd = self.head_dim
         qh, kvh = self.num_q_heads, self.num_kv_heads
         hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap, fp16_qk, fp16_pv = \
-            self._dense_geometry(bsz, q_len)
+            self._dense_geometry(bsz, q_len, causal)
         window_left, window_right = _normalize_window(self.window_size)
 
         cache_t = "*i32" if self.quant else "*fp16"
@@ -641,8 +674,18 @@ class BCAttn:
         else:
             sig = sig | {"FP16_QK": "constexpr", "FP16_PV": "constexpr"}
             consts = consts | dict(FP16_QK = fp16_qk, FP16_PV = fp16_pv)
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        rtc_backend = self._rtc_decode_backend(q_len, causal, block_rows)
+        if rtc_backend == "cuda":
+            k_split = cuda_paged.compile_decode(dev, consts)
+            if k_split is None:
+                return self._configure(bsz, q_len, causal, regime)
+        elif rtc_backend == "rdna":
+            k_split = rdna_paged.compile_decode(dev, consts)
+            if k_split is None:
+                return self._configure(bsz, q_len, causal, regime)
+        else:
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+                                      pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",

@@ -364,6 +364,41 @@ Prefill strategy for MLA layers: `mha` up-projects past latent tiles from the co
 and attends in MHA form (~2.8× fewer FLOPs per query-past pair); `absorbed` restores the
 single-kernel absorbed-form prefill for A/B testing.
 
+### `EXL3_CUDA_PAGED_QUANT` (default: `1`; CUDA `sm_80+`)
+
+Runtime-compiled (NVRTC, disk-cached via `util/rtc.py`) CUDA paged attention kernels over
+quantized K/V caches (2–8 bits, `head_dim` 128 or 256; supports causal/non-causal, sliding
+window, logit softcapping, and static per-head sinks): `paged_attn_quant.cuh` for decode
+(`BC_Attention` and eager) and `paged_attn_tiles.cuh` (TMA on `sm_90+`, `cp.async.cg` on
+`sm_80–89`) for windowed prefill (`EXL3_QC_STAGING=1`, contexts > 512 tokens). `1` uses the
+measured heuristic envelope (all `sm_80+` decode except `HD=128` at `>= 128` rows where
+Triton's wide kernel wins; prefill at `HD=256` on `sm_80+`); `2` forces all supported shapes
+(testing); `0` restores Triton.
+
+### `EXL3_CUDA_PAGED_FP16_PREFILL` (default: `1`; CUDA `sm_80+`)
+
+Uses `paged_attn_tiles.cuh` (`paged_attn_pack_fp16`) for FP16 paged prefill over contexts
+> 512 tokens (`1`: `head_dim == 256`, ~1.11–1.56× faster than Triton across Ampere/Ada/Blackwell;
+`2`: `head_dim` 128 and 256; `0`: Triton).
+
+### `EXL3_ROCM_RDNA_DECODE` (default: `1`; ROCm `gfx11*` / `gfx12*`)
+
+Runtime-compiled (hipRTC, disk-cached via `util/rtc.py`) RDNA3/4 Flash-Decoding split kernel
+(`rtc_kernels/attn_decode_rdna.cuh`) for quantized K/V caches (2–8 bits, `head_dim` 128 or 256).
+`0` restores Triton. Legacy alias `EXL3_ROCM_RDNA4_DECODE` is also honored.
+
+### `EXL3_ROCM_RDNA_PREFILL` (default: `1`; ROCm `gfx11*` / `gfx12*`)
+
+Runtime-compiled (hipRTC) RDNA3/4 windowed prefill kernels (`rtc_kernels/attn_prefill_rdna.cuh`)
+for quantized K/V caches (`EXL3_QC_STAGING=1`). `1` enables `HD=128/256` on `gfx12*` and
+`HD=256, q_len < 256` on `gfx11*` (where it beats Triton by 2.2–5.4×); `2` forces all supported
+shapes on both; `0` restores Triton. Legacy alias `EXL3_ROCM_RDNA4_PREFILL` is also honored.
+
+### `EXL3_ROCM_RDNA_FP16_PREFILL` (default: `1`; ROCm `gfx11*` / `gfx12*`)
+
+Uses `attn_prefill_rdna.cuh` (`paged_attn_pack_fp16`) for FP16 paged prefill (`1`: `head_dim == 256`
+on `gfx12*`, Triton on `gfx11*`; `2`: `head_dim` 128 and 256 on both; `0`: Triton).
+
 ## EXL3 GEMM / GEMV
 
 ### `EXL3_GEMV` (default: `1`)
