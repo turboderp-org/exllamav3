@@ -73,17 +73,25 @@ def test_spec_pass_rewind_matches_plain(model_id, loaded, pass_len, rejected, st
     # Noise floor at the probe: the same tokens grouped into passes of other row counts. Passes of different
     # row counts compute a token's activations through different GEMM tilings (and a quantized MoE model can
     # flip routes on that), and a small quantized model amplifies the difference through its layers; the
-    # speculative pass computes the accepted tokens with pass_len rows, the plain one with `accepted`
-    s_alt = cache.get_new_state()
-    _forward(model, cache, s_alt, ids[:, :-3], 0)
-    _forward(model, cache, s_alt, ids[:, -3:], n - 3)
-    if accepted > 1:
-        _forward(model, cache, s_alt, spec[:, :1], n)
-        _forward(model, cache, s_alt, spec[:, 1:accepted], n + 1)
-    else:
-        _forward(model, cache, s_alt, spec[:, :accepted], n)
-    alt = _forward(model, cache, s_alt, probe, n + accepted)[-1]
-    s_alt.free()
+    # speculative pass computes the accepted tokens with pass_len rows, the plain one with `accepted`.
+    # Sample two regrouping splits for long accepted prefixes so a single lucky split does not underestimate
+    # MoE routing variance.
+    splits = [1] if accepted > 1 else []
+    if accepted > 4:
+        splits.append(accepted // 2)
+    floor = 0.0
+    for cut in (splits or [0]):
+        s_alt = cache.get_new_state()
+        _forward(model, cache, s_alt, ids[:, :-3], 0)
+        _forward(model, cache, s_alt, ids[:, -3:], n - 3)
+        if cut > 0:
+            _forward(model, cache, s_alt, spec[:, :cut], n)
+            _forward(model, cache, s_alt, spec[:, cut:accepted], n + cut)
+        else:
+            _forward(model, cache, s_alt, spec[:, :accepted], n)
+        alt = _forward(model, cache, s_alt, probe, n + accepted)[-1]
+        s_alt.free()
+        floor = max(floor, _rel(alt, ref))
 
     # Speculative: the whole pass with history, then rewind the rejected suffix
     s_spec = cache.get_new_state()
@@ -97,7 +105,6 @@ def test_spec_pass_rewind_matches_plain(model_id, loaded, pass_len, rejected, st
 
     # The probe after the rewind must sit at the plain-vs-regrouped level; long passes additionally replay
     # with the sequential scan after a chunked pass (fp32 reassociation), hence the absolute minimum
-    floor = _rel(alt, ref)
     err = _rel(got, ref)
     print(f"[{model_id} pass {pass_len} rejected {rejected}] probe rel err {err:.2e}, regrouping floor {floor:.2e}")
     assert err <= max(3 * floor, 5e-3), \

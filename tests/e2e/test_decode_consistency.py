@@ -30,13 +30,18 @@ CACHE_VARIANTS = {
 }
 
 # Roles allowed a wider absolute bound, as a factor on the variant's. Single-token decode on mul1 quants runs
-# the plain int8 kernel by default (EXL3_INT8_GEMV), whose deviation is relative to the size a projection's
-# output would have without cancellation: on this model the attention output projections cancel heavily, so
-# decode sits further from the forward pass than the bound above, and its noise floor is zero (cache-less
-# passes of two lengths agree exactly) so the floor does not widen it. Accepted for now; a broken cache or
-# state still lands orders of magnitude past this
+# the plain int8 kernel by default (EXL3_INT8_GEMV) and long prefill runs INT8 prefill (EXL3_INT8_PREFILL),
+# while noise_floor compares two prefills above the INT8 threshold so it reads zero:
+# - moe-shared: attention output projections cancel heavily (~41x), widening decode vs forward
+# - swa (Gemma 4): per-row INT8 prefill quantization amplifies small perturbations across its 48 layers,
+#   especially on q8_cache where layer-5 KV noise crosses integer rounding boundaries
 ROLE_KL_FACTOR = {
     "moe-shared": 5.0,
+    "swa": 5.0,
+}
+
+ROLE_VARIANT_BOUNDS = {
+    ("swa", "q8_cache"): (0.1, 0.4),
 }
 
 
@@ -52,5 +57,9 @@ def test_decode_matches_forward(model_id, model_dir, variant, device):
         got = prefill_decode_logits(lm, ids, DECODE_STEPS)
     ref = full[-(DECODE_STEPS + 1):]
 
-    abs_median_kl *= ROLE_KL_FACTOR.get(model_id, 1.0)
-    assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl)
+    if (model_id, variant) in ROLE_VARIANT_BOUNDS:
+        abs_median_kl, abs_mean_kl = ROLE_VARIANT_BOUNDS[(model_id, variant)]
+        assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl, abs_mean_kl = abs_mean_kl)
+    else:
+        abs_median_kl *= ROLE_KL_FACTOR.get(model_id, 1.0)
+        assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl)
