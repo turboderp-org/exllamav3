@@ -296,6 +296,12 @@ class LinearEXL3:
             self._fused_reconstruct_min_rows = (
                 128 if (not ROCM and compute_capability(self.trellis.device) >= (8, 0)) else 1024
             )
+            # On gfx1201 (Navi 48), rocBLAS Tensile hits slow NN fallbacks on dense prefill shapes
+            # (-12.5% to -42.4% with transposed reconstruct_had_slice_t + PyTorch torch.mm TN);
+            # gfx1200 and gfx1100 stay on NN where hgemm_recon is faster.
+            self._rocm_recon_nt = (
+                gfx_arch(self.trellis.device) == "gfx1201" and hasattr(ext, "reconstruct_had_slice_t")
+            )
 
         use_fused = self._fused_reconstruct and rows >= self._fused_reconstruct_min_rows
 
@@ -305,26 +311,38 @@ class LinearEXL3:
             xh = torch.empty_like(x)
             ext.had_r_128(x, xh, self.suh, None, 1.0)
 
+        use_nt = use_fused and self._rocm_recon_nt and y_.dtype == torch.half and xh.dtype == torch.half
         if self.out_features <= MAX_RECONSTRUCT_SLICE_N:
-            w = torch.empty((self.in_features, self.out_features), dtype = torch.half, device = self.trellis.device)
-            if use_fused:
-                ext.reconstruct_had_slice(w, self.trellis, self.suh, self.svh, self.K, self.mcg, self.mul1, 0)
+            if use_nt:
+                w = torch.empty((self.out_features, self.in_features), dtype = torch.half, device = self.trellis.device)
+                ext.reconstruct_had_slice_t(w, self.trellis, self.suh, self.svh, self.K, self.mcg, self.mul1, 0)
+                torch.mm(xh, w.t(), out = y_)
             else:
-                self._reconstruct_inner(w, 0)
-            ext.hgemm_recon(xh, w, y_)
+                w = torch.empty((self.in_features, self.out_features), dtype = torch.half, device = self.trellis.device)
+                if use_fused:
+                    ext.reconstruct_had_slice(w, self.trellis, self.suh, self.svh, self.K, self.mcg, self.mul1, 0)
+                else:
+                    self._reconstruct_inner(w, 0)
+                ext.hgemm_recon(xh, w, y_)
         else:
             numel_ = self.in_features * MAX_RECONSTRUCT_SLICE_N
             w_ = torch.empty((numel_,), dtype = torch.half, device = self.trellis.device)
             for n_start in range(0, self.out_features, MAX_RECONSTRUCT_SLICE_N):
                 n_end = min(n_start + MAX_RECONSTRUCT_SLICE_N, self.out_features)
                 numel = self.in_features * (n_end - n_start)
-                w = w_[:numel].view(self.in_features, n_end - n_start)
-                if use_fused:
-                    ext.reconstruct_had_slice(
+                if use_nt:
+                    w = w_[:numel].view(n_end - n_start, self.in_features)
+                    ext.reconstruct_had_slice_t(
                         w, self.trellis, self.suh, self.svh[n_start:], self.K, self.mcg, self.mul1, n_start)
+                    torch.mm(xh, w.t(), out = y_[:, n_start:n_end])
                 else:
-                    self._reconstruct_inner(w, n_start)
-                ext.hgemm_recon(xh, w, y_[:, n_start:n_end])
+                    w = w_[:numel].view(self.in_features, n_end - n_start)
+                    if use_fused:
+                        ext.reconstruct_had_slice(
+                            w, self.trellis, self.suh, self.svh[n_start:], self.K, self.mcg, self.mul1, n_start)
+                    else:
+                        self._reconstruct_inner(w, n_start)
+                    ext.hgemm_recon(xh, w, y_[:, n_start:n_end])
 
         if not use_fused:
             ext.had_r_128(y_, y_, None, self.svh, 1.0)

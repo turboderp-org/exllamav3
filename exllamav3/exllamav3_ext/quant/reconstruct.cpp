@@ -163,6 +163,60 @@ void reconstruct_had_slice
     k->launch((int) (unpacked.size(1) / 128), (int) (unpacked.size(0) / 128), 1, args, stream);
 }
 
+#if defined(USE_ROCM)
+/*
+Transposed variant of reconstruct_had_slice: writes [N_slice, K] row-major fp16 directly so
+torch.mm(x, w.t()) uses fast TN GEMM kernels on gfx1201 instead of slow NN Tensile fallbacks.
+*/
+void reconstruct_had_slice_t
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    at::Tensor suh,
+    at::Tensor svh,
+    float K_,
+    bool mcg,
+    bool mul1,
+    int64_t n_offset
+)
+{
+    const Exl3DeviceGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const BitsK bk = bits_from_K(K_);
+    const int K = bk.bits;
+    TORCH_CHECK(!bk.half || mul1, "reconstruct: half-integer bitrates require the mul1 codebook");
+    TORCH_CHECK_SHAPES(unpacked, 1, packed, 0, 16);
+    TORCH_CHECK_SIZE(packed, 2, 16 * K + (bk.half ? 8 : 0));
+    TORCH_CHECK_DTYPE(unpacked, kHalf);
+    TORCH_CHECK_DTYPE(suh, kHalf);
+    TORCH_CHECK_DTYPE(svh, kHalf);
+
+    TORCH_CHECK(unpacked.size(1) % 128 == 0, "reconstruct_had_t: K dimension must be divisible by 128");
+    TORCH_CHECK(unpacked.size(0) % 128 == 0, "reconstruct_had_t: N dimension must be divisible by 128");
+    TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
+    TORCH_CHECK(n_offset >= 0, "n_offset must be non-negative");
+    TORCH_CHECK(n_offset + unpacked.size(0) <= packed.size(1) * 16, "reconstruct slice exceeds packed tensor bounds");
+    TORCH_CHECK(suh.numel() >= unpacked.size(1), "reconstruct_had_t: suh size");
+    TORCH_CHECK(svh.numel() >= unpacked.size(0), "reconstruct_had_t: svh size");
+
+    if (unpacked.numel() == 0)
+        return;
+
+    int cb = codebook_id(bk, mcg, mul1);
+    auto k = get_recon_rtc(unpacked.get_device(), 5, "reconstruct_had_t_rtc", K, cb, bk.half);
+
+    void* out_p = unpacked.data_ptr();
+    const void* pk_p = packed.data_ptr();
+    const void* suh_p = suh.data_ptr();
+    const void* svh_p = svh.data_ptr();
+    int packed_blocks_n = (int) packed.size(1);
+    int packed_n_offset = (int) (n_offset / 16);
+    void* args[] = { &out_p, &pk_p, &suh_p, &svh_p, &packed_blocks_n, &packed_n_offset };
+    k->launch((int) (unpacked.size(0) / 128), (int) (unpacked.size(1) / 128), 1, args, stream);
+}
+#endif
+
 /*
 Batched reconstruct_had over B whole matrices of one shape: unpacked is [B, k, n] fp16
 (contiguous), packed_ptrs / suh_ptrs / svh_ptrs are int64 device tensors of B addresses of

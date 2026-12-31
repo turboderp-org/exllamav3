@@ -8,6 +8,7 @@
 //     2 = reconstruct_had_rtc        (K_BITS, K_CB, K_HALF)
 //     3 = reconstruct_had_batch_rtc  (K_BITS, K_CB, K_HALF)
 //     4 = reconstruct_int8_rtc       (K_BITS, K_HALF)
+//     5 = reconstruct_had_t_rtc      (K_BITS, K_CB, K_HALF) [ROCm transposed [N, K]]
 
 #include "rtc_compat.cuh"
 
@@ -136,11 +137,11 @@ void reconstruct_batch_rtc
 // Fused reconstruct + both-side Hadamard (original basis)
 // ============================================================================================
 
-#elif KERNEL_KIND == 2 || KERNEL_KIND == 3
+#elif KERNEL_KIND == 2 || KERNEL_KIND == 3 || KERNEL_KIND == 5
 
 #define RH_THREADS 256
 
-template <int K, int cb, bool HALF>
+template <int K, int cb, bool HALF, bool TRANS = false>
 RTC_INLINE void rtc_reconstruct_had_tile
 (
     rtc_half* __restrict__ g_unpacked,
@@ -515,7 +516,48 @@ RTC_INLINE void rtc_reconstruct_had_tile
         const rtc_half2 o2 = rtc_h2_mul(rtc_h2_mul(h2, su2), sv2);
         const rtc_half2 o3 = rtc_h2_mul(rtc_h2_mul(h3, su2), sv3);
         uint4 out = make_uint4(o0.raw, o1.raw, o2.raw, o3.raw);
-        ((uint4*) (g_unpacked + (u64) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        if constexpr (TRANS)
+        {
+            rtc_syncwarp();
+            smem.tile_u4[R * 16 + (q ^ (R >> 3))] = out;
+        }
+        else
+        {
+            ((uint4*) (g_unpacked + (u64) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+        }
+    }
+    if constexpr (TRANS)
+    {
+        __syncthreads();
+        const u64 k_len = (u64) gridDim.y * 128;
+        const int q_col = warp_id * 2 + row_half;
+        const int rb = q;
+        const int col_swz = q_col ^ rb;
+        const uint4 v0 = smem.tile_u4[(rb * 8 + 0) * 16 + col_swz];
+        const uint4 v1 = smem.tile_u4[(rb * 8 + 1) * 16 + col_swz];
+        const uint4 v2 = smem.tile_u4[(rb * 8 + 2) * 16 + col_swz];
+        const uint4 v3 = smem.tile_u4[(rb * 8 + 3) * 16 + col_swz];
+        const uint4 v4 = smem.tile_u4[(rb * 8 + 4) * 16 + col_swz];
+        const uint4 v5 = smem.tile_u4[(rb * 8 + 5) * 16 + col_swz];
+        const uint4 v6 = smem.tile_u4[(rb * 8 + 6) * 16 + col_swz];
+        const uint4 v7 = smem.tile_u4[(rb * 8 + 7) * 16 + col_swz];
+        const u64 row_base = (u64) (nb * 128 + q_col * 8) * k_len + (u64) kb * 128;
+        auto store_pair = [&] (int pair_idx, u32 u0, u32 u1, u32 u2, u32 u3,
+                               u32 u4, u32 u5, u32 u6, u32 u7)
+        {
+            uint4 ev = make_uint4(
+                rtc_byte_perm(u0, u1, 0x5410u), rtc_byte_perm(u2, u3, 0x5410u),
+                rtc_byte_perm(u4, u5, 0x5410u), rtc_byte_perm(u6, u7, 0x5410u));
+            uint4 od = make_uint4(
+                rtc_byte_perm(u0, u1, 0x7632u), rtc_byte_perm(u2, u3, 0x7632u),
+                rtc_byte_perm(u4, u5, 0x7632u), rtc_byte_perm(u6, u7, 0x7632u));
+            ((uint4*) (g_unpacked + row_base + (u64) (pair_idx * 2 + 0) * k_len))[rb] = ev;
+            ((uint4*) (g_unpacked + row_base + (u64) (pair_idx * 2 + 1) * k_len))[rb] = od;
+        };
+        store_pair(0, v0.x, v1.x, v2.x, v3.x, v4.x, v5.x, v6.x, v7.x);
+        store_pair(1, v0.y, v1.y, v2.y, v3.y, v4.y, v5.y, v6.y, v7.y);
+        store_pair(2, v0.z, v1.z, v2.z, v3.z, v4.z, v5.z, v6.z, v7.z);
+        store_pair(3, v0.w, v1.w, v2.w, v3.w, v4.w, v5.w, v6.w, v7.w);
     }
 
 #else
@@ -643,8 +685,44 @@ RTC_INLINE void rtc_reconstruct_had_tile
         rtc_half4 v;
         v.x = rtc_h2_mul(rtc_h2_mul(h01, su2), sv4.x);
         v.y = rtc_h2_mul(rtc_h2_mul(h23, su2), sv4.y);
-        *((rtc_half4*) (g_unpacked + (u64) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;
+#if RTC_ROCM
+        if constexpr (TRANS)
+        {
+            stile[base] = v.x;
+            stile[base + 1] = v.y;
+        }
+        else
+#endif
+        {
+            *((rtc_half4*) (g_unpacked + (u64) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;
+        }
     }
+#if RTC_ROCM
+    if constexpr (TRANS)
+    {
+        __syncthreads();
+        const u64 k_len = (u64) gridDim.y * 128;
+        RTC_UNROLL
+        for (int qq = 0; qq < CHUNKS_PW; ++qq)
+        {
+            int q = warp_id * CHUNKS_PW + qq;
+            int qs = q ^ lane_id;
+            rtc_half4 r0 = *((const rtc_half4*) (stile + (lane_id * 4 + 0) * 64 + qs * 2));
+            rtc_half4 r1 = *((const rtc_half4*) (stile + (lane_id * 4 + 1) * 64 + qs * 2));
+            rtc_half4 r2 = *((const rtc_half4*) (stile + (lane_id * 4 + 2) * 64 + qs * 2));
+            rtc_half4 r3 = *((const rtc_half4*) (stile + (lane_id * 4 + 3) * 64 + qs * 2));
+            rtc_half4 c0 = { rtc_h2_lows(r0.x, r1.x), rtc_h2_lows(r2.x, r3.x) };
+            rtc_half4 c1 = { rtc_h2_highs(r0.x, r1.x), rtc_h2_highs(r2.x, r3.x) };
+            rtc_half4 c2 = { rtc_h2_lows(r0.y, r1.y), rtc_h2_lows(r2.y, r3.y) };
+            rtc_half4 c3 = { rtc_h2_highs(r0.y, r1.y), rtc_h2_highs(r2.y, r3.y) };
+            u64 col_base = (u64) (nb * 128 + q * 4) * k_len + (u64) kb * 128 + lane_id * 4;
+            *((rtc_half4*) (g_unpacked + col_base + (u64) 0 * k_len)) = c0;
+            *((rtc_half4*) (g_unpacked + col_base + (u64) 1 * k_len)) = c1;
+            *((rtc_half4*) (g_unpacked + col_base + (u64) 2 * k_len)) = c2;
+            *((rtc_half4*) (g_unpacked + col_base + (u64) 3 * k_len)) = c3;
+        }
+    }
+#endif
 #endif
 }
 
@@ -661,7 +739,24 @@ void reconstruct_had_rtc
     int packed_n_offset
 )
 {
-    rtc_reconstruct_had_tile<K_BITS, K_CB, (K_HALF != 0)>(
+    rtc_reconstruct_had_tile<K_BITS, K_CB, (K_HALF != 0), false>(
+        g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
+}
+
+#elif KERNEL_KIND == 5
+
+extern "C" __global__ __launch_bounds__(RH_THREADS)
+void reconstruct_had_t_rtc
+(
+    rtc_half* __restrict__ g_unpacked,
+    const u16* __restrict__ g_packed,
+    const rtc_half* __restrict__ suh,
+    const rtc_half* __restrict__ svh,
+    int packed_blocks_n,
+    int packed_n_offset
+)
+{
+    rtc_reconstruct_had_tile<K_BITS, K_CB, (K_HALF != 0), true>(
         g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
 }
 
