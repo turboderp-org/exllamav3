@@ -84,9 +84,10 @@ RTC_INLINE void dot_tile_direct_mr
 }
 
 template <bool c_fp32, int M>
-RTC_INLINE void fused_epilogue_mr
+RTC_INLINE void fused_epilogue_mr_batch
 (
     const float* acc,
+    const int tpb,
     void* Cb,
     const i64 row_off,
     const int ldc,
@@ -99,23 +100,26 @@ RTC_INLINE void fused_epilogue_mr
 {
     if (lane < 16)
     {
-        RTC_UNROLL
-        for (int r = 0; r < M; ++r)
+        for (int t = 0; t < tpb; ++t)
         {
-            if (r >= rows_valid) break;
-            const i64 out_idx = row_off + (i64) r * ldc + tile_n * 16 + lane;
-            if constexpr (c_fp32)
-                ((float*) Cb)[out_idx] = acc[r];
-            else
-                ((rtc_half*) Cb)[out_idx] = rtc_f_to_h(acc[r]);
+            RTC_UNROLL
+            for (int r = 0; r < M; ++r)
+            {
+                if (r >= rows_valid) break;
+                const i64 out_idx = row_off + (i64) r * ldc + (tile_n + t) * 16 + lane;
+                if constexpr (c_fp32)
+                    ((float*) Cb)[out_idx] = acc[t * M + r];
+                else
+                    ((rtc_half*) Cb)[out_idx] = rtc_f_to_h(acc[t * M + r]);
+            }
         }
     }
 
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = rtc_shfl(old, 0);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
     __threadfence();
     if (lane == 0) *seg_counter = 0;
@@ -249,18 +253,16 @@ RTC_INLINE void mr_body
     {
         if (red_counters)
         {
-            for (int t = 0; t < tpb; ++t)
-                rtc_exl3_gemv_fused_epilogue<c_fp32>(
-                    acc[t], Cb, row_off, size_n, tile_n + t, lane, svh, w_scale,
-                    seg_counters + (tile_n + t) / 8, red_counters + (tile_n + t) / 8,
-                    red_target, num_tokens, out_dst, out_ld);
+            rtc_exl3_gemv_fused_epilogue_batch<c_fp32>(
+                acc, tpb, Cb, row_off, size_n, tile_n, lane, svh, w_scale,
+                seg_counters + tile_n / 8, red_counters + tile_n / 8,
+                red_target, num_tokens, out_dst, out_ld);
             return;
         }
     }
-    for (int t = 0; t < tpb; ++t)
-        fused_epilogue_mr<c_fp32, M>(
-            acc + t * M, Cb, row_off, ldc, rows_valid, tile_n + t, lane, svh,
-            seg_counters + (tile_n + t) / 8);
+    fused_epilogue_mr_batch<c_fp32, M>(
+        acc, tpb, Cb, row_off, ldc, rows_valid, tile_n, lane, svh,
+        seg_counters + tile_n / 8);
 }
 
 RTC_INLINE void moe_had_in_128_v
@@ -1591,11 +1593,11 @@ RTC_INLINE void moe_dec_dot_grouped_body
         warp_id, lane, sh_red, acc, cnt);
     if (warp_id != 0) return;
 
-    for (int ti = 0; ti < tpb; ++ti)
+    if (lane < 16)
     {
-        const int tn = tile_n + ti;
-        if (lane < 16)
+        for (int ti = 0; ti < tpb; ++ti)
         {
+            const int tn = tile_n + ti;
             RTC_UNROLL
             for (int r = 0; r < M; ++r)
             {
@@ -1607,80 +1609,39 @@ RTC_INLINE void moe_dec_dot_grouped_body
                     ((rtc_half*) C_base)[out_idx] = rtc_f_to_h(acc[ti * M + r]);
             }
         }
+    }
 
-        __threadfence();
-        int old = 0;
-        const int seg = tn / 8;
-        if (lane == 0) old = atomicAdd(seg_counters + seg, 1);
-        old = rtc_shfl(old, 0);
-        if (old != 7) continue;
+    __threadfence();
+    int old = 0;
+    const int seg = tile_n / 8;
+    if (lane == 0) old = atomicAdd(seg_counters + seg, tpb);
+    old = rtc_shfl(old, 0);
+    if (old != 8 - tpb) return;
 
-        __threadfence();
-        if (lane == 0) seg_counters[seg] = 0;
+    __threadfence();
+    if (lane == 0) seg_counters[seg] = 0;
 
-        if constexpr (c_fp32)
+    if constexpr (c_fp32)
+    {
+        if (d_bias)
         {
-            if (d_bias)
+            rtc_half4 bh = ((const rtc_half4*) (d_bias + seg * 128))[lane];
+            const float b0 = rtc_h2_lo_f(bh.x);
+            const float b1 = rtc_h2_hi_f(bh.x);
+            const float b2 = rtc_h2_lo_f(bh.y);
+            const float b3 = rtc_h2_hi_f(bh.y);
+            RTC_UNROLL
+            for (int r = 0; r < M; ++r)
             {
-                rtc_half4 bh = ((const rtc_half4*) (d_bias + seg * 128))[lane];
-                const float b0 = rtc_h2_lo_f(bh.x);
-                const float b1 = rtc_h2_hi_f(bh.x);
-                const float b2 = rtc_h2_lo_f(bh.y);
-                const float b3 = rtc_h2_hi_f(bh.y);
-                RTC_UNROLL
-                for (int r = 0; r < M; ++r)
-                {
-                    if (r >= cnt) break;
-                    const float rw = rtc_h_to_f(weights[slots[r]]);
-                    const i64 seg_off = (i64) slots[r] * size_n + (i64) seg * 128;
-                    float4 v = rtc_exl3_gemv_had_out_128_f_reg(((const float*) C_base) + seg_off, svh + seg * 128, 0.088388347648f, lane);
-                    v.x = (v.x + b0) * rw;
-                    v.y = (v.y + b1) * rw;
-                    v.z = (v.z + b2) * rw;
-                    v.w = (v.w + b3) * rw;
-                    ((float4*) (((float*) C_base) + seg_off))[lane] = v;
-                }
-            }
-            else
-            {
-                RTC_UNROLL
-                for (int r = 0; r < M; ++r)
-                {
-                    if (r >= cnt) break;
-                    const float w_scale = 0.088388347648f * rtc_h_to_f(weights[slots[r]]);
-                    const i64 seg_off = (i64) slots[r] * size_n + (i64) seg * 128;
-                    rtc_exl3_gemv_had_out_128_f(((float*) C_base) + seg_off, svh + seg * 128, w_scale, lane);
-                }
-            }
-
-            __threadfence();
-            if (lane == 0) old = atomicAdd(red_counters + seg, cnt);
-            old = rtc_shfl(old, 0);
-            if (old + cnt != active_slots) continue;
-
-            __threadfence();
-            if (lane == 0) red_counters[seg] = 0;
-            const int col0 = seg * 128 + lane;
-            for (int t = 0; t < num_tokens; ++t)
-            {
-                const float* C_ = ((const float*) C_base) + (i64) t * top_k * size_n + col0;
-                float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int jj = 0; jj < top_k; ++jj)
-                {
-                    if ((active_mask >> (t * top_k + jj)) & 1ULL)
-                    {
-                        RTC_UNROLL
-                        for (int c = 0; c < 4; ++c) sum[c] += C_[c * 32];
-                    }
-                    C_ += size_n;
-                }
-                RTC_UNROLL
-                for (int c = 0; c < 4; ++c)
-                {
-                    const int col = col0 + c * 32;
-                    if (col < out_ld)
-                        out_dst[(i64) t * out_ld + col] = sum[c];
-                }
+                if (r >= cnt) break;
+                const float rw = rtc_h_to_f(weights[slots[r]]);
+                const i64 seg_off = (i64) slots[r] * size_n + (i64) seg * 128;
+                float4 v = rtc_exl3_gemv_had_out_128_f_reg(((const float*) C_base) + seg_off, svh + seg * 128, 0.088388347648f, lane);
+                v.x = (v.x + b0) * rw;
+                v.y = (v.y + b1) * rw;
+                v.z = (v.z + b2) * rw;
+                v.w = (v.w + b3) * rw;
+                ((float4*) (((float*) C_base) + seg_off))[lane] = v;
             }
         }
         else
@@ -1689,9 +1650,50 @@ RTC_INLINE void moe_dec_dot_grouped_body
             for (int r = 0; r < M; ++r)
             {
                 if (r >= cnt) break;
+                const float w_scale = 0.088388347648f * rtc_h_to_f(weights[slots[r]]);
                 const i64 seg_off = (i64) slots[r] * size_n + (i64) seg * 128;
-                rtc_exl3_gemv_had_out_128_h(((rtc_half*) C_base) + seg_off, svh + seg * 128, 0.088388347648f, lane);
+                rtc_exl3_gemv_had_out_128_f(((float*) C_base) + seg_off, svh + seg * 128, w_scale, lane);
             }
+        }
+
+        __threadfence();
+        if (lane == 0) old = atomicAdd(red_counters + seg, cnt);
+        old = rtc_shfl(old, 0);
+        if (old + cnt != active_slots) return;
+
+        __threadfence();
+        if (lane == 0) red_counters[seg] = 0;
+        const int col0 = seg * 128 + lane;
+        for (int t = 0; t < num_tokens; ++t)
+        {
+            const float* C_ = ((const float*) C_base) + (i64) t * top_k * size_n + col0;
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int jj = 0; jj < top_k; ++jj)
+            {
+                if ((active_mask >> (t * top_k + jj)) & 1ULL)
+                {
+                    RTC_UNROLL
+                    for (int c = 0; c < 4; ++c) sum[c] += C_[c * 32];
+                }
+                C_ += size_n;
+            }
+            RTC_UNROLL
+            for (int c = 0; c < 4; ++c)
+            {
+                const int col = col0 + c * 32;
+                if (col < out_ld)
+                    out_dst[(i64) t * out_ld + col] = sum[c];
+            }
+        }
+    }
+    else
+    {
+        RTC_UNROLL
+        for (int r = 0; r < M; ++r)
+        {
+            if (r >= cnt) break;
+            const i64 seg_off = (i64) slots[r] * size_n + (i64) seg * 128;
+            rtc_exl3_gemv_had_out_128_h(((rtc_half*) C_base) + seg_off, svh + seg * 128, 0.088388347648f, lane);
         }
     }
 }

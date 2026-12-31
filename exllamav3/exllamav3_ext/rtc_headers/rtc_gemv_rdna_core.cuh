@@ -733,9 +733,10 @@ RTC_INLINE void rtc_exl3_gemv_had_out_128_f
 }
 
 template <bool c_fp32>
-RTC_INLINE void rtc_exl3_gemv_fused_epilogue
+RTC_INLINE void rtc_exl3_gemv_fused_epilogue_batch
 (
-    const float accum,
+    const float* acc,
+    const int tpb,
     void* Cb,
     const i64 row_off,
     const int size_n,
@@ -753,18 +754,21 @@ RTC_INLINE void rtc_exl3_gemv_fused_epilogue
 {
     if (lane < 16)
     {
-        const i64 out_idx = row_off + tile_n * 16 + lane;
-        if constexpr (c_fp32)
-            ((float*) Cb)[out_idx] = accum;
-        else
-            ((rtc_half*) Cb)[out_idx] = rtc_f_to_h(accum);
+        for (int t = 0; t < tpb; ++t)
+        {
+            const i64 out_idx = row_off + (tile_n + t) * 16 + lane;
+            if constexpr (c_fp32)
+                ((float*) Cb)[out_idx] = acc[t];
+            else
+                ((rtc_half*) Cb)[out_idx] = rtc_f_to_h(acc[t]);
+        }
     }
 
     __threadfence();
     int old = 0;
-    if (lane == 0) old = atomicAdd(seg_counter, 1);
+    if (lane == 0) old = atomicAdd(seg_counter, tpb);
     old = rtc_shfl(old, 0);
-    if (old != 7) return;
+    if (old != 8 - tpb) return;
 
     __threadfence();
     if (lane == 0) *seg_counter = 0;
@@ -830,6 +834,30 @@ RTC_INLINE void rtc_exl3_gemv_fused_epilogue
                 ((rtc_half*) Cb)[(i64) t * size_n + col0 + c * 32] = rtc_f_to_h(sum[c]);
         }
     }
+}
+
+template <bool c_fp32>
+RTC_INLINE void rtc_exl3_gemv_fused_epilogue
+(
+    const float accum,
+    void* Cb,
+    const i64 row_off,
+    const int size_n,
+    const int tile_n,
+    const int lane,
+    const rtc_half* __restrict__ svh,
+    const float scale,
+    int* seg_counter,
+    int* red_counter,
+    const int red_target,
+    const int num_tokens,
+    float* out_dst = nullptr,
+    const int out_ld = 0
+)
+{
+    rtc_exl3_gemv_fused_epilogue_batch<c_fp32>(
+        &accum, 1, Cb, row_off, size_n, tile_n, lane, svh, scale,
+        seg_counter, red_counter, red_target, num_tokens, out_dst, out_ld);
 }
 
 #endif  // RTC_ROCM
