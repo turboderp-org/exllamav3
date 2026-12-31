@@ -2063,6 +2063,38 @@ class Generator:
         params["dev_cache"] = dev_cache
 
 
+    def _stage_samples(self, job, logits: torch.Tensor, pinned: torch.Tensor, draft: tuple | None = None) -> list[tuple]:
+        """
+        Launch the job's sampler for every position of logits (1, W, vocab), when none depends on the token of another, and stage
+        the tokens in pinned (1, W). The launches and the RNG draws are in the order of the serial loop. draft: drafted tokens,
+        candidates and probabilities of the first W - 1 positions, for rejection sampling. Returns what receive_logits does, for
+        each position
+        """
+        W = logits.shape[1]
+        if W > 1 and getattr(job.sampler, "is_greedy", False) and self._tokens_only(job):
+            # One batched argmax and one copy instead of W of each
+            for _ in range(W):
+                job.rng.randint(0, (1 << 32) - 1)
+            tokens = job.sampler.forward(logits, None, 0, self.tokenizer).view(1, W)
+            if tokens.is_cuda:
+                tokens = pinned.copy_(tokens, non_blocking = True)
+            return [(tokens[:, i:i + 1], None, None, None) for i in range(W)]
+        samples = []
+        for i in range(W):
+            dv = tuple(d[i:i + 1] for d in draft) if draft is not None and i < W - 1 else None
+            sampled = job.receive_logits(logits[:, i:i + 1, :], draft_verify = dv)
+            if sampled[0].is_cuda and sampled[0].numel() == 1:
+                sampled = (pinned[:, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True),) + sampled[1:]
+            samples.append(sampled)
+        return samples
+
+
+    @staticmethod
+    def _tokens_only(job) -> bool:
+        """Nothing but the sampled tokens is needed of the job's logits, and no mask applies to them"""
+        return job.new_tokens >= 1 and job.device_logit_mask is None and not job.return_probs and job.return_top_tokens <= 0
+
+
     def _sync_verify_pass(self, device):
         """Wait for the queued pass's sampled tokens. Ahead of the wait, while the GPU still runs the pass: the CPU MoE
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
@@ -2293,14 +2325,9 @@ class Generator:
             launched = []
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
+                k = len(launched)
                 token_logits = batch_logits[a:b, :, :]
-                sampled = job.receive_logits(token_logits)
-                next_token = sampled[0]
-                if next_token.is_cuda and next_token.numel() == 1:
-                    k = len(launched)
-                    pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
-                    sampled = (pinned[k:k + 1],) + sampled[1:]
-                launched.append((job, token_logits, sampled))
+                launched.append((job, token_logits, self._stage_samples(job, token_logits, pinned[k:k + 1])[0]))
             if launched:
                 self._sync_verify_pass(batch_logits.device)
                 # The sampled tokens are the next forward's inputs
@@ -2376,42 +2403,9 @@ class Generator:
                 )
                 if (
                     W > 1
-                    and getattr(job.sampler, "is_greedy", False)
-                    and job.new_tokens >= 1
-                    and job.device_logit_mask is None
-                    and not job.return_probs
-                    and job.return_top_tokens <= 0
-                ):
-                    # Pure greedy over independent draft positions: one batched argmax + one pinned
-                    # D2H copy over (1, W, V) instead of W separate launches and copies. Keep the
-                    # RNG draw count identical to the serial loop for downstream rewind equivalence.
-                    for _ in range(W):
-                        job.rng.randint(0, (1 << 32) - 1)
-                    tokens = job.sampler.forward(
-                        job_logits,
-                        None,
-                        0,
-                        self.tokenizer,
-                    )
-                    if tokens.is_cuda:
-                        dst = pinned_w[r:r + 1, :W]
-                        dst.copy_(tokens.view(1, W), non_blocking = True)
-                        tokens = dst
-                    else:
-                        tokens = tokens.view(1, W)
-                    staged = [
-                        ((tokens[:, i:i + 1], None, None, None), False)
-                        for i in range(W)
-                    ]
-                    staged_jobs[id(job)] = (staged, rng_state, None)
-                elif (
-                    W > 1
                     and job_rej
                     and getattr(job.sampler, "fused_only", False)
-                    and job.new_tokens >= 1
-                    and job.device_logit_mask is None
-                    and not job.return_probs
-                    and job.return_top_tokens <= 0
+                    and self._tokens_only(job)
                 ):
                     # Exact top-K Leviathan/Chen rejection sampling over all W rows in one fused call:
                     # stages (accepted_count, replacement_or_bonus_token) in pinned_w[r, :2].
@@ -2428,19 +2422,8 @@ class Generator:
                     dst.copy_(rej_out.view(1, 2), non_blocking = True)
                     staged_jobs[id(job)] = (None, rng_state, dst)
                 else:
-                    staged = []
-                    for i in range(W):
-                        dv = (
-                            draft_tokens[a, i:i + 1],
-                            dp_c[a, i:i + 1],
-                            dp_p[a, i:i + 1],
-                        ) if (job_rej and i < W - 1) else None
-                        sampled = job.receive_logits(job_logits[:, i:i + 1, :], draft_verify = dv)
-                        is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
-                        if is_cuda:
-                            pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
-                            sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
-                        staged.append((sampled, False))
+                    draft = (draft_tokens[a], dp_c[a], dp_p[a]) if job_rej else None
+                    staged = self._stage_samples(job, job_logits, pinned_w[r:r + 1, :W], draft)
                     staged_jobs[id(job)] = (staged, rng_state, None)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
@@ -2484,7 +2467,7 @@ class Generator:
                         next_token = draft_tokens[j:j + 1, i:i + 1] if i < rej_acc else rej_tok
                         next_k_tokens, next_k_probs, next_prob = None, None, None
                     elif staged is not None:
-                        (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
+                        next_token, next_k_tokens, next_k_probs, next_prob = staged[i]
                     else:
                         dv = (
                             draft_tokens[a, i:i + 1],
