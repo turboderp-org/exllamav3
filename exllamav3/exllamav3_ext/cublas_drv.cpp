@@ -4,6 +4,7 @@
 #include <string>
 
 #if !defined(USE_ROCM)
+#include <ATen/cuda/CUDAContext.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -29,6 +30,39 @@ void* blas_sym(void* lib, const char* name)
 }
 
 #ifdef _WIN32
+void* find_torch_blas_lib(const char* dll_prefix)
+{
+    // Match the exact cublas64_XX.dll / cublasLt64_XX.dll imported by PyTorch's torch_cuda.dll,
+    // even if another CUDA major version is also loaded in the process.
+    HMODULE tc_mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&at::cuda::getCurrentCUDABlasLtHandle),
+            &tc_mod) || !tc_mod)
+        return nullptr;
+
+    const auto* base = reinterpret_cast<const unsigned char*>(tc_mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress || !dir.Size) return nullptr;
+
+    const size_t prefix_len = std::strlen(dll_prefix);
+    const auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name; ++imp)
+    {
+        const char* name = reinterpret_cast<const char*>(base + imp->Name);
+        if (_strnicmp(name, dll_prefix, prefix_len) == 0)
+        {
+            HMODULE h = GetModuleHandleA(name);
+            if (h) return (void*) h;
+        }
+    }
+    return nullptr;
+}
+
 void* load_blas_lib(const char* const* names)
 {
     // Prefer a DLL already loaded in this process (by PyTorch) so we always match its CUDA version
@@ -45,6 +79,32 @@ void* load_blas_lib(const char* const* names)
     return nullptr;
 }
 #else
+void* find_torch_blas_lib(const char* probe_sym)
+{
+    // Resolve the exact libcublas / libcublasLt DSO linked by PyTorch's libtorch_cuda.so.
+    // dlsym() on libtorch_cuda.so searches only its own DT_NEEDED scope, so even if another
+    // library or LD_LIBRARY_PATH loaded a different CUDA major version earlier in the process,
+    // we always bind the same cuBLAS instance that backs at::cuda::getCurrentCUDABlasHandle().
+    Dl_info tc_info{};
+    if (!dladdr(reinterpret_cast<const void*>(&at::cuda::getCurrentCUDABlasLtHandle), &tc_info) ||
+        !tc_info.dli_fname || !tc_info.dli_fname[0])
+        return nullptr;
+
+    void* torch_cuda = dlopen(tc_info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    if (!torch_cuda) return nullptr;
+
+    void* fp = dlsym(torch_cuda, probe_sym);
+    if (!fp) return nullptr;
+
+    Dl_info sym_info{};
+    if (dladdr(fp, &sym_info) && sym_info.dli_fname && sym_info.dli_fname[0])
+    {
+        void* h = dlopen(sym_info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+        if (h) return h;
+    }
+    return torch_cuda;
+}
+
 struct PhdrSearch
 {
     const char* prefix;
@@ -116,8 +176,10 @@ const CublasDrv& CublasDrv::instance()
         static const char* const cublaslt_names[] = {
             "cublasLt64_14.dll", "cublasLt64_13.dll", "cublasLt64_12.dll", "cublasLt64_11.dll", nullptr
         };
-        void* lib_blas = load_blas_lib(cublas_names);
-        void* lib_lt   = load_blas_lib(cublaslt_names);
+        void* lib_blas = find_torch_blas_lib("cublas64_");
+        if (!lib_blas) lib_blas = load_blas_lib(cublas_names);
+        void* lib_lt   = find_torch_blas_lib("cublasLt64_");
+        if (!lib_lt)   lib_lt   = load_blas_lib(cublaslt_names);
     #else
         static const char* const cublas_fallbacks[] = {
             "libcublas.so.14", "libcublas.so.13", "libcublas.so.12", "libcublas.so.11", "libcublas.so", nullptr
@@ -125,8 +187,10 @@ const CublasDrv& CublasDrv::instance()
         static const char* const cublaslt_fallbacks[] = {
             "libcublasLt.so.14", "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so.11", "libcublasLt.so", nullptr
         };
-        void* lib_blas = load_blas_lib("libcublas.so", cublas_fallbacks);
-        void* lib_lt   = load_blas_lib("libcublasLt.so", cublaslt_fallbacks);
+        void* lib_blas = find_torch_blas_lib(CUBLAS_STR(cublasSetMathMode));
+        if (!lib_blas) lib_blas = load_blas_lib("libcublas.so", cublas_fallbacks);
+        void* lib_lt   = find_torch_blas_lib(CUBLAS_STR(cublasLtMatmul));
+        if (!lib_lt)   lib_lt   = load_blas_lib("libcublasLt.so", cublaslt_fallbacks);
     #endif
         TORCH_CHECK(lib_blas, "Could not load cuBLAS library (libcublas)");
         TORCH_CHECK(lib_lt,   "Could not load cuBLASLt library (libcublasLt)");

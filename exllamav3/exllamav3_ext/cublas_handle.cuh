@@ -13,6 +13,11 @@
 // for older versions and unqualified future versions. ROCm owns its setup policy.
 inline cublasHandle_t exl3_cublas_handle(cudaStream_t stream)
 {
+#if !defined(USE_ROCM)
+    // Ensure the calling thread has a bound CUDA primary context before PyTorch touches cuBLAS
+    // (Exl3DeviceGuard(0) is a no-op on a fresh worker thread whose default device is already 0).
+    exl3_gpu_ensure_context();
+#endif
 #if defined(USE_ROCM) || TORCH_VERSION_MAJOR != 2 || TORCH_VERSION_MINOR < 12 || TORCH_VERSION_MINOR > 14
     // Preserve backend math/atomics setup. This may reserve a redundant Torch
     // workspace on CUDA, but does not require new ATen APIs.
