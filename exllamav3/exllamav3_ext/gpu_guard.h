@@ -18,7 +18,10 @@ struct Exl3DeviceGuard
     explicit Exl3DeviceGuard(c10::DeviceIndex device_index)
     {
         if (device_index >= 0)
+        {
             orig_device = c10::cuda::ExchangeDevice(device_index);
+            (void) c10::cuda::SetDevice(device_index, true);
+        }
     }
 
     explicit Exl3DeviceGuard(int device_index)
@@ -28,7 +31,10 @@ struct Exl3DeviceGuard
     {
         TORCH_CHECK(device.is_cuda(), "Exl3DeviceGuard: expected a CUDA device, got ", device);
         if (device.index() >= 0)
+        {
             orig_device = c10::cuda::ExchangeDevice(device.index());
+            (void) c10::cuda::SetDevice(device.index(), true);
+        }
     }
 
     explicit Exl3DeviceGuard(std::optional<c10::Device> device_opt)
@@ -37,7 +43,10 @@ struct Exl3DeviceGuard
         {
             TORCH_CHECK(device_opt->is_cuda(), "Exl3DeviceGuard: expected a CUDA device, got ", *device_opt);
             if (device_opt->index() >= 0)
+            {
                 orig_device = c10::cuda::ExchangeDevice(device_opt->index());
+                (void) c10::cuda::SetDevice(device_opt->index(), true);
+            }
         }
     }
 
@@ -49,7 +58,7 @@ struct Exl3DeviceGuard
     ~Exl3DeviceGuard() noexcept
     {
         if (orig_device >= 0)
-            (void) c10::cuda::MaybeSetDevice(orig_device);
+            (void) c10::cuda::SetDevice(orig_device, true);
     }
 };
 
@@ -62,6 +71,7 @@ struct Exl3StreamGuard
         : orig_device(c10::cuda::ExchangeDevice(stream.device_index())),
           orig_stream(c10::cuda::getCurrentCUDAStream(stream.device_index()))
     {
+        (void) c10::cuda::SetDevice(stream.device_index(), true);
         c10::cuda::setCurrentCUDAStream(stream);
     }
 
@@ -74,6 +84,6 @@ struct Exl3StreamGuard
     {
         c10::cuda::setCurrentCUDAStream(orig_stream);
         if (orig_device >= 0)
-            (void) c10::cuda::MaybeSetDevice(orig_device);
+            (void) c10::cuda::SetDevice(orig_device, true);
     }
 };
