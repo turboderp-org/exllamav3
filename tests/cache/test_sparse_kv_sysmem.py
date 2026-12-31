@@ -986,8 +986,15 @@ def test_mla_sysmem_bcmla_block_h32_bit_exact_vs_vram(tmp_path, device, quant):
     torch.manual_seed(93)
     outs_sys = step_run(sys_l)
 
+    # On ROCm with MQA enabled, the VRAM path runs the MQA decode kernel (KC=64 chunked dot) while
+    # sysmem keeps the BLOCK_H=32 split kernel to avoid 2x PCIe key reads, so outputs match to FP16
+    # tolerance rather than bit-exactness.
+    from exllamav3.modules.attention_fn import dsa_mqa
+    from exllamav3.util.backend import DSA_MQA
+    mqa_split = DSA_MQA and dsa_mqa.DSA_MQA_MLA
+    rtol, atol = (1e-2, 2e-3) if mqa_split else (0, 0)
     for og, os_ in zip(outs_gpu, outs_sys):
-        torch.testing.assert_close(os_, og, rtol = 0, atol = 0)
+        torch.testing.assert_close(os_, og, rtol = rtol, atol = atol)
 
     if bcm.bc_attn_enable:
         bcm_gpu = module.dispatch_cache.get(("bcm", id(gpu_l)))
@@ -1073,8 +1080,16 @@ def test_mla_sysmem_bcmla_external_staged_parity(tmp_path, device, quant):
     outs_gpu = run_steps(gpu_l)
     outs_sys = run_steps(sys_l)
 
-    for og, os_ in zip(outs_gpu, outs_sys):
-        torch.testing.assert_close(os_, og, rtol = 0, atol = 0)
+    from exllamav3.modules.attention_fn import dsa_mqa
+    from exllamav3.util.backend import DSA_MQA
+    mqa_split = DSA_MQA and dsa_mqa.DSA_MQA_MLA
+    for (_, _, shw, _), og, os_ in zip(steps, outs_gpu, outs_sys):
+        if shw == 0 and mqa_split:
+            # Unstaged fallback (regime 1): VRAM uses MQA decode (KC=64), sysmem uses BLOCK_H=32 split
+            diff = (os_.float() - og.float()).abs()
+            assert (diff.norm() / og.float().norm()).item() < 1e-3
+        else:
+            torch.testing.assert_close(os_, og, rtol = 0, atol = 0)
 
     if bcm.bc_attn_enable:
         bcm_gpu = module.dispatch_cache.get(("bcm", id(gpu_l)))

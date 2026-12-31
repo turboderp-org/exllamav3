@@ -555,9 +555,12 @@ class BCMLA:
                 "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
                 "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
 
-            if regime == 1 and self.sysmem and H >= 32:
+            use_sysmem_h32 = regime == 1 and self.sysmem and H >= 32
+            if use_sysmem_h32:
                 # Host-backed pools bypass GPU L2: merge 32 heads into one head-block when shared
-                # memory fits so each split halves its PCIe cache reads without changing math
+                # memory fits so each split halves its PCIe cache reads without changing math.
+                # Skip the ROCm MQA decode kernel here (it splits D_c into two BD=256 blocks that
+                # each re-read the full key latent over PCIe).
                 dsa_ladder = ((32, 32, 2), (32, 32, 1), (16, 32, 2))
             else:
                 dsa_ladder = ((16, 32, 2),)
@@ -565,7 +568,7 @@ class BCMLA:
                 H = H, D_c = D_c, D_r = D_r, BLOCK_H = dsa_mqa.DECODE_BLOCK_H,
                 HAS_WINDOW = False, Q_SPLIT = 1, OUT_LATENT = 1,
                 QC = self.k_bits if self.quant else 0,
-            )) if DSA_MQA else None
+            )) if (DSA_MQA and not use_sysmem_h32) else None
             if mqa_probe is not None:
                 dsa_ladder = ((dsa_mqa.DECODE_BLOCK_H, dsa_mqa.DECODE_BLOCK_N, 1),) + dsa_ladder
 
