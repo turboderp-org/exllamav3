@@ -123,6 +123,14 @@ void exl3_gemv_multirow_prewarm(int device)
     (void) exl3_moe_dec_param_block(device, true);
 }
 
+static constexpr size_t EXL3_GEMV_MR_FUSE_IN_MAX_BYTES = 8 * 1024;
+
+static bool exl3_gemv_mr_fuse_in_enabled()
+{
+    const char* env = std::getenv("EXL3_GEMV_MR_FUSE_IN");
+    return env && atoi(env) != 0;
+}
+
 static inline size_t exl3_gemv_mr_smem_bytes(int warps, int M)
 {
     return (size_t) warps * M * EXL3_GEMV_TILES_TMAX * 16 * sizeof(float);
@@ -176,6 +184,60 @@ bool exl3_gemv_multirow_try_launch
     if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
     if (!pb) return false;
+
+    const char* a_lo = (const char*) A_ptr;
+    const char* a_hi = a_lo + (size_t) size_m * size_k * sizeof(half);
+    const char* c_lo = (const char*) C_ptr;
+    const char* c_hi = c_lo + (size_t) size_m * size_n * (c_fp32 ? sizeof(float) : sizeof(half));
+    const bool c_over_a = c_lo < a_hi && a_lo < c_hi;
+    if (exl3_gemv_mr_fuse_in_enabled() && !c_over_a && m_tile <= 4)
+    {
+        int n_tiles = size_n / 16;
+        int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1, m_tile);
+        size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile) + (size_t) size_m * size_k * sizeof(half);
+        if (smem <= EXL3_GEMV_MR_FUSE_IN_MAX_BYTES)
+        {
+            int core = exl3_gemv_core_mode();
+            int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
+            char key[96];
+            snprintf(key, sizeof(key), "exl3_gemv_mr_fused_single_b%d_f%d_cb%d_w%d_m%d",
+                     K, c_fp32 ? 1 : 0, cb, warps, m_tile);
+            auto fused_k = rtc_get_or_compile(
+                device,
+                key,
+                {"rtc_kernels/exl3_gemv_multirow_rdna.cuh"},
+                "exl3_gemv_mr_fused_single_rtc",
+                {
+                    {"KERNEL_KIND", "10"},
+                    {"K_BITS",      std::to_string(K)},
+                    {"K_C_FP32",    c_fp32 ? "1" : "0"},
+                    {"K_CB",        std::to_string(cb)},
+                    {"K_WARPS",     std::to_string(warps)},
+                    {"K_M",         std::to_string(m_tile)},
+                },
+                {},
+                warps * 32, 1, 1,
+                0
+            );
+            void* args[] = {
+                &A_ptr, &B_ptr, &C_ptr, &suh_ptr, &A_had_ptr, &svh_ptr,
+                &pb, &size_k, &size_n, &size_m, &core, &tpb
+            };
+            fused_k->launch(n_tiles / tpb, 1, 1, args, stream, (int) smem);
+            if (graph)
+            {
+                void* k = fused_k->handle();
+                graph->record_param(k, GP_gemm_A, 0);
+                graph->record_param(k, GP_gemm_B_trellis, 1);
+                graph->record_param(k, GP_gemm_C, 2);
+                graph->record_param(k, GP_gemm_B_suh, 3);
+                graph->record_param(k, GP_gemm_A_had, 4);
+                graph->record_param(k, GP_gemm_B_svh, 5);
+                graph->record_param(k, GP_end, 0);
+            }
+            return true;
+        }
+    }
 
     // 1. Rotation + patch sites
     {

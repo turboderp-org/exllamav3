@@ -207,7 +207,7 @@ RTC_INLINE void zero_epilogue
     }
 }
 
-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M, bool A_LDS = false>
 RTC_INLINE void mr_body
 (
     const rtc_half* __restrict__ A,
@@ -240,7 +240,7 @@ RTC_INLINE void mr_body
 
     constexpr int T = RTC_EXL3_GEMV_TILES_TMAX;
     float acc[T * M];
-    rtc_exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>(
+    rtc_exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, A_LDS, T>(
         core, tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, sh_red, acc,
         [&](int tn, int k0, int k1, float* o)
         {
@@ -274,8 +274,8 @@ RTC_INLINE void moe_had_in_128_v
 )
 {
     rtc_half4 scales = ((const rtc_half4*) scale)[lane];
-    v.x = rtc_h2_mul(v.x, scales.x);
-    v.y = rtc_h2_mul(v.y, scales.y);
+    v.x = rtc_exl3_pin_h2(rtc_h2_mul(v.x, scales.x));
+    v.y = rtc_exl3_pin_h2(rtc_h2_mul(v.y, scales.y));
 
     float v0 = rtc_h2_lo_f(v.x);
     float v1 = rtc_h2_hi_f(v.x);
@@ -1801,6 +1801,102 @@ void exl3_moe_dec_dot_grouped_rtc
             size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters,
             active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb);
     }
+}
+
+// =============================================================================
+// KERNEL_KIND 10: exl3_gemv_mr_fused_single_rtc (EXL3_GEMV_MR_FUSE_IN)
+// =============================================================================
+#elif KERNEL_KIND == 10
+
+#ifndef K_BITS
+    #define K_BITS 4
+#endif
+#ifndef K_C_FP32
+    #define K_C_FP32 0
+#endif
+#ifndef K_CB
+    #define K_CB 2
+#endif
+#ifndef K_WARPS
+    #define K_WARPS 8
+#endif
+#ifndef K_M
+    #define K_M 1
+#endif
+
+extern "C" __global__
+__launch_bounds__(K_WARPS * 32)
+__attribute__((amdgpu_flat_work_group_size(K_WARPS * 32, K_WARPS * 32)))
+void exl3_gemv_mr_fused_single_rtc
+(
+    const rtc_half* __restrict__ A,        // 0: GP_gemm_A
+    const u16* __restrict__ B,             // 1: GP_gemm_B_trellis
+    void* __restrict__ C,                  // 2: GP_gemm_C
+    const rtc_half* __restrict__ suh,      // 3: GP_gemm_B_suh
+    rtc_half* __restrict__ A_had,          // 4: GP_gemm_A_had (patch host only)
+    const rtc_half* __restrict__ svh,      // 5: GP_gemm_B_svh
+    RtcExl3GemvMrParams* __restrict__ pb,
+    const int size_k,
+    const int size_n,
+    const int size_m,
+    const int core,
+    const int tpb
+)
+{
+    (void) A_had;
+    using namespace exl3_gemv_mr_rtc_ns;
+    constexpr int bits = K_BITS;
+    constexpr bool c_fp32 = (K_C_FP32 != 0);
+    constexpr int cb = K_CB;
+    constexpr int WARPS_PER_BLOCK = K_WARPS;
+    constexpr int M = K_M;
+
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int tile_n = blockIdx.x * tpb;
+    const int n_tiles = size_n / 16;
+
+    extern __shared__ char shared_mem[];
+    rtc_half* sh_a = (rtc_half*) (shared_mem + WARPS_PER_BLOCK * M * RTC_EXL3_GEMV_TILES_TMAX * 16 * sizeof(float));
+
+    const int num_k_tiles = size_k / 16;
+    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    if ((chunk & 7) == 0)
+    {
+        const int kb0 = rtc_exl3_uni(warp_id) * chunk;
+        const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+        if (kb0 < kb1)
+        {
+            const int s0 = kb0 / 8;
+            const int s1 = (kb1 + 7) / 8;
+            for (int row = 0; row < size_m; ++row)
+                for (int seg = s0; seg < s1; ++seg)
+                {
+                    const i64 off = (i64) row * size_k + seg * 128;
+                    rtc_exl3_gemv_had_in_128(A + off, sh_a + off, suh + seg * 128, lane);
+                }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    }
+    else
+    {
+        const int num_segs = size_k / 128;
+        for (int row = 0; row < size_m; ++row)
+            for (int seg = warp_id; seg < num_segs; seg += WARPS_PER_BLOCK)
+            {
+                const i64 off = (i64) row * size_k + seg * 128;
+                rtc_exl3_gemv_had_in_128(A + off, sh_a + off, suh + seg * 128, lane);
+            }
+        __syncthreads();
+    }
+
+    mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M, true>(
+        sh_a, size_k, B, size_k, n_tiles, tile_n,
+        C, 0, size_n, size_m, svh,
+        pb->seg_counters, warp_id, lane, core, tpb
+    );
 }
 
 #endif  // KERNEL_KIND

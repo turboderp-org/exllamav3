@@ -605,6 +605,13 @@ RTC_INLINE int rtc_exl3_mgemv_packed_count
 // 128-point Hadamard prologue & fused epilogue helpers
 // =============================================================================
 
+RTC_INLINE rtc_half2 rtc_exl3_pin_h2(rtc_half2 h)
+{
+    u32 u = h.raw;
+    asm volatile ("" : "+v"(u));
+    return rtc_h2_from_u32(u);
+}
+
 RTC_INLINE void rtc_exl3_gemv_had_in_128
 (
     const rtc_half* __restrict__ input_ptr,
@@ -615,8 +622,8 @@ RTC_INLINE void rtc_exl3_gemv_had_in_128
 {
     rtc_half4 v = ((const rtc_half4*) input_ptr)[lane];
     rtc_half4 scales = ((const rtc_half4*) scale)[lane];
-    v.x = rtc_h2_mul(v.x, scales.x);
-    v.y = rtc_h2_mul(v.y, scales.y);
+    v.x = rtc_exl3_pin_h2(rtc_h2_mul(v.x, scales.x));
+    v.y = rtc_exl3_pin_h2(rtc_h2_mul(v.y, scales.y));
 
     float v0 = rtc_h2_lo_f(v.x);
     float v1 = rtc_h2_hi_f(v.x);
