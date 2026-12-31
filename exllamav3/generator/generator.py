@@ -1143,8 +1143,10 @@ class Generator:
 
 
     def _idle_flush_budget(self) -> int:
-        """Pages for one idle flush step: half the CPU tier, less the writes still queued"""
-        return max(1, self.cpu_page_cache.max_slots // 2 - len(self.disk_page_cache.pending_pages))
+        """Pages for one idle flush step: half the CPU tier, less the writes still queued. 0 while the writer is
+        behind: one more page per step would fill the tier, and the step after that would block on the writer"""
+        pending = len(self.disk_page_cache.pending_pages)
+        return max(0 if pending else 1, self.cpu_page_cache.max_slots // 2 - pending)
 
 
     def has_idle_work(self) -> bool:
@@ -1155,8 +1157,14 @@ class Generator:
     @torch.inference_mode()
     def idle_work(self):
         """Do one more idle flush step, if no job is queued. The async generator calls this while idle"""
-        if self.has_idle_work() and not self.num_remaining_jobs():
-            self.flush_cache_to_disk(max_pages = self._idle_flush_budget())
+        if not self.has_idle_work() or self.num_remaining_jobs():
+            return
+        budget = self._idle_flush_budget()
+        if budget:
+            self.flush_cache_to_disk(max_pages = budget)
+        else:
+            # Short, so that a job arriving now isn't held up
+            self.disk_page_cache.wait_progress(0.05)
 
 
     @torch.inference_mode()

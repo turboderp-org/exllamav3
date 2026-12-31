@@ -158,15 +158,19 @@ def _get_sync_file_range():
     return _libc_sfr
 
 
-def _set_writer_bg_priority():
-    """Lower the calling writer thread's I/O and CPU priority so write-behind yields to foreground reads."""
+def _set_writer_bg_priority(background: bool = True):
+    """Lower the calling writer thread's I/O and CPU priority so write-behind yields to foreground reads.
+    background = False (Windows only) returns it to normal while something waits for a write."""
+    if not background and os.name != "nt":
+        return
     if os.name == "nt":
         try:
             import ctypes
             k32 = ctypes.WinDLL("kernel32")
             k32.GetCurrentThread.restype = ctypes.c_void_p
             k32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
-            k32.SetThreadPriority(k32.GetCurrentThread(), 0x00010000)   # THREAD_MODE_BACKGROUND_BEGIN
+            # THREAD_MODE_BACKGROUND_BEGIN / _END
+            k32.SetThreadPriority(k32.GetCurrentThread(), 0x00010000 if background else 0x00020000)
         except Exception:
             pass
     elif sys.platform.startswith("linux"):
@@ -504,6 +508,8 @@ class DiskPageCache:
 
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
+        self._done_cv = threading.Condition(self._lock)     # signalled after every operation of the writer
+        self._urgent = 0            # callers blocked on a page write (wait_page)
         self._queue = deque()
         self._tp_waits = []         # tensor-parallel transfers in flight: (kind, phash, markers, payload)
         self._closed = False
@@ -1701,7 +1707,8 @@ class DiskPageCache:
         # Write-behind runs at background I/O (and CPU/memory) priority so it yields the disk to
         # foreground reads (streamed n-gram tables, cache restores) instead of colliding with decode;
         # EXL3_DISK_CACHE_BG_IO=0 keeps normal priority
-        if self._bg_io:
+        background = self._bg_io
+        if background:
             _set_writer_bg_priority()
         conn = self._connect()
         try:
@@ -1724,6 +1731,12 @@ class DiskPageCache:
                         if self._tp_waits or not self._queue:
                             continue
                     op = self._queue.popleft()
+                    want_background = self._bg_io and not self._urgent
+                if want_background != background:
+                    # The generator is blocked on a write: at background priority any other disk load on the
+                    # machine (a download) would hold it for tens of seconds
+                    _set_writer_bg_priority(want_background)
+                    background = want_background
                 kind = op[0]
                 if kind in ("page", "state", "touch"):
                     self._note_activity()
@@ -1773,6 +1786,8 @@ class DiskPageCache:
                 else:
                     if kind in ("page", "state"):
                         self._consecutive_failures = 0
+                with self._lock:
+                    self._done_cv.notify_all()
                 if not self._queue:
                     try:
                         conn.commit()
@@ -2264,6 +2279,37 @@ class DiskPageCache:
         ev = threading.Event()
         self._enqueue(("flush", ev))
         ev.wait()
+
+
+    def wait_page(self, phash: bytes):
+        """
+        Block until the queued write of one page is complete. The write moves to the front of the queue and the
+        writer runs at normal priority meanwhile, so the caller doesn't wait for the rest of the backlog
+        """
+        if self.tp_groups:
+            return self.flush()
+        with self._lock:
+            for i, op in enumerate(self._queue):
+                if op[0] == "delete" and op[2] == phash:
+                    break       # the file this write replaces has to go first
+                if op[0] == "page" and op[1] == phash:
+                    del self._queue[i]
+                    self._queue.appendleft(op)
+                    break
+            self._urgent += 1
+            try:
+                self._cv.notify()
+                while phash in self.pending_pages:
+                    self._done_cv.wait(timeout = 1.0)
+            finally:
+                self._urgent -= 1
+
+
+    def wait_progress(self, timeout: float):
+        """Block until the writer completes an operation, or for `timeout` seconds"""
+        with self._lock:
+            if self.pending_pages:
+                self._done_cv.wait(timeout = timeout)
 
 
     def close(self):
