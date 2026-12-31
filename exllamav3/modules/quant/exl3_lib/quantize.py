@@ -1322,7 +1322,7 @@ def g_scale_search_batch(
         rows_per_chunk = max(1, max_tiles // max(G * m, 1))
         for i in range(0, n_t, rows_per_chunk):
             j = min(i + rows_per_chunk, n_t)
-            sc = scales_2d[i:j].unsqueeze(-1).unsqueeze(-1)
+            sc = scales_2d[i:j].float().unsqueeze(-1).unsqueeze(-1)
             src = tile_S[i:j].unsqueeze(1)
             batch = (src * sc).reshape(-1, 256)
             qw, _ = quantize_tiles_multigpu(batch, quant_args)
@@ -1335,10 +1335,10 @@ def g_scale_search_batch(
     step = 0.075
     if uniform_m and n_t > 1:
         S = torch.stack(samples)
-        coarse_t = torch.tensor(coarse, dtype = torch.float, device = device)
+        coarse_t = torch.tensor(coarse, dtype = torch.double, device = device)
         mse1 = eval_grid_uniform(S[:, ::3, :].contiguous(), coarse_t.unsqueeze(0).expand(n_t, -1))
         centers_t = coarse_t[mse1.argmin(dim = 1)]
-        offs_t = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0], dtype = torch.float, device = device) * step
+        offs_t = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0], dtype = torch.double, device = device) * step
         fine_t = centers_t.unsqueeze(1) + offs_t.unsqueeze(0)
         mse2 = eval_grid_uniform(S, fine_t)
         fine = fine_t.tolist()

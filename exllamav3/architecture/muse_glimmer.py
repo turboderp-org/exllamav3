@@ -508,7 +508,9 @@ class MuseGlimmerVisionModel(Model):
         )
         window_cu_seqlens = torch.unique_consecutive(torch.tensor(window_cu_seqlens, dtype = torch.int))
         max_seqlen = (window_cu_seqlens[1:] - window_cu_seqlens[:-1]).max().item()
-        bilinear_indices, bilinear_weights = muse_bilinear_pos_emb(grid_h, grid_w, v.pos_emb_height)
+        # Patch (h, w) reads the position table at (w, h): ref code passes meshgrid(pos_h, pos_w, indexing="xy")
+        # to grid_sample (which takes first coord as width), matching transformers >= 5.27 grid_thw[:, [0, 2, 1]]
+        bilinear_indices, bilinear_weights = muse_bilinear_pos_emb(grid_w, grid_h, v.pos_emb_height)
         if t > 1:
             bilinear_indices = bilinear_indices.repeat(1, t)
             bilinear_weights = bilinear_weights.repeat(1, t)
