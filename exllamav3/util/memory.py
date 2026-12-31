@@ -3,6 +3,7 @@ from collections import deque
 import torch
 import gc
 import sys
+import threading
 from pydantic import PydanticUserError
 
 # @lru_cache
@@ -122,6 +123,25 @@ def malloc_trim():
         _libc.malloc_trim(0)
     except Exception:
         _libc = False
+
+
+# The trim walks the whole heap with the allocator locked, which can take milliseconds. When a job ends, that
+# would hold up the end of its output, and the next request often follows at once: wait until nothing has for a while
+_trim_timer = None
+
+def malloc_trim_later(delay: float = 1.0):
+    global _trim_timer
+    cancel_malloc_trim()
+    _trim_timer = threading.Timer(delay, malloc_trim)
+    _trim_timer.daemon = True
+    _trim_timer.start()
+
+
+def cancel_malloc_trim():
+    global _trim_timer
+    if _trim_timer is not None:
+        _trim_timer.cancel()
+        _trim_timer = None
 
 
 def list_gpu_tensors(min_size: int = 1, cuda_only: bool = True):

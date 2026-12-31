@@ -1,5 +1,3 @@
-# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
-
 import pytest
 import torch
 
