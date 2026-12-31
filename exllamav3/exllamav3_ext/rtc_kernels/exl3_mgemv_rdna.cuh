@@ -136,7 +136,7 @@ void exl3_mgemv_dot_rtc
     constexpr int SH_STRIDE = RTC_EXL3_GEMV_SH_STRIDE;
     rtc_half* sh_b_dq = (rtc_half*) shared_mem;
     u16* sh_b_quant = (u16*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    rtc_half* sh_a = (rtc_half*) (sh_b_quant + WARPS_PER_BLOCK * RTC_EXL3_GEMV_SH_QUANT_U16);
+    rtc_half* sh_a = (rtc_half*) (shared_mem + rtc_exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;
 
@@ -236,7 +236,7 @@ void exl3_mgemv_dot_splitk_rtc
     constexpr int SH_STRIDE = RTC_EXL3_GEMV_SH_STRIDE;
     rtc_half* sh_b_dq = (rtc_half*) shared_mem;
     u16* sh_b_quant = (u16*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * RTC_EXL3_GEMV_SH_QUANT_U16);
+    float* sh_red = (float*) (shared_mem + rtc_exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     rtc_half* sh_a = (rtc_half*) (sh_red + WARPS_PER_BLOCK * 16 * RTC_EXL3_GEMV_TILES_TMAX);
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;

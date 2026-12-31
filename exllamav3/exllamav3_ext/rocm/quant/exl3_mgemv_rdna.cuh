@@ -28,16 +28,21 @@ static inline size_t exl3_gemv_smem_bytes(int warps_per_block)
             EXL3_GEMV_SH_QUANT_U16 * sizeof(uint16_t));
 }
 
-static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes_lds_b(int core, int warps_per_block)
 {
-    return exl3_gemv_smem_bytes(warps_per_block) +
+    return core == EXL3_GEMV_CORE_LDS ? exl3_gemv_smem_bytes(warps_per_block) : 0;
+}
+
+static inline size_t exl3_gemv_smem_bytes_splitk(int core, int warps_per_block)
+{
+    return exl3_gemv_smem_bytes_lds_b(core, warps_per_block) +
            (size_t) warps_per_block * 16 * EXL3_GEMV_TILES_TMAX * sizeof(float);
 }
 
-static inline size_t exl3_gemv_smem_bytes_fused(int warps_per_block, bool splitk, int size_k)
+static inline size_t exl3_gemv_smem_bytes_fused(int core, int warps_per_block, bool splitk, int size_k)
 {
-    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(warps_per_block)
-                         : exl3_gemv_smem_bytes(warps_per_block);
+    size_t base = splitk ? exl3_gemv_smem_bytes_splitk(core, warps_per_block)
+                         : exl3_gemv_smem_bytes_lds_b(core, warps_per_block);
     return base + (size_t) size_k * sizeof(uint16_t);
 }
 

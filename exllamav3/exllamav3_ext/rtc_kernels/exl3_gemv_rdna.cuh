@@ -89,7 +89,12 @@ void exl3_gemv_dot_rtc
     void* __restrict__ C,
     const int size_k,
     const int size_n,
-    const int core
+    const int core,
+    const int tpb,
+    const int kb_begin,
+    const int kb_end,
+    float* __restrict__ acc_buf,
+    const int kslab_flags
 )
 {
     constexpr int bits = K_BITS;
@@ -99,8 +104,9 @@ void exl3_gemv_dot_rtc
 
     const int warp_id = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    const int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp_id;
     const int n_tiles = size_n / 16;
+    const bool pair = (tpb >= 2) && (core == RTC_EXL3_GEMV_CORE_TILES);
+    const int tile_n = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * (pair ? 2 : 1);
     if (tile_n >= n_tiles) return;
 
     extern __shared__ char shared_mem[];
@@ -110,17 +116,36 @@ void exl3_gemv_dot_rtc
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;
 
-    float accum = rtc_exl3_gemv_dot_tile_sel<bits, cb, false, true>(
-        core, A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant, 0, size_k / 16);
+    #define RTC_EXL3_GEMV_STORE(tn, v) \
+        if (lane < 16) { \
+            const int out_idx = (tn) * 16 + lane; \
+            float val = (v); \
+            if (kslab_flags & 1) \
+                val += acc_buf ? acc_buf[out_idx] : ((const float*) C)[out_idx]; \
+            if (kslab_flags & 2) { \
+                if (acc_buf) acc_buf[out_idx] = val; \
+                else ((float*) C)[out_idx] = val; \
+            } else { \
+                if constexpr (c_fp32) ((float*) C)[out_idx] = val; \
+                else ((rtc_half*) C)[out_idx] = rtc_f_to_h(val); \
+            } \
+        }
 
-    if (lane < 16)
+    if (pair && tile_n + 1 < n_tiles)
     {
-        const int out_idx = tile_n * 16 + lane;
-        if constexpr (c_fp32)
-            ((float*) C)[out_idx] = accum;
-        else
-            ((rtc_half*) C)[out_idx] = rtc_f_to_h(accum);
+        float o[2];
+        rtc_exl3_gemv_dot_tile_tiles<bits, cb, 1, false, rtc_exl3_tiles_u_single_t2<bits>(), 2>(
+            A, 0, B, n_tiles, tile_n, lane, kb_begin, kb_end, o);
+        RTC_EXL3_GEMV_STORE(tile_n, o[0])
+        RTC_EXL3_GEMV_STORE(tile_n + 1, o[1])
+        return;
     }
+
+    float accum = rtc_exl3_gemv_dot_tile_sel<bits, cb, false, true>(
+        core, A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant, kb_begin, kb_end);
+
+    RTC_EXL3_GEMV_STORE(tile_n, accum)
+    #undef RTC_EXL3_GEMV_STORE
 }
 
 #elif KERNEL_KIND == 3
@@ -165,7 +190,7 @@ void exl3_gemv_dot_splitk_rtc
     constexpr int SH_STRIDE = RTC_EXL3_GEMV_SH_STRIDE;
     rtc_half* sh_b_dq = (rtc_half*) shared_mem;
     u16* sh_b_quant = (u16*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * RTC_EXL3_GEMV_SH_QUANT_U16);
+    float* sh_red = (float*) (shared_mem + rtc_exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;
 
@@ -236,7 +261,7 @@ void exl3_gemv_graph_dot_rtc
     constexpr int SH_STRIDE = RTC_EXL3_GEMV_SH_STRIDE;
     rtc_half* sh_b_dq = (rtc_half*) shared_mem;
     u16* sh_b_quant = (u16*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    rtc_half* sh_a = (rtc_half*) (sh_b_quant + WARPS_PER_BLOCK * RTC_EXL3_GEMV_SH_QUANT_U16);
+    rtc_half* sh_a = (rtc_half*) (shared_mem + rtc_exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;
 
@@ -318,7 +343,7 @@ void exl3_gemv_graph_dot_splitk_rtc
     constexpr int SH_STRIDE = RTC_EXL3_GEMV_SH_STRIDE;
     rtc_half* sh_b_dq = (rtc_half*) shared_mem;
     u16* sh_b_quant = (u16*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * RTC_EXL3_GEMV_SH_QUANT_U16);
+    float* sh_red = (float*) (shared_mem + rtc_exl3_gemv_smem_bytes_lds_b(core, WARPS_PER_BLOCK));
     rtc_half* sh_a = (rtc_half*) (sh_red + WARPS_PER_BLOCK * 16 * RTC_EXL3_GEMV_TILES_TMAX);
     rtc_half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
     u16* my_sh_b_quant = sh_b_quant + warp_id * RTC_EXL3_GEMV_SH_QUANT_U16;

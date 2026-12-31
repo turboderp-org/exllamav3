@@ -86,6 +86,58 @@ int exl3_gemv_tiles_tpb(int core, int device, int n_tiles, int bszm, int warps)
     return waves_t2 >= 1024L * sms / 20 ? 2 : 1;
 }
 
+static int exl3_gemv_single_t(int core, int n_tiles, int warps)
+{
+    if (core != EXL3_GEMV_CORE_TILES) return 1;
+    const char* env = std::getenv("EXL3_GEMV_SINGLE_T");
+    if (env) return atoi(env) >= 2 ? 2 : 1;
+    return n_tiles >= 2 * warps ? 2 : 1;
+}
+
+static int exl3_gemv_kslab_count(size_t w_bytes, int k_blocks)
+{
+    if (k_blocks <= 1) return 1;
+    const char* env = std::getenv("EXL3_GEMV_KSLAB_MB");
+    size_t trigger_bytes = (size_t) 600 * 1024 * 1024;
+    size_t slab_bytes    = (size_t) 512 * 1024 * 1024;
+    if (env)
+    {
+        long mb = atol(env);
+        if (mb <= 0L) return 1;
+        trigger_bytes = slab_bytes = (size_t) mb * 1024 * 1024;
+    }
+    if (w_bytes <= trigger_bytes) return 1;
+    int n = (int) ((w_bytes + slab_bytes - 1) / slab_bytes);
+    if (n < 2) n = 2;
+    if (n > k_blocks) n = k_blocks;
+    return n;
+}
+
+static float* exl3_gemv_kslab_acc_buf(int size_n)
+{
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
+    static std::mutex mu;
+    static float* ptrs[64] = {};
+    static int caps[64] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (caps[dev] < size_n)
+    {
+        if (ptrs[dev]) (void) hipFree(ptrs[dev]);
+        float* p = nullptr;
+        if (hipMalloc(&p, (size_t) size_n * sizeof(float)) != hipSuccess)
+        {
+            (void) hipGetLastError();
+            ptrs[dev] = nullptr;
+            caps[dev] = 0;
+            return nullptr;
+        }
+        ptrs[dev] = p;
+        caps[dev] = size_n;
+    }
+    return ptrs[dev];
+}
+
 static bool exl3_gemv_rdna_eligible
 (
     int size_m, int size_k, int size_n, int K,
@@ -162,19 +214,41 @@ static void exl3_gemv_rdna_launch
     int n_tiles = size_n / 16;
     int k_blocks = size_k / 16;
     bool splitk = exl3_gemv_splitk_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
+    int lds_core = exl3_gemv_core_mode();
 
     int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
-    int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
-    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block);
+    int single_t = 1;
+    int num_blocks = 0;
+    size_t shared_mem_size = 0;
 
     if (splitk)
     {
         warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
         num_blocks = n_tiles;
-        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block);
+        shared_mem_size = exl3_gemv_smem_bytes_splitk(lds_core, warps_per_block);
+    }
+    else
+    {
+        single_t = exl3_gemv_single_t(lds_core, n_tiles, warps_per_block);
+        int n_pairs = (n_tiles + single_t - 1) / single_t;
+        num_blocks = (n_pairs + warps_per_block - 1) / warps_per_block;
+        shared_mem_size = exl3_gemv_smem_bytes_lds_b(lds_core, warps_per_block);
     }
 
-    int lds_core = exl3_gemv_core_mode();
+    int n_kslabs = 1;
+    float* kslab_acc = nullptr;
+    if (!splitk)
+    {
+        const size_t w_bytes = ((size_t) size_k * (size_t) size_n * (size_t) bits) >> 3;
+        n_kslabs = exl3_gemv_kslab_count(w_bytes, k_blocks);
+        if (n_kslabs > 1 && !c_fp32)
+        {
+            kslab_acc = exl3_gemv_kslab_acc_buf(size_n);
+            if (!kslab_acc) n_kslabs = 1;
+        }
+    }
+    const int kb_step = (k_blocks + n_kslabs - 1) / n_kslabs;
+
     char key[96];
     snprintf(key, sizeof(key), "exl3_gemv_rdna_%s_b%d_f%d_cb%d_w%d",
              splitk ? "sk" : "sw", bits, c_fp32 ? 1 : 0, cb, warps_per_block);
@@ -194,8 +268,26 @@ static void exl3_gemv_rdna_launch
         warps_per_block * 32, 1, 1,
         0
     );
-    void* dot_args[] = { &gemv_input, &B_ptr, &C_ptr, &size_k, &size_n, &lds_core };
-    dot_k->launch(num_blocks, 1, 1, dot_args, stream, (int) shared_mem_size);
+    if (splitk)
+    {
+        void* dot_args[] = { &gemv_input, &B_ptr, &C_ptr, &size_k, &size_n, &lds_core };
+        dot_k->launch(num_blocks, 1, 1, dot_args, stream, (int) shared_mem_size);
+    }
+    else
+    {
+        for (int ks = 0; ks < n_kslabs; ++ks)
+        {
+            int kb_begin = ks * kb_step;
+            int kb_end = (kb_begin + kb_step < k_blocks) ? (kb_begin + kb_step) : k_blocks;
+            if (kb_begin >= kb_end) break;
+            int kslab_flags = (ks > 0 ? 1 : 0) | ((kb_end < k_blocks) ? 2 : 0);
+            void* dot_args[] = {
+                &gemv_input, &B_ptr, &C_ptr, &size_k, &size_n, &lds_core,
+                &single_t, &kb_begin, &kb_end, &kslab_acc, &kslab_flags
+            };
+            dot_k->launch(num_blocks, 1, 1, dot_args, stream, (int) shared_mem_size);
+        }
+    }
 
     if (svh_ptr)
     {
@@ -427,8 +519,8 @@ bool exl3_gemv_graph_try_launch
             warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
             num_blocks = n_tiles;
         }
-        size_t smem = exl3_gemv_smem_bytes_fused(warps_per_block, splitk, size_k);
         int lds_core = exl3_gemv_core_mode();
+        size_t smem = exl3_gemv_smem_bytes_fused(lds_core, warps_per_block, splitk, size_k);
 
         char key[96];
         snprintf(key, sizeof(key), "exl3_gemv_graph_%s_b%d_f%d_cb%d_w%d",
