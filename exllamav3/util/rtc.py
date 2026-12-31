@@ -814,7 +814,7 @@ class RTCModule:
                 getattr(self.lib, self._prefix + "ModuleUnload")(self.handle)
             except Exception:
                 pass
-            self.handle = ctypes.c_void_p()
+            self.handle = None
 
     def __del__(self) -> None:
         self.close()

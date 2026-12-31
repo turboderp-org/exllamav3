@@ -90,18 +90,18 @@ RTC_INLINE float rtc_sum_sq4(float lsum, const float4& f4)
 
 RTC_INLINE void rtc_apply4(float4& x4, const float4& w4, const float rmf)
 {
-    x4.x = x4.x * w4.x * rmf;
-    x4.y = x4.y * w4.y * rmf;
-    x4.z = x4.z * w4.z * rmf;
-    x4.w = x4.w * w4.w * rmf;
+    x4.x = rtc_fmul_rn(rtc_fmul_rn(x4.x, w4.x), rmf);
+    x4.y = rtc_fmul_rn(rtc_fmul_rn(x4.y, w4.y), rmf);
+    x4.z = rtc_fmul_rn(rtc_fmul_rn(x4.z, w4.z), rmf);
+    x4.w = rtc_fmul_rn(rtc_fmul_rn(x4.w, w4.w), rmf);
 }
 
 RTC_INLINE void rtc_apply4_nw(float4& x4, const float rmf)
 {
-    x4.x *= rmf;
-    x4.y *= rmf;
-    x4.z *= rmf;
-    x4.w *= rmf;
+    x4.x = rtc_fmul_rn(x4.x, rmf);
+    x4.y = rtc_fmul_rn(x4.y, rmf);
+    x4.z = rtc_fmul_rn(x4.z, rmf);
+    x4.w = rtc_fmul_rn(x4.w, rmf);
 }
 
 RTC_INLINE float rtc_reduce_dyn(float sum, int warp_id, int lane_id)

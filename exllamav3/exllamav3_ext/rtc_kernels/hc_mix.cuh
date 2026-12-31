@@ -683,20 +683,20 @@ RTC_INLINE void hc_finalize_norm_row
                 w4.z += norm_bias;
                 w4.w += norm_bias;
             }
-            x4.x = x4.x * w4.x * rmf;
-            x4.y = x4.y * w4.y * rmf;
-            x4.z = x4.z * w4.z * rmf;
-            x4.w = x4.w * w4.w * rmf;
+            x4.x = rtc_fmul_rn(rtc_fmul_rn(x4.x, w4.x), rmf);
+            x4.y = rtc_fmul_rn(rtc_fmul_rn(x4.y, w4.y), rmf);
+            x4.z = rtc_fmul_rn(rtc_fmul_rn(x4.z, w4.z), rmf);
+            x4.w = rtc_fmul_rn(rtc_fmul_rn(x4.w, w4.w), rmf);
         }
         else
         {
-            x4.x = x4.x * rmf;
-            x4.y = x4.y * rmf;
-            x4.z = x4.z * rmf;
-            x4.w = x4.w * rmf;
+            x4.x = rtc_fmul_rn(x4.x, rmf);
+            x4.y = rtc_fmul_rn(x4.y, rmf);
+            x4.z = rtc_fmul_rn(x4.z, rmf);
+            x4.w = rtc_fmul_rn(x4.w, rmf);
         }
-        rtc_half2 h0 = rtc_h2_pack(rtc_f_to_h(x4.x), rtc_f_to_h(x4.y));
-        rtc_half2 h1 = rtc_h2_pack(rtc_f_to_h(x4.z), rtc_f_to_h(x4.w));
+        rtc_half2 h0 = rtc_f2_to_h2(x4.x, x4.y);
+        rtc_half2 h1 = rtc_f2_to_h2(x4.z, x4.w);
         yout[col] = make_uint2(rtc_u32_from_h2(h0), rtc_u32_from_h2(h1));
     }
 }

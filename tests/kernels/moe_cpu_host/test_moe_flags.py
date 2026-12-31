@@ -250,13 +250,33 @@ def test_handshake_with_thread(device, memops, region):
 
 
 _CHILD = """
-import sys
+import sys, time
 from multiprocessing import resource_tracker, shared_memory
+import numpy as np
 resource_tracker.register = resource_tracker.unregister = lambda *a, **k: None
-sys.path.insert(0, sys.argv[3])
-from test_moe_flags import host_side, views
 shm = shared_memory.SharedMemory(name = sys.argv[1])
-bad = host_side(*views(shm.buf), int(sys.argv[2]))
+rounds, data_off, data_bytes = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+u32 = np.ndarray((len(shm.buf) // 4,), dtype = np.uint32, buffer = shm.buf)
+n = data_bytes // 4
+u32_in = u32[data_off // 4 : data_off // 4 + n]
+u32_out = u32[data_off // 4 + n : data_off // 4 + 2 * n]
+ping, pong = u32[0:1], u32[16:17]
+bad = []
+base = np.arange(u32_in.size, dtype = np.uint32)
+deadline = time.monotonic() + 60.0
+for i in range(1, rounds + 1):
+    while ((int(ping[0]) - i) & 0xFFFFFFFF) >= 0x80000000:
+        if time.monotonic() > deadline:
+            pong[0] = 0x7FFFFFFF
+            bad.append("timeout")
+            break
+        time.sleep(0)
+    if bad and bad[-1] == "timeout":
+        break
+    if not np.array_equal(u32_in, base + i):
+        bad.append(i)
+    u32_out[:] = u32_in * 3
+    pong[0] = i
 print("BAD", bad, flush = True)
 sys.exit(1 if bad else 0)
 """
@@ -264,12 +284,28 @@ sys.exit(1 if bad else 0)
 
 def test_handshake_with_process(device, memops, region):
     """The counterpart in another process, polling and writing the shared words as the CPU worker does"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    p = subprocess.Popen([sys.executable, "-c", _CHILD, region.shm.name, str(ROUNDS), here],
+    p = subprocess.Popen([sys.executable, "-c", _CHILD, region.shm.name, str(ROUNDS), str(DATA_OFF), str(DATA_BYTES)],
                          stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True,
                          env = dict(os.environ, CUDA_VISIBLE_DEVICES = ""))
     try:
         outs = gpu_side(region, device)
+        ev = torch.cuda.Event()
+        ev.record()
+        deadline = time.monotonic() + 60.0
+        while not ev.query():
+            if p.poll() is not None and p.returncode != 0:
+                # Child died before completing the handshake; unblock memops wait so synchronize cannot hang
+                region.set(1, 0x7FFFFFFF if FLAG_BITS == 32 else 1 << 62)
+                torch.cuda.synchronize()
+                out, _ = p.communicate(timeout = 5)
+                pytest.fail(f"child process exited early (rc={p.returncode}): {out}")
+            if time.monotonic() > deadline:
+                region.set(1, 0x7FFFFFFF if FLAG_BITS == 32 else 1 << 62)
+                torch.cuda.synchronize()
+                p.kill()
+                out, _ = p.communicate(timeout = 5)
+                pytest.fail(f"handshake timed out: {out}")
+            time.sleep(0.002)
         torch.cuda.synchronize()
         out, _ = p.communicate(timeout = 60)
     finally:

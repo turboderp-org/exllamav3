@@ -139,6 +139,8 @@ def test_int8_sq_and_coop_interleaved_workspace_safety(device):
     Alternating gemv_int8_sq and gemv_int8_coop must never corrupt the coop grid barrier
     inside the shared workspace, across both odd/even sync counts and multiple shapes.
     """
+    if is_rocm():
+        pytest.skip("gemv_int8_sq / gemv_int8_coop are CUDA-only backends")
     p1 = _make_problem(1, 512, 512, 4, "mul1", False, seed = 11, device = device)
     p2 = _make_problem(1, 1024, 512, 7, "mul1", True, seed = 22, device = device)
     p3 = _make_problem(2, 512, 512, 3, "mul1", False, seed = 33, device = device)

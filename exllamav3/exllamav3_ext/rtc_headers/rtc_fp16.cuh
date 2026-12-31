@@ -235,9 +235,8 @@ RTC_INLINE bool rtc_h_lt(rtc_half a, rtc_half b)
 
 RTC_INLINE rtc_half2 rtc_h2_min(rtc_half2 a, rtc_half2 b)
 {
-    rtc_f16x2_v fa = _rtc_to_v2(a), fb = _rtc_to_v2(b);
-    rtc_f16x2_v r = {fa.x < fb.x ? fa.x : fb.x, fa.y < fb.y ? fa.y : fb.y};
-    return _rtc_from_v2(r);
+    // IEEE minNum (v_pk_min_f16): ignores NaN when the other lane is finite/+Inf, matching CUDA min.f16x2
+    return _rtc_from_v2(__builtin_elementwise_min(_rtc_to_v2(a), _rtc_to_v2(b)));
 }
 
 #endif
