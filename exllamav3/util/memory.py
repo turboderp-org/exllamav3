@@ -2,15 +2,63 @@ from dataclasses import dataclass
 from collections import deque
 import torch
 import gc
+import os
 import sys
 from pydantic import PydanticUserError
+from .backend import ROCM
 
 # @lru_cache
 # def init_pynvml():
 #     pynvml.nvmlInit()
 
+_allocator_env = ("EXL3_EXPANDABLE_SEGMENTS", "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+_expandable_checked = set()
+_expandable_failed = False
+
+def check_expandable_segments(device: int | torch.device):
+    """
+    Turn on expandable segments on ROCm if the driver supports them (CUDA: see exllamav3/__init__.py). Where it does not,
+    every allocation fails while the option is on: make one, and turn the option off again if that raises
+    """
+    global _expandable_failed
+    if not ROCM or sys.platform == "win32" or _expandable_failed:
+        return
+    if any(k in os.environ for k in _allocator_env):
+        return
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return
+        dev = torch.cuda.current_device() if device.index is None else device.index
+    else:
+        dev = int(device)
+    if dev in _expandable_checked:
+        return
+    _expandable_checked.add(dev)
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None) or torch.cuda.memory._set_allocator_settings
+    enabled = False
+    try:
+        setter("expandable_segments:True")
+        enabled = True
+        torch.empty(32 << 20, dtype = torch.uint8, device = dev).fill_(0)
+    except Exception:
+        _expandable_failed = True
+        if enabled:
+            try:
+                setter("expandable_segments:False")
+            except Exception:
+                pass
+
+
+def expandable_segments_enabled(device: int | torch.device) -> bool:
+    try:
+        return bool(torch.cuda.memory._snapshot(device).get("allocator_settings", {}).get("expandable_segments"))
+    except Exception:
+        return False
+
+
 # Try to make sure device is live for correct measurement of free VRAM
 def touch_device(device: int):
+    check_expandable_segments(device)
     d = torch.empty((32, 32), device = device, dtype = torch.float)
     d = d @ d
     d = d + d
