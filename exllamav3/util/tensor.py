@@ -6,9 +6,9 @@ from .device_copy import host_to_device, to_device
 def copy_tokens(dst: torch.Tensor, src: torch.Tensor):
     """
     dst.copy_(src), on one thread for token ids in system memory: from 32k elements torch wakes all of its threads, which
-    can take tens of milliseconds for a copy that needs microseconds
+    can take milliseconds if other processes keep some cores busy
     """
-    if src.dtype == dst.dtype == torch.int64 and src.device.type == dst.device.type == "cpu":
+    if src.numel() >= 32768 and src.dtype == dst.dtype == torch.int64 and src.device.type == dst.device.type == "cpu":
         np.copyto(dst.numpy(), src.numpy())
     else:
         dst.copy_(src)
@@ -86,7 +86,8 @@ class SeqTensor:
         new_len = new_data.shape[self.seq_dim]
         end_pos = self.seq_len + new_len
         if end_pos >= self.seq_cap:
-            new_cap = (end_pos // self.PAGE_SIZE + 1) * self.PAGE_SIZE
+            # In proportion to the length, so that a long list is rarely copied
+            new_cap = ((end_pos + end_pos // 8) // self.PAGE_SIZE + 1) * self.PAGE_SIZE
             grow_shape = list(new_data.shape)
             grow_shape[self.seq_dim] = new_cap
             grown = torch.empty(tuple(grow_shape), dtype = self.tensor.dtype, device = self.tensor.device)
