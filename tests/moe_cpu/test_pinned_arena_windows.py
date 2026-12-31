@@ -3,7 +3,9 @@ Windows backend of the CPU MoE pinned arena (EXL3_MOE_PINNED_ARENA=1): the worke
 pagefile-backed sections the parent opens by name and page-locks, published over the worker pipe as
 ("chunk", index, size, name); Linux keeps memfd + SCM_RIGHTS with name = None. The MEM_LARGE_PAGES size
 negotiation of private chunks runs on every platform against a recording kernel32 stand-in (the Windows branch
-of _new_chunk is selected by os.name); the named-section tests need Windows.
+of _new_chunk is selected by os.name); the named-section tests need Windows. With
+EXL3_MOE_ARENA_SHARED_LARGE=1 the sections are created with SEC_LARGE_PAGES and the message carries a
+trailing True; the tests on real large-page sections skip when the machine cannot supply them.
 """
 
 import ctypes
@@ -445,3 +447,205 @@ def test_worker_stays_silent_when_the_account_lacks_the_privilege(monkeypatch, c
     arena.promote_hugepages()
     assert capsys.readouterr().out == "" and arena.win32_large_bytes == 0
     arena.cur.close()
+
+
+# --- pinned arena on SEC_LARGE_PAGES sections (EXL3_MOE_ARENA_SHARED_LARGE=1) ---
+
+def test_large_page_sizes_stay_aligned_below_an_unaligned_request():
+    # Halving 600 MiB reaches 75 MiB, which is not a multiple of the 2 MiB large page and would
+    # fail with ERROR_INVALID_PARAMETER; every step is rounded down to the granularity instead
+    sizes = list(m._win32_large_page_sizes(600 * MiB, 64 * MiB, 2 * MiB))
+    assert sizes == [600 * MiB, 300 * MiB, 150 * MiB, 74 * MiB, 64 * MiB]
+    assert list(m._win32_large_page_sizes(1 << 30, 300 * MiB, 2 * MiB)) == [1 << 30, 512 * MiB, 300 * MiB]
+
+
+class _FakeSectionKernel32(_FakeKernel32):
+    """Adds the section API to the kernel32 stand-in: CreateFileMappingW succeeds up to `max_ok`
+    bytes and records every attempted size; MapViewOfFile hands out the section's buffer and can
+    refuse large-page views"""
+    def __init__(self, max_ok, granularity = 2 * MiB):
+        super().__init__(max_ok, granularity)
+        self.sections = {}
+        self.map_access = []
+        self.closed = []
+        self.refuse_large_views = False
+        self.CreateFileMappingW = self._Func(self._create)
+        self.OpenFileMappingW = self._Func(lambda access, inherit, name: None)
+        self.MapViewOfFile = self._Func(self._map)
+        self.UnmapViewOfFile = self._Func(lambda addr: 1)
+        self.CloseHandle = self._Func(lambda h: self.closed.append(h) or 1)
+
+    def _create(self, hfile, attrs, protect, size_hi, size_lo, name):
+        size = (size_hi << 32) | size_lo
+        self.attempts.append(size)
+        if size > self.max_ok:
+            return None
+        handle = 0x100 + len(self.sections)
+        self.sections[handle] = (self._ctypes.c_uint8 * size)()
+        return handle
+
+    def _map(self, handle, access, off_hi, off_lo, size):
+        self.map_access.append(access)
+        if self.refuse_large_views and access & m._FILE_MAP_LARGE_PAGES:
+            return None
+        return self._ctypes.addressof(self.sections[handle])
+
+
+def _fake_section_kernel32(monkeypatch, max_ok):
+    k32 = _FakeSectionKernel32(max_ok)
+    monkeypatch.setattr("ctypes.WinDLL", lambda *a, **k: k32, raising = False)
+    monkeypatch.setattr(m, "_WIN32_LARGE_PAGE_SUPPORT", True)
+    return k32
+
+
+@pytest.mark.platform("windows")
+def test_large_section_alloc_walks_the_aligned_ladder_and_maps_on_large_pages(monkeypatch):
+    k32 = _fake_section_kernel32(monkeypatch, max_ok = 80 * MiB)
+    buf = m._win32_large_section_alloc(600 * MiB, 64 * MiB, "exl3_test_section")
+    assert k32.attempts == [600 * MiB, 300 * MiB, 150 * MiB, 74 * MiB]
+    assert len(buf) == 74 * MiB and all(a & m._FILE_MAP_LARGE_PAGES for a in k32.map_access)
+    buf[:4] = b"exl3"
+    assert bytes(memoryview(buf)[:4]) == b"exl3"     # the write path rehome() uses, any Python
+
+
+@pytest.mark.platform("windows")
+def test_large_section_alloc_gives_up_when_views_cannot_use_large_pages(monkeypatch):
+    # A section that exists but cannot be mapped on large pages would leave the worker on 4K
+    # pages anyway: close it and let the caller create a regular section instead
+    k32 = _fake_section_kernel32(monkeypatch, max_ok = 1 << 30)
+    k32.refuse_large_views = True
+    assert m._win32_large_section_alloc(1 << 30, 64 * MiB, "exl3_test_section") is None
+    assert k32.attempts == [1 << 30] and k32.closed == [0x100]
+
+
+def _shared_large_arena(monkeypatch, alloc):
+    monkeypatch.setattr(m.TUNING, "arena_shared_large", True)
+    monkeypatch.setattr(m.TUNING, "arena_hugepage", True)
+    monkeypatch.setattr(m, "_win32_large_section_alloc", alloc)
+    return _small_arena(monkeypatch, m, _CapturePipe())
+
+
+@pytest.mark.platform("windows")
+def test_shared_large_chunk_is_flagged_for_the_parent(monkeypatch):
+    made = (ctypes.c_uint8 * (4 * MiB))()
+    names = []
+    arena = _shared_large_arena(monkeypatch, lambda size, min_size, name: names.append(name) or made)
+    arena._new_chunk(1)
+    name = f"exl3_moe_arena_{os.getpid()}_0"
+    assert names == [name]
+    assert arena.conn.messages == [("chunk", 0, 4 * MiB, name, True)]
+    assert arena.cur is made and arena.win32_large_bytes == 4 * MiB
+
+
+@pytest.mark.platform("windows")
+def test_shared_chunk_without_large_pages_keeps_the_regular_section_and_message(monkeypatch):
+    arena = _shared_large_arena(monkeypatch, lambda size, min_size, name: None)
+    arena._new_chunk(1)
+    assert arena.conn.messages == [("chunk", 0, 4 * MiB, f"exl3_moe_arena_{os.getpid()}_0")]
+    assert isinstance(arena.cur, mmap.mmap) and arena.win32_large_bytes == 0
+    arena.cur.close()
+
+
+@pytest.mark.platform("windows")
+def test_shared_large_sections_need_the_hugepage_flag_too(monkeypatch):
+    def boom(size, min_size, name):
+        raise AssertionError("_win32_large_section_alloc must not run with HUGEPAGE=0")
+    arena = _shared_large_arena(monkeypatch, boom)
+    monkeypatch.setattr(m.TUNING, "arena_hugepage", False)
+    arena._new_chunk(1)
+    assert isinstance(arena.cur, mmap.mmap) and len(arena.conn.messages[0]) == 4
+    arena.cur.close()
+
+
+@pytest.mark.platform("windows")
+def test_parent_stages_from_a_large_chunk_it_cannot_map(monkeypatch, capsys):
+    opened = []
+    def refuse(name, size):
+        opened.append(name)
+        raise OSError(5, "Access is denied")
+    monkeypatch.setattr(m, "_win32_open_large_section", refuse)
+    host = _host(m)
+    host._attach_chunk(0, 4 * MiB, "exl3_a", True)
+    host._attach_chunk(1, 4 * MiB, "exl3_b", True)        # past the first unpinned chunk: not opened
+    assert opened == ["exl3_a"] and host.arena_registered == 0
+    assert host.arena_maps == [None, None] and host.arena_views == [None, None]
+    assert "EXL3_MOE_ARENA_SHARED_LARGE" in capsys.readouterr().out
+
+
+@pytest.mark.platform("windows")
+def test_parent_stages_when_a_large_chunk_cannot_be_page_locked(monkeypatch, capsys):
+    # A non-exhaustion cudaHostRegister error on a regular section is a fault (it raises, see
+    # above); on a large-page section it means the driver refuses large pages, so stage instead
+    monkeypatch.setattr(m, "_win32_open_large_section",
+                        lambda name, size: m._Win32SectionView((ctypes.c_uint8 * size)()))
+    def refuse(ptr, n, flags = 0):
+        raise RuntimeError("cudaHostRegister: invalid argument (injected)")
+    monkeypatch.setattr(m, "cuda_host_register", refuse)
+    host = _host(m)
+    host._attach_chunk(0, 4 * MiB, "exl3_a", True)
+    host._pin_pending_chunk()
+    assert host.arena_registered == 0 and host.arena_maps == [None] and host.arena_views == [None]
+    assert "could not be page-locked" in capsys.readouterr().out
+
+
+def _real_large_section(size, name):
+    buf = m._win32_large_section_alloc(size, size, name)
+    if buf is None:
+        pytest.skip("no SEC_LARGE_PAGES section available (needs the Lock pages in memory right "
+                    "and contiguous free memory)")
+    return buf
+
+
+@pytest.mark.platform("windows")
+def test_large_section_view_stays_mapped_while_a_tensor_uses_it():
+    name = f"exl3_test_large_{os.getpid()}"
+    buf = _real_large_section(2 * MiB, name)
+    buf[:4] = b"exl3"
+    view = m._win32_open_large_section(name, 2 * MiB)
+    t = torch.frombuffer(view.buf, dtype = torch.uint8)
+    view.close()                                    # what shutdown() does with the tensor still alive
+    del view
+    import gc
+    gc.collect()
+    assert bytes(t[:4].numpy()) == b"exl3"          # still mapped: close() never unmaps under a tensor
+    del t, buf
+    gc.collect()
+    with pytest.raises(OSError):                    # both views gone, so the section is gone too
+        m._win32_open_large_section(name, 2 * MiB)
+
+
+@pytest.mark.platform("windows")
+@pytest.mark.skipif(not cuda_available(), reason = "needs a CUDA device")
+def test_parent_registers_large_section_for_dma_and_releases_it_on_shutdown(monkeypatch, device):
+    monkeypatch.setattr(m.TUNING, "arena_shared_large", True)
+    monkeypatch.setattr(m.TUNING, "arena_hugepage", True)
+    pipe = _CapturePipe()
+    arena = _small_arena(monkeypatch, m, pipe)
+    arena._new_chunk(1)
+    if len(pipe.messages[0]) == 4:
+        arena.cur.close()
+        pytest.skip("no SEC_LARGE_PAGES section available")
+    _, index, size, name, large = pipe.messages[0]
+    assert large and arena.win32_large_bytes == size
+    arena.cur[:2] = (1234).to_bytes(2, "little")
+
+    host = _host(m)
+    host._attach_chunk(index, size, name, large)
+    host._pin_pending_chunk()
+    assert host.arena_registered is None and len(host.arena_views) == 1
+    assert int(host.arena_views[0][0]) == 1234
+
+    dev = torch.empty(size // 2, dtype = torch.int16, device = device)
+    s = torch.cuda.Stream(device)
+    with torch.cuda.stream(s):
+        dev.copy_(host.arena_views[0], non_blocking = True)
+    s.synchronize()
+    assert int(dev[0]) == 1234
+
+    host.shutdown()
+    assert host.arena_maps == [] and host.arena_views == []
+    del arena
+    import gc
+    gc.collect()
+    with pytest.raises(OSError):
+        m._win32_open_large_section(name, size)
