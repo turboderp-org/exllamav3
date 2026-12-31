@@ -59,6 +59,7 @@ RTC_INLINE float routing_act(float xf)
         return sigmoid_stable_hf(xf);
 }
 
+template <bool HAS_PAYLOAD = true>
 RTC_INLINE void warp_reduce_best_f32(float& key, float& payload, int& idx)
 {
 #if !RTC_ROCM && (RTC_SM >= 800)
@@ -67,28 +68,50 @@ RTC_INLINE void warp_reduce_best_f32(float& key, float& payload, int& idx)
     u32 m = rtc_reduce_max_u32(ku);
     int src = rtc_ffs(rtc_ballot(ku == m)) - 1;
     key = rtc_shfl(key, src);
-    payload = rtc_shfl(payload, src);
+    if constexpr (HAS_PAYLOAD)
+        payload = rtc_shfl(payload, src);
+    else
+        payload = key;
+    idx = rtc_shfl(idx, src);
+#elif RTC_ROCM
+    // Float max XOR butterfly (5 shuffles) + ballot/ffs to pick the lowest tied lane (6-7 shuffles
+    // total instead of 18, bit-identical tie-breaking to the down-reduction tree)
+    float m = key;
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+        m = rtc_fmaxf(m, rtc_shfl_xor(m, offset));
+    u32 holders = rtc_ballot(key == m);
+    int src = holders ? (rtc_ffs(holders) - 1) : 0;
+    key = m;
+    if constexpr (HAS_PAYLOAD)
+        payload = rtc_shfl(payload, src);
+    else
+        payload = m;
     idx = rtc_shfl(idx, src);
 #else
     RTC_UNROLL
     for (int offset = 16; offset > 0; offset >>= 1)
     {
         float other_key = rtc_shfl_down(key, offset);
-        float other_payload = rtc_shfl_down(payload, offset);
+        float other_payload = HAS_PAYLOAD ? rtc_shfl_down(payload, offset) : other_key;
         int other_idx = rtc_shfl_down(idx, offset);
         if (other_key > key)
         {
             key = other_key;
-            payload = other_payload;
+            if constexpr (HAS_PAYLOAD) payload = other_payload;
             idx = other_idx;
         }
     }
     key = rtc_shfl(key, 0);
-    payload = rtc_shfl(payload, 0);
+    if constexpr (HAS_PAYLOAD)
+        payload = rtc_shfl(payload, 0);
+    else
+        payload = key;
     idx = rtc_shfl(idx, 0);
 #endif
 }
 
+template <int MAXC = MAX_NUM_EXPERTS / 32, bool HAS_PAYLOAD = true>
 RTC_INLINE void warp_topk_shared
 (
     const float* sh_key,
@@ -99,7 +122,6 @@ RTC_INLINE void warp_topk_shared
     int& out_idx
 )
 {
-    constexpr int MAXC = MAX_NUM_EXPERTS / 32;
     int lane_id = (int) threadIdx.x & 31;
     float ck[MAXC];
     RTC_UNROLL
@@ -118,9 +140,9 @@ RTC_INLINE void warp_topk_shared
         for (int j = 0; j < MAXC; ++j)
             if (ck[j] > best_key) { best_key = ck[j]; best_j = j; }
         int my_pos = best_j >= 0 ? lane_id + 32 * best_j : -1;
-        float best_payload = my_pos >= 0 ? (sh_payload ? sh_payload[my_pos] : best_key) : 0.0f;
+        float best_payload = (HAS_PAYLOAD && my_pos >= 0 && sh_payload) ? sh_payload[my_pos] : best_key;
         int best_idx = my_pos;
-        warp_reduce_best_f32(best_key, best_payload, best_idx);
+        warp_reduce_best_f32<HAS_PAYLOAD>(best_key, best_payload, best_idx);
         if (my_pos >= 0 && my_pos == best_idx)
         {
             RTC_UNROLL
@@ -750,7 +772,12 @@ void routing_std_topk_rtc
     {
         float e;
         int out_idx;
-        warp_topk_shared(sh_key, nullptr, num_experts, K, e, out_idx);
+        if (num_experts <= 128)
+            warp_topk_shared<4, false>(sh_key, nullptr, num_experts, K, e, out_idx);
+        else if (num_experts <= 256)
+            warp_topk_shared<8, false>(sh_key, nullptr, num_experts, K, e, out_idx);
+        else
+            warp_topk_shared<MAX_NUM_EXPERTS / 32, false>(sh_key, nullptr, num_experts, K, e, out_idx);
         e = lane_id < K ? rtc_exp_det(e - max_logit) : 0.0f;
         float sum = rtc_warp_reduce_sum_first_k(e, K) + 1e-20f;
         e /= sum;
