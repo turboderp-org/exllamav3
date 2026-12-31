@@ -266,8 +266,6 @@ std::shared_ptr<RTCKernel> get_gr_finalize_decode_kernel(int device, int H, int 
     );
 }
 
-#if !defined(USE_ROCM)
-
 std::shared_ptr<RTCKernel> get_gr_norm_decode_kernel(int device, int H, bool weighted, bool fold_apply, bool y_fp32)
 {
     std::string key = "gr_norm_dec_h" + std::to_string(H)
@@ -315,6 +313,66 @@ std::shared_ptr<RTCKernel> get_gr_finalize_decode_mma_kernel(int device, int H, 
     );
 }
 
+int gr_decode_mma_min_r(int device)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char* e = std::getenv("EXL3_GR_DECODE_MMA");
+        if (!e || !e[0]) mode = 1;
+        else if (e[0] == '0') mode = 0;
+        else
+        {
+            int v = std::atoi(e);
+            mode = (v >= 2 && v <= GR_DECODE_MAX_R) ? v : 1;
+        }
+    }
+    if (!mode) return GR_DECODE_MAX_R + 1;
+    static int min_r[GR_MAX_DEVICES];
+#if defined(USE_ROCM)
+    static bool can_wmma[GR_MAX_DEVICES];
+#endif
+    static bool cc_known[GR_MAX_DEVICES];
+    if (device < 0 || device >= GR_MAX_DEVICES) return GR_DECODE_MAX_R + 1;
+    if (!cc_known[device])
+    {
+#if defined(USE_ROCM)
+        cudaDeviceProp prop;
+        const bool ok = (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                         prop.warpSize == 32 && prop.major >= 11);
+        can_wmma[device] = ok;
+        min_r[device] = (ok && prop.major >= 12) ? 5 : (GR_DECODE_MAX_R + 1);
+#else
+        int major = exl3_gpu_cc_major(device);
+        min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : (GR_DECODE_MAX_R + 1));
+#endif
+        cc_known[device] = true;
+    }
+#if defined(USE_ROCM)
+    if (!can_wmma[device]) return GR_DECODE_MAX_R + 1;
+#endif
+    if (mode >= 2) return mode;
+    return min_r[device];
+}
+
+void* gr_get_norm_buf(int device, size_t need_elems)
+{
+    static std::mutex mu;
+    static void* ptrs[GR_MAX_DEVICES] = {};
+    static size_t caps[GR_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (caps[device] < need_elems)
+    {
+        if (ptrs[device]) exl3_gpu_free(ptrs[device]);
+        size_t alloc_elems = std::max(need_elems, (size_t) (8 * 4 * 4096));
+        ptrs[device] = exl3_gpu_malloc(alloc_elems * sizeof(uint16_t), "gr_get_norm_buf");
+        caps[device] = alloc_elems;
+    }
+    return ptrs[device];
+}
+
+#if !defined(USE_ROCM)
+
 std::shared_ptr<RTCKernel> get_gr_mix_norm_apply_kernel(int device, bool has_apply, bool y_fp32)
 {
     std::string key = "gr_mix_norm_apply_ha" + std::string(has_apply ? "1" : "0")
@@ -346,43 +404,6 @@ std::shared_ptr<RTCKernel> get_gr_mix_gate_upx_kernel(int device)
         {{"KERNEL_KIND", "16"}},
         {}, 128, 1, 1, 0
     );
-}
-
-int gr_decode_mma_min_r(int device)
-{
-    static int mode = -1;
-    if (mode < 0)
-    {
-        const char* e = std::getenv("EXL3_GR_DECODE_MMA");
-        mode = (e && e[0] == '0') ? 0 : 1;
-    }
-    if (!mode) return GR_DECODE_MAX_R + 1;
-    static int min_r[GR_MAX_DEVICES];
-    static bool cc_known[GR_MAX_DEVICES];
-    if (device < 0 || device >= GR_MAX_DEVICES) return GR_DECODE_MAX_R + 1;
-    if (!cc_known[device])
-    {
-        int major = exl3_gpu_cc_major(device);
-        min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : (GR_DECODE_MAX_R + 1));
-        cc_known[device] = true;
-    }
-    return min_r[device];
-}
-
-void* gr_get_norm_buf(int device, size_t need_elems)
-{
-    static std::mutex mu;
-    static void* ptrs[GR_MAX_DEVICES] = {};
-    static size_t caps[GR_MAX_DEVICES] = {};
-    std::lock_guard<std::mutex> lk(mu);
-    if (caps[device] < need_elems)
-    {
-        if (ptrs[device]) exl3_gpu_free(ptrs[device]);
-        size_t alloc_elems = std::max(need_elems, (size_t) (8 * 4 * 4096));
-        ptrs[device] = exl3_gpu_malloc(alloc_elems * sizeof(uint16_t), "gr_get_norm_buf");
-        caps[device] = alloc_elems;
-    }
-    return ptrs[device];
 }
 
 #endif // !defined(USE_ROCM)
@@ -933,7 +954,6 @@ void gr_mix
 
     if (fast)
     {
-#if !defined(USE_ROCM)
         const size_t smem_mma = (size_t) R * (size_t) (LR + 8) * sizeof(uint16_t);
         if (R >= gr_decode_mma_min_r(dev) && (D % 64 == 0) && (LR % 16 == 0) && smem_mma <= 32 * 1024)
         {
@@ -950,7 +970,11 @@ void gr_mix
                 kn->launch(4, R, 1, args, stream);
             }
             {
+#if defined(USE_ROCM)
+                const int grid_dm = ((M + 15) / 16) * 4;
+#else
                 const int grid_dm = ((M + 7) / 8) * 4;
+#endif
                 auto kd = get_gr_dots_decode_mma_kernel(dev, 4, 8);
                 void* args[] = { &norm_p, &fn_p, &dots_p, &M, &D, &R };
                 kd->launch(grid_dm, 1, 1, args, stream);
@@ -963,9 +987,10 @@ void gr_mix
             }
             return;
         }
-#endif
 
+#if !defined(USE_ROCM)
         const int grid_a = M * 4 + 4;
+#endif
         const int grid_a_tiled = ((M + GR_DECODE_TILED_JB - 1) / GR_DECODE_TILED_JB) * 4 + 4;
         const int grid_c = D / 4;
         const int fin_cpb = gr_fin_cpb(R, D);
@@ -978,9 +1003,15 @@ void gr_mix
 
         if (rb == 1)
         {
+#if defined(USE_ROCM)
+            auto kd = get_gr_dots_decode_tiled_kernel(dev, 4, GR_DECODE_THREADS_A, GR_DECODE_TILED_JB, 1, weighted, fold_fast, y_fp32);
+            void* args[] = { &s_cp, &ws_arg, &fn_p, &w_p, &y_arg, &pp_arg, &dots_p, &M, &D, &R };
+            kd->launch(grid_a_tiled, 1, 1, args, stream);
+#else
             auto kd = get_gr_dots_decode_kernel(dev, 4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, weighted, fold_fast, y_fp32);
             void* args[] = { &s_cp, &ws_arg, &fn_p, &w_p, &y_arg, &pp_arg, &dots_p, &M, &D, &R };
             kd->launch(grid_a, 1, 1, args, stream);
+#endif
         }
         else
         {

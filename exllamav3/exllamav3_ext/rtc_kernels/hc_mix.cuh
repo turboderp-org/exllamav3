@@ -2002,11 +2002,9 @@ void gr_finalize_decode_rtc
 }
 
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 11: gr_norm_decode_rtc (CUDA only)
+// KERNEL_KIND == 11: gr_norm_decode_rtc
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 11
-
-#if !RTC_ROCM
 
 #ifndef K_H
 #define K_H 4
@@ -2122,14 +2120,10 @@ void gr_norm_decode_rtc
     }
 }
 
-#endif // !RTC_ROCM
-
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 12: gr_dots_decode_mma_rtc (CUDA only, sm_80+)
+// KERNEL_KIND == 12: gr_dots_decode_mma_rtc (CUDA sm_80+ & ROCm RDNA3/4 WMMA)
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 12
-
-#if !RTC_ROCM
 
 #ifndef K_H
 #define K_H 4
@@ -2137,6 +2131,8 @@ void gr_norm_decode_rtc
 #ifndef K_NWARPS
 #define K_NWARPS 8
 #endif
+
+#if !RTC_ROCM
 
 extern "C" __global__ __launch_bounds__(K_NWARPS * 32)
 void gr_dots_decode_mma_rtc
@@ -2248,14 +2244,173 @@ void gr_dots_decode_mma_rtc
 #endif
 }
 
+#else // RTC_ROCM
+
+RTC_INLINE int4 gr_ld_nt_i4(const int4* p)
+{
+    typedef int i32x4_t __attribute__((ext_vector_type(4)));
+    i32x4_t v = __builtin_nontemporal_load(reinterpret_cast<const i32x4_t*>(p));
+    return make_int4(v[0], v[1], v[2], v[3]);
+}
+
+extern "C" __global__ __launch_bounds__(K_NWARPS * 32)
+void gr_dots_decode_mma_rtc
+(
+    const rtc_half* __restrict__ normed_h,
+    const rtc_half* __restrict__ fn,
+    float* __restrict__ dots,
+    const int M,
+    const int D,
+    const int R
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    constexpr int H = K_H;
+    constexpr int NWARPS = K_NWARPS;
+    using half8_t  = _Float16 __attribute__((ext_vector_type(8)));
+    using half16_t = _Float16 __attribute__((ext_vector_type(16)));
+    using float8_t = float    __attribute__((ext_vector_type(8)));
+
+    const int bid = (int) blockIdx.x;
+    const int jb_idx = bid / H;
+    const int h = bid - jb_idx * H;
+    const int j0 = jb_idx * 16;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 3;
+    const int l8 = lane & 7;
+    const int row_a = lane & 15;
+#if defined(__GFX12__)
+    const int kh = (lane & 16) >> 1;
+#endif
+
+    const int D8 = D >> 3;
+    const u64 fn_row_stride8 = (u64) H * (u64) D8;
+    const int4* fn_base8 = (const int4*) (fn + ((u64) j0 * H + h) * (u64) D);
+    const rtc_half* nh_base = normed_h + (u64) h * (u64) D;
+    const u64 nh_row_stride = (u64) H * (u64) D;
+
+    __shared__ __align__(16) rtc_half sh_b[NWARPS][16][72];
+
+    float8_t fragC = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int k_stride = NWARPS * 64;
+    const int r0 = grp, r1 = grp + 4, r2 = grp + 8, r3 = grp + 12;
+    const bool valid0 = (j0 + r0) < M;
+    const bool valid1 = (j0 + r1) < M;
+    const bool valid2 = (j0 + r2) < M;
+    const bool valid3 = (j0 + r3) < M;
+    const int4* f0_ptr = fn_base8 + (u64) r0 * fn_row_stride8;
+    const int4* f1_ptr = fn_base8 + (u64) r1 * fn_row_stride8;
+    const int4* f2_ptr = fn_base8 + (u64) r2 * fn_row_stride8;
+    const int4* f3_ptr = fn_base8 + (u64) r3 * fn_row_stride8;
+
+    int d0 = warp * 64;
+    int4 v0 = make_int4(0, 0, 0, 0);
+    int4 v1 = make_int4(0, 0, 0, 0);
+    int4 v2 = make_int4(0, 0, 0, 0);
+    int4 v3 = make_int4(0, 0, 0, 0);
+    if (d0 < D)
+    {
+        const int col8 = (d0 >> 3) + l8;
+        v0 = valid0 ? gr_ld_nt_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
+        v1 = valid1 ? gr_ld_nt_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+        v2 = valid2 ? gr_ld_nt_i4(f2_ptr + col8) : make_int4(0, 0, 0, 0);
+        v3 = valid3 ? gr_ld_nt_i4(f3_ptr + col8) : make_int4(0, 0, 0, 0);
+    }
+
+    const rtc_half* nh_row = (row_a < R) ? (nh_base + (u64) row_a * nh_row_stride) : nullptr;
+    const rtc_half* sb_row = sh_b[warp][row_a];
+
+    for (; d0 < D; d0 += k_stride)
+    {
+        ((int4*) sh_b[warp][r0])[l8] = v0;
+        ((int4*) sh_b[warp][r1])[l8] = v1;
+        ((int4*) sh_b[warp][r2])[l8] = v2;
+        ((int4*) sh_b[warp][r3])[l8] = v3;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+        const int d_next = d0 + k_stride;
+        if (d_next < D)
+        {
+            const int col8 = (d_next >> 3) + l8;
+            v0 = valid0 ? gr_ld_nt_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
+            v1 = valid1 ? gr_ld_nt_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+            v2 = valid2 ? gr_ld_nt_i4(f2_ptr + col8) : make_int4(0, 0, 0, 0);
+            v3 = valid3 ? gr_ld_nt_i4(f3_ptr + col8) : make_int4(0, 0, 0, 0);
+        }
+
+        RTC_UNROLL
+        for (int ks = 0; ks < 4; ++ks)
+        {
+            const int ko = ks * 16;
+#if defined(__GFX12__)
+            half8_t fragA = nh_row
+                ? *((const half8_t*) (nh_row + d0 + ko + kh))
+                : (half8_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                            (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half8_t fragB = *((const half8_t*) (sb_row + ko + kh));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fragB, fragA, fragC);
+#else
+            half16_t fragA = nh_row
+                ? *((const half16_t*) (nh_row + d0 + ko))
+                : (half16_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half16_t fragB = *((const half16_t*) (sb_row + ko));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fragB, fragA, fragC);
+#endif
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    }
+
+    __syncthreads();
+    float (*sh_red)[8][16] = reinterpret_cast<float (*)[8][16]>(sh_b);
+    if (row_a < R)
+    {
+        RTC_UNROLL
+        for (int i = 0; i < 8; ++i)
+        {
+#if defined(__GFX12__)
+            const int col = ((lane >> 4) << 3) + i;
+#else
+            const int col = (i << 1) + (lane >> 4);
+#endif
+            sh_red[warp][row_a][col] = fragC[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < R * 16)
+    {
+        const int r = tid >> 4;
+        const int jo = tid & 15;
+        const int j = j0 + jo;
+        if (j < M)
+        {
+            float sum = 0.0f;
+            RTC_UNROLL
+            for (int w = 0; w < NWARPS; ++w) sum += sh_red[w][r][jo];
+            dots[((u64) r * (u64) (M + 1) + (u64) j) * H + h] = sum;
+        }
+    }
+#else
+    (void) normed_h; (void) fn; (void) dots; (void) M; (void) D; (void) R;
+#endif
+}
+
 #endif // !RTC_ROCM
 
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 13: gr_finalize_decode_mma_rtc (CUDA only, sm_80+)
+// KERNEL_KIND == 13: gr_finalize_decode_mma_rtc (CUDA sm_80+ & ROCm RDNA3/4 WMMA)
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 13
-
-#if !RTC_ROCM
 
 #ifndef K_H
 #define K_H 4
@@ -2263,6 +2418,8 @@ void gr_dots_decode_mma_rtc
 #ifndef K_HALF_OUT
 #define K_HALF_OUT 1
 #endif
+
+#if !RTC_ROCM
 
 extern "C" __global__ __launch_bounds__(K_H * 64)
 void gr_finalize_decode_mma_rtc
@@ -2393,6 +2550,214 @@ void gr_finalize_decode_mma_rtc
             ((rtc_half*) mixed)[(u64) r * (u64) D + (u64) (block_c0 * 4 + col)] = rtc_f_to_h(out_v);
         else
             ((float*) mixed)[(u64) r * (u64) D + (u64) (block_c0 * 4 + col)] = out_v;
+    }
+#else
+    (void) normed_h; (void) dots; (void) upt; (void) post; (void) mixed; (void) D; (void) LR; (void) R;
+#endif
+}
+
+#else // RTC_ROCM
+
+RTC_INLINE int4 gr_fin_ld_nt_i4(const int4* p)
+{
+    typedef int i32x4_t __attribute__((ext_vector_type(4)));
+    i32x4_t v = __builtin_nontemporal_load(reinterpret_cast<const i32x4_t*>(p));
+    return make_int4(v[0], v[1], v[2], v[3]);
+}
+
+extern "C" __global__ __launch_bounds__(K_H * 64)
+void gr_finalize_decode_mma_rtc
+(
+    const rtc_half* __restrict__ normed_h,
+    const float* __restrict__ dots,
+    const rtc_half* __restrict__ upt,
+    float* __restrict__ post,
+    void* __restrict__ mixed,
+    const int D,
+    const int LR,
+    const int R
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    constexpr int H = K_H;
+    constexpr bool HALF_OUT = (K_HALF_OUT != 0);
+    constexpr int SPLIT_K = 2;
+    constexpr int TOTAL_WARPS = H * SPLIT_K;
+    using half8_t  = _Float16 __attribute__((ext_vector_type(8)));
+    using half16_t = _Float16 __attribute__((ext_vector_type(16)));
+    using float8_t = float    __attribute__((ext_vector_type(8)));
+
+    const int c0 = (int) blockIdx.x * 4;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int h = warp / SPLIT_K;
+    const int sk = warp - h * SPLIT_K;
+    const int lane = tid & 31;
+    const int q_sel = lane >> 4;
+    const int kp = lane & 15;
+    const int row_a = lane & 15;
+#if defined(__GFX12__)
+    const int kh = (lane & 16) >> 1;
+#endif
+    const int D4 = D >> 2;
+    const int lr2 = LR >> 1;
+    const int M = LR + (post ? H : 0);
+    const int k_stride = SPLIT_K * 32;
+
+    const int4* u_qa = (const int4*) (upt + (((u64) h * (u64) D4 + (u64) (c0 + q_sel)) * (u64) LR) * 4);
+    const int4* u_qb = (const int4*) (upt + (((u64) h * (u64) D4 + (u64) (c0 + 2 + q_sel)) * (u64) LR) * 4);
+    const int k_init0 = sk * 32;
+    const int k_init1 = k_init0 + k_stride;
+    const int kp0 = (k_init0 >> 1) + kp;
+    const int kp1 = (k_init1 >> 1) + kp;
+    int4 pk_a0 = (k_init0 < LR && kp0 < lr2) ? gr_fin_ld_nt_i4(u_qa + kp0) : make_int4(0, 0, 0, 0);
+    int4 pk_b0 = (k_init0 < LR && kp0 < lr2) ? gr_fin_ld_nt_i4(u_qb + kp0) : make_int4(0, 0, 0, 0);
+    int4 pk_a1 = (k_init1 < LR && kp1 < lr2) ? gr_fin_ld_nt_i4(u_qa + kp1) : make_int4(0, 0, 0, 0);
+    int4 pk_b1 = (k_init1 < LR && kp1 < lr2) ? gr_fin_ld_nt_i4(u_qb + kp1) : make_int4(0, 0, 0, 0);
+
+    const int lr_stride = LR + 8;
+    extern __shared__ __align__(16) rtc_half t_sh[];
+    const float inv_h = 1.0f / (float) H;
+    const float4* dots4 = (const float4*) dots;
+    for (int idx = tid; idx < R * LR; idx += TOTAL_WARPS * 32)
+    {
+        const int r = idx / LR, i = idx - r * LR;
+        float4 d4 = dots4[(u64) r * (u64) (M + 1) + (u64) i];
+        float v = (d4.x + d4.y + d4.z + d4.w) * inv_h;
+        t_sh[(u64) r * (u64) lr_stride + (u64) i] = rtc_f_to_h(v * hc_sigmoidf(v));
+    }
+    if (post && c0 == 0 && tid < R * H)
+    {
+        const int r = tid / H, hh = tid - r * H;
+        float4 d4 = dots4[(u64) r * (u64) (M + 1) + (u64) (LR + hh)];
+        float v = (d4.x + d4.y + d4.z + d4.w) * inv_h;
+        post[tid] = 2.0f * hc_sigmoidf(v);
+    }
+    __syncthreads();
+
+    __shared__ __align__(16) u32 sh_u[TOTAL_WARPS][16][20];
+    float8_t fragC = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const rtc_half* ts_row = (row_a < R) ? (t_sh + (u64) row_a * (u64) lr_stride) : nullptr;
+    const rtc_half* su_row = (const rtc_half*) sh_u[warp][row_a];
+
+    for (int k0 = k_init0; k0 < LR; k0 += k_stride)
+    {
+        {
+            const rtc_half2* h2 = (const rtc_half2*) &pk_a0;
+            const int cb = q_sel * 4;
+            ((rtc_half2*) sh_u[warp][cb + 0])[kp] = rtc_h2_lows(h2[0], h2[2]);
+            ((rtc_half2*) sh_u[warp][cb + 1])[kp] = rtc_h2_highs(h2[0], h2[2]);
+            ((rtc_half2*) sh_u[warp][cb + 2])[kp] = rtc_h2_lows(h2[1], h2[3]);
+            ((rtc_half2*) sh_u[warp][cb + 3])[kp] = rtc_h2_highs(h2[1], h2[3]);
+        }
+        {
+            const rtc_half2* h2 = (const rtc_half2*) &pk_b0;
+            const int cb = 8 + q_sel * 4;
+            ((rtc_half2*) sh_u[warp][cb + 0])[kp] = rtc_h2_lows(h2[0], h2[2]);
+            ((rtc_half2*) sh_u[warp][cb + 1])[kp] = rtc_h2_highs(h2[0], h2[2]);
+            ((rtc_half2*) sh_u[warp][cb + 2])[kp] = rtc_h2_lows(h2[1], h2[3]);
+            ((rtc_half2*) sh_u[warp][cb + 3])[kp] = rtc_h2_highs(h2[1], h2[3]);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+        int4 pk_a2 = make_int4(0, 0, 0, 0);
+        int4 pk_b2 = make_int4(0, 0, 0, 0);
+        const int k_next2 = k0 + 2 * k_stride;
+        if (k_next2 < LR)
+        {
+            const int kp_g = (k_next2 >> 1) + kp;
+            pk_a2 = (kp_g < lr2) ? gr_fin_ld_nt_i4(u_qa + kp_g) : make_int4(0, 0, 0, 0);
+            pk_b2 = (kp_g < lr2) ? gr_fin_ld_nt_i4(u_qb + kp_g) : make_int4(0, 0, 0, 0);
+        }
+
+        {
+#if defined(__GFX12__)
+            half8_t fragA = ts_row
+                ? *((const half8_t*) (ts_row + k0 + kh))
+                : (half8_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                            (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half8_t fragB = *((const half8_t*) (su_row + kh));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fragB, fragA, fragC);
+#else
+            half16_t fragA = ts_row
+                ? *((const half16_t*) (ts_row + k0))
+                : (half16_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half16_t fragB = *((const half16_t*) (su_row));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fragB, fragA, fragC);
+#endif
+        }
+        if (k0 + 16 < LR)
+        {
+#if defined(__GFX12__)
+            half8_t fragA = ts_row
+                ? *((const half8_t*) (ts_row + k0 + 16 + kh))
+                : (half8_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                            (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half8_t fragB = *((const half8_t*) (su_row + 16 + kh));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fragB, fragA, fragC);
+#else
+            half16_t fragA = ts_row
+                ? *((const half16_t*) (ts_row + k0 + 16))
+                : (half16_t){(_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f,
+                             (_Float16)0.f, (_Float16)0.f, (_Float16)0.f, (_Float16)0.f};
+            half16_t fragB = *((const half16_t*) (su_row + 16));
+            fragC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fragB, fragA, fragC);
+#endif
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+        pk_a0 = pk_a1;
+        pk_b0 = pk_b1;
+        pk_a1 = pk_a2;
+        pk_b1 = pk_b2;
+    }
+
+    __syncthreads();
+    float (*sh_red)[SPLIT_K][8][16] = reinterpret_cast<float (*)[SPLIT_K][8][16]>(sh_u);
+    if (row_a < R)
+    {
+        RTC_UNROLL
+        for (int i = 0; i < 8; ++i)
+        {
+#if defined(__GFX12__)
+            const int col = ((lane >> 4) << 3) + i;
+#else
+            const int col = (i << 1) + (lane >> 4);
+#endif
+            sh_red[h][sk][row_a][col] = fragC[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < R * 16)
+    {
+        const int r = tid >> 4;
+        const int col = tid & 15;
+        float out_v = 0.0f;
+        RTC_UNROLL
+        for (int hh = 0; hh < H; ++hh)
+        {
+            float acc = 0.0f;
+            RTC_UNROLL
+            for (int s = 0; s < SPLIT_K; ++s) acc += sh_red[hh][s][r][col];
+            const float nf = rtc_h_to_f(normed_h[((u64) r * H + hh) * (u64) D + (u64) (c0 * 4 + col)]);
+            out_v = fmaf(hc_sigmoidf(acc), nf, out_v);
+        }
+        out_v *= inv_h;
+        if constexpr (HALF_OUT)
+            ((rtc_half*) mixed)[(u64) r * (u64) D + (u64) (c0 * 4 + col)] = rtc_f_to_h(out_v);
+        else
+            ((float*) mixed)[(u64) r * (u64) D + (u64) (c0 * 4 + col)] = out_v;
     }
 #else
     (void) normed_h; (void) dots; (void) upt; (void) post; (void) mixed; (void) D; (void) LR; (void) R;
