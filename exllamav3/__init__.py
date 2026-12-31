@@ -35,9 +35,9 @@ def _default_allocator_settings():
     get it for the model.
 
     Skipped on Windows (virtual-memory API support is uneven there) and on torch builds that reject
-    the option. Opt-in on ROCm (EXL3_EXPANDABLE_SEGMENTS=1): the HIP allocator accepts the option,
-    but where the driver cannot reserve virtual address ranges every later allocation fails as out
-    of memory, so it stays off there unless asked for. Respect PYTORCH_ALLOC_CONF on both
+    the option. On ROCm only EXL3_EXPANDABLE_SEGMENTS=1 turns it on here: where the driver cannot
+    reserve virtual address ranges every later allocation fails, so by default it is tried on each
+    device before a load (util/memory.py: check_expandable_segments). Respect PYTORCH_ALLOC_CONF on both
     backends, as well as their backend-specific allocator variables.
     """
     import os, sys

@@ -2,15 +2,46 @@ from dataclasses import dataclass
 from collections import deque
 import torch
 import gc
+import os
 import sys
 from pydantic import PydanticUserError
+from .backend import ROCM
 
 # @lru_cache
 # def init_pynvml():
 #     pynvml.nvmlInit()
 
+_allocator_env = ("EXL3_EXPANDABLE_SEGMENTS", "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+_expandable_checked = set()
+_expandable_failed = False
+
+def check_expandable_segments(device: int):
+    """
+    Turn on expandable segments on ROCm if the driver supports them (CUDA: see exllamav3/__init__.py). Where it does not,
+    every allocation fails while the option is on: make one, and turn the option off again if that raises
+    """
+    global _expandable_failed
+    if not ROCM or sys.platform == "win32" or _expandable_failed or device in _expandable_checked:
+        return
+    if any(k in os.environ for k in _allocator_env):
+        return
+    _expandable_checked.add(device)
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None) or torch.cuda.memory._set_allocator_settings
+    try:
+        setter("expandable_segments:True")
+        torch.empty(32 << 20, dtype = torch.uint8, device = device).fill_(0)
+    except Exception:
+        _expandable_failed = True
+        setter("expandable_segments:False")
+
+
+def expandable_segments_enabled(device: int) -> bool:
+    return bool(torch.cuda.memory._snapshot(device).get("allocator_settings", {}).get("expandable_segments"))
+
+
 # Try to make sure device is live for correct measurement of free VRAM
 def touch_device(device: int):
+    check_expandable_segments(device)
     d = torch.empty((32, 32), device = device, dtype = torch.float)
     d = d @ d
     d = d + d
