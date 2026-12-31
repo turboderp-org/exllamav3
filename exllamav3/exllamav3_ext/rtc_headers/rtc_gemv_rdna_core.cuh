@@ -21,6 +21,7 @@
 #define RTC_EXL3_GEMV_SEG_COUNTERS  1024
 #define RTC_EXL3_MGEMV_SEG_COUNTERS (128 * 256)
 #define RTC_EXL3_MGEMV_RED_COUNTERS 1024
+#define RTC_EXL3_MOE_FOLD_MAX_B     64
 
 // Parameter blocks -- ABI-identical to host Exl3GemvGraphParams, Exl3MgemvParams, Exl3GemvMrParams.
 struct RtcExl3GemvGraphParams
@@ -60,6 +61,8 @@ struct RtcExl3GemvMrParams
     int moe_group_expert[64];
     int moe_group_count[64];
     int moe_group_slots[64][8];
+    float fold_gate[RTC_EXL3_MOE_FOLD_MAX_B];
+    int fold_red_target;
 };
 
 // v_dot2_f32_f16 with automatic scalar FMA fallback on targets without fdot2 (gfx1010)

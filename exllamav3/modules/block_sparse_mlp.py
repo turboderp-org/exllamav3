@@ -94,6 +94,10 @@ _routing_check = os.environ.get("EXL3_TP_ROUTING_CHECK", "0") != "0"
 # Shared expert as a one-expert fused decode launch (see BC_BlockSparseMLP::sh_coop); 0 keeps the
 # three-launch BC_GatedMLP graph
 _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
+# EXL3_ROCM_MOE_SH_FOLD=1 (ROCm): the shared expert's slice is folded into the routed decode launches on every
+# rank (BC_BlockSparseMLP::sh_fold), so under TP it splits across ranks in 128-channel units instead of sitting
+# whole on one
+_moe_sh_fold = os.environ.get("EXL3_ROCM_MOE_SH_FOLD", "0") != "0" and torch.version.hip is not None
 
 # Runtime LoRA on the routed experts, decode-sized calls: the experts' A and B are kept stacked per
 # projection and the low-rank deltas of every (row, pick) of a layer are computed in a few batched
@@ -2534,7 +2538,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # full-width all_reduce per MoE layer.
                 tpa.storage_per_device += sum(t.storage_per_device + t.storage_to_split for t in sh)
             else:
-                if self.shared_coop_ok():
+                if self.shared_coop_ok() and not _moe_sh_fold:
                     for t in sh:
                         t.max_devices = 1
                 tpa_list += sh
