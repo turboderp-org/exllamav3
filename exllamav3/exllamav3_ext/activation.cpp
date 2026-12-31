@@ -261,7 +261,7 @@ void xielu_gr
         else if (t.dtype() == at::kHalf) v = static_cast<float>(*((const at::Half*) t.data_ptr()));
         else if (t.dtype() == at::kBFloat16) v = static_cast<float>(*((const at::BFloat16*) t.data_ptr()));
         else TORCH_CHECK(false, "Unsupported dtype for alpha_p or alpha_n");
-        return v > 20.0f ? v : std::log1pf(std::expf(v));
+        return v > 20.0f ? v : std::log1p(std::exp(v));
     };
 
     float p = get_alpha(alpha_p);
