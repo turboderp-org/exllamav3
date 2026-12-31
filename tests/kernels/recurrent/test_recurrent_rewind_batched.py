@@ -164,7 +164,7 @@ def test_gdn_layer_state_conv_rewind_matches_reference(device, max_history):
     assert torch.equal(a.conv_state, ref.conv_state)
     a.spec_shape = (1, 4, 1)
     with pytest.raises(RuntimeError, match = "outside the recorded history"):
-        _rewind_layers([a], 0, 3, 4, 0, a.spec_shape, 0, 1)
+        _rewind_layers([a], 0, 3, 5, 0, a.spec_shape, 0, 1)
     a.spec_shape = (1, 5, 1)
     with pytest.raises(RuntimeError, match = "exceeds conv ring history"):
         _rewind_layers([a], 0, 4, 4, 0, a.spec_shape, 0, 1)

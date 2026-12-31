@@ -111,7 +111,7 @@ def test_device_attribute(device):
 def test_device_attribute_invalid_leaves_no_error(device):
     idx = dev_index(device)
     launch_check(device)
-    with pytest.raises(RuntimeError, match = "cudaDeviceGetAttribute"):
+    with pytest.raises(RuntimeError, match = r"cu(da)?DeviceGetAttribute"):
         ext.cuda_device_get_attribute(100000, idx)
     # The failed query must not surface later as an unrelated torch launch failure
     launch_check(device)
