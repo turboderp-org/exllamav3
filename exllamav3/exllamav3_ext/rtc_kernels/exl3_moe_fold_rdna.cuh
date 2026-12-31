@@ -142,6 +142,7 @@ RTC_INLINE void fused_epilogue_mr_batch
     }
 }
 
+template <bool WITH_SHARED = true>
 RTC_INLINE void moe_fold_reduce
 (
     float* C, const int size_n, const int seg, const int lane, const int S, const int num_tokens,
@@ -183,9 +184,12 @@ RTC_INLINE void moe_fold_reduce
                 C_ += size_n;
             }
         }
-        const float* Cs = C + (i64) (S + t) * size_n + col0;
-        RTC_UNROLL
-        for (int c = 0; c < 4; ++c) sum[c] += Cs[c * 32];
+        if constexpr (WITH_SHARED)
+        {
+            const float* Cs = C + (i64) (S + t) * size_n + col0;
+            RTC_UNROLL
+            for (int c = 0; c < 4; ++c) sum[c] += Cs[c * 32];
+        }
         if (out_dst)
         {
             RTC_UNROLL
@@ -204,7 +208,7 @@ RTC_INLINE void moe_fold_reduce
     }
 }
 
-template <int STRIDE = 1>
+template <int STRIDE = 1, bool WITH_SHARED = true>
 RTC_INLINE void moe_fold_epilogue_batch
 (
     const float* acc, const int tpb, float* C, const i64 row_off, const int size_n, const int tile_n, const int lane,
@@ -231,9 +235,10 @@ RTC_INLINE void moe_fold_epilogue_batch
     if (old != red_target - 1) return;
     __threadfence();
     if (lane == 0) *red_counter = 0;
-    moe_fold_reduce(C, size_n, seg, lane, S, num_tokens, skip, out_dst, out_ld);
+    moe_fold_reduce<WITH_SHARED>(C, size_n, seg, lane, S, num_tokens, skip, out_dst, out_ld);
 }
 
+template <bool WITH_SHARED = true>
 RTC_INLINE void moe_fold_zero_epilogue_batch
 (
     float* C, const i64 row_off, const int size_n, const int tile_n, const int tpb, const int lane,
@@ -258,7 +263,7 @@ RTC_INLINE void moe_fold_zero_epilogue_batch
     if (old != red_target - 1) return;
     __threadfence();
     if (lane == 0) *red_counter = 0;
-    moe_fold_reduce(C, size_n, tile_n / 8, lane, red_target - num_tokens, num_tokens, none, out_dst, out_ld);
+    moe_fold_reduce<WITH_SHARED>(C, size_n, tile_n / 8, lane, WITH_SHARED ? (red_target - num_tokens) : red_target, num_tokens, none, out_dst, out_ld);
 }
 
 template <int bits, int cb, int WARPS_PER_BLOCK, int M, bool A_LDS>
@@ -306,7 +311,7 @@ RTC_INLINE void dot_tile_splitk_t4
     }
 }
 
-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M, bool A_LDS, int T>
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M, bool A_LDS, int T, bool WITH_SHARED = true>
 RTC_INLINE void mr_body_fold
 (
     const rtc_half* __restrict__ A,
@@ -364,7 +369,7 @@ RTC_INLINE void mr_body_fold
         {
             if (fold)
             {
-                moe_fold_epilogue_batch<1>(
+                moe_fold_epilogue_batch<1, WITH_SHARED>(
                     acc, tpb, (float*) Cb, row_off, size_n, tile_n, lane, svh, w_scale,
                     seg_counters + tile_n / 8, red_counters + tile_n / 8,
                     red_target, num_tokens, fold_S, fold_skip, out_dst, out_ld);
@@ -452,7 +457,7 @@ RTC_INLINE void moe_had_in_128_v
     ((rtc_half4*) output_ptr)[lane] = v;
 }
 
-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int FUSE, int M, int T>
+template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int FUSE, int M, int T, bool WITH_SHARED = true>
 RTC_INLINE void moe_fold_group_dot
 (
     RtcExl3GemvMrParams* __restrict__ pb,
@@ -509,7 +514,7 @@ RTC_INLINE void moe_fold_group_dot
         const i64 row_off = (i64) jr * size_n;
         if constexpr (FUSE == 2)
         {
-            moe_fold_epilogue_batch<M>(
+            moe_fold_epilogue_batch<M, WITH_SHARED>(
                 acc + r, tpb, (float*) C, row_off, size_n, tile_n, lane, svh,
                 0.088388347648f * rtc_h_to_f(weights[jr]),
                 pb->seg_counters + jr * n_segs + tile_n / 8, pb->red_counters + tile_n / 8,
@@ -803,6 +808,202 @@ void exl3_moe_dec_dot_fold_rtc
             C, (i64) j * size_n, size_n, 1, (const rtc_half*) sh_svh[0],
             pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
             0.088388347648f * g, pb->red_counters, red_target, size_n, B, out_dst, out_ld, true, S, skip);
+    }
+}
+
+// =============================================================================
+// KERNEL_KIND 1: exl3_moe_dec_dot_fx_rtc (EXL3_MOE_DEC_FUSE_IN, routed-only 2-launch)
+// =============================================================================
+#elif KERNEL_KIND == 1
+
+#ifndef K_BITS
+    #define K_BITS 4
+#endif
+#ifndef K_C_FP32
+    #define K_C_FP32 0
+#endif
+#ifndef K_CB
+    #define K_CB 2
+#endif
+#ifndef K_WARPS
+    #define K_WARPS 8
+#endif
+#ifndef K_FUSE
+    #define K_FUSE 1
+#endif
+#ifndef K_MR
+    #define K_MR 1
+#endif
+#ifndef K_FOLD_TMAX
+    #define K_FOLD_TMAX 2
+#endif
+
+extern "C" __global__
+__launch_bounds__(K_WARPS * 32)
+__attribute__((amdgpu_flat_work_group_size(K_WARPS * 32, K_WARPS * 32)))
+void exl3_moe_dec_dot_fx_rtc
+(
+    RtcExl3GemvMrParams* __restrict__ pb,
+    const u64* __restrict__ B_list,
+    const u64* __restrict__ svh_list,
+    const i64* __restrict__ sel,
+    const rtc_half* __restrict__ weights,
+    const rtc_half* __restrict__ A_src,
+    void* __restrict__ C,
+    float* __restrict__ out_dst,
+    const int out_ld,
+    const int size_k,
+    const int size_n,
+    const int S,
+    const int E,
+    const int num_tokens,
+    const int core,
+    const int tpb,
+    const int min_e,
+    const int max_e,
+    const u64* __restrict__ suh_list,
+    const int top_k,
+    const float act_limit
+)
+{
+    using namespace exl3_moe_fold_rtc_ns;
+    constexpr int bits = K_BITS;
+    constexpr bool c_fp32 = (K_C_FP32 != 0);
+    constexpr int cb = K_CB;
+    constexpr int WARPS_PER_BLOCK = K_WARPS;
+    constexpr int FUSE = K_FUSE;
+    constexpr int MR = K_MR;
+    constexpr int FOLD_TMAX = K_FOLD_TMAX;
+
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int j = blockIdx.y;
+    const int tile_n = blockIdx.x * tpb;
+    const int n_segs = size_n / 128;
+    const int B = num_tokens;
+    const int n_tiles = size_n / 16;
+    const int js = j < S ? j : j - S;
+    const int e_loc = moe_local(sel[js], min_e, max_e);
+    const i64 row_off = (i64) j * size_n;
+    const MoeFoldSkip skip = {nullptr, min_e, max_e};
+
+    if (e_loc < 0)
+    {
+        if constexpr (FUSE == 2)
+            if (warp_id == 0)
+                moe_fold_zero_epilogue_batch<false>(
+                    (float*) C, row_off, size_n, tile_n, tpb, lane,
+                    pb->seg_counters + j * n_segs + tile_n / 8,
+                    pb->red_counters + tile_n / 8, S, B, out_dst, out_ld);
+        return;
+    }
+
+    extern __shared__ char shared_mem[];
+    rtc_half* sh_a = (rtc_half*) (shared_mem + WARPS_PER_BLOCK * MR * FOLD_TMAX * 16 * sizeof(float));
+
+    auto rotate = [&](const int k, auto seg_fn)
+    {
+        const int num_k_tiles = k / 16;
+        const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        if ((chunk & 7) == 0)
+        {
+            const int kb0 = rtc_exl3_uni(warp_id) * chunk;
+            const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+            if (kb0 < kb1)
+                for (int seg = kb0 / 8; seg < (kb1 + 7) / 8; ++seg) seg_fn(seg);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        }
+        else
+        {
+            const int num_segs = k / 128;
+            for (int seg = warp_id; seg < num_segs; seg += WARPS_PER_BLOCK) seg_fn(seg);
+            __syncthreads();
+        }
+    };
+
+    const int mat = e_loc + (j < S ? 0 : E);
+    const rtc_half* suh = (const rtc_half*) suh_list[mat];
+    if constexpr (MR > 1)
+    {
+        int gs[MR];
+        int cnt = 0;
+        int before = 0;
+        for (int c0 = 0; c0 < S; c0 += 32)
+        {
+            const int i = c0 + lane;
+            const bool m = i < S && moe_local(sel[i], min_e, max_e) == e_loc;
+            u32 bm = (u32) rtc_ballot(m);
+            const int lo = js - c0;
+            const u32 below = lo <= 0 ? 0u : (lo >= 32 ? 0xffffffffu : ((1u << lo) - 1u));
+            before += rtc_popc(bm & below);
+            bm &= ~below;
+            while (bm && cnt < MR)
+            {
+                const int idx = c0 + rtc_ffs(bm) - 1;
+                RTC_UNROLL
+                for (int r = 0; r < MR; ++r) if (r == cnt) gs[r] = idx;
+                ++cnt;
+                bm &= bm - 1;
+            }
+        }
+        if (before % MR != 0) return;
+        if (cnt > 1)
+        {
+            const int row_base = j - js;
+            RTC_UNROLL
+            for (int r = 0; r < MR; ++r)
+            {
+                if (r >= cnt) break;
+                const int jr = row_base + gs[r];
+                rtc_half* dst = sh_a + r * size_k;
+                if constexpr (FUSE == 1)
+                    rotate(size_k, [&](int seg) {
+                        rtc_exl3_gemv_had_in_128(A_src + (i64) (gs[r] / top_k) * size_k + seg * 128,
+                                                 dst + seg * 128, suh + seg * 128, lane);
+                    });
+                else
+                    rotate(size_k, [&](int seg) {
+                        rtc_half4 a = moe_act_128(A_src, (i64) jr * size_k + seg * 128,
+                                                  (i64) S * size_k, act_limit, lane);
+                        moe_had_in_128_v(a, dst + seg * 128, suh + seg * 128, lane);
+                    });
+            }
+            const u16* Bm = (const u16*) B_list[mat];
+            const rtc_half* svh = (const rtc_half*) svh_list[mat];
+            moe_fold_group_dot<bits, c_fp32, cb, WARPS_PER_BLOCK, FUSE, MR, FOLD_TMAX, false>(
+                pb, sh_a, Bm, svh, weights, C, out_dst, out_ld, gs, cnt, row_base, size_k, size_n, tile_n,
+                core, tpb, warp_id, lane, S, B, S, skip);
+            return;
+        }
+    }
+    if constexpr (FUSE == 1)
+        rotate(size_k, [&](int seg) {
+            rtc_exl3_gemv_had_in_128(A_src + (i64) (js / top_k) * size_k + seg * 128,
+                                     sh_a + seg * 128, suh + seg * 128, lane);
+        });
+    else
+        rotate(size_k, [&](int seg) {
+            rtc_half4 a = moe_act_128(A_src, (i64) j * size_k + seg * 128,
+                                      (i64) S * size_k, act_limit, lane);
+            moe_had_in_128_v(a, sh_a + seg * 128, suh + seg * 128, lane);
+        });
+    if constexpr (FUSE == 2)
+    {
+        const float w_scale = 0.088388347648f * rtc_h_to_f(weights[j]);
+        mr_body_fold<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, true, FOLD_TMAX, false>(
+            sh_a, size_k, (const u16*) B_list[mat], size_k, n_tiles, tile_n,
+            C, row_off, size_n, 1, (const rtc_half*) svh_list[mat],
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+            w_scale, pb->red_counters, S, size_n, B, out_dst, out_ld, true, S, skip);
+    }
+    else
+    {
+        mr_body_fold<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, true, FOLD_TMAX, false>(
+            sh_a, size_k, (const u16*) B_list[mat], size_k, n_tiles, tile_n,
+            C, row_off, size_n, 1, (const rtc_half*) svh_list[mat],
+            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb);
     }
 }
 

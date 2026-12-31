@@ -113,6 +113,7 @@ struct BC_BlockSparseMLP
     // RDNA fused decode (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_rocm_moe_decode): taken by run_bszN
     // across all activations, gated/non-gated experts, expert biases, and TP/EP expert-range masking
     bool rdna_moe = false;
+    bool rdna_fx = false;
     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
     // EXL3_ROCM_MOE_SH_FOLD: this rank's shared-expert slice folded into the routed decode launches

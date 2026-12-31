@@ -381,21 +381,38 @@ bool BC_BlockSparseMLP::run_bszN_rdna
         return true;
     }
 
-    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, gated)) return false;
-    if (yh2.numel() < (int64_t) n_proj * S * Hi || interm_gu.numel() < (int64_t) n_proj * S * I
-        || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
+    if (rdna_fx && y.size(-1) == Hi
+        && exl3_rocm_moe_decode_fx_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb)
+        && interm_gu.numel() >= (int64_t) 2 * S * I && out_d2.numel() >= (int64_t) S * Ho)
+    {
+        exl3_rocm_moe_decode_fx
+        (
+            y, selected_experts, routing_weights,
+            rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+            down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+            interm_gu, out_d2, dst,
+            rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
+            act_limit, min_expert, max_expert
+        );
+    }
+    else
+    {
+        if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, gated)) return false;
+        if (yh2.numel() < (int64_t) n_proj * S * Hi || interm_gu.numel() < (int64_t) n_proj * S * I
+            || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
 
-    exl3_rocm_moe_decode
-    (
-        y, selected_experts, routing_weights,
-        rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
-        down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
-        gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
-        yh2, interm_gu, interm_a2, out_d2, dst,
-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
-        rdna_act, gated, act_limit, act_limit2,
-        min_expert, max_expert
-    );
+        exl3_rocm_moe_decode
+        (
+            y, selected_experts, routing_weights,
+            rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+            down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+            gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
+            yh2, interm_gu, interm_a2, out_d2, dst,
+            rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
+            rdna_act, gated, act_limit, act_limit2,
+            min_expert, max_expert
+        );
+    }
 
     if (sh_o)
     {
@@ -617,6 +634,10 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             && rdna_K_gu && rdna_K_d
             && interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf
             && out_d2.scalar_type() == at::kFloat;
+        const bool rdna_fx_ok = rdna_moe && gated && rdna_act == MOE_COOP_ACT_SILU && act_limit2 == 0.0f
+            && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs;
+        const char* env_fi = std::getenv("EXL3_MOE_DEC_FUSE_IN");
+        rdna_fx = rdna_fx_ok && env_fi && atoi(env_fi) != 0;
         if (rdna_moe)
         {
             if (gated)

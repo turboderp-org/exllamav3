@@ -988,3 +988,118 @@ void exl3_rocm_moe_decode_fold
         (int) K_sh_d, fast_dn);
     cuda_check(cudaPeekAtLastError());
 }
+
+// =============================================================================
+// Two-launch fused-rotation routed MoE decode (EXL3_MOE_DEC_FUSE_IN, hipRTC)
+// =============================================================================
+
+static void exl3_moe_dec_launch_fx
+(
+    Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
+    const half* weights, const half* A_src, void* C, float* out_dst, int out_ld, int size_k, int size_n, int S, int E,
+    int B, int slots, int top_k, int K, int cb, int device, cudaStream_t stream,
+    int min_e, int max_e, int fuse, const uintptr_t* suh_list, float act_limit
+)
+{
+    const int n_tiles = size_n / 16;
+    const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
+    int core = exl3_gemv_core_mode();
+    int tpb = exl3_moe_fold_tpb(core, device, n_tiles, slots, slots, warps);
+    int mr = (B > 1 && core == EXL3_GEMV_CORE_TILES) ? 2 : 1;
+    const int tmax = (tpb == 4) ? 4 : EXL3_GEMV_TILES_TMAX;
+    auto smem_of = [&](int m) {
+        return (size_t) warps * m * tmax * 16 * sizeof(float) + (size_t) (m * size_k) * sizeof(half);
+    };
+    while (mr > 1 && smem_of(mr) > 65536) mr /= 2;
+    size_t smem = smem_of(mr);
+    int c_fp32_i = (fuse == 2) ? 1 : 0;
+
+    char key[128];
+    snprintf(key, sizeof(key), "exl3_moe_fx_b%d_f%d_cb%d_w%d_mr%d_t%d",
+             K, fuse, cb, warps, mr, tmax);
+    auto k = rtc_get_or_compile(
+        device,
+        key,
+        {"rtc_kernels/exl3_moe_fold_rdna.cuh"},
+        "exl3_moe_dec_dot_fx_rtc",
+        {
+            {"KERNEL_KIND", "1"},
+            {"K_BITS",      std::to_string(K)},
+            {"K_C_FP32",    std::to_string(c_fp32_i)},
+            {"K_CB",        std::to_string(cb)},
+            {"K_WARPS",     std::to_string(warps)},
+            {"K_FUSE",      std::to_string(fuse)},
+            {"K_MR",        std::to_string(mr)},
+            {"K_FOLD_TMAX", std::to_string(tmax)},
+        },
+        {},
+        warps * 32, 1, 1,
+        0
+    );
+    void* args[] = {
+        &pb, &B_list, &svh_list, &sel, &weights, &A_src, &C, &out_dst,
+        &out_ld, &size_k, &size_n, &S, &E, &B, &core, &tpb,
+        &min_e, &max_e, &suh_list, &top_k, &act_limit
+    };
+    k->launch(n_tiles / tpb, slots, 1, args, stream, (int) smem);
+}
+
+bool exl3_rocm_moe_decode_fx_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d)
+{
+    int max_dim = Hi > I ? Hi : I;
+    const size_t min_smem = (size_t) 16 * 4 * 16 * sizeof(float)
+                          + (size_t) max_dim * sizeof(half);
+    return Hi % 128 == 0 && I % 128 == 0 && Ho % 128 == 0
+        && S >= 1
+        && min_smem <= 65536
+        && I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES
+        && Ho / 128 <= EXL3_MGEMV_RED_COUNTERS
+        && cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
+        && exl3_gemv_mr_k_ok(K_gu, cb_gu) && exl3_gemv_mr_k_ok(K_d, cb_d)
+        && 2 * S * (I / 128) <= EXL3_MGEMV_SEG_COUNTERS
+        && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS;
+}
+
+void exl3_rocm_moe_decode_fx
+(
+    const at::Tensor& y, const at::Tensor& sel, const at::Tensor& weights,
+    const at::Tensor& gu_trellis, const at::Tensor& gu_suh, const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+    at::Tensor& gu, at::Tensor& out, at::Tensor& out_dst,
+    int64_t K_gu, int64_t cb_gu, int64_t K_d, int64_t cb_d,
+    double act_limit, int64_t min_expert, int64_t max_expert
+)
+{
+    const Exl3DeviceGuard device_guard(y.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK_DTYPE(out_dst, kFloat);
+    TORCH_CHECK(out_dst.is_contiguous(), "moe_decode_fx: out_dst must be contiguous");
+    const int bsz = (int) y.size(0);
+    const int Hi = (int) y.size(-1);
+    const int top_k = (int) sel.size(-1);
+    const int S = bsz * top_k;
+    const int E = (int) d_trellis.size(0);
+    const int I = (int) gu.size(-1);
+    const int Ho = (int) out.size(-1);
+    const int H = (int) out_dst.size(-1);
+    TORCH_CHECK(out_dst.size(0) == bsz && H <= Ho, "moe_decode_fx: out_dst shape");
+    TORCH_CHECK(exl3_rocm_moe_decode_fx_fits(S, Hi, I, Ho, (int) K_gu, (int) cb_gu, (int) K_d, (int) cb_d),
+                "moe_decode_fx: shape outside the op's bounds");
+    TORCH_CHECK(gu.numel() >= (int64_t) 2 * S * I && out.numel() >= (int64_t) S * Ho,
+                "moe_decode_fx: scratch too small");
+    int device = y.get_device();
+    Exl3GemvMrParams* pb = exl3_moe_dec_param_block(device, true);
+    TORCH_CHECK(pb, "moe_decode_fx: parameter block allocation failed");
+    const int64_t* sel_p = (const int64_t*) sel.data_ptr();
+
+    exl3_moe_dec_launch_fx(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+        sel_p, nullptr, (const half*) y.data_ptr(), gu.data_ptr(), nullptr, 0, Hi, I, S, E, bsz, 2 * S, top_k,
+        (int) K_gu, (int) cb_gu, device, stream, (int) min_expert, (int) max_expert, 1,
+        (const uintptr_t*) gu_suh.data_ptr(), 0.0f);
+    exl3_moe_dec_launch_fx(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
+        sel_p, (const half*) weights.data_ptr(), (const half*) gu.data_ptr(), out.data_ptr(),
+        (float*) out_dst.data_ptr(), H, I, Ho, S, 0, bsz, S, top_k,
+        (int) K_d, (int) cb_d, device, stream, (int) min_expert, (int) max_expert, 2,
+        (const uintptr_t*) d_suh.data_ptr(), (float) act_limit);
+    cuda_check(cudaPeekAtLastError());
+}
