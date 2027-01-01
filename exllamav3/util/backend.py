@@ -116,6 +116,7 @@ def attn_decode_config(device, hd_pad: int) -> tuple[int, int, int]:
 # the packed cache directly. EXL3_SDPA_PREFILL / EXL3_FA75 force either path on or off on any CUDA device
 
 _cc_cache = {}
+_l2_cache = {}
 
 
 def compute_capability(device) -> tuple[int, int]:
@@ -129,6 +130,47 @@ def compute_capability(device) -> tuple[int, int]:
     if cc is None:
         cc = _cc_cache[idx] = torch.cuda.get_device_capability(idx)
     return cc
+
+
+def l2_cache_size(device) -> int:
+    """L2 cache size in bytes for the given CUDA/HIP device."""
+    idx = device.index if isinstance(device, torch.device) else device
+    if idx is None:
+        idx = torch.cuda.current_device()
+    sz = _l2_cache.get(idx)
+    if sz is None:
+        sz = _l2_cache[idx] = int(torch.cuda.get_device_properties(idx).L2_cache_size)
+    return sz
+
+
+def auto_reconstruct_threshold(device, in_features: int, out_features: int, int8_prefill: bool) -> int:
+    """Row threshold at or below which LinearEXL3 uses the quantized GEMM/GEMV path (exl3_gemm) instead
+    of reconstructing weights + running dense GEMM (INT8 prefill or FP16 reconstruct + hgemm_recon).
+
+    Tuned per architecture, reconstruct path (INT8 vs FP16), and whether the reconstructed weight matrix
+    fits inside ~60% of the GPU's L2 cache. CUDA values sit on exl3_gemm's 128-row M-tile boundaries to
+    avoid launching an extra partial tile wave (e.g. 129..144). Override with EXL3_RECONSTRUCT_THRESHOLD."""
+    env = os.environ.get("EXL3_RECONSTRUCT_THRESHOLD")
+    if env is not None and env.strip():
+        return int(env)
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return 128
+    if ROCM:
+        return 64 if int8_prefill else 96
+    cc = compute_capability(device)
+    if cc < (8, 0):
+        return 256
+    elem_bytes = 1 if int8_prefill else 2
+    l2_fit = (in_features * out_features * elem_bytes) <= int(0.6 * l2_cache_size(device))
+    if cc == (8, 9):
+        # Ada (e.g. RTX 4090): 2x Ampere Tensor Core rate at 1 TB/s VRAM; L2-spilling reconstruct stays
+        # DRAM-bound while exl3_gemm scales with compute, pushing the crossover well above 128.
+        return (128 if l2_fit else 256) if int8_prefill else (128 if l2_fit else 512)
+    if cc < (9, 0):
+        # Ampere (sm_80..sm_87, e.g. RTX 3090/3090 Ti)
+        return 128 if int8_prefill else 384
+    # Hopper / Blackwell (sm_90+, e.g. RTX 5090 / RTX PRO 6000)
+    return 128 if int8_prefill else (128 if l2_fit else 256)
 
 
 def _sm75_switch(name: str, device) -> bool:

@@ -4,11 +4,17 @@ from ...model.config import Config
 from .exl3_lib.quantize import frac_k, preapply_had_l_, preapply_had_r_, had_k, had_n
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
-from ...util.backend import INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
+from ...util.backend import (
+    INT8_PREFILL_MODE,
+    ROCM,
+    auto_reconstruct_threshold as _backend_reconstruct_threshold,
+    compute_capability,
+    gfx_arch,
+)
 import os
 from ...util import profile_opt
 
-AUTO_RECONSTRUCT_THRESHOLD = 144
+AUTO_RECONSTRUCT_THRESHOLD = 128
 MAX_RECONSTRUCT_SLICE_N = 32768
 INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 RECONSTRUCT_SLICE_GRANULARITY_N = 128
@@ -90,6 +96,8 @@ class LinearEXL3:
 
         self._fused_reconstruct = None
         self._fused_reconstruct_min_rows = 1024
+        self._reconstruct_threshold_cache = None
+        self._reconstruct_threshold_mode = None
         self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), torch.half)
         # K is the bitrate (int, or float for the half-integer rates); the C++ side decomposes it
         self.bc = ext.BC_LinearEXL3(
@@ -146,7 +154,7 @@ class LinearEXL3:
         reconstruct = params.get("reconstruct")
         if not reconstruct:
             rows = x.numel() // x.shape[-1]
-            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
+            if rows <= self.auto_reconstruct_threshold() or self.config.infer_params.no_reconstruct:
                 dtype = out_dtype or self.default_out_dtype
                 return self.bc.run_alloc(x, self.out_features, dtype == torch.float)
 
@@ -189,6 +197,18 @@ class LinearEXL3:
         return True
 
 
+    def auto_reconstruct_threshold(self) -> int:
+        if self._reconstruct_threshold_mode != int8_prefill_mode or self._reconstruct_threshold_cache is None:
+            self._reconstruct_threshold_mode = int8_prefill_mode
+            self._reconstruct_threshold_cache = _backend_reconstruct_threshold(
+                self.trellis.device,
+                self.in_features,
+                self.out_features,
+                self._int8_prefill_eligible(),
+            )
+        return self._reconstruct_threshold_cache
+
+
     def can_int8_prefill(self, rows: int, params: dict) -> bool:
         if not self._int8_prefill_eligible():
             return False
@@ -197,7 +217,7 @@ class LinearEXL3:
             if self.key in ovr and ovr[self.key].inner is not self:
                 return False
         if not params.get("reconstruct"):
-            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
+            if rows <= self.auto_reconstruct_threshold() or self.config.infer_params.no_reconstruct:
                 return False
         return True
 

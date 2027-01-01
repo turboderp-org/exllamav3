@@ -481,7 +481,7 @@ pipeline everywhere, for A/B testing.
 
 INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
 `EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
-path is taken (chunk rows > 144 or forced reconstruct). Weights are reconstructed directly to
+path is taken (chunk rows past `EXL3_RECONSTRUCT_THRESHOLD` or forced reconstruct). Weights are reconstructed directly to
 symmetric `int8` with a fixed per-tensor scale derived from the `mul1` codebook, activations are
 Hadamard-rotated and per-row quantized to `int8` (fused directly into `silu_mul`/`gelu_mul`/
 `relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores (INT8
@@ -511,6 +511,15 @@ reconstruct path. Set up to `8` to test higher bitrates on the INT8 path.
 Maximum column slice width (rounded down to a multiple of 128) used when slicing wide matrices on
 the `EXL3_INT8_PREFILL` path. Matrices wider than this limit are split into balanced 128-aligned
 slices to bound the `int8` weight scratch buffer (and `int32` accumulator buffer in mode `2`).
+
+### `EXL3_RECONSTRUCT_THRESHOLD` (default: per-arch/path/L2 heuristic)
+
+Override the row-count threshold at or below which `LinearEXL3` uses the quantized `exl3_gemm` path
+instead of reconstructing weights (`reconstruct_hgemm` / INT8 prefill). By default, each layer
+selects its threshold from the GPU architecture, whether INT8 prefill is eligible, and whether the
+reconstructed weight matrix fits inside ~60% of L2 cache (ROCm: `64` INT8 / `96` FP16; CUDA
+`sm_89`: `128`/`256` INT8, `128`/`512` FP16; CUDA `sm_80`–`sm_87`: `128` INT8 / `384` FP16; CUDA
+`sm_90+`: `128` INT8, `128`/`256` FP16; CUDA `< sm_80`: `256`).
 
 ### `EXLLAMAV3_TUNE_CACHE` (default: platform cache dir)
 

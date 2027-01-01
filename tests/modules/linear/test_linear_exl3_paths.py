@@ -15,7 +15,8 @@ import pytest
 import torch
 
 from exllamav3.modules import Linear
-from exllamav3.modules.quant.exl3 import AUTO_RECONSTRUCT_THRESHOLD, MAX_RECONSTRUCT_SLICE_N
+from exllamav3.modules.quant.exl3 import MAX_RECONSTRUCT_SLICE_N
+from exllamav3.util import backend as backend_mod
 
 from testlib.checkpoint import module_config
 from testlib.exl3 import CODEBOOKS, checkpoint_tensors, generator, linear_ref
@@ -103,19 +104,64 @@ def test_wide_output_slices(tmp_path, device, K, codebook):
             assert err < 0.02, f"rows {rows} {params}: relative RMS error {err:.4f}"
 
 
+@pytest.mark.parametrize("K, codebook", [(4, "mul1"), (6, "mul1")])
 @torch.inference_mode()
-def test_auto_reconstruct_dispatch(tmp_path, device):
-    """{"reconstruct": False} takes the quantized kernels up to AUTO_RECONSTRUCT_THRESHOLD rows and reconstructs
-    past it, unless infer_params.no_reconstruct; {"reconstruct": True} always reconstructs"""
+def test_auto_reconstruct_dispatch(tmp_path, device, K, codebook):
+    """{"reconstruct": False} takes the quantized kernels up to auto_reconstruct_threshold() rows and
+    reconstructs past it, unless infer_params.no_reconstruct; {"reconstruct": True} always reconstructs"""
     k, n = 512, 512
-    auto, _ = build(tmp_path / "auto", device, k, n, 4, "mul1", False, seed = 1)
-    forced, _ = build(tmp_path / "forced", device, k, n, 4, "mul1", False, seed = 1, no_reconstruct = True)
+    auto, _ = build(tmp_path / "auto", device, k, n, K, codebook, False, seed = 1)
+    forced, _ = build(tmp_path / "forced", device, k, n, K, codebook, False, seed = 1, no_reconstruct = True)
+    threshold = auto.inner.auto_reconstruct_threshold()
+    assert threshold > 0
     spies = {"auto": ReconstructSpy(auto.inner), "forced": ReconstructSpy(forced.inner)}
-    for rows in (1, AUTO_RECONSTRUCT_THRESHOLD, AUTO_RECONSTRUCT_THRESHOLD + 1, 1024):
+    for rows in (1, threshold, threshold + 1, 1024):
         x = torch.randn((1, rows, k), device = device).half()
         for name, module in (("auto", auto), ("forced", forced)):
             _, recon = spies[name].took_reconstruct(lambda: module.forward(x, {"reconstruct": False}))
-            expect = name == "auto" and rows > AUTO_RECONSTRUCT_THRESHOLD
-            assert recon == expect, f"{name}, rows {rows}: reconstruct path taken = {recon}"
+            expect = name == "auto" and rows > threshold
+            assert recon == expect, f"{name}, rows {rows} (threshold {threshold}): reconstruct path taken = {recon}"
             _, recon = spies[name].took_reconstruct(lambda: module.forward(x, {"reconstruct": True}))
             assert recon, f"{name}, rows {rows}: reconstruct requested but not taken"
+
+
+def test_auto_reconstruct_threshold_policy(monkeypatch):
+    """Per-architecture, path (INT8 vs FP16), L2-fit, and env-override rules in backend.auto_reconstruct_threshold"""
+    dev = torch.device("cuda:0")
+    monkeypatch.delenv("EXL3_RECONSTRUCT_THRESHOLD", raising = False)
+
+    # ROCm
+    monkeypatch.setattr(backend_mod, "ROCM", True)
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 64
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 96
+
+    # CUDA Ada (sm_89, 72 MB L2): L2-fit vs L2-spill
+    monkeypatch.setattr(backend_mod, "ROCM", False)
+    monkeypatch.setattr(backend_mod, "compute_capability", lambda _: (8, 9))
+    monkeypatch.setattr(backend_mod, "l2_cache_size", lambda _: 72 * 1024 * 1024)
+    assert backend_mod.auto_reconstruct_threshold(dev, 4096, 4096, True) == 128
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 256
+    assert backend_mod.auto_reconstruct_threshold(dev, 4096, 4096, False) == 128
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 512
+
+    # CUDA Ampere (sm_86, 6 MB L2)
+    monkeypatch.setattr(backend_mod, "compute_capability", lambda _: (8, 6))
+    monkeypatch.setattr(backend_mod, "l2_cache_size", lambda _: 6 * 1024 * 1024)
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 128
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 384
+
+    # CUDA Blackwell (sm_120, 96 MB L2)
+    monkeypatch.setattr(backend_mod, "compute_capability", lambda _: (12, 0))
+    monkeypatch.setattr(backend_mod, "l2_cache_size", lambda _: 96 * 1024 * 1024)
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 128
+    assert backend_mod.auto_reconstruct_threshold(dev, 4096, 4096, False) == 128
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 256
+
+    # CUDA Turing (sm_75)
+    monkeypatch.setattr(backend_mod, "compute_capability", lambda _: (7, 5))
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 256
+
+    # Env override wins on every arch
+    monkeypatch.setenv("EXL3_RECONSTRUCT_THRESHOLD", "192")
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 192
+    assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 192
