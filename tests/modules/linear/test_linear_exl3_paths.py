@@ -132,8 +132,15 @@ def test_auto_reconstruct_threshold_policy(monkeypatch):
 
     # ROCm
     monkeypatch.setattr(backend_mod, "ROCM", True)
+    monkeypatch.setattr(backend_mod, "gfx_arch", lambda device: "gfx1100")
     assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, True) == 64
     assert backend_mod.auto_reconstruct_threshold(dev, 5120, 17408, False) == 96
+
+    # Strix Halo: fp16 weights below 32 MB vs from 32 MB
+    monkeypatch.setattr(backend_mod, "gfx_arch", lambda device: "gfx1151")
+    assert backend_mod.auto_reconstruct_threshold(dev, 2048, 4096, True) == 64
+    assert backend_mod.auto_reconstruct_threshold(dev, 4096, 4096, True) == 160
+    assert backend_mod.auto_reconstruct_threshold(dev, 4096, 4096, False) == 96
 
     # CUDA Ada (sm_89, 72 MB L2): L2-fit vs L2-spill
     monkeypatch.setattr(backend_mod, "ROCM", False)
