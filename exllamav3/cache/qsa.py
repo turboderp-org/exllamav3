@@ -352,6 +352,7 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+                "compand_a": self.compand_a,
                 "sysmem": self.sysmem,
                 "hot_tokens": self.hot_tokens,
             }
