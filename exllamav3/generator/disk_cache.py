@@ -1992,6 +1992,11 @@ class DiskPageCache:
                         if phash in self.pages:
                             self._drop("page", phash)
                     done_cb(None)
+                elif tokens is None:
+                    with self._lock:
+                        if phash in self.pages:
+                            self._drop("page", phash)
+                    done_cb(None)
                 else:
                     with self._lock:
                         if phash in self.pages:
@@ -2070,7 +2075,10 @@ class DiskPageCache:
                 raise ValueError("bad header")
             with open(path, "rb") as f:
                 f.seek(meta["data_offset"])
-                tokens = torch.frombuffer(bytearray(f.read(meta["tokens_len"])), dtype = torch.long).clone()
+                raw = f.read(meta["tokens_len"])
+            if len(raw) != meta["tokens_len"] or meta["tokens_len"] <= 0 or meta["tokens_len"] % 8 != 0:
+                raise ValueError("short token read")
+            tokens = torch.frombuffer(bytearray(raw), dtype = torch.long).clone()
             meta["image_offset"] = meta["data_offset"] + meta["tokens_len"]
             return meta, tokens
         except (OSError, ValueError):
@@ -2120,10 +2128,11 @@ class DiskPageCache:
         main thread). None if not on disk or unreadable.
         """
         self.drain_deferred_releases()      # main thread; see _state_written
-        if phash in self.pending_states:
-            return self.pending_states[phash]
-        if phash not in self.states:
-            return None
+        with self._lock:
+            if phash in self.pending_states:
+                return self.pending_states[phash]
+            if phash not in self.states:
+                return None
         path = self._state_path(phash)
         meta = self._read_state_header(path)
         handles = []    # (model, cache_id, handle) created for TP sides, dropped again on failure
@@ -2191,7 +2200,8 @@ class DiskPageCache:
                     self._drop("state", phash)
             return None
         with self._lock:
-            self._touch(self.states[phash], "state", phash)
+            if phash in self.states:
+                self._touch(self.states[phash], "state", phash)
         self.metrics["state_reads"] += 1
         return stashed
 
