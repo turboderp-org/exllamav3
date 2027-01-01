@@ -142,3 +142,35 @@ def test_save_file_handles_short_writes_on_header(tmp_path, monkeypatch):
     with safetensors_alt.SafeOpen(str(out)) as f:
         got = f.get_tensor("w")
     assert torch.equal(got, orig)
+
+
+def test_safe_open_handles_short_reads_on_header(tmp_path, monkeypatch):
+    """SafeOpen opens with buffering=0 (raw FileIO) and must loop over short reads for the
+    header length and header JSON."""
+    src = tmp_path / "short_read.safetensors"
+    orig = torch.arange(12, dtype = torch.float32)
+    safetensors_alt.save_file({"w": orig}, str(src))
+    real_open = open
+
+    class _ShortReadFile:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def read(self, n = -1):
+            step = 2 if (n < 0 or n > 2) else n
+            return self._inner.read(step)
+
+        def readinto(self, mv):
+            return self._inner.readinto(mv)
+
+        def seek(self, *args, **kwargs):
+            return self._inner.seek(*args, **kwargs)
+
+        def close(self):
+            return self._inner.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr("builtins.open", lambda *a, **kw: _ShortReadFile(real_open(*a, **kw)))
+        with safetensors_alt.SafeOpen(str(src)) as f:
+            got = f.get_tensor("w")
+    assert torch.equal(got, orig)

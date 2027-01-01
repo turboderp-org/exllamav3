@@ -78,11 +78,16 @@ def _tensor_bytes_view(t: torch.Tensor) -> memoryview:
             return memoryview(arr).cast("B")
 
 
-def _read_exact(f: io.BufferedReader, n: int) -> bytes:
-    b = f.read(n)
-    if b is None or len(b) != n:
-        raise EOFError(f"Wanted {n} bytes, got {0 if b is None else len(b)}")
-    return b
+def _read_exact(f: io.RawIOBase | io.BufferedReader, n: int) -> bytes:
+    if n == 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = f.read(n - len(buf))
+        if not chunk:
+            raise EOFError(f"Wanted {n} bytes, got {len(buf)}")
+        buf += chunk
+    return bytes(buf)
 
 
 def _stream_readinto(f: io.BufferedReader, mv: memoryview, nbytes: int, chunk: int = 8 << 20) -> None:
@@ -202,7 +207,7 @@ class SafeOpen:
                     raise ValueError(f"Tensor {k!r} out of bounds: needs up to {abs_end}, file is {self._file_size}")
 
                 self._infos[k] = _TensorInfo(dtype_tag=dtype_tag, shape=tuple(shape), begin=begin, end=end)
-        except Exception:
+        except BaseException:
             self.__exit__(None, None, None)
             raise
 
