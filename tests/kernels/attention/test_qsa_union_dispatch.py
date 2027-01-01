@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from exllamav3.constants import PAGE_SIZE
-from exllamav3.modules.attention_fn import smem
+from exllamav3.modules.attention_fn import rdna_paged, smem
 from exllamav3.modules.attention_fn.qsa_triton import (
     qsa_sparse_attend_rows,
     qsa_sparse_attend_union,
@@ -98,6 +98,31 @@ def test_qsa_union_high_context_no_bitmap_cap(device):
     assert torch.isfinite(got).all()
     assert torch.equal(got, got_staged), "stage_unique=True diverged from stage_unique=False"
     assert_rel_close(got, ref, 3e-3)
+
+
+@pytest.mark.parametrize("R", [1, 6, 267])
+@pytest.mark.parametrize("pos0", [0, 5, 4094, 20_003])
+@torch.inference_mode()
+def test_qsa_union_rdna_parity(device, monkeypatch, R, pos0):
+    """The RDNA3 kernel against Triton, with every alignment of rows to blocks and keys ahead of a row in the cache."""
+    H, kvh, hd, cr, k_sel = 16, 2, 256, 4, 64
+    if not rdna_paged.serves_qsa_union(device, H, kvh, hd, cr):
+        pytest.skip("RDNA3 only")
+    torch.manual_seed(pos0 + R)
+    pages = (pos0 + R) // PAGE_SIZE + 1
+    bt = torch.randperm(pages, dtype = torch.int32, device = device)
+    q = torch.randn((R, H, hd), dtype = torch.half, device = device)
+    k, v = torch.randn((2, pages * PAGE_SIZE, kvh, hd), dtype = torch.half, device = device)
+    pool_idx = torch.full((R, k_sel), -1, dtype = torch.int32, device = device)
+    for r in range(R):
+        pick = torch.randperm((pos0 + r + 1) // cr, device = device)[:k_sel]
+        pool_idx[r, :pick.numel()] = pick
+
+    args = (q, k.contiguous(), v.contiguous(), pool_idx, pos0, k_sel, cr, hd ** -0.5, bt, PAGE_SIZE)
+    got = qsa_sparse_attend_union(*args)
+    assert not rdna_paged._failed
+    monkeypatch.setattr(rdna_paged, "serves_qsa_union", lambda *a: False)
+    assert_rel_close(got, qsa_sparse_attend_union(*args), 3e-3)
 
 
 @pytest.mark.parametrize("seq,dequant_tokens", [

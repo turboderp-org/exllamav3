@@ -37,6 +37,7 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
+from . import rdna_paged
 from .smem import pick_config, pick_fastest_config, cached_config, shared_bytes, halving_ladder, NoFittingConfig
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
@@ -1244,6 +1245,16 @@ def qsa_sparse_attend_union(
                      k_use, v_use, kv_rows_use, attn_args, attn_kw)
             built[bm] = entry
             return entry
+
+        if not is_quant and rdna_paged.serves_qsa_union(dev, H, kvh, hd, cr):
+            _, _, _, union_phys, _, union_masks, union_len, _, k_use, v_use, *_ = _build_union(32)
+            st_info = staged[0]
+            if (st_info is None or st_info["n_slices"] == 1) and rdna_paged.qsa_union(
+                q, k_use, v_use, union_phys, union_masks, union_len, o, pos0, sm_scale
+            ):
+                if slabs_out is not None and st_info is not None:
+                    slabs_out.append((R, st_info["u_cnt"]))
+                return o
 
         def _probe(c):
             if probe_dummies[0] is None:

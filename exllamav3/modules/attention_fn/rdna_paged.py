@@ -382,3 +382,28 @@ def prefill(
         sinks = sinks,
         staging_pages = staging_pages,
     )
+
+
+# ---- Sparse prefill (QSA)
+
+def serves_qsa_union(device, n_q_heads: int, n_kv_heads: int, head_dim: int, cr: int) -> bool:
+    return (
+        bool(RDNA_FP16_PREFILL) and _rdna_gen(device) == 11
+        and n_q_heads == 8 * n_kv_heads and head_dim == 256 and cr == 4
+    )
+
+
+def qsa_union(q, k, v, union_phys, union_masks, union_len, out, pos0: int, sm_scale: float) -> bool:
+    """FP16 _qsa_union_attn_kernel for groups of 4 rows. Returns False if the kernel isn't available."""
+    n_groups, max_u = union_phys.shape
+    n_kv_heads = k.shape[1]
+    kernels = _compile(
+        q.device, "qsa_attend_rdna.cuh", dict(NKV = n_kv_heads, SCALE = float(sm_scale)), (),
+        (("rtc", "qsa_union_attn", 8, 0),),
+    )
+    if kernels is None:
+        return False
+    kernels[0].launch(
+        n_groups * n_kv_heads, [q, k, v, union_phys, union_masks, union_len, out, q.shape[0], pos0, max_u]
+    )
+    return True
