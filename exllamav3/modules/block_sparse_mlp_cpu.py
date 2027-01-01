@@ -882,6 +882,7 @@ class BlockSparseMLP_CPU:
             return False
 
         self.device = torch.device(device)
+        self._load_tid2eid()
         expert_set = set(experts)
         for module in self.modules:
             if module not in expert_set:
@@ -908,9 +909,6 @@ class BlockSparseMLP_CPU:
                 f"{self.key}.{self.e_score_bias_vl_key}", self.device, optional = True, allow_bf16 = True,
                 no_defer = True)
             self.e_score_bias_vl = esb_vl.float() if esb_vl is not None else None
-        if self.tid2eid_key:
-            self.tid2eid = self.config.stc.get_tensor(
-                f"{self.key}.{self.tid2eid_key}", self.device, no_defer = True)
         self.load_routing(**kwargs)
 
         from ..model.moe_cpu_host import MoeCpuHost

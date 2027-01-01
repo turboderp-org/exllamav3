@@ -980,6 +980,26 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
 
 
+    def _load_tid2eid(self):
+        if not self.tid2eid_key:
+            return
+        tid2eid = self.config.stc.get_tensor(
+            f"{self.key}.{self.tid2eid_key}",
+            self.device,
+            no_defer = True,
+        )
+        # The table's values become expert indices in the routing kernels (issue #526): a
+        # checkpoint tensor with a non-integer dtype or out-of-range id must fail here, not in the kernel
+        if tid2eid.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError(f"{self.key}.{self.tid2eid_key}: expected integer dtype, got {tid2eid.dtype}")
+        if tid2eid.numel():
+            lo, hi = int(tid2eid.min()), int(tid2eid.max())
+            if lo < 0 or hi >= self.num_experts:
+                raise ValueError(f"{self.key}.{self.tid2eid_key}: expert ids span [{lo}, {hi}], "
+                                 f"outside the {self.num_experts} routed experts")
+        self.tid2eid = tid2eid
+
+
     def load(self, device: torch.Device, **kwargs):
         # CPU expert offload (see block_sparse_mlp_cpu.py): a whole-layer claim replaces the
         # GPU load entirely; a split registration shrinks the module to its GPU slice first
@@ -1020,19 +1040,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 no_defer = True,
             )
             self.e_score_bias_vl = esb_vl.float() if esb_vl is not None else None
-        if self.tid2eid_key:
-            self.tid2eid = self.config.stc.get_tensor(
-                f"{self.key}.{self.tid2eid_key}",
-                self.device,
-                no_defer = True,
-            )
-            # The table's values become expert indices in the routing kernels (issue #526): a
-            # checkpoint value outside the expert range must fail here, not in the kernel
-            if self.tid2eid.numel():
-                lo, hi = int(self.tid2eid.min()), int(self.tid2eid.max())
-                if lo < 0 or hi >= self.num_experts:
-                    raise ValueError(f"{self.key}.{self.tid2eid_key}: expert ids span [{lo}, {hi}], "
-                                     f"outside the {self.num_experts} routed experts")
+        self._load_tid2eid()
         if self.per_expert_scale_key:
             # no_defer: read right below, by the split permutation and the interm_div fold
             self.per_expert_scale = self.config.stc.get_tensor(
