@@ -52,6 +52,14 @@ _CHUNK_WINDOW = 256
 _CHUNK_CACHE_TOKENS = 4 << 20
 
 
+def _chunk_step(n: int, target: int = _CHUNK_TARGET_CHARS, max_chunks: int = _CHUNK_MAX) -> int:
+    """Distance between the cuts of a text of `n` characters. It only ever doubles: one that follows `n` would move
+    every cut when a prompt grows, and none of its chunks would be found again"""
+    while n // target > max_chunks:
+        target *= 2
+    return target
+
+
 def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int = _CHUNK_MAX) -> list[list[int]]:
     """Positions to cut `text` at, one group of candidates per cut point, about every `target` characters,
     in check preference order: for the first newline at or past the target, where the newlines of the
@@ -59,10 +67,8 @@ def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int
     tokenizers -- then where the run starts and where it ends. Text without a newline past a cut point
     simply runs on into the next chunk; which candidate of a group to take is `Tokenizer._verified_cuts`"""
     n = len(text)
-    k = min(max_chunks, max(1, n // target))
-    # Not n // k, which would move every cut when a prompt grows, and none of its chunks would be found again
-    step, groups, start = max(target, n // max_chunks), [], 0
-    for _ in range(k - 1):
+    step, groups, start = _chunk_step(n, target, max_chunks), [], 0
+    for _ in range(n // step - 1):
         p = text.find("\n", start + step)
         if p < 0:
             break

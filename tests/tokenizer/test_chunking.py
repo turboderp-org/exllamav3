@@ -12,7 +12,7 @@ the whole group."""
 import pytest
 from tokenizers import Tokenizer as HFTokenizer, models, pre_tokenizers
 
-from exllamav3.tokenizer.tokenizer import (Tokenizer, _CHUNK_MIN_CHARS, _CHUNK_TARGET_CHARS, _cut_positions,
+from exllamav3.tokenizer.tokenizer import (Tokenizer, _CHUNK_MAX, _CHUNK_MIN_CHARS, _CHUNK_TARGET_CHARS, _cut_positions,
                                            _split_at)
 
 pytestmark = pytest.mark.nogpu
@@ -224,6 +224,15 @@ def test_growing_text_reuses_chunks(tokenizer, special):
     chunks = tokenizer._chunks(longer)
     if len(chunks) > 3:
         assert sum(tokenizer._chunk_key(c) in before for c in chunks) >= len(chunks) - 2
+
+
+def test_cuts_stay_when_text_grows():
+    """Also past the length where the number of chunks is capped"""
+    line = "text " * 20 + "\n"
+    n = _CHUNK_TARGET_CHARS * _CHUNK_MAX // len(line)
+    for m in (n // 2, n + n // 10, n + n // 2):
+        cuts, longer = _cut_positions(line * m), _cut_positions(line * (m + 1000))
+        assert 1 < len(cuts) < _CHUNK_MAX and longer[:len(cuts)] == cuts
 
 
 def test_chunk_cache_limit(tokenizer, monkeypatch):
