@@ -672,30 +672,143 @@ def format_vram_report(reports: list[VRAMDeviceReport], color: bool = True, unit
     return "\n".join(lines)
 
 
+def _read_int_file(path: str) -> int | None:
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _read_stat_key(path: str, keys: tuple[str, ...]) -> int:
+    try:
+        with open(path) as f:
+            vals = {}
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in keys:
+                    vals[parts[0]] = int(parts[1])
+    except (OSError, ValueError):
+        return 0
+    for k in keys:
+        if k in vals:
+            return vals[k]
+    return 0
+
+
+def _cgroup_memory_available(
+    proc_cgroup: str = "/proc/self/cgroup",
+    cgroup_root: str = "/sys/fs/cgroup",
+) -> int | None:
+    """Available bytes under the tightest Linux cgroup v2/v1 memory limit, or None if unbounded."""
+    import os
+
+    v2_paths: list[str] = []
+    v1_paths: list[str] = []
+    try:
+        with open(proc_cgroup) as f:
+            for line in f:
+                parts = line.strip().split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hier, ctrl, rel = parts
+                rel = rel.lstrip("/")
+                if hier == "0" and ctrl == "":
+                    v2_paths.append(rel)
+                elif "memory" in ctrl.split(","):
+                    v1_paths.append(rel)
+    except OSError:
+        pass
+
+    def _walk_dirs(base: str, rels: list[str]) -> list[str]:
+        seen: list[str] = []
+        base_norm = os.path.normpath(base)
+        for rel in (rels or [""]):
+            cur = os.path.normpath(os.path.join(base_norm, rel)) if rel else base_norm
+            while os.path.commonpath([cur, base_norm]) == base_norm:
+                if cur not in seen:
+                    seen.append(cur)
+                if cur == base_norm:
+                    break
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+        return seen
+
+    best: int | None = None
+
+    # cgroup v2: memory.max / memory.current minus reclaimable inactive_file
+    for d in _walk_dirs(cgroup_root, v2_paths):
+        limit = _read_int_file(os.path.join(d, "memory.max"))
+        if limit is None or limit <= 0:
+            continue
+        cur = _read_int_file(os.path.join(d, "memory.current"))
+        if cur is None:
+            continue
+        reclaimable = _read_stat_key(os.path.join(d, "memory.stat"), ("inactive_file",))
+        avail = max(0, limit - max(0, cur - reclaimable))
+        best = avail if best is None else min(best, avail)
+
+    # cgroup v1: memory.limit_in_bytes / memory.usage_in_bytes minus reclaimable inactive file
+    v1_root = os.path.join(cgroup_root, "memory")
+    if os.path.isdir(v1_root):
+        for d in _walk_dirs(v1_root, v1_paths):
+            limit = _read_int_file(os.path.join(d, "memory.limit_in_bytes"))
+            if limit is None or limit <= 0 or limit >= (1 << 60):
+                continue
+            cur = _read_int_file(os.path.join(d, "memory.usage_in_bytes"))
+            if cur is None:
+                continue
+            reclaimable = _read_stat_key(
+                os.path.join(d, "memory.stat"),
+                ("total_inactive_file", "inactive_file"),
+            )
+            avail = max(0, limit - max(0, cur - reclaimable))
+            best = avail if best is None else min(best, avail)
+
+    return best
+
+
 # Host (system) memory guard for large CPU allocations. EXL3_HOST_MEM_RESERVE_MB (default 2048) is
 # kept free on top of the request; 0 disables the check.
 def host_memory_available() -> int | None:
-    """Bytes of host memory the kernel considers available, None when unknown"""
+    """Bytes of host memory the kernel considers available, capped by Linux cgroup limits when set"""
+    import os
+
+    host_avail: int | None = None
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    host_avail = int(line.split()[1]) * 1024
+                    break
     except OSError:
         pass
-    try:
-        import psutil
-        return int(psutil.virtual_memory().available)
-    except Exception:
-        pass
-    # Windows without psutil: the available physical RAM psutil itself reports there
-    import os
-    if os.name == "nt":
+    if host_avail is None:
         try:
-            return int(windows_memory_status()[0])
+            import psutil
+            host_avail = int(psutil.virtual_memory().available)
         except Exception:
             pass
-    return None
+    # Windows without psutil: the available physical RAM psutil itself reports there
+    if host_avail is None and os.name == "nt":
+        try:
+            host_avail = int(windows_memory_status()[0])
+        except Exception:
+            pass
+    if os.name == "nt":
+        return host_avail
+    cg_avail = _cgroup_memory_available()
+    if host_avail is not None and cg_avail is not None:
+        return min(host_avail, cg_avail)
+    return cg_avail if cg_avail is not None else host_avail
 
 
 def check_host_memory(nbytes: int, what: str):
