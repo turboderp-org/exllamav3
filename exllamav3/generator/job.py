@@ -18,6 +18,9 @@ from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
 
+# A checkpoint where prompts part takes a pass of its own, so it has to be this many tokens past the one the job resumed from
+MIN_CHECKPOINT_GAIN = 32
+
 
 class NonFiniteLogits(RuntimeError):
     """A decode step produced NaN/Inf logits. Almost always a kernel bug (e.g. a miscompiled
@@ -1590,7 +1593,7 @@ class Job:
             if prefill_end <= prefill_start:
                 continue
 
-            assert prefill_start % PAGE_SIZE == 0 or mm_exact_chunks
+            assert prefill_start % PAGE_SIZE == 0 or mm_exact_chunks or cp_pos == prefill_start
             prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
 
             # Special case for partial last page, check if there's a page anywhere in the cache that
@@ -1625,30 +1628,22 @@ class Job:
                     # The page may be another job's, with its chunk still in flight
                     self.pipeline_flush()
                     page = seq.allocated_pages[p0]
-                    for c in caches:
-                        c.copy_page(
-                            c,
-                            best_match_page.page_index,
-                            page.page_index,
-                            best_match,
-                        )
-                    page.prev_hash = best_match_page.prev_hash
-                    page.salt_hash = best_match_page.salt_hash
-                    page.sequence[:, :best_match].copy_(prefill_ids[:, :best_match])
+                    self.pagetable.copy_start(best_match_page, page, best_match)
                     prefill_ids = prefill_ids[:, best_match:]
                     prefill_start += best_match
                     seq.kv_position += best_match
-                    page.kv_position = best_match
-                    page.can_revert = False
                     self.cached_tokens += best_match
                     progress += best_match
 
-            # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint
+            # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint,
+            # unless the job resumed from one less than a page before it: the pass costs more than taking those tokens again
             recurrent_last_page = False
             if self.generator.recurrent_cache is not None:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
-                if prefill_start < last_page_b <= prefill_end:
+                if prefill_start < last_page_b <= prefill_end and not (
+                    self.last_recurrent_checkpoint_pos == prefill_start and last_page_b - prefill_start < PAGE_SIZE
+                ):
                     prefill_end = last_page_b
                     recurrent_last_page = True
                     prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
@@ -1676,6 +1671,13 @@ class Job:
                         recurrent_last_page = False
                         prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
                     break
+
+            # Stop where prompts like this one part, for a checkpoint there
+            if prefill_start < seq.branch < prefill_end:
+                prefill_end = seq.branch
+                p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+                recurrent_last_page = False
+                prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
 
             # Inference
             if prefill_end > prefill_start:
@@ -1806,6 +1808,8 @@ class Job:
 
                 if recurrent_last_page:
                     self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
+                if prefill_end == seq.branch:
+                    self.commit_branch(seq)
 
 
         if progress:
@@ -1897,6 +1901,9 @@ class Job:
         protected_hashes = set(self.all_unique_hashes)
 
         for seq in self.sequences:
+            if self.generator.recurrent_cache is not None:
+                seq.tail = self.pagetable.find_tail(seq, self.generator.recurrent_cache)
+                seq.branch = self.pagetable.find_branch(seq)
             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
                 seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes)
 
@@ -1913,9 +1920,16 @@ class Job:
                 else:
                     self.recurrent_state = self.generator.recurrent_state_from_stashed(
                         stashed_recurrent_state,
-                        position = cached_pages * PAGE_SIZE,
+                        position = seq.kv_position,
                     )
                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
+            if seq.tail is not None:
+                # The earlier page stays as it is, as other prompts may continue it too
+                self.pagetable.copy_start(seq.tail.page, seq.allocated_pages[seq.tail.pages], seq.tail.page.kv_position)
+                seq.tail.page.access_serial = self.pagetable.access_serial
+                self.cached_tokens += seq.tail.position - seq.tail.pages * PAGE_SIZE
+            if seq.branch - seq.kv_position < MIN_CHECKPOINT_GAIN or len(self.sequences) > 1 or not self.rolls_checkpoint():
+                seq.branch = 0
 
             # Metrics
             self.cached_pages += cached_pages
@@ -2103,6 +2117,9 @@ class Job:
         its output replays less than a page of it: the state itself if it is there or can roll back to it, else
         the rolling checkpoint. The state may be anything from that point on; it is released right after this.
 
+        A state that can't roll back leaves one more where the output ends, on an unfinished page (commit_tail). A
+        follow-up prompt that repeats the output token by token replays nothing of it then.
+
         A job cancelled during prefill leaves one too, where the prefill stopped, if the state is on a page
         boundary there (prefill chunks are page multiples, so it normally is). Otherwise a retry of the same prompt
         (a client that timed out and resends it) could only resume from the last prefill interval checkpoint, up
@@ -2118,6 +2135,7 @@ class Job:
         def past_last(position):
             return position > (self.last_recurrent_checkpoint_pos or 0)
 
+        self.commit_tail()
         if state is not None and past_last(boundary):
             at_boundary = state.settled_at(boundary)
             if at_boundary or (self.is_prefill_done() and state.stash_by_rollback and state.can_stash_at(boundary)):
@@ -2135,6 +2153,39 @@ class Job:
                 cache.adopt(key, rolling)
             else:
                 cache.recycle(rolling)
+
+
+    def commit_tail(self):
+        """
+        Store the state at the end of the output with the unfinished page there, under that page's unique hash: both
+        are good until another job takes the page (PageTable.find_tail).
+        """
+        seq = self.sequences[0]
+        state = self.recurrent_state
+        pos = seq.kv_position
+        n = pos % PAGE_SIZE
+        if n == 0 or len(self.sequences) > 1 or state is None or state.stash_by_rollback or \
+                not state.settled_at(pos) or not self.is_prefill_done():
+            return
+        page = seq.allocated_pages[pos // PAGE_SIZE]
+        if page.ref_count == 1 and page.kv_position == n and not page.can_revert and not is_content_hash(page.phash):
+            page.sequence[:, :n].copy_(seq.sequence_ids.torch_slice(pos - n, pos))
+            self.generator.recurrent_cache.put(page.phash, state)
+
+
+    def commit_branch(self, seq: Sequence):
+        """
+        Store the state where this prompt parts from earlier ones (PageTable.find_branch). In the middle of a page that takes
+        a copy of the page so far, as the job goes on to fill its own.
+        """
+        pos = seq.kv_position
+        page = seq.allocated_pages[(pos - 1) // PAGE_SIZE]
+        if pos % PAGE_SIZE:
+            self.pipeline_flush()
+            page = self.pagetable.duplicate(page)
+        if page is not None:
+            self.generator.recurrent_cache.put(page.phash, self.recurrent_state, owner = self)
+            self.last_recurrent_checkpoint_pos = pos
 
 
     def find_recurrent_stash(self, target_pos: int):

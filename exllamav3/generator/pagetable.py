@@ -236,7 +236,23 @@ class CachePage:
         self.kv_position = 0
 
 
+@dataclass
+class OutputTail:
+    """
+    The end of an earlier output, or of the part that prompts have in common, on an unfinished page (PageTable.find_tail)
+    """
+    page: CachePage
+    phash: bytes        # the page has it until another job takes the page
+    pages: int          # complete pages before it
+    position: int
+
+
 class Sequence:
+
+    # Set by Job.allocate_pages: where to resume if not at a page boundary, and where to leave a checkpoint on the way
+    # because earlier prompts went on differently from there (0: nowhere)
+    tail: OutputTail | None = None
+    branch: int = 0
 
     def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor, salt_hash: bytes | None = None):
         self.input_ids = SeqTensor.from_tensor(ids, seq_dim = -1)
@@ -328,6 +344,11 @@ class Sequence:
             # rewrites those pages anyway
             restore_limit = (max(recurrent_pages) + 1) if recurrent_pages else 0
 
+        tail = self.tail
+        if tail is not None:
+            restore_limit = max(restore_limit, tail.pages)
+            protected_hashes = {tail.phash} | (protected_hashes or set())
+
         # Allocate pages in KV cache, limit prefix caching to available recurrent states
         self.allocated_pages, self.kv_position, cached_pages, non_sequential_pages = \
             pagetable.allocate_pages(
@@ -345,6 +366,17 @@ class Sequence:
 
         # Prepare block index
         self.build_block_index_tensor()
+
+        # Resume at the end of the earlier output, unless its page or one before it is gone by now
+        if tail is not None and tail.position > self.kv_position and tail.page.phash == tail.phash and \
+                all(page.kv_position == PAGE_SIZE for page in self.allocated_pages[:tail.pages]):
+            stashed_recurrent_state = recurrent_cache.get_stashed(tail.phash)
+            if stashed_recurrent_state is not None:
+                pagetable.metrics["alloc_cached_pages"] += tail.pages - cached_pages
+                pagetable.metrics["alloc_kv_only_pages"] -= tail.pages - cached_pages
+                self.kv_position = tail.position
+                return len(self.allocated_pages), tail.pages, non_sequential_pages, stashed_recurrent_state
+        self.tail = None
 
         # If recurrent model, grab cached state for prefix length. has() also counts checkpoints on disk, and a
         # disk read can fail (for example, a damaged file). Then use the next lower checkpoint. If no checkpoint
@@ -597,6 +629,90 @@ class PageTable:
         return None
 
 
+    def tail_page(self, phash: bytes) -> CachePage | None:
+        """
+        Return the unfinished page under this unique hash, if any. The state at the end of its contents may be stored
+        under the same hash (Job.commit_tail, Job.commit_branch).
+        """
+        page = self.unreferenced_pages.get(phash) or self.referenced_pages.get(phash)
+        if page is not None and 0 < page.kv_position < PAGE_SIZE and not is_content_hash(phash):
+            return page
+        return None
+
+
+    def find_tail(self, seq: Sequence, recurrent_cache: RecurrentCache) -> OutputTail | None:
+        """
+        Find the longest beginning of the sequence that ends on an idle unfinished page with a checkpoint (tail_page).
+        """
+        best = None
+        # At least one token is left to run, two for MTP (Job.prepare_for_queue)
+        limit = len(seq.sequence_ids) - (1 if seq.max_cached_pages is None else 2)
+        pages_through = {h: i + 1 for i, h in enumerate(seq.page_hashes[:seq.max_cached_pages])}
+        for h in list(self.unreferenced_pages):
+            page = self.tail_page(h)
+            if page is None or not recurrent_cache.has(h):
+                continue
+            if page.prev_hash is not None:
+                pages = pages_through.get(page.prev_hash)
+            else:
+                pages = 0 if page.salt_hash == seq.salt_hash else None
+            if pages is None:
+                continue
+            start = pages * PAGE_SIZE
+            position = start + page.kv_position
+            if position <= limit and (best is None or position > best.position) and self.is_resumable(h) and \
+                    torch.equal(page.sequence[:, :page.kv_position], seq.sequence_ids.torch_slice(start, position)):
+                best = OutputTail(page, h, pages, position)
+        return best
+
+
+    def find_branch(self, seq: Sequence) -> int:
+        """
+        Find where the sequence parts from at least two earlier ones, such as the end of a system prompt: others are
+        likely to do so too, and pages alone let them resume no closer than the page boundary before it.
+        """
+        start, prev_hash = 0, None
+        for i in reversed(range(len(seq.page_hashes))):
+            if self.get_live_page(seq.page_hashes[i]) is not None:
+                start, prev_hash = (i + 1) * PAGE_SIZE, seq.page_hashes[i]
+                break
+        ids = seq.sequence_ids.torch_slice(start, min(start + PAGE_SIZE, len(seq.sequence_ids) - 1))
+        shared = sorted(
+            ext.count_match_tensor(page.sequence, ids, page.kv_position) for page in self.all_pages
+            if page.kv_position and page.prev_hash == prev_hash and (start or page.salt_hash == seq.salt_hash)
+        )
+        return start + shared[-2] if len(shared) > 1 else 0
+
+
+    def copy_start(self, source: CachePage, page: CachePage, n: int):
+        """
+        Begin a page with the first n tokens of another.
+        """
+        for c in (self.generator.cache, self.generator.draft_cache):
+            if c is not None:
+                c.copy_page(c, source.page_index, page.page_index, n)
+        if page.kv_position < PAGE_SIZE:
+            page.prev_hash = source.prev_hash
+            page.salt_hash = source.salt_hash
+            page.sequence[:, :n].copy_(source.sequence[:, :n])
+            page.kv_position = n
+            page.can_revert = False
+
+
+    def duplicate(self, source: CachePage) -> CachePage | None:
+        """
+        Copy an unfinished page to an idle one, where its contents stay as they are now. Returns None if no page is idle.
+        """
+        if not self.unreferenced_pages:
+            return None
+        page = self.build_eviction_order()[0]
+        self.evict(page)
+        page.clear()
+        page.access_serial = self.access_serial
+        self.copy_start(source, page, source.kv_position)
+        return page
+
+
     def allocate_pages(
         self,
         page_hashes: list,
@@ -744,9 +860,15 @@ class PageTable:
         """
         Whether a job claiming a prompt that ends in the page identified by phash could resume from it: an
         unbroken chain of pages down to the root, each either complete in VRAM or restorable from the CPU or
-        disk tier. This is the anchor condition for a recurrent checkpoint stashed under phash.
+        disk tier. This is the anchor condition for a recurrent checkpoint stashed under phash. The page itself
+        may also be the unfinished end of an output (tail_page).
         """
         h = phash
+        tail = self.tail_page(h)
+        if tail is not None:
+            h = tail.prev_hash
+            if h is None:
+                return True
         steps = 0
         tier = self.cpu_tier
         disk = tier.disk_tier if tier is not None else None
@@ -828,7 +950,10 @@ class PageTable:
         stash_bytes_anchored, stash_bytes_stranded = 0, 0
         for h, stash in recurrent_cache.items():
             size = stash.get("checkpoint_size", 0)
-            if chain_complete(h):
+            tail = self.tail_page(h)
+            if tail is not None:
+                h = tail.prev_hash
+            if h is None or chain_complete(h):
                 stashes_anchored += 1
                 stash_bytes_anchored += size
                 # VRAM pages on the path from an anchored stash to the root are resumable (the chain is known

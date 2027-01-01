@@ -249,7 +249,9 @@ class Generator:
             Leave a checkpoint at the last page boundary of every job's output, so that a follow-up prompt
             extending it replays less than a page instead of up to a checkpoint interval. States that can't
             roll back in place keep one copy per active job, updated at every page and outside
-            recurrent_cache_size until the job ends. Ignored if model doesn't use recurrent states
+            recurrent_cache_size until the job ends. They also leave checkpoints within a page: at the end of
+            the output, and where a prompt parts from at least two earlier ones (as after a system prompt).
+            Ignored if model doesn't use recurrent states
 
         :param pipelined_prefill:
             With the model split across devices, let them work on different prefill chunks at once, each device
@@ -2508,13 +2510,13 @@ class Generator:
 
                     # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
                     # token limit produces an EOS event. Draft positions from the EOS position onward were fed
-                    # to verification but never resolved; count them as rejected so accepted + rejected equals
-                    # the number of drafted positions (no cache/state rollback needed, the pages are released).
+                    # to verification but never resolved; reject them so accepted + rejected equals the number of
+                    # drafted positions, and a recurrent state is at the end of the output for its checkpoint.
                     # The EOS stream event was already built inside receive_sample, so patch its counter too
                     if eos:
-                        num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
-                        if num_unresolved:
-                            job.rejected_draft_tokens += num_unresolved
+                        if draft_tokens is not None:
+                            rejected = reject_remainder(job, j, i, batch_states)
+                        if rejected:
                             for r_ in reversed(results):
                                 if r_.get("eos") and r_["job"] is job:
                                     if "rejected_draft_tokens" in r_:
