@@ -332,7 +332,10 @@ class LinearFP16Packed(LinearFP16):
         self.global_scale = global_scale
         self.pad_out = pad_out
         self._pinned_store = None
-        if bias is not None and bias.dtype == torch.float: bias = bias.to(torch.half)
+        if bias is not None:
+            if bias.dtype == torch.float: bias = bias.to(torch.half)
+            if self.global_scale != 1.0:
+                bias = (bias.float() * self.global_scale).to(bias.dtype)
         self.in_features = in_features
         self.out_features = out_features
         self.bias = bias
