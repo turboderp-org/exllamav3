@@ -438,6 +438,8 @@ def test_nemochonk_gdp_rewind_discard_and_stash(tmp_path, device):
 @torch.inference_mode()
 def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
     """Sparse DSA (kv_len > dsa_topk), packed_fp16_source MXFP4 conversion mode, MTP, and Vision."""
+    from testlib.compare import assert_close_mr
+
     _build_synthetic_nemochonk(tmp_path, dsa_topk = 8, include_mtp = True, include_vision = True)
 
     # 1. Packed MXFP4 vs unpacked parity (including kv_len > dsa_topk=8!)
@@ -458,7 +460,8 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
         "attn_mode": "flash_attn", "block_table": bt, "cache": cache_unp,
         "cache_seqlens": torch.tensor([16], dtype = torch.int32), "recurrent_states": [rs],
     }).float().cpu()
-    torch.testing.assert_close(torch.cat([out_pf, out_dec], dim = 1), out_nc, rtol = 2e-2, atol = 2e-2)
+    # Scores can be close enough at the cutoff for one of the 20 rows to select a different token
+    assert_close_mr(torch.cat([out_pf, out_dec], dim = 1), out_nc, rtol = 2e-2, atol = 2e-2, mismatch_ratio = 1 / 20)
 
     # Quantized KV cache (CacheLayer_qsa_quant) parity in sparse DSA mode
     cache_q = Cache(
@@ -478,7 +481,7 @@ def test_nemochonk_sparse_dsa_and_packed_mxfp4(tmp_path, device):
         "attn_mode": "flash_attn", "block_table": bt, "cache": cache_q,
         "cache_seqlens": torch.tensor([16], dtype = torch.int32), "recurrent_states": [rs_q],
     }).float().cpu()
-    torch.testing.assert_close(torch.cat([out_q_pf, out_q_dec], dim = 1), out_nc, rtol = 5e-2, atol = 5e-2)
+    assert_close_mr(torch.cat([out_q_pf, out_q_dec], dim = 1), out_nc, rtol = 5e-2, atol = 5e-2, mismatch_ratio = 1 / 20)
 
     # Conversion calibration capture: every quantized linear's qmap must be captured even when seq_len <= dsa_topk
     from exllamav3.modules import Linear as _Linear
