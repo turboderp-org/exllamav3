@@ -1039,8 +1039,7 @@ void gr_dots_rtc
                 a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
             }
         }
-        for (int offset = 16; offset > 0; offset >>= 1)
-            a += rtc_shfl_down(a, offset);
+        a = hc_warp_sum_lane0(a);
         if (lane == 0) red[h][warp] = a;
     }
     __syncthreads();
@@ -1499,9 +1498,7 @@ void gr_dots_decode_rtc
                 if (q >= R) continue;
             }
             float a = acc[q];
-            RTC_UNROLL
-            for (int off = 16; off > 0; off >>= 1)
-                a += rtc_shfl_down(a, off);
+            a = hc_warp_sum_lane0(a);
             if (lane == 0) red[warp][q] = a;
         }
         __syncthreads();
@@ -1542,9 +1539,7 @@ void gr_dots_decode_rtc
                 }
                 a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
             }
-            RTC_UNROLL
-            for (int off = 16; off > 0; off >>= 1)
-                a += rtc_shfl_down(a, off);
+            a = hc_warp_sum_lane0(a);
             if (lane == 0) red[warp][0] = a;
             __syncthreads();
             if (tid == 0)
@@ -1725,9 +1720,7 @@ void gr_dots_decode_tiled_rtc
                     if (q >= R) break;
                 }
                 float a = acc[jb][q];
-                RTC_UNROLL
-                for (int off = 16; off > 0; off >>= 1)
-                    a += rtc_shfl_down(a, off);
+                a = hc_warp_sum_lane0(a);
                 if (lane == 0) red[warp][jb * RB + q] = a;
             }
         }
@@ -1775,9 +1768,7 @@ void gr_dots_decode_tiled_rtc
                 }
                 a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
             }
-            RTC_UNROLL
-            for (int off = 16; off > 0; off >>= 1)
-                a += rtc_shfl_down(a, off);
+            a = hc_warp_sum_lane0(a);
             if (lane == 0) red[warp][0] = a;
             __syncthreads();
             if (tid == 0)
@@ -1947,14 +1938,10 @@ void gr_finalize_decode_rtc
         }
         const int r = (RB == 1) ? 0 : q;
         float gx = g[q].x, gy = g[q].y, gz = g[q].z, gw = g[q].w;
-        RTC_UNROLL
-        for (int off = 16; off > 0; off >>= 1)
-        {
-            gx += rtc_shfl_down(gx, off);
-            gy += rtc_shfl_down(gy, off);
-            gz += rtc_shfl_down(gz, off);
-            gw += rtc_shfl_down(gw, off);
-        }
+        gx = hc_warp_sum_lane0(gx);
+        gy = hc_warp_sum_lane0(gy);
+        gz = hc_warp_sum_lane0(gz);
+        gw = hc_warp_sum_lane0(gw);
         if (lane == 0)
         {
             float4* s4 = (float4*) (streams + ((u64) r * H + h) * (u64) D);
@@ -2090,9 +2077,7 @@ void gr_norm_decode_rtc
         if (idx < 4) reg_s[idx] = sv;
     }
 
-    RTC_UNROLL
-    for (int off = 16; off > 0; off >>= 1)
-        sq += rtc_shfl_down(sq, off);
+    sq = hc_warp_sum_lane0(sq);
     __shared__ float sh_sq[8];
     if (lane == 0) sh_sq[warp] = sq;
     __syncthreads();
