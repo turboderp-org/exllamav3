@@ -187,12 +187,13 @@ in-memory winner tables of the two arms are kept apart; Triton's on-disk autotun
 not keyed on the switch, so benchmark one arm per process or give each arm its own
 `TRITON_CACHE_DIR`. No effect on NVIDIA.
 
-### `EXL3_PLE_SUB_CHUNK` (default: `1024`)
+### `EXL3_PLE_SUB_CHUNK` (default: `256` with the short conv, `1024` without)
 
 Prefill of the PLE (n-gram) layer runs its fused stream pass in row slabs of this many tokens,
 carrying the short-conv state between slabs and adding each slab's result into the stream in
 place. The pass holds several full-width fp32 working tensors of the stream stack so the slab 
-bounds that. 1024 is the fastest slab measured. Set to `0` to run the chunk whole.
+bounds that. Strided reads in the short conv are slow on RDNA3 at 1024 rows, so its slabs are
+smaller. Set to `0` to run the chunk whole.
 
 ### `EXL3_PLE_FAST` (default: `1`)
 
