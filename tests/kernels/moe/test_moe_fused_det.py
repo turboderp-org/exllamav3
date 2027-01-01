@@ -26,12 +26,11 @@ def routed_ref(ex, y, sel, w):
     """Weighted sum over each token's local picks (experts 0..E-1) of the expert MLP"""
     ref = torch.zeros((y.shape[0], H), dtype = torch.float, device = y.device)
     for e in range(E):
-        m = sel == e
-        toks = m.any(1).nonzero(as_tuple = True)[0]
+        toks, slots = (sel == e).nonzero(as_tuple = True)
         if toks.numel() == 0:
             continue
         d = expert_mlp_ref(ex, e, y.index_select(0, toks), K)
-        ref.index_add_(0, toks, d * w[m].float().unsqueeze(1))
+        ref.index_add_(0, toks, d * w[toks, slots].float().unsqueeze(1))
     return ref
 
 
@@ -79,6 +78,56 @@ def test_fused_det_matches_atomic_and_reference(device, seed):
     assert (d1 - a).abs().max().item() <= 1e-5 * scale, "det vs atomic"
     assert (d1 - ref).abs().max().item() <= 3e-3 * scale, "det vs reference"
     assert (a - ref).abs().max().item() <= 3e-3 * scale, "atomic vs reference"
+
+
+@pytest.mark.parametrize("mode", ["duplicates", "concentrated"])
+def test_fused_det_duplicate_experts_and_row_isolation(device, mode):
+    """Duplicate expert ids within a token (including all slots targeting one expert) must
+    accumulate accurately without slot aliasing, and perturbing one row must leave all other
+    output rows bit-identical."""
+    rows, topk = 8, 4
+    gen = torch.Generator().manual_seed(42 if mode == "duplicates" else 43)
+    ex = experts_to(rand_experts(E, H, I, K, gen), device)
+    y = (torch.randn((rows, H), generator = gen) * 0.05).half().to(device)
+    if mode == "concentrated":
+        sel = torch.full((rows, topk), 3, dtype = torch.long, device = device)
+    else:
+        pattern = [5, 2, 5, 2]
+        sel = torch.tensor([pattern[r % topk:] + pattern[:r % topk] for r in range(rows)],
+                           dtype = torch.long, device = device)
+    w = (torch.rand((rows, topk), generator = gen) * 0.5 + 0.1).half().to(device)
+
+    bufs = moe_buffers(H, I, CAP, device)
+    tabs = expert_ptr_tables(ex, device)
+
+    def run(y_in, sel_in, w_in):
+        lay = routing_layout(sel_in, w_in, E)
+        kind = ((lay.expert_count > 0) & (lay.expert_count <= CAP)).long()
+        kind[E:] = 0
+        fc = lay.expert_count * kind
+        base = torch.cumsum(fc, 0) - fc
+        scratch = torch.full((int(fc.sum()), H), float("nan"), dtype = torch.float, device = device)
+        out = torch.zeros((rows, H), dtype = torch.float, device = device)
+        launch(y_in, out, (lay.expert_count, lay.token_sorted, lay.weight_sorted), bufs, tabs,
+               scratch = scratch, base = base)
+        ext.exl3_moe_gather(out, scratch, lay.flat_e, lay.inv, lay.expert_start, base, kind, lay.weight_sorted)
+        torch.cuda.synchronize()
+        return out
+
+    baseline = run(y, sel, w)
+    ref = routed_ref(ex, y, sel, w)
+    scale = ref.abs().max().item()
+    assert torch.isfinite(baseline).all()
+    assert (baseline - ref).abs().max().item() <= 3e-3 * scale
+
+    # Perturb the last row's activations, routing, and weights; all earlier rows must stay bit-identical.
+    y2, sel2, w2 = y.clone(), sel.clone(), w.clone()
+    y2[-1].mul_(-3.0)
+    sel2[-1] = (sel2[-1] + 1) % E
+    w2[-1] = w2[-1].roll(1)
+    changed = run(y2, sel2, w2)
+    assert not torch.equal(changed[-1], baseline[-1])
+    assert torch.equal(changed[:-1], baseline[:-1])
 
 
 def test_fused_order_table(device):
