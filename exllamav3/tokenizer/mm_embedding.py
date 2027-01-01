@@ -72,7 +72,7 @@ class MMEmbedding:
             self.align_phase = imp.get("align_phase", 0)
             self.align_lead = imp.get("align_lead", 0)
             self.token_string = None
-            self.token_list = None
+            self.token_list = imp.get("token_list")
             return
 
         global global_allocator
@@ -101,7 +101,7 @@ class MMEmbedding:
         self.align_phase = align_phase
         self.align_lead = align_lead
 
-        # not exported for TP
+        # token_string is not exported for TP
         r = torch.arange(self.first_index, self.first_index + self.mm_length, dtype = torch.long)
         m = (token_string == -1)
         token_string.masked_scatter_(m, r)
@@ -112,6 +112,8 @@ class MMEmbedding:
         """Token ids to splice in when the embedding's first emitted row lands at prompt
         position `position`: the whole token_list, or, for aligned embeddings, the suffix that
         skips the spare leading rows not needed to put row align_lead on the required phase."""
+        if self.token_list is None:
+            raise ValueError("MMEmbedding has no token_list")
         if not self.align:
             return self.token_list
         n_pad = (self.align_phase - position) % self.align
@@ -135,6 +137,7 @@ def send_embeddings(producer, ies: list[MMEmbedding]):
                 "align": ie.align,
                 "align_phase": ie.align_phase,
                 "align_lead": ie.align_lead,
+                "token_list": ie.token_list,
                 "embeddings": producer.send(ie.embeddings, cache_id = id(ie.embeddings)),
                 "deepstack_embeddings": [
                     producer.send(dse, cache_id = id(dse))
