@@ -457,7 +457,7 @@ class Tokenizer:
 
         if self.unspecial_delimiters is None:
             self.unspecial_delimiters = re.compile(
-                "(" + "|".join(map(re.escape, self.unspecial_piece_to_id.keys())) + ")")
+                "(" + "|".join(map(re.escape, sorted(self.unspecial_piece_to_id.keys(), key = len, reverse = True))) + ")")
 
         split = self.unspecial_delimiters.split(text)
         # The text pieces between the matched tokens go through one batch call
@@ -484,7 +484,7 @@ class Tokenizer:
 
         if self.missing_special_delimiters is None:
             self.missing_special_delimiters = re.compile(
-                "(" + "|".join(map(re.escape, self.missing_special_piece_to_id.keys())) + ")")
+                "(" + "|".join(map(re.escape, sorted(self.missing_special_piece_to_id.keys(), key = len, reverse = True))) + ")")
 
         split = self.missing_special_delimiters.split(text)
         encoded = []
@@ -512,7 +512,7 @@ class Tokenizer:
 
         if embeddings:
             aliases = {e.text_alias: e for e in embeddings}
-            split_pattern = r"(" + "|".join(re.escape(k) for k in aliases.keys()) + ")"
+            split_pattern = r"(" + "|".join(re.escape(k) for k in sorted(aliases.keys(), key = len, reverse = True)) + ")"
             in_parts = re.split(split_pattern, text)
         else:
             aliases = {}
