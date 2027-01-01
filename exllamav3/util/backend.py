@@ -156,6 +156,9 @@ def auto_reconstruct_threshold(device, in_features: int, out_features: int, int8
     if isinstance(device, torch.device) and device.type != "cuda":
         return 128
     if ROCM:
+        # Strix Halo: reconstructed fp16 weights that outgrow the 32 MB system cache pay off later
+        if int8_prefill and in_features * out_features * 2 >= 32 << 20 and gfx_arch(device) == "gfx1151":
+            return 160
         return 64 if int8_prefill else 96
     cc = compute_capability(device)
     if cc < (8, 0):
@@ -171,6 +174,11 @@ def auto_reconstruct_threshold(device, in_features: int, out_features: int, int8
         return 128 if int8_prefill else 384
     # Hopper / Blackwell (sm_90+, e.g. RTX 5090 / RTX PRO 6000)
     return 128 if int8_prefill else (128 if l2_fit else 256)
+
+
+def int8_prefill_min_rows(device) -> int:
+    """Fewest rows for INT8 prefill. Strix Halo multiplies fp16 as fast as INT8, so INT8 only pays off in long passes"""
+    return 513 if gfx_arch(device) == "gfx1151" else 1
 
 
 def _sm75_switch(name: str, device) -> bool:

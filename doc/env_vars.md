@@ -488,7 +488,7 @@ Hadamard-rotated and per-row quantized to `int8` (fused directly into `silu_mul`
 `relu2_mul` on `GatedMLP` `down_proj` inputs), and the matmul runs on INT8 tensor cores (INT8
 WMMA on RDNA3/RDNA4). Layers above `EXL3_INT8_PREFILL_MAX_K` (e.g. `lm_head` at 6–8 bpw), legacy
 `mcg`/`3inst` tensors, `sm_75` (Turing) devices and ROCm targets other than gfx11/gfx12
-automatically fall back to the fp16 reconstruct path. On ROCm the fused MoE kernel's INT8 mainloop
+automatically fall back to the fp16 reconstruct path, as does Strix Halo up to 512 rows. On ROCm the fused MoE kernel's INT8 mainloop
 has its own switch, `EXL3_ROCM_MOE_INT8`.
 
 - `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
@@ -518,7 +518,8 @@ slices to bound the `int8` weight scratch buffer (and `int32` accumulator buffer
 Override the row-count threshold at or below which `LinearEXL3` uses the quantized `exl3_gemm` path
 instead of reconstructing weights (`reconstruct_hgemm` / INT8 prefill). By default, each layer
 selects its threshold from the GPU architecture, whether INT8 prefill is eligible, and whether the
-reconstructed weight matrix fits inside ~60% of L2 cache (ROCm: `64` INT8 / `96` FP16; CUDA
+reconstructed weight matrix fits inside ~60% of L2 cache (ROCm: `64` INT8 / `96` FP16, or `160` INT8 on Strix Halo
+from 32 MiB of FP16 weights; CUDA
 `sm_89`: `128`/`256` INT8, `128`/`512` FP16; CUDA `sm_80`–`sm_87`: `128` INT8 / `384` FP16; CUDA
 `sm_90+`: `128` INT8, `128`/`256` FP16; CUDA `< sm_80`: `256`).
 

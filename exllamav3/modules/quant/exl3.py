@@ -10,6 +10,7 @@ from ...util.backend import (
     auto_reconstruct_threshold as _backend_reconstruct_threshold,
     compute_capability,
     gfx_arch,
+    int8_prefill_min_rows,
 )
 import os
 from ...util import profile_opt
@@ -210,7 +211,7 @@ class LinearEXL3:
 
 
     def can_int8_prefill(self, rows: int, params: dict) -> bool:
-        if not self._int8_prefill_eligible():
+        if not self._int8_prefill_eligible() or rows < int8_prefill_min_rows(self.trellis.device):
             return False
         if "ovr" in params:
             ovr = params["ovr"]
@@ -271,7 +272,7 @@ class LinearEXL3:
         out_shape = shape[:-1] + (self.out_features,)
         x = x.view(rows, self.in_features)
 
-        if self._int8_prefill_eligible() and x.dtype == torch.half:
+        if x.dtype == torch.half and self._int8_prefill_eligible() and rows >= int8_prefill_min_rows(x.device):
             xc = x if x.is_contiguous() else x.contiguous()
             xq = g_tensor_cache.get_scratch(xc.device, rows * self.in_features, torch.int8, "int8_xq", rows).view(rows, self.in_features)
             row_scales = g_tensor_cache.get_scratch(xc.device, rows, torch.float32, "int8_rs", rows)

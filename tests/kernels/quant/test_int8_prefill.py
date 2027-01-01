@@ -209,7 +209,7 @@ def test_igemm_had_dequant_matches_reference(m, k, n, out_dtype, use_svh):
 ])
 def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_slice):
     torch.manual_seed(2026)
-    m, k, n = 192, 1024, 1536
+    m, k, n = 576, 1024, 1536
     trellis = _make_trellis(k, n, K)
     suh = (torch.randint(0, 2, (k,), device="cuda", dtype=torch.int8) * 2 - 1).half()
     svh = (torch.randint(0, 2, (n,), device="cuda", dtype=torch.int8) * 2 - 1).half()
