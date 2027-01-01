@@ -1504,7 +1504,7 @@ def draft_sample_topk(
     idx = torch.where(is_samp & (p_pick > 0.0), samp_idx, greedy_idx)
 
     ids = cands.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
-    conf = u.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    conf = max_u.squeeze(-1)
     if return_idx:
         return ids, conf, probs, idx
     return ids, conf, probs

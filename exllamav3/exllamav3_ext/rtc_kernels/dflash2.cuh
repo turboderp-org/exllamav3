@@ -234,7 +234,8 @@ void dflash2_selector_walk_rtc
             }
             s_pred = c_row[best];
             out[(i64) b * (rows + 1) + i + 1] = s_pred;
-            if (conf) conf[(i64) b * (rows + 1) + i + 1] = scores[best];
+            // Of the best candidate, drawn or not: a block cut by the score of the token drawn would favor high scores
+            if (conf) conf[(i64) b * (rows + 1) + i + 1] = max_s;
         }
         __syncthreads();
     }
