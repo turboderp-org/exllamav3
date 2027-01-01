@@ -218,7 +218,7 @@ void routing_gemv
     bool bsz1 = (R == 1);
 
 #if defined(USE_ROCM)
-    if (gate_t.has_value() && (!gate_i8.has_value() || R <= 3) &&
+    if (gate_t.has_value() && (!gate_i8.has_value() || R <= (routing_ahead_cols(k) ? RGEMV_ROWS_MAX : 3)) &&
         routing_gemv_rdna_try(hidden, gate_t.value(), scores, stream)) return;
 #else
     if (R <= 8 && gate_t.has_value() &&

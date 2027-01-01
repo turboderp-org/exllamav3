@@ -51,12 +51,14 @@ def test_half_rows(device):
     for hdim, E, K in [s for s in SHAPES if s[0] % 256 == 0]:
         cfg = make_cfg(hdim, E, K, device)
         gate_t = cfg.gate_tensor.T.contiguous()
+        gate_i8, gate_sb = torch.empty((2, E, hdim), dtype = torch.int8, device = device), torch.empty((E,), device = device)
+        ext.det_quant_weight(gate_t, gate_i8, gate_sb)
         x = torch.randn((8, hdim), device = device).half()
         def run(x):
             R = x.shape[0]
             scores = torch.empty((R, E), dtype = torch.half, device = device)
             sel, w = torch.empty((R, K), dtype = torch.long, device = device), torch.empty((R, K), dtype = torch.half, device = device)
-            ext.routing_std(x, cfg.gate_tensor, scores, sel, w, None, gate_t, None, None, None)
+            ext.routing_std(x, cfg.gate_tensor, scores, sel, w, None, gate_t, None, gate_i8, gate_sb)
             return scores
         single = torch.cat([run(r.contiguous()) for r in x.split(1)])
         for R in range(2, 9):
