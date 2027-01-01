@@ -16,7 +16,7 @@ import argparse, os, random, sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from exllamav3.model.config import Config
-from exllamav3.tokenizer.tokenizer import Tokenizer, _CHUNK_MIN_CHARS, _CHUNK_MAX, _CHUNK_TARGET_CHARS
+from exllamav3.tokenizer.tokenizer import Tokenizer, _CHUNK_MIN_CHARS, _CHUNK_TARGET_CHARS, _chunk_step
 
 # Whitespace runs to slide across the cut positions, the two repros' kinds first
 WHITESPACE = ["\n \n", "\n\t\n", "\n\n", "\r\n\r\n", "\n  \n", "\n \t \n", "\n\r\n", "\n\r \n", "\n\n\t",
@@ -44,7 +44,7 @@ def filler(rng: random.Random, chars: int) -> str:
 
 def cases(chars: int, rounds: int, rng: random.Random):
     """(name, text) with a whitespace run at each position the splitter can cut at: the splitter
-    looks for the first newline at or past `start + n // k`, so the no-tail cases put the run's
+    looks for the first newline at or past `start + _chunk_step(n)`, so the no-tail cases put the run's
     last newline exactly there, while the tailed cases put the run just past it, so the search
     lands on the run's first newline"""
     yield "issue599 space", "x" * 20_000 + "\n \n" + "y" * 19_997
@@ -53,9 +53,8 @@ def cases(chars: int, rounds: int, rng: random.Random):
         last_nl = len(ws) - 1 - ws[::-1].find("\n")
         for tail in ("", " and then a bit more text"):
             n = chars + len(ws) + len(tail)
-            k = min(_CHUNK_MAX, max(1, n // _CHUNK_TARGET_CHARS))
-            step, start = n // k, 0
-            for _ in range(k - 1):
+            step, start = _chunk_step(n), 0
+            for _ in range(n // step - 1):
                 p = start + step - last_nl
                 head = filler(rng, p)
                 rest = filler(rng, n - p - len(ws) - len(tail))

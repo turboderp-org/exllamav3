@@ -12,7 +12,7 @@ the whole group."""
 import pytest
 from tokenizers import Tokenizer as HFTokenizer, models, pre_tokenizers
 
-from exllamav3.tokenizer.tokenizer import (Tokenizer, _CHUNK_MIN_CHARS, _CHUNK_TARGET_CHARS, _cut_positions,
+from exllamav3.tokenizer.tokenizer import (Tokenizer, _CHUNK_MAX, _CHUNK_MIN_CHARS, _CHUNK_TARGET_CHARS, _cut_positions,
                                            _split_at)
 
 pytestmark = pytest.mark.nogpu
@@ -209,6 +209,37 @@ def test_long_encode_preserves_special_token_mode(tokenizer, special, whitespace
 
     assert first == second == expected
     assert tokenizer.tokenizer.encode_special_tokens == (not special)
+
+
+@pytest.mark.parametrize("special", [False, True])
+def test_growing_text_reuses_chunks(tokenizer, special):
+    """A longer text takes the ids of the chunks it shares with an earlier one from the cache, and they are its own"""
+    lines = "".join(f"text {i} {SPECIAL} text\n" for i in range(3 * _CHUNK_MIN_CHARS // 20))
+    tokenizer.encode(lines, encode_special_tokens = special)
+    before = dict(tokenizer.chunk_cache)
+    longer = lines + "text " * 500
+    ids = tokenizer.encode(longer, encode_special_tokens = special)[0].tolist()
+    tokenizer.tokenizer.encode_special_tokens = not special
+    assert ids == tokenizer.tokenizer.encode(longer, add_special_tokens = False).ids
+    chunks = tokenizer._chunks(longer)
+    if len(chunks) > 3:
+        assert sum(tokenizer._chunk_key(c) in before for c in chunks) >= len(chunks) - 2
+
+
+def test_cuts_stay_when_text_grows():
+    """Also past the length where the number of chunks is capped"""
+    line = "text " * 20 + "\n"
+    n = _CHUNK_TARGET_CHARS * _CHUNK_MAX // len(line)
+    for m in (n // 2, n + n // 10, n + n // 2):
+        cuts, longer = _cut_positions(line * m), _cut_positions(line * (m + 1000))
+        assert 1 < len(cuts) < _CHUNK_MAX and longer[:len(cuts)] == cuts
+
+
+def test_chunk_cache_limit(tokenizer, monkeypatch):
+    monkeypatch.setattr("exllamav3.tokenizer.tokenizer._CHUNK_CACHE_TOKENS", 20000)
+    for i in range(4):
+        tokenizer.encode(f"text {i}\n" * (_CHUNK_MIN_CHARS // 4))
+        assert sum(map(len, tokenizer.chunk_cache.values())) <= 20000
 
 
 # The run " \n \n" of this text starts at 8, its newlines end at 10, and it ends at 12, where the

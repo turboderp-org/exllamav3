@@ -1,7 +1,9 @@
 from __future__ import annotations
 import torch
 import numpy as np
-import os, re, threading
+import hashlib, os, re, threading
+from array import array
+from collections import OrderedDict
 from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
 from ..util.file import maybe_read_json
@@ -45,6 +47,17 @@ _CHUNK_MAX = 128
 # all whitespace on one side is not taken (see `_verified_cuts`). A backend with no pre-tokenizer, or a
 # Unigram one (its Viterbi spans the whole pre-token), keeps that risk on long unbroken runs of other text
 _CHUNK_WINDOW = 256
+# Tokens of chunks whose ids are kept, 4 bytes each: prompts often share most of their text with an earlier one, and the
+# ids of a chunk are its own
+_CHUNK_CACHE_TOKENS = 4 << 20
+
+
+def _chunk_step(n: int, target: int = _CHUNK_TARGET_CHARS, max_chunks: int = _CHUNK_MAX) -> int:
+    """Distance between the cuts of a text of `n` characters. It only ever doubles: one that follows `n` would move
+    every cut when a prompt grows, and none of its chunks would be found again"""
+    while n // target > max_chunks:
+        target *= 2
+    return target
 
 
 def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int = _CHUNK_MAX) -> list[list[int]]:
@@ -54,9 +67,8 @@ def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int
     tokenizers -- then where the run starts and where it ends. Text without a newline past a cut point
     simply runs on into the next chunk; which candidate of a group to take is `Tokenizer._verified_cuts`"""
     n = len(text)
-    k = min(max_chunks, max(1, n // target))
-    step, groups, start = n // k, [], 0
-    for _ in range(k - 1):
+    step, groups, start = _chunk_step(n, target, max_chunks), [], 0
+    for _ in range(n // step - 1):
         p = text.find("\n", start + step)
         if p < 0:
             break
@@ -424,6 +436,20 @@ class Tokenizer:
             return [text]
         return _split_at(text, self._verified_cuts(text, _cut_positions(text)))
 
+    @cached_property
+    def chunk_cache(self) -> OrderedDict[bytes, array]:
+        """Ids of chunks by _chunk_key, least recently used first"""
+        return OrderedDict()
+
+    @cached_property
+    def chunk_cache_lock(self):
+        return threading.Lock()
+
+    def _chunk_key(self, chunk: str) -> bytes:
+        """Of the text and the backend's special-token mode"""
+        mode = b"1" if self.tokenizer.encode_special_tokens else b"0"
+        return hashlib.blake2b(chunk.encode("utf-8", "surrogatepass"), digest_size = 16, key = mode).digest()
+
     def _encode_texts(self, texts: list[str]) -> list[list[int]]:
         """Backend encode of several texts (special-token mode already set on the backend). Long
         texts are cut at pre-token boundaries and everything goes through one batch call with the
@@ -433,15 +459,29 @@ class Tokenizer:
         if sum(len(t) for t in texts) < _CHUNK_MIN_CHARS or len(texts) == 1 and len(texts[0]) < _CHUNK_MIN_CHARS:
             return [self.tokenizer.encode(t, add_special_tokens = False).ids for t in texts]
         groups = [self._chunks(t) for t in texts]
-        flat = [c for g in groups for c in g]
-        with _parallel_backend():
-            encs = self.tokenizer.encode_batch_fast(flat, add_special_tokens = False)
-        out, i = [], 0
+        keys = {c: self._chunk_key(c) for g in groups for c in g if len(c) >= _CHUNK_TARGET_CHARS}
+        known = {}
+        with self.chunk_cache_lock:
+            for c, k in keys.items():
+                if k in self.chunk_cache:
+                    self.chunk_cache.move_to_end(k)
+                    known[c] = self.chunk_cache[k]
+        new = list(dict.fromkeys(c for g in groups for c in g if c not in known))
+        if new:
+            with _parallel_backend():
+                encs = self.tokenizer.encode_batch_fast(new, add_special_tokens = False)
+            known.update((c, e.ids) for c, e in zip(new, encs))
+            kept = {keys[c]: array("I", known[c]) for c in new if c in keys}
+            with self.chunk_cache_lock:
+                self.chunk_cache.update(kept)
+                total = sum(map(len, self.chunk_cache.values()))
+                while total > _CHUNK_CACHE_TOKENS:
+                    total -= len(self.chunk_cache.popitem(last = False)[1])
+        out = []
         for g in groups:
             ids = []
-            for _ in g:
-                ids += encs[i].ids
-                i += 1
+            for c in g:
+                ids.extend(known[c])
             out.append(ids)
         return out
 
