@@ -140,6 +140,7 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
+_ple_conv_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "256"))
 _ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
 
 
@@ -568,7 +569,7 @@ class PLELayer(Module):
             # refers to it), so neither a full-width delta nor a full-width sum exists. The
             # returned conv stream is the last slab's: its trailing columns are all the caller
             # keeps (state and history writes)
-            sub = _ple_sub_range if _ple_sub_range > 0 else seq
+            sub = _ple_conv_sub_range if _ple_conv_sub_range > 0 else seq
             slabs = [(0, seq)] if bsz > 1 or seq <= sub else [(t0, min(t0 + sub, seq)) for t0 in range(0, seq, sub)]
             cs = conv_state.contiguous() if conv_state is not None else None
             delta = None
