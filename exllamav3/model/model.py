@@ -509,6 +509,27 @@ class Model(Model_TPMixin, Model_LSMixin):
 
 
     @torch.inference_mode
+    def lm_head_topk(self, state: torch.Tensor, params: dict, k: int = 32) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """
+        Top-k logits and token IDs per position from a hidden state through this model's LM head.
+        Used by ZE drafter reweighting and best-first draft tree construction. Returns None
+        in tensor-parallel mode (caller falls back to greedy lm_head_argmax).
+        """
+        if self.loaded_tp:
+            return None
+        lm = self.modules[self.logit_layer_idx]
+        logits = lm.forward(lm.prepare_for_device(state, params), params)
+        vlim = params.get("vocab_limit") or getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)
+        logits = logits[..., :vlim]
+        suppress = params.get("suppress_token_id")
+        if suppress is not None and suppress < logits.shape[-1]:
+            logits[..., suppress] = float("-inf")
+        k = min(k, logits.shape[-1])
+        vals, ids = torch.topk(logits, k, dim = -1)
+        return vals, ids
+
+
+    @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None):
         """
         Run a normal model forward pass for generation or verification.

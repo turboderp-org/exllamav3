@@ -440,6 +440,60 @@ class DFlash2Model(Model):
         return out
 
 
+    def sample_topk_from_state(
+        self,
+        state: torch.Tensor,
+        params: dict,
+        k: int = 32,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Top-k drafter logits and token IDs per position for ZE reweighting & draft trees."""
+        target = self.attached_model()
+        lm = target.modules[target.logit_layer_idx] if getattr(target, "modules", None) else None
+        cap = self.config.final_logit_softcapping or 0.0
+        scale = float(getattr(self.config, "output_multiplier", 1.0) or 1.0)
+        if getattr(lm, "pre_scale", 1.0) != 1.0:
+            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
+        elif cap > 0.0:
+            head_params = {"head_raw_logits": True}
+        else:
+            head_params = {}
+        if target.loaded_tp:
+            vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
+            staged = target.tp_producer.send(state.half())
+            vals, ids = target.tp_dispatch_lm_head_topk(
+                (staged, head_params), k,
+                scale = scale, softcap = cap, vocab_size = vocab_size,
+            )
+            return vals.float(), ids
+        lm_params = dict(params, **head_params) if head_params else params
+        sel = getattr(self, "selector", None)
+        from ..ext import exllamav3_ext as ext
+        if sel is not None and ext.HAS_DFLASH2 and state.is_cuda and k in (8, 16, 32):
+            logits = lm.forward(lm.prepare_for_device(state.half(), lm_params), lm_params)
+            if logits.is_cuda and logits.stride(-1) == 1:
+                vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
+                bsz, rows = logits.shape[:2]
+                tbuf = getattr(sel, "_topk_bufs", None)
+                key = (bsz, rows, k, logits.device)
+                if tbuf is None or tbuf[0] != key:
+                    vals = torch.empty((bsz, rows, k), dtype = torch.float, device = logits.device)
+                    ids = torch.empty((bsz, rows, k), dtype = torch.long, device = logits.device)
+                    sel._topk_bufs = (key, vals, ids)
+                else:
+                    _, vals, ids = tbuf
+                ext.dflash2_topk(logits, vocab_size, scale, cap, vals, ids)
+                return vals, ids
+        res = target.lm_head_topk(state.half(), lm_params, k = k)
+        if res is None:
+            return None
+        vals, ids = res[0].float(), res[1]
+        if scale != 1.0:
+            vals = vals * scale
+        if cap > 0.0:
+            vals = torch.tanh(vals / cap) * cap
+        return vals, ids
+
+
     @staticmethod
     def _cap_conf(confidence: torch.Tensor | None, cap: float) -> torch.Tensor | None:
         # The winning scores in the trained (softcapped) scale when the walk ran on uncapped logits

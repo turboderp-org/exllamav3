@@ -1,7 +1,7 @@
 // Runtime-compiled (NVRTC / hipRTC) generator cache, penalty, and basic/gumbel sampling kernels.
 // Replaces generator/{cache,dry,rep_pen,gumbel,sampling_basic,sampling_extra}.cu.
 //
-// Selected via -DKERNEL_KIND=<0..12>:
+// Selected via -DKERNEL_KIND=<0..14>:
 //   0:  cache_rotate_rtc              (K_ELEM_BYTES in {1, 2, 4, 8, 16})
 //   1:  dspark_write_rows_rtc
 //   2:  paged_kv_update_vec8_rtc
@@ -15,6 +15,8 @@
 //   10: gumbel_sample_rtc
 //   11: adaptivep_gumbel_noise_f32_rtc
 //   12: top_n_sigma_rtc               (K_FP16 in {0, 1})
+//   13: paged_kv_compact_rtc
+//   14: curand_tape_uniforms_rtc
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -817,6 +819,81 @@ void top_n_sigma_rtc
         float x = tns_load(in, row_off + (u64) i);
         out[row_off + (u64) i] = (x < thresh) ? -RTC_INF : x;
     }
+}
+
+// ============================================================================================
+// KERNEL_KIND 13: paged_kv_compact_rtc (in-place compaction of accepted tree KV rows)
+// ============================================================================================
+
+#elif KERNEL_KIND == 13
+
+// Compact accepted tree KV rows in-place into [base_pos .. base_pos + L - 1].
+// Caller invariant: src_indices must satisfy src_indices[k] >= k (strictly increasing
+// tree preorder), so the forward k = 0..L-1 loop never overwrites an unread source row.
+extern "C" __global__ __launch_bounds__(256)
+void paged_kv_compact_rtc
+(
+    u32* __restrict__ k_cache,
+    u32* __restrict__ v_cache,
+    const i32* __restrict__ block_table,
+    const i32* __restrict__ src_indices,
+    const i64 base_pos,
+    const int L,
+    const int page_size,
+    const i64 row_u32,
+    const int bt_len
+)
+{
+    i64 col = (i64) blockIdx.x * (i64) blockDim.x + (i64) threadIdx.x;
+    if (col >= row_u32) return;
+
+    for (int k = 0; k < L; ++k)
+    {
+        int src_off = src_indices[k];
+        if (src_off <= k) continue;
+
+        i64 src_pos = base_pos + src_off;
+        i64 dst_pos = base_pos + k;
+
+        int src_pg_idx = (int) (src_pos / page_size);
+        int src_pg_off = (int) (src_pos % page_size);
+        int dst_pg_idx = (int) (dst_pos / page_size);
+        int dst_pg_off = (int) (dst_pos % page_size);
+
+        if (src_pg_idx < 0 || src_pg_idx >= bt_len || dst_pg_idx < 0 || dst_pg_idx >= bt_len) continue;
+        i64 src_phys = (i64) block_table[src_pg_idx] * page_size + src_pg_off;
+        i64 dst_phys = (i64) block_table[dst_pg_idx] * page_size + dst_pg_off;
+
+        k_cache[dst_phys * row_u32 + col] = k_cache[src_phys * row_u32 + col];
+        if (v_cache != nullptr)
+            v_cache[dst_phys * row_u32 + col] = v_cache[src_phys * row_u32 + col];
+    }
+}
+
+// ============================================================================================
+// KERNEL_KIND 14: curand_tape_uniforms_rtc (matches Philox stream of sampling_fused / gumbel)
+// ============================================================================================
+
+#elif KERNEL_KIND == 14
+
+extern "C" __global__ __launch_bounds__(1024)
+void curand_tape_uniforms_rtc
+(
+    const i64* __restrict__ rand_u32,
+    const i64* __restrict__ token_ids,
+    float* __restrict__ out,
+    const int P,
+    const int K
+)
+{
+    int idx = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    int total = P * K;
+    if (idx >= total) return;
+    int p = idx / K;
+    u32 seed = (u32) rand_u32[p];
+    u64 tok = (u64) token_ids[idx];
+    float u = rtc_fminf(rtc_philox_uniform1((u64) seed, tok), 0.99999994f);
+    out[idx] = rtc_fmaxf(u, 1e-20f);
 }
 
 #else

@@ -380,6 +380,15 @@ class DFlashModel(Model):
         return self.attached_model().lm_head_argmax(state, params)
 
 
+    def sample_topk_from_state(
+        self,
+        state: torch.Tensor,
+        params: dict,
+        k: int = 32,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return self.attached_model().lm_head_topk(state, params, k = k)
+
+
     def default_load_shape_dtype(self, chunk_size):
         return (1, 1), torch.long
 

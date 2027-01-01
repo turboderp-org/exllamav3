@@ -26,3 +26,12 @@ void dspark_write_rows
     const at::Tensor& block_table,
     const at::Tensor& cache_seqlens
 );
+
+void paged_kv_compact
+(
+    at::Tensor& k_cache,
+    at::Tensor& v_cache,
+    const at::Tensor& block_table,
+    int64_t base_pos,
+    const at::Tensor& src_indices
+);

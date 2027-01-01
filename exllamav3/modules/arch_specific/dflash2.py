@@ -456,6 +456,34 @@ class DFlash2Selector(Module):
         return self._walk_torch(unary.float(), cands_c, gate.float(), anchor_ids, return_confidence, draft_sample)
 
 
+    def score_tree_lattice(
+        self,
+        state_steps: torch.Tensor,  # (W, hidden) post-norm draft hidden states
+        unary_vals: torch.Tensor,   # (W, K) unary scores
+        unary_ids: torch.Tensor,    # (W, K) candidate token IDs
+        anchor_id: torch.Tensor | int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Batched pairwise selector lattice for ZE draft-tree construction in one GPU pass.
+        Returns (corr_0 [K], corr_rest [W-1, K, K] or None) on self.device."""
+        dev = self.device or state_steps.device
+        st = state_steps.to(dev) if state_steps.device != dev else state_steps
+        vals = unary_vals.to(dev).float()
+        ids = unary_ids.to(dev).long()
+        gates = self.hidden_proj.forward(st.half().contiguous(), params = {}).float()  # (W, rank)
+        bg = F.embedding(ids, self.succ_codebook).float() * gates.unsqueeze(1)          # (W, K, rank)
+        if isinstance(anchor_id, torch.Tensor):
+            a_t = anchor_id.to(device = dev, dtype = torch.long, non_blocking = anchor_id.is_pinned()).reshape(1)
+        else:
+            a_t = torch.tensor([anchor_id], dtype = torch.long, device = dev)
+        a0 = F.embedding(a_t, self.pred_codebook).float()[0]
+        corr_0 = vals[0] + torch.matmul(bg[0], a0)                                      # (K,)
+        if vals.shape[0] <= 1:
+            return corr_0, None
+        a_prev = F.embedding(ids[:-1], self.pred_codebook).float()                      # (W-1, K, rank)
+        corr_rest = vals[1:].unsqueeze(1) + torch.bmm(a_prev, bg[1:].transpose(1, 2))   # (W-1, K, K)
+        return corr_0, corr_rest
+
+
     def _walk_torch(self, unary, cands, gate, anchor_ids, return_confidence, draft_sample = None):
         pred = anchor_ids
         path = [pred]

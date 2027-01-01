@@ -438,6 +438,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("cache_rotate", &cache_rotate, "cache_rotate");
     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
     m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");
+    m.def("paged_kv_compact", &paged_kv_compact, "paged_kv_compact");
+    m.def("curand_tape_uniforms", &curand_tape_uniforms, "curand_tape_uniforms");
 
     m.def("partial_strings_match", &partial_strings_match, "partial_strings_match");
     m.def("generator_stage_decode", &generator_stage_decode, "generator_stage_decode");

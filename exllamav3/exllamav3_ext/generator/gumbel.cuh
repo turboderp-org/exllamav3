@@ -22,3 +22,9 @@ void gumbel_noise_log
     at::Tensor& logits,
     uint32_t random
 );
+
+at::Tensor curand_tape_uniforms
+(
+    const at::Tensor& rand_u32,
+    const at::Tensor& token_ids
+);
