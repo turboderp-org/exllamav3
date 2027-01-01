@@ -223,28 +223,28 @@ class Embedding(Module):
             if any(ie.deepstack_embeddings is not None for ie in indexed_emb) and indexed_act:
                 assert all(ie.deepstack_embeddings is not None for ie in indexed_emb)
                 num_layers = len(indexed_emb[0].deepstack_embeddings)
-                assert all(num_layers == len(ie.deepstack_embeddings) is not None for ie in indexed_emb)
+                assert all(num_layers == len(ie.deepstack_embeddings) for ie in indexed_emb)
                 deepstack_emb = [torch.zeros_like(combined_emb) for _ in range(num_layers)]
             else:
                 deepstack_emb = None
 
-            # Insert standard embeddings
+            # Insert standard embeddings (matching the standard path's scaling and dtype order)
             if standard_mask.any():
                 for i in range(bsz):
                     standard_ids_row = input_ids[i][standard_mask[i]]
                     if isinstance(self.embedding, TableEmbedding):
                         standard_emb_row = self.embedding.forward(standard_ids_row, out_dtype = out_dtype)
                     else:
-                        standard_emb_row = self.embedding(standard_ids_row)
-                    combined_emb[i][standard_mask[i]] = standard_emb_row.to(out_dtype)
-
-            # Only normalize standard embeddings
-            if self.normalize:
-                combined_emb *= combined_emb.shape[-1] ** 0.5
-
-            # Also only scale standard embeddings
-            if self.multiplier != 1.0:
-                combined_emb *= self.multiplier
+                        w_dev = self.embedding.weight.device
+                        standard_emb_row = self.embedding.forward(
+                            standard_ids_row if standard_ids_row.device == w_dev else standard_ids_row.to(w_dev)
+                        )
+                    if self.multiplier != 1.0:
+                        standard_emb_row = standard_emb_row * self.multiplier
+                    standard_emb_row = to2(standard_emb_row, out_dtype, self.out_dtype)
+                    if self.normalize:
+                        standard_emb_row = standard_emb_row * (standard_emb_row.shape[-1] ** 0.5)
+                    combined_emb[i][standard_mask[i]] = standard_emb_row.to(combined_emb.device, out_dtype)
 
             # Insert indexed embeddings
             for im, ie, act in zip(indexed_masks, indexed_emb, indexed_act):
