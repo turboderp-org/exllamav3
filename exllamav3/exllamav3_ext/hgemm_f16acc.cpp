@@ -7,6 +7,7 @@
 #include <ATen/Functions.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,10 +27,11 @@ namespace f16acc
 constexpr int BM = 128, BN = 128, BK = 64;
 constexpr int MIN_ROWS = 384;
 
-// Per-device decision: -1 unknown, 0 off, 1 on
-static int g_enabled[MAX_DEVICES];
-static bool g_init = false;
-static std::mutex g_mutex;
+// Per-device decision: -1 unknown, 0 off, 1 on. Atomic (no mutex held across probe_ms /
+// rtc_get_or_compile, which re-enters Python and would AB-BA deadlock with the GIL when
+// multiple worker threads probe concurrently).
+static std::atomic<int> g_enabled[MAX_DEVICES];
+static std::once_flag g_init_once;
 
 static float probe_ms(int device, bool f16, int blocks, int iters, float* sink, cudaStream_t stream)
 {
@@ -70,14 +72,13 @@ static float probe_ms(int device, bool f16, int blocks, int iters, float* sink, 
 
 bool enabled(int device)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_init)
-    {
-        for (int i = 0; i < MAX_DEVICES; ++i) g_enabled[i] = -1;
-        g_init = true;
-    }
+    std::call_once(g_init_once, []() {
+        for (int i = 0; i < MAX_DEVICES; ++i)
+            g_enabled[i].store(-1, std::memory_order_relaxed);
+    });
     if (device < 0 || device >= MAX_DEVICES) return false;
-    if (g_enabled[device] >= 0) return g_enabled[device] == 1;
+    int cached = g_enabled[device].load(std::memory_order_acquire);
+    if (cached >= 0) return cached == 1;
 
     int on = 0;
     const char* env = std::getenv("EXL3_HGEMM_F16ACC");
@@ -99,7 +100,7 @@ bool enabled(int device)
         exl3_gpu_free(sink);
         on = (t32 > 0.0f && t16 > 0.0f && t32 / t16 >= 1.5f) ? 1 : 0;
     }
-    g_enabled[device] = on;
+    g_enabled[device].store(on, std::memory_order_release);
     return on == 1;
 }
 
