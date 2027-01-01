@@ -1469,27 +1469,43 @@ void moe_split_collect_add_vec4_rtc
     const int total4,
     const int h4,
     const int ho4,
-    const int slot_idx
+    const int slot_idx,
+    const int num_workers,
+    const u64 worker_stride4,
+    const int accumulate
 )
 {
-    if (dev_count[slot_idx] == 0) return;
+    if (dev_count && dev_count[slot_idx] == 0) return;
     const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (i >= total4) return;
     const int row = i / h4;
     const int c = i - row * h4;
-    const float4* src = h_out + (u64) row * (u64) ho4 + (u64) c;
-    float4 v;
+    const u64 elem_off = (u64) row * (u64) ho4 + (u64) c;
+    float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int w = 0; w < num_workers; ++w)
+    {
+        const float4* src = h_out + (u64) w * worker_stride4 + elem_off;
+        float4 v;
 #if !RTC_ROCM
-    asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(src));
+        asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                     : "l"(src));
 #else
-    const volatile float* vf = (const volatile float*) src;
-    v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
+        const volatile float* vf = (const volatile float*) src;
+        v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
 #endif
-    float4 dst = final_out[i];
-    dst.x += v.x; dst.y += v.y; dst.z += v.z; dst.w += v.w;
-    final_out[i] = dst;
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    if (accumulate)
+    {
+        float4 dst = final_out[i];
+        dst.x += acc.x; dst.y += acc.y; dst.z += acc.z; dst.w += acc.w;
+        final_out[i] = dst;
+    }
+    else
+    {
+        final_out[i] = acc;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,16 +1522,26 @@ void moe_split_collect_add_rtc
     const int total,
     const int h_,
     const int ho,
-    const int slot_idx
+    const int slot_idx,
+    const int num_workers,
+    const u64 worker_stride_f,
+    const int accumulate
 )
 {
-    if (dev_count[slot_idx] == 0) return;
+    if (dev_count && dev_count[slot_idx] == 0) return;
     const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (i >= total) return;
     const int row = i / h_;
     const int c = i - row * h_;
-    const volatile float* vo = h_out;
-    final_out[i] += vo[row * ho + c];
+    const u64 elem_off = (u64) row * (u64) ho + (u64) c;
+    float acc = 0.0f;
+    for (int w = 0; w < num_workers; ++w)
+    {
+        const volatile float* vo = h_out + (u64) w * worker_stride_f;
+        acc += vo[elem_off];
+    }
+    if (accumulate) final_out[i] += acc;
+    else final_out[i] = acc;
 }
 
 // ---------------------------------------------------------------------------

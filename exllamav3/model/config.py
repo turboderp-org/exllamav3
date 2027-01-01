@@ -64,6 +64,9 @@ class InferParams:
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None
         self.draft_moe_cpu_threads = None
+        # Experimental (Linux): multi-NUMA tensor-parallel CPU MoE offload ('all', '0,1', or
+        # 'faux:N' to simulate N virtual nodes on one CPU). Unset keeps the single-worker path.
+        self.moe_cpu_numa_nodes = os.environ.get("EXL3_MOE_CPU_NUMA_NODES") or None
         # Store the vision component's linear-layer weights (fp16 weight or EXL3 trellis) in
         # pinned host memory instead of VRAM, computing straight from a zero-copy device alias.
         # Set before loading the vision component

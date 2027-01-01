@@ -11,6 +11,7 @@
 //     5 = dequant_blocks_rtc        (K_FMT, K_SCALE_E8M0, K_HAS_SCALE, K_SRC_T)
 //     6 = hgemm_narrow_partial_rtc  ()
 //     7 = hgemm_narrow_reduce_rtc   (K_FP32)
+//     8 = moe_unswizzle_nsplit_rtc  (K_Q)
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -202,39 +203,44 @@ void histogram_rtc
 }
 
 // ============================================================================================
-// KERNEL_KIND 4: moe_unswizzle_rtc
+// KERNEL_KIND 4 & 8: moe_unswizzle_rtc / moe_unswizzle_nsplit_rtc
 // ============================================================================================
 
-#elif KERNEL_KIND == 4
+#elif KERNEL_KIND == 4 || KERNEL_KIND == 8
+
+constexpr int MOE_NSPLIT_MAX_WORKERS = 8;
+
+struct NsplitDesc
+{
+    int num_workers;
+    int split_along_k;
+    u64 w_base_b[MOE_NSPLIT_MAX_WORKERS];
+    u64 w_expert_stride_b[MOE_NSPLIT_MAX_WORKERS];
+    u64 w_proj_off_b[MOE_NSPLIT_MAX_WORKERS];
+    int w_tile_start[MOE_NSPLIT_MAX_WORKERS];
+    int w_tile_count[MOE_NSPLIT_MAX_WORKERS];
+};
 
 template <int Q>
-RTC_INLINE void moe_unswizzle_body
+RTC_INLINE void moe_unswizzle_restore_run
 (
-    const u8* __restrict__ src,
-    u8* __restrict__ dst,
-    const u64 expert_stride_b,
-    const u64 proj_off_b,
+    const u8* __restrict__ src_base,
+    uint4* __restrict__ d,
+    const int kt,
+    const int r,
     const int tiles_k,
     const int tiles_n,
-    const int runtime_tile_b,
-    const int runtime_group,
-    const int runtime_planar
+    const int tile_b,
+    const int group,
+    const int planar
 )
 {
     constexpr int NUM_THREADS = 128;
-    const int tile_b = Q ? 16 * Q : runtime_tile_b;
-    const int group = Q ? 2 : runtime_group;
-    const int planar = Q ? 1 : runtime_planar;
-    const int runs = tiles_n / 8;
-    const int kt = (int) blockIdx.x / runs;
-    const int r = (int) blockIdx.x % runs;
-    const u64 base = (u64) blockIdx.y * expert_stride_b + proj_off_b;
-    const u64 run_off = base + ((u64) kt * (u64) tiles_n + (u64) r * 8u) * (u64) tile_b;
-    const u64 run_b = (u64) 8 * (u64) tile_b;
-    uint4* d = reinterpret_cast<uint4*>(dst + run_off);
     if (!group)
     {
-        const uint4* s = reinterpret_cast<const uint4*>(src + run_off);
+        const u64 src_off = ((u64) kt * (u64) tiles_n + (u64) r * 8u) * (u64) tile_b;
+        const u64 run_b = (u64) 8 * (u64) tile_b;
+        const uint4* s = reinterpret_cast<const uint4*>(src_base + src_off);
         for (int i = threadIdx.x; i < (int) (run_b / 16u); i += NUM_THREADS)
             d[i] = s[i];
         return;
@@ -254,8 +260,8 @@ RTC_INLINE void moe_unswizzle_body
             RTC_UNROLL
             for (int s = 0; s < 4; ++s)
             {
-                const u64 sub_src = base + ((u64) (r * 4 + s) * (u64) tiles_k + (u64) kt) * sub_b;
-                const u32* ss = reinterpret_cast<const u32*>(src + sub_src);
+                const u64 sub_src = ((u64) (r * 4 + s) * (u64) tiles_k + (u64) kt) * sub_b;
+                const u32* ss = reinterpret_cast<const u32*>(src_base + sub_src);
                 u32* dd = reinterpret_cast<u32*>(d + (u64) s * (sub_b / 16u));
                 dd[i] = ss[src_idx];
             }
@@ -266,11 +272,11 @@ RTC_INLINE void moe_unswizzle_body
     {
         for (int s = 0; s < 8 / group; ++s)
         {
-            const u64 sub_src = base + ((u64) (r * (8 / group) + s) * (u64) tiles_k + (u64) kt) * sub_b;
+            const u64 sub_src = ((u64) (r * (8 / group) + s) * (u64) tiles_k + (u64) kt) * sub_b;
             uint4* sd = d + (u64) s * (sub_b / 16u);
             if (!planar)
             {
-                const uint4* ss = reinterpret_cast<const uint4*>(src + sub_src);
+                const uint4* ss = reinterpret_cast<const uint4*>(src_base + sub_src);
                 for (int i = threadIdx.x; i < (int) (sub_b / 16u); i += NUM_THREADS)
                     sd[i] = ss[i];
                 continue;
@@ -279,7 +285,7 @@ RTC_INLINE void moe_unswizzle_body
             {
                 const int q = Q ? Q : tile_b / 16;
                 const int wd = tile_b / 4;
-                const u32* ss = reinterpret_cast<const u32*>(src + sub_src);
+                const u32* ss = reinterpret_cast<const u32*>(src_base + sub_src);
                 u32* dd = reinterpret_cast<u32*>(sd);
                 for (int i = threadIdx.x; i < (int) (sub_b / 4u); i += NUM_THREADS)
                 {
@@ -297,7 +303,7 @@ RTC_INLINE void moe_unswizzle_body
             }
             const int bits = tile_b / 32;
             const int wd = tile_b / 4;
-            const u32* ss = reinterpret_cast<const u32*>(src + sub_src);
+            const u32* ss = reinterpret_cast<const u32*>(src_base + sub_src);
             u32* dd = reinterpret_cast<u32*>(sd);
             for (int i = threadIdx.x; i < (int) (sub_b / 4u); i += NUM_THREADS)
             {
@@ -307,6 +313,8 @@ RTC_INLINE void moe_unswizzle_body
         }
     }
 }
+
+#if KERNEL_KIND == 4
 
 extern "C" __global__ __launch_bounds__(128)
 void moe_unswizzle_rtc
@@ -322,10 +330,60 @@ void moe_unswizzle_rtc
     const int runtime_planar
 )
 {
-    moe_unswizzle_body<K_Q>(
-        src, dst, expert_stride_b, proj_off_b, tiles_k, tiles_n,
-        runtime_tile_b, runtime_group, runtime_planar);
+    constexpr int Q = K_Q;
+    const int tile_b = Q ? 16 * Q : runtime_tile_b;
+    const int group = Q ? 2 : runtime_group;
+    const int planar = Q ? 1 : runtime_planar;
+    const int runs = tiles_n / 8;
+    const int kt = (int) blockIdx.x / runs;
+    const int r = (int) blockIdx.x % runs;
+    const u64 base = (u64) blockIdx.y * expert_stride_b + proj_off_b;
+    const u64 run_off = base + ((u64) kt * (u64) tiles_n + (u64) r * 8u) * (u64) tile_b;
+    uint4* d = reinterpret_cast<uint4*>(dst + run_off);
+    moe_unswizzle_restore_run<Q>(src + base, d, kt, r, tiles_k, tiles_n, tile_b, group, planar);
 }
+
+#else // KERNEL_KIND == 8
+
+extern "C" __global__ __launch_bounds__(128)
+void moe_unswizzle_nsplit_rtc
+(
+    const u8* __restrict__ src,
+    u8* __restrict__ dst,
+    const u64 dst_expert_stride_b,
+    const u64 dst_proj_off_b,
+    const int tiles_k,
+    const int tiles_n,
+    const int runtime_tile_b,
+    const int runtime_group,
+    const int runtime_planar,
+    const NsplitDesc desc
+)
+{
+    constexpr int Q = K_Q;
+    const int tile_b = Q ? 16 * Q : runtime_tile_b;
+    const int group = Q ? 2 : runtime_group;
+    const int planar = Q ? 1 : runtime_planar;
+    const int runs = tiles_n / 8;
+    const int kt = (int) blockIdx.x / runs;
+    const int r = (int) blockIdx.x % runs;
+    const int coord = desc.split_along_k ? kt : (r * 8);
+    int w = 0;
+    for (int i = 0; i < desc.num_workers; ++i)
+    {
+        if (coord < desc.w_tile_start[i] + desc.w_tile_count[i]) { w = i; break; }
+    }
+    const u64 src_base = desc.w_base_b[w] + (u64) blockIdx.y * desc.w_expert_stride_b[w] + desc.w_proj_off_b[w];
+    const u64 dst_base = (u64) blockIdx.y * dst_expert_stride_b + dst_proj_off_b;
+    const u64 run_off = dst_base + ((u64) kt * (u64) tiles_n + (u64) r * 8u) * (u64) tile_b;
+    uint4* d = reinterpret_cast<uint4*>(dst + run_off);
+    if (desc.split_along_k)
+        moe_unswizzle_restore_run<Q>(src + src_base, d, kt - desc.w_tile_start[w], r, desc.w_tile_count[w], tiles_n, tile_b, group, planar);
+    else
+        moe_unswizzle_restore_run<Q>(src + src_base, d, kt, r - (desc.w_tile_start[w] >> 3), tiles_k, desc.w_tile_count[w], tile_b, group, planar);
+}
+
+#endif
 
 // ============================================================================================
 // KERNEL_KIND 5: dequant_blocks_rtc

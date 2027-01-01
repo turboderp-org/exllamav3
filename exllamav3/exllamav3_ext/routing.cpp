@@ -753,16 +753,27 @@ void moe_split_collect_add
 (
     at::Tensor final_out,
     int64_t h_out_ptr,
-    const at::Tensor& dev_count,
+    const c10::optional<at::Tensor>& dev_count,
     const int64_t slot_idx,
-    const int64_t ho
+    const int64_t ho,
+    const int64_t num_workers,
+    const int64_t worker_stride_b,
+    const bool accumulate
 )
 {
     const Exl3DeviceGuard device_guard(final_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK_DTYPE(final_out, kFloat);
-    TORCH_CHECK_DTYPE(dev_count, kInt);
     TORCH_CHECK(final_out.is_contiguous(), "moe_split_collect_add: output must be contiguous");
+    TORCH_CHECK(num_workers >= 1, "moe_split_collect_add: num_workers must be >= 1");
+    TORCH_CHECK(num_workers == 1 || (worker_stride_b > 0 && (worker_stride_b & 3) == 0),
+                "moe_split_collect_add: worker_stride_b must be positive and 4-byte aligned");
+    const void* dc_ptr = nullptr;
+    if (dev_count.has_value() && dev_count->defined())
+    {
+        TORCH_CHECK_DTYPE(*dev_count, kInt);
+        dc_ptr = dev_count->data_ptr();
+    }
     int rows = (int) final_out.size(0);
     int h_ = (int) final_out.size(1);
     int total = rows * h_;
@@ -770,10 +781,12 @@ void moe_split_collect_add
 
     void* out_p = final_out.data_ptr();
     const void* hout_p = reinterpret_cast<const void*>(h_out_ptr);
-    const void* dc_ptr = dev_count.data_ptr();
     int slot_i = (int) slot_idx;
+    int nw_i = (int) num_workers;
+    int acc_i = accumulate ? 1 : 0;
 
     const bool can_vec4 = ((h_ & 3) == 0) && ((ho & 3) == 0) &&
+                          (num_workers == 1 || (worker_stride_b & 15) == 0) &&
                           (((reinterpret_cast<uintptr_t>(out_p) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0);
     if (can_vec4)
     {
@@ -790,7 +803,8 @@ void moe_split_collect_add
         int total4 = total >> 2;
         int h4 = h_ >> 2;
         int ho4 = (int) (ho >> 2);
-        void* args[] = { &out_p, &hout_p, &dc_ptr, &total4, &h4, &ho4, &slot_i };
+        uint64_t ws4 = (uint64_t) (worker_stride_b >> 4);
+        void* args[] = { &out_p, &hout_p, &dc_ptr, &total4, &h4, &ho4, &slot_i, &nw_i, &ws4, &acc_i };
         kern->launch(CEIL_DIVIDE(total4, 256), 1, 1, args, stream);
     }
     else
@@ -806,7 +820,8 @@ void moe_split_collect_add
             0
         );
         int ho_i = (int) ho;
-        void* args[] = { &out_p, &hout_p, &dc_ptr, &total, &h_, &ho_i, &slot_i };
+        uint64_t wsf = (uint64_t) (worker_stride_b >> 2);
+        void* args[] = { &out_p, &hout_p, &dc_ptr, &total, &h_, &ho_i, &slot_i, &nw_i, &wsf, &acc_i };
         kern->launch(CEIL_DIVIDE(total, 256), 1, 1, args, stream);
     }
 }
