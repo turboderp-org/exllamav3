@@ -643,6 +643,7 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
     from exllamav3.modules.quant.fp16 import LinearFP16
     from exllamav3.modules.attention_fn import bc_attn as bc_mod
     from exllamav3.cache import CacheLayer_fp16, CacheLayer_quant
+    from testlib.compare import assert_rel_close
     from testlib.exl3 import rand_scale, rand_trellis
 
     # Non-power-of-two hidden_size (384 = 3 * 128) exercises masked _dsa_layernorm_kernel
@@ -755,7 +756,7 @@ def test_nemochonk_dsa_bc_attn_and_hot_cache(quant, sysmem, device):
                     "cache": layer_ref, "block_table": bt,
                     "cache_seqlens": seqlens.clone(), "attn_mode": "flash_attn", "position": int(seqlens[0]),
                 })
-                torch.testing.assert_close(y_bc.float(), y_ref.float(), rtol = 1e-2, atol = 1e-2)
+                assert_rel_close(y_bc, y_ref, 5e-3)
                 seqlens += q_len
 
         if layer_bc.hot is not None:
