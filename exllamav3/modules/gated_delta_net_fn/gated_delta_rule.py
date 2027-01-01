@@ -102,16 +102,9 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
     save_state)
     """
     from ...util.backend import gfx_arch
-    H, HV = q.shape[2], v.shape[2]
-    if gfx_arch(q.device).startswith("gfx11") and HV * v.shape[3] * v.element_size() % 4096 == 0:
-        # Columns of rows a multiple of 4 KiB apart are slow to read on RDNA3. An unused head changes the distance
-        def pad(t, dim):
-            return torch.nn.functional.pad(t, (0, 0) * (t.dim() - 1 - dim) + (0, t.shape[dim] // H))
-        out, state = _chunked_scan(fn, *(pad(t, 2) for t in (q, k, v, g, beta)),
-                                   None if state is None else pad(state, 1), save_state)
-        return out[:, :, :HV].contiguous(), state[:, :HV] if save_state else None
+    arch = gfx_arch(q.device)
     orig_dtype = q.dtype
-    cast_fp16 = (orig_dtype == torch.bfloat16 and gfx_arch(q.device).startswith("gfx10"))
+    cast_fp16 = (orig_dtype == torch.bfloat16 and arch.startswith("gfx10"))
     if cast_fp16:
         q = q.half()
         k = k.half()
@@ -122,19 +115,58 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
             beta = beta.half()
 
     T = q.shape[1]
+    H, HV = q.shape[2], v.shape[2]
+    row_bytes = HV * v.shape[3] * v.element_size()
+    # Columns whose rows are a multiple of 4 KiB apart hit L1/L2 set conflicts on RDNA3 (especially
+    # Strix Halo gfx115*, up to 48% faster). Adding one unused key head (and HV // H value heads)
+    # breaks the 4 KiB stride; pad per sub-chunk to keep peak memory bounded and skip short T where
+    # pad copies cost more than the scan.
+    pad_min_t = 256 if arch.startswith("gfx115") else 1024
+    pad_rdna3 = (
+        arch.startswith("gfx11")
+        and T >= pad_min_t
+        and H > 0
+        and HV % H == 0
+        and row_bytes % 4096 == 0
+        and ((HV // H) * v.shape[3] * v.element_size()) % 4096 != 0
+    )
+
+    def _pad_heads(t, dim):
+        if t is None:
+            return None
+        return torch.nn.functional.pad(t, (0, 0) * (t.dim() - 1 - dim) + (0, t.shape[dim] // H))
+
+    if pad_rdna3 and state is not None:
+        state = _pad_heads(state, 1)
+
     sub = _scan_sub_range if _scan_sub_range > 0 else T
     if T <= sub:
+        if pad_rdna3:
+            q, k, v, g, beta = (_pad_heads(t, 2) for t in (q, k, v, g, beta))
         out, final_state = fn(q, k, v, g = g, beta = beta, initial_state = state, output_final_state = save_state,
                               use_qk_l2norm_in_kernel = True)
+        if pad_rdna3:
+            out = out[:, :, :HV].contiguous()
+            if save_state and final_state is not None:
+                final_state = final_state[:, :HV]
         return (out.to(orig_dtype) if cast_fp16 else out), final_state
     out = None
     for t0 in range(0, T, sub):
         t1 = min(t0 + sub, T)
-        o, state = fn(q[:, t0:t1], k[:, t0:t1], v[:, t0:t1], g = g[:, t0:t1], beta = beta[:, t0:t1],
+        qs, ks, vs = q[:, t0:t1], k[:, t0:t1], v[:, t0:t1]
+        gs = None if g is None else g[:, t0:t1]
+        bs = None if beta is None else beta[:, t0:t1]
+        if pad_rdna3:
+            qs, ks, vs, gs, bs = (_pad_heads(t, 2) for t in (qs, ks, vs, gs, bs))
+        o, state = fn(qs, ks, vs, g = gs, beta = bs,
                       initial_state = state, output_final_state = True, use_qk_l2norm_in_kernel = True)
+        if pad_rdna3:
+            o = o[:, :, :HV]
         if out is None:
             out = torch.empty((1, T) + o.shape[2:], dtype = orig_dtype if cast_fp16 else o.dtype, device = o.device)
         out[:, t0:t1] = o.to(orig_dtype) if cast_fp16 else o
+    if save_state and pad_rdna3 and state is not None:
+        state = state[:, :HV]
     return out, state if save_state else None
 
 

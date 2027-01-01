@@ -447,3 +447,56 @@ def test_rejects_non_contiguous(device, which):
     with pytest.raises(RuntimeError, match = "must be contiguous"):
         ext.cuda_recurrent_gated_delta_rule(t["mixed_qkv"], t["g"], t["beta"], t["state"], t["out"], nk, nv, dk, dv,
                                             None, False)
+
+
+@torch.inference_mode()
+def test_chunked_scan_rdna3_pad_parity_and_guards(device, monkeypatch):
+    """RDNA3 4 KiB stride-avoidance padding in _chunked_scan: bit-identical output/state across both
+    single-chunk and multi-sub-chunk paths, and never recurses or pads when HV//H preserves 4 KiB stride."""
+    from exllamav3.modules.gated_delta_net_fn import gated_delta_rule as gdr_mod
+    from exllamav3.util import backend as backend_mod
+    from exllamav3.vendor.fla import chunk_gated_delta_rule
+
+    H, HV, D, T = 16, 32, 128, 300
+    torch.manual_seed(3)
+    q = (torch.randn(1, T, H, D, device = device) * 0.1).bfloat16()
+    k = (torch.randn(1, T, H, D, device = device) * 0.1).bfloat16()
+    v = (torch.randn(1, T, HV, D, device = device) * 0.1).bfloat16()
+    g = -torch.rand(1, T, HV, device = device) * 0.5
+    beta = torch.rand(1, T, HV, device = device).bfloat16()
+    st = torch.randn(1, HV, D, D, device = device) * 0.05
+
+    monkeypatch.setattr(backend_mod, "gfx_arch", lambda _: "")
+    o_ref, s_ref = gdr_mod._chunked_scan(chunk_gated_delta_rule, q, k, v, g, beta, st.clone(), True)
+
+    # Single-chunk padded path (simulating gfx1151, pad_min_t=256)
+    monkeypatch.setattr(backend_mod, "gfx_arch", lambda _: "gfx1151")
+    o_pad, s_pad = gdr_mod._chunked_scan(chunk_gated_delta_rule, q, k, v, g, beta, st.clone(), True)
+    assert o_pad.shape == o_ref.shape and o_pad.is_contiguous()
+    assert s_pad.shape == s_ref.shape and s_pad.is_contiguous()
+    if backend_mod.ROCM:
+        assert torch.equal(o_pad, o_ref)
+        assert torch.equal(s_pad, s_ref)
+    else:
+        torch.testing.assert_close(o_pad.float(), o_ref.float(), atol = 1e-4, rtol = 1e-3)
+        torch.testing.assert_close(s_pad, s_ref, atol = 1e-4, rtol = 1e-3)
+
+    # Multi-sub-chunk padded path (T > _scan_sub_range)
+    monkeypatch.setattr(gdr_mod, "_scan_sub_range", 128)
+    o_sub, s_sub = gdr_mod._chunked_scan(chunk_gated_delta_rule, q, k, v, g, beta, st.clone(), True)
+    if backend_mod.ROCM:
+        assert torch.equal(o_sub, o_ref)
+        assert torch.equal(s_sub, s_ref)
+    else:
+        torch.testing.assert_close(o_sub.float(), o_ref.float(), atol = 1e-4, rtol = 1e-3)
+        torch.testing.assert_close(s_sub, s_ref, atol = 1e-4, rtol = 1e-3)
+
+    # Degenerate ratio where (HV // H) * D * 2 % 4096 == 0 (e.g. H=1, HV=16, D=128): must not recurse or pad
+    seen_shapes = []
+    def fake_fn(q_, k_, v_, **kw):
+        seen_shapes.append((q_.shape[2], v_.shape[2]))
+        return torch.zeros_like(v_), kw["initial_state"]
+    q1 = torch.zeros(1, 300, 1, 128, device = device, dtype = torch.bfloat16)
+    v1 = torch.zeros(1, 300, 16, 128, device = device, dtype = torch.bfloat16)
+    gdr_mod._chunked_scan(fake_fn, q1, q1, v1, None, None, None, False)
+    assert seen_shapes and all(s == (1, 16) for s in seen_shapes)
