@@ -1299,6 +1299,18 @@ margin is added on top of the measured transient in that physical check, coverin
 forward keeps live around a module (recurrent test states, gathered embeddings, allocator
 slack). `0` disables the margin.
 
+### `EXL3_WDDM_NVML_FREE` (default: `0`)
+
+On Windows WDDM, `torch.cuda.mem_get_info` reflects the process's DXGI residency budget rather
+than raw physical VRAM, and can reach zero while dedicated memory remains. Setting `1` queries
+NVML's free dedicated VRAM (matched by CUDA device UUID so `CUDA_VISIBLE_DEVICES` and
+`CUDA_DEVICE_ORDER` stay aligned) for layer-split budgets and the autosplit headroom check,
+falling back with a warning if `nvml.dll` is unavailable or returns an error. Linux, HIP,
+integrated GPUs, and Windows TCC always use the native CUDA query. Off by default because
+allocating past WDDM's residency budget can trigger silent paging to system RAM under Windows'
+default Sysmem Fallback policy; most useful when *Prefer No Sysmem Fallback* is configured or
+on headless secondary WDDM cards.
+
 ### `EXL3_VISION_PINNED` (default: `0`)
 
 Default for `Config.infer_params.vision_pinned`: store the vision component's linear-layer
