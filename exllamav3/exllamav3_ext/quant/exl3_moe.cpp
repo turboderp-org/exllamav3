@@ -223,6 +223,7 @@ int moe_blocks_per_sm(const RTCKernel* kernel, int smem)
 
 int exl3_moe_max_concurrency(int device)
 {
+    const Exl3DeviceGuard device_guard(device);
     int num_sms = DevCtx::instance().get_num_sms(device);
 #if defined(USE_ROCM)
     int bps = 1;
