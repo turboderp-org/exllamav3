@@ -864,3 +864,41 @@ def test_nemochonk_dsa_sparse_prefill_union_parity(quant, sysmem, compand_a, dev
         torch.testing.assert_close(y_union.float(), y_rows.float(), rtol = 1e-2, atol = 1e-2)
     finally:
         layer.free()
+
+
+@torch.inference_mode()
+def test_mlp_clamped_relu2_ext_and_fallback(device):
+    """MLP clamped_relu2 matches _clamped_relu2_ref on both the ext.clamped_relu2_mul fast path
+    (contiguous fp16/fp32, even numel) and the torch fallback (non-contiguous / odd numel)."""
+    from exllamav3.modules.mlp import MLP
+    mlp = MLP(
+        config = None,
+        key = "m",
+        hidden_size = 64,
+        intermediate_size = 128,
+        key_up = "m.up",
+        key_down = "m.down",
+        activation_fn = "clamped_relu2",
+        act_limit = 16.0,
+    )
+    torch.manual_seed(0)
+    # Contiguous fp16 fast path
+    x16 = (torch.randn(16, 128, device = device) * 10.0).half()
+    ref16 = _clamped_relu2_ref(x16, 16.0).half()
+    y16 = mlp.activation_fn_call(x16.clone())
+    assert y16.dtype == torch.half
+    torch.testing.assert_close(y16, ref16, rtol = 1e-3, atol = 1e-3)
+
+    # Contiguous fp32 fast path (emits fp16)
+    x32 = torch.randn(16, 128, device = device, dtype = torch.float) * 10.0
+    ref32 = _clamped_relu2_ref(x32, 16.0).half()
+    y32 = mlp.activation_fn_call(x32)
+    assert y32.dtype == torch.half
+    torch.testing.assert_close(y32, ref32, rtol = 1e-3, atol = 1e-3)
+
+    # Fallback: non-contiguous view and odd numel
+    x_nc = x16[:, ::2]
+    assert not x_nc.is_contiguous()
+    torch.testing.assert_close(mlp.activation_fn_call(x_nc), _clamped_relu2_ref(x_nc, 16.0).half(), rtol = 1e-3, atol = 1e-3)
+    x_odd = (torch.randn(1, 33, device = device) * 10.0).half()
+    torch.testing.assert_close(mlp.activation_fn_call(x_odd), _clamped_relu2_ref(x_odd, 16.0).half(), rtol = 1e-3, atol = 1e-3)

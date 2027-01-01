@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from exllamav3.modules.block_sparse_mlp_routing import (
     ROUTING_CACHE_ROWS,
+    ROUTING_DS3_GEMV_MAX_R,
     routing_std_bias,
     routing_ds3,
     _routing_ds3_torch,
@@ -102,8 +103,9 @@ def test_ds3_batched(device, bias_on_logits):
         single_sel[r].copy_(s[0])
         single_w[r].copy_(w[0])
 
-    # Cached row counts (<= ROUTING_CACHE_ROWS) take ext.routing_gemv_f32 and stay bit-identical to bsz=1
-    for R in (2, 7, 64, ROUTING_CACHE_ROWS):
+    # Row counts <= ROUTING_DS3_GEMV_MAX_R take ext.routing_gemv_f32 and stay bit-identical to bsz=1
+    gemv_rows = sorted({2, 7, ROUTING_DS3_GEMV_MAX_R})
+    for R in gemv_rows:
         sel, w = routing_ds3(R, cfg, y[:R], {}, bias_on_logits = bias_on_logits)
         assert torch.equal(sel, single_sel[:R]), R
         assert torch.equal(w, single_w[:R]), R
@@ -114,14 +116,17 @@ def test_ds3_batched(device, bias_on_logits):
     sel_nc, w_nc = routing_ds3(8, cfg, y_nc, {}, bias_on_logits = bias_on_logits)
     assert torch.equal(sel_nc, single_sel[:16:2]) and torch.equal(w_nc, single_w[:16:2])
 
-    # Larger batches (> ROUTING_CACHE_ROWS) fall back to the fp32 matmul path
-    R_big = ROUTING_CACHE_ROWS + 72
-    y_big = torch.randn(R_big, K, device = device).half()
-    sel_big, w_big = routing_ds3(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
-    assert cfg.gate_tensor_f32 is not None
-    ref_sel, ref_w = _routing_ds3_torch(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
-    agree = same_sel(sel_big, ref_sel)
-    assert agree.float().mean().item() > 0.99
-    ws = torch.gather(w_big, 1, torch.sort(sel_big, dim = 1).indices)[agree].float()
-    rws = torch.gather(ref_w, 1, torch.sort(ref_sel, dim = 1).indices)[agree].float()
-    assert (ws - rws).abs().max().item() < 5e-3
+    # Larger batches (> ROUTING_DS3_GEMV_MAX_R, both cached and uncached) fall back to the fp32 matmul path
+    fallback_rows = [ROUTING_CACHE_ROWS + 72]
+    if ROUTING_DS3_GEMV_MAX_R < ROUTING_CACHE_ROWS:
+        fallback_rows.insert(0, ROUTING_DS3_GEMV_MAX_R + 16)
+    for R_big in fallback_rows:
+        y_big = torch.randn(R_big, K, device = device).half()
+        sel_big, w_big = routing_ds3(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
+        assert cfg.gate_tensor_f32 is not None
+        ref_sel, ref_w = _routing_ds3_torch(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
+        agree = same_sel(sel_big, ref_sel)
+        assert agree.float().mean().item() > 0.99
+        ws = torch.gather(w_big, 1, torch.sort(sel_big, dim = 1).indices)[agree].float()
+        rws = torch.gather(ref_w, 1, torch.sort(ref_sel, dim = 1).indices)[agree].float()
+        assert (ws - rws).abs().max().item() < 5e-3

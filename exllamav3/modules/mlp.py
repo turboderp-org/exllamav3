@@ -352,7 +352,8 @@ class MLP(Module):
                 c = float(act_limit) if act_limit else 16.0
                 def clamped_relu2(x, _c = c):
                     if (
-                        x.is_cuda
+                        _c > 0.0
+                        and x.is_cuda
                         and x.dtype in (torch.half, torch.float)
                         and x.is_contiguous()
                         and (x.numel() & 1) == 0
