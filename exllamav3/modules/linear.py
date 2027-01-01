@@ -342,12 +342,13 @@ class Linear(Module):
                     if self._packed_source() and self.transposed_load and scale_q.dtype == torch.uint8 \
                             and packed_fmt(w_raw) is not None:
                         # Conversion: keep the bytes packed, dequantize per use (LinearFP16Packed)
-                        return self._make_packed([PackedSegment(w_raw, scale_q, packed_fmt(w_raw))], None)
+                        bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = True)
+                        return self._make_packed([PackedSegment(w_raw, scale_q, packed_fmt(w_raw))], bias)
                     weight = self.dequant_e8m0_blocks_(w_raw, scale_q)
                     if self.transposed_load:
                         weight = weight.T
                     weight = weight.contiguous() if self.is_sliced else self.pad_out(weight.contiguous())
-                    bias = None
+                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = True)
                     scale = scale_inv = None
                 else:
                     if self._packed_source() and self.transposed_load:
