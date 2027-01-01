@@ -137,7 +137,7 @@ def test_mla_dsa_full_shared_and_export_sub_chunk(tmp_path, device, monkeypatch)
     x = (torch.randn((bsz, S, hidden), generator = g) * 0.4).half().to(device)
     bt = torch.arange(2, dtype = torch.int32, device = device).view(1, 2)
 
-    def run_pair(sub_val, last_only):
+    def run_pair(sub_val, last_only, ref = None):
         monkeypatch.setattr(mla_mod, "_mla_sub_chunk", sub_val)
         l0 = make_cache(m_full, 2 * PAGE_SIZE)
         l1 = make_cache(m_shared, 2 * PAGE_SIZE)
@@ -148,15 +148,22 @@ def test_mla_dsa_full_shared_and_export_sub_chunk(tmp_path, device, monkeypatch)
             if last_only is not None:
                 p["last_tokens_only"] = last_only
             y0 = m_full.forward(x, p)
+            sel = p["dsa_topk_indices"]
+            # The shared layer gets the same input and selection in both runs
+            y_in, p["dsa_topk_indices"] = ref or (y0, sel)
             p["cache"] = l1
-            y1 = m_shared.forward(y0, p)
+            y1 = m_shared.forward(y_in, p)
             (exp_sel,) = p["export_states"]
-        return y0, y1, exp_sel
+        return y0, y1, exp_sel, sel
 
     for last_only in (1, None):
-        y0_ref, y1_ref, exp_ref = run_pair(0, last_only)
-        y0_sub, y1_sub, exp_sub = run_pair(64, last_only)
-        assert rel_err(y0_sub, y0_ref) < 3e-3, f"MLA-DSA full rel_err {rel_err(y0_sub, y0_ref):.3e}"
+        y0_ref, y1_ref, exp_ref, sel_ref = run_pair(0, last_only)
+        y0_sub, y1_sub, exp_sub, sel_sub = run_pair(64, last_only, (y0_ref, sel_ref))
+        # Fp16 ties at the topk boundary may flip in a few rows, whose outputs then differ
+        same = (sel_sub.view(S, -1).sort(-1).values == sel_ref.view(S, -1).sort(-1).values).all(-1)
+        assert same.sum() >= S - 4, f"MLA-DSA selection differs in {S - same.sum()} rows"
+        y0_err = rel_err(y0_sub[:, same], y0_ref[:, same])
+        assert y0_err < 3e-3, f"MLA-DSA full rel_err {y0_err:.3e}"
         assert rel_err(y1_sub, y1_ref) < 5e-3, f"MLA-DSA shared rel_err {rel_err(y1_sub, y1_ref):.3e}"
         assert exp_sub.shape == exp_ref.shape
         # Tail row selection should match closely (allow tiny fp16 tie flips at the topk boundary)
