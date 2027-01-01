@@ -106,6 +106,7 @@ def add_args(
         d.min_p = defs.get("min_p", 0.08)
         d.top_k = defs.get("top_k", 0)
         d.top_p = defs.get("top_p", 1.0)
+        d.top_n_sigma = defs.get("top_n_sigma", 0.0)
         d.adaptive_target = defs.get("adaptive_target", 1.0)
         d.adaptive_decay = defs.get("adaptive_decay", 0.9)
         parser.add_argument("-temp", "--temperature", type = float, help = f"Sampling temperature (default: {d.temperature:.1f})", default = d.temperature)
@@ -117,6 +118,7 @@ def add_args(
         parser.add_argument("-minp", "--min_p", type = float, help = f"Min-P truncation, 0 to disable (default: {d.min_p:.2f})", default = d.min_p)
         parser.add_argument("-topk", "--top_k", type = int, help = f"Top-K truncation, 0 to disable (default: {d.top_k})", default = d.top_k)
         parser.add_argument("-topp", "--top_p", type = float, help = f"Top-P truncation, 1 to disable (default: {d.top_p:.2f})", default = d.top_p)
+        parser.add_argument("-tns", "--top_n_sigma", type = float, help = f"Top-n-sigma truncation, 0 to disable (default: {d.top_n_sigma:.2f})", default = d.top_n_sigma)
         parser.add_argument("-adaptive_target", "--adaptive_target", type = float, help = f"Adaptive-P target, 1 to disable (default: {d.adaptive_target:.2f})", default = d.adaptive_target)
         parser.add_argument("-adaptive_decay", "--adaptive_decay", type = float, help = f"Adaptive-P decay, if Adaptive-P enabled (default: {d.adaptive_decay:.2f})", default = d.adaptive_decay)
 
@@ -162,6 +164,7 @@ def get_arg_sampler(args):
         rep_sustain_range = args.penalty_range,
         rep_decay_range = args.penalty_range,
         temperature = args.temperature,
+        top_n_sigma = args.top_n_sigma,
         min_p = args.min_p,
         top_k = args.top_k,
         top_p = args.top_p,

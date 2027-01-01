@@ -546,6 +546,7 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
             (0, {"K_ELEM_BYTES": 16}), (1, {}), (2, {}),
             (3, {"K_FP16": 1}), (4, {"K_FP16": 1}), (5, {"K_FP16": 0}),
             (6, {}), (7, {}), (8, {}), (9, {}), (10, {}), (11, {}),
+            (12, {"K_FP16": 1}), (12, {"K_FP16": 0}),
         ):
             img_gm = rtc.compile_files(
                 ["rtc_kernels/gen_misc.cuh"],
@@ -559,6 +560,7 @@ def test_rtc_headers_cross_arch_matrix(tmp_path):
             (6, {"K_FP16": 1, "K_MODE": 3}), (7, {"K_FP16": 1, "K_MODE": 3}),
             (8, {"K_FP16": 1, "K_MODE": 3}), (9, {}),
             (10, {"K_FP16": 1}), (11, {}),
+            (12, {"K_FP16": 1}), (12, {"K_FP16": 0}), (13, {}),
         ):
             img_fs = rtc.compile_files(
                 ["rtc_kernels/sampling_fused.cuh"],

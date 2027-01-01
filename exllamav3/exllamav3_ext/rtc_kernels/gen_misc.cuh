@@ -1,7 +1,7 @@
 // Runtime-compiled (NVRTC / hipRTC) generator cache, penalty, and basic/gumbel sampling kernels.
 // Replaces generator/{cache,dry,rep_pen,gumbel,sampling_basic,sampling_extra}.cu.
 //
-// Selected via -DKERNEL_KIND=<0..11>:
+// Selected via -DKERNEL_KIND=<0..12>:
 //   0:  cache_rotate_rtc              (K_ELEM_BYTES in {1, 2, 4, 8, 16})
 //   1:  dspark_write_rows_rtc
 //   2:  paged_kv_update_vec8_rtc
@@ -14,6 +14,7 @@
 //   9:  argmax_sample_rtc
 //   10: gumbel_sample_rtc
 //   11: adaptivep_gumbel_noise_f32_rtc
+//   12: top_n_sigma_rtc               (K_FP16 in {0, 1})
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -651,6 +652,171 @@ void adaptivep_gumbel_noise_f32_rtc
         x += rtc_gumbel(rtc_philox_uniform1((u64) random, (u64) idx));
     }
     logits[idx] = x;
+}
+
+// ============================================================================================
+// KERNEL_KIND 12: top_n_sigma_rtc (1 block of 1024 threads per row, Chan parallel variance)
+// ============================================================================================
+
+#elif KERNEL_KIND == 12
+
+struct TnsStats
+{
+    double mean;
+    double m2;
+    float m;
+    u32 cnt;
+};
+
+RTC_INLINE double tns_sqrt_d(double x)
+{
+#if RTC_ROCM
+    return __builtin_sqrt(x);
+#else
+    return sqrt(x);
+#endif
+}
+
+RTC_INLINE double tns_shfl_down_d(double v, int offset)
+{
+    union { double d; u32 u[2]; } x;
+    x.d = v;
+    x.u[0] = rtc_shfl_down(x.u[0], offset);
+    x.u[1] = rtc_shfl_down(x.u[1], offset);
+    return x.d;
+}
+
+RTC_INLINE TnsStats tns_combine(TnsStats a, TnsStats b)
+{
+    if (b.cnt == 0u) return a;
+    if (a.cnt == 0u) return b;
+    u32 n = a.cnt + b.cnt;
+    double d = b.mean - a.mean;
+    double nb_n = (double) b.cnt / (double) n;
+    TnsStats out;
+    out.m = rtc_fmaxf(a.m, b.m);
+    out.cnt = n;
+    out.mean = a.mean + d * nb_n;
+    out.m2 = a.m2 + b.m2 + d * d * (double) a.cnt * nb_n;
+    return out;
+}
+
+RTC_INLINE TnsStats tns_warp_reduce(TnsStats v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        TnsStats o;
+        o.mean = tns_shfl_down_d(v.mean, offset);
+        o.m2   = tns_shfl_down_d(v.m2, offset);
+        o.m    = rtc_shfl_down(v.m, offset);
+        o.cnt  = rtc_shfl_down(v.cnt, offset);
+        v = tns_combine(v, o);
+    }
+    return v;
+}
+
+RTC_INLINE float tns_load(const void* in, u64 idx)
+{
+#if defined(K_FP16) && K_FP16
+    return rtc_h_to_f(((const rtc_half*) in)[idx]);
+#else
+    return ((const float*) in)[idx];
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void top_n_sigma_rtc
+(
+    const void* __restrict__ in,
+    float* __restrict__ out,
+    const int dim,
+    const float n_sigma
+)
+{
+    constexpr int THREADS = 1024;
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const u64 row_off = (u64) row * (u64) dim;
+
+    float m = -RTC_INF;
+    u32 cnt = 0u;
+    double x0 = 0.0;
+    double s1 = 0.0;
+    double s2 = 0.0;
+
+    for (int i = tid; i < dim; i += THREADS)
+    {
+        float x = tns_load(in, row_off + (u64) i);
+        if ((__float_as_uint(x) & 0x7f800000u) != 0x7f800000u)
+        {
+            if (cnt == 0u)
+            {
+                x0 = (double) x;
+                m = x;
+                cnt = 1u;
+            }
+            else
+            {
+                m = rtc_fmaxf(m, x);
+                double d = (double) x - x0;
+                s1 += d;
+                s2 += d * d;
+                cnt += 1u;
+            }
+        }
+    }
+
+    TnsStats st;
+    st.m = m;
+    st.cnt = cnt;
+    if (cnt > 0u)
+    {
+        double inv_n = 1.0 / (double) cnt;
+        st.mean = x0 + s1 * inv_n;
+        double m2 = s2 - s1 * s1 * inv_n;
+        st.m2 = m2 > 0.0 ? m2 : 0.0;
+    }
+    else
+    {
+        st.mean = 0.0;
+        st.m2 = 0.0;
+    }
+
+    __shared__ TnsStats sh_st[THREADS / 32];
+    __shared__ float sh_thresh;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    st = tns_warp_reduce(st);
+    if (lane == 0) sh_st[warp] = st;
+    __syncthreads();
+
+    if (warp == 0)
+    {
+        st = sh_st[lane];
+        st = tns_warp_reduce(st);
+        if (lane == 0)
+        {
+            if (st.cnt > 0u)
+            {
+                double var = st.m2 / (double) st.cnt;
+                sh_thresh = (float) ((double) st.m - (double) n_sigma * tns_sqrt_d(var));
+            }
+            else
+            {
+                sh_thresh = -RTC_INF;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float thresh = sh_thresh;
+    for (int i = tid; i < dim; i += THREADS)
+    {
+        float x = tns_load(in, row_off + (u64) i);
+        out[row_off + (u64) i] = (x < thresh) ? -RTC_INF : x;
+    }
 }
 
 #else

@@ -1,7 +1,7 @@
 // Runtime-compiled (NVRTC / hipRTC) fused sampler, rejection verification, bitmask, and draft top-K.
 // Replaces generator/sampling_fused.cu device kernels.
 //
-// Selected via -DKERNEL_KIND=<0..11>:
+// Selected via -DKERNEL_KIND=<0..13>:
 //   0:  fs_partial_max_rtc             (K_FP16 in {0,1})
 //   1:  fs_histogram_rtc               (K_FP16 in {0,1})
 //   2:  fs_histogram_refine_rtc        (K_FP16 in {0,1})
@@ -14,6 +14,8 @@
 //   9:  fs_finalize_residual_rtc
 //   10: apply_logit_bitmask_rtc        (K_FP16 in {0,1})
 //   11: draft_topk_sample_rtc
+//   12: fs_partial_stats_rtc           (K_FP16 in {0,1})
+//   13: fs_stats_reduce_rtc
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -24,16 +26,18 @@
     #error "KERNEL_KIND must be defined"
 #endif
 
-static constexpr int FS_THREADS       = 256;
-static constexpr int FS_MAX_BLOCKS    = 128;
-static constexpr int FS_NB            = 1024;
-static constexpr int FS_HIST_STRIDE   = 2 * FS_NB * 12 + 64;
-static constexpr int FS_F_TOPK        = 1;
-static constexpr int FS_F_TOPP        = 2;
-static constexpr int FS_F_MINP        = 4;
-static constexpr int FS_MAX_REJ_K     = 32;
-static constexpr int FS_REJ_CTRL_SIZE = 320;
-static constexpr int FS_INT_MAX       = 2147483647;
+static constexpr int FS_THREADS          = 256;
+static constexpr int FS_MAX_BLOCKS       = 128;
+static constexpr int FS_STATS_MAX_BLOCKS = 32;
+static constexpr int FS_NB               = 1024;
+static constexpr int FS_HIST_STRIDE      = 2 * FS_NB * 12 + 64;
+static constexpr int FS_F_TOPK           = 1;
+static constexpr int FS_F_TOPP           = 2;
+static constexpr int FS_F_MINP           = 4;
+static constexpr int FS_F_NSIGMA         = 8;
+static constexpr int FS_MAX_REJ_K        = 32;
+static constexpr int FS_REJ_CTRL_SIZE    = 320;
+static constexpr int FS_INT_MAX          = 2147483647;
 
 static constexpr float FS_HIST_RANGE  = 32.0f;
 static constexpr float FS_MASS_SCALE  = 1099511627776.0f;  // 2^40
@@ -41,6 +45,16 @@ static constexpr float FS_MASS_SCALE  = 1099511627776.0f;  // 2^40
 static constexpr u32 FS_ST_DONE     = 0u;
 static constexpr u32 FS_ST_REFINE_K = 1u;
 static constexpr u32 FS_ST_REFINE_P = 2u;
+
+struct FSStats
+{
+    double mean;
+    double m2;
+    float m;
+    u32 cnt;
+};
+
+static_assert(sizeof(FSStats) == 24, "FSStats must be 24 bytes");
 
 struct FSCtrl
 {
@@ -54,7 +68,10 @@ struct FSCtrl
     u32 part_b;
     u32 part_s;
     float part_bias;
+    float threshold;
 };
+
+static_assert(sizeof(FSCtrl) <= 64, "FSCtrl exceeds reserved control bytes");
 
 struct FSRejCtrl
 {
@@ -62,6 +79,7 @@ struct FSRejCtrl
     i32 k_res;
     i32 skip_sample;
     float m;
+    float threshold;
     i32 res_ids[FS_MAX_REJ_K];
     float res_deltas[FS_MAX_REJ_K];
 };
@@ -70,6 +88,14 @@ static_assert(sizeof(FSRejCtrl) <= FS_REJ_CTRL_SIZE, "FSRejCtrl exceeds stride")
 
 RTC_INLINE double rtc_fmin_d(double a, double b) { return a < b ? a : b; }
 RTC_INLINE double rtc_fmax_d(double a, double b) { return a > b ? a : b; }
+RTC_INLINE double rtc_sqrt_d(double x)
+{
+#if RTC_ROCM
+    return __builtin_sqrt(x);
+#else
+    return sqrt(x);
+#endif
+}
 RTC_INLINE double rtc_ceil_d(double x)
 {
 #if RTC_ROCM
@@ -291,15 +317,37 @@ void fs_histogram_rtc
     const u32* row_bits = bits ? bits + (mask_per_row ? (u64) row * bits_words : 0u) : nullptr;
 
     float m = -RTC_INF;
-    for (int j = threadIdx.x; j < num_blocks; j += FS_THREADS)
-        m = rtc_fmaxf(m, ws_max[row * num_blocks + j]);
-    m = fs_block_reduce_max(m);
-    __shared__ float sh_m;
-    if (threadIdx.x == 0)
+    float thresh = -RTC_INF;
+    if (filters & FS_F_NSIGMA)
     {
-        sh_m = m;
-        if (blockIdx.x == 0)
-            fs_hist_ctrl(hist, row)->m = m;
+        m = ws_max[row * 2 + 0];
+        thresh = ws_max[row * 2 + 1];
+        if (threadIdx.x == 0 && blockIdx.x == 0)
+        {
+            FSCtrl* ctrl = fs_hist_ctrl(hist, row);
+            ctrl->m = m;
+            ctrl->threshold = thresh;
+        }
+    }
+    else
+    {
+        for (int j = threadIdx.x; j < num_blocks; j += FS_THREADS)
+            m = rtc_fmaxf(m, ws_max[row * num_blocks + j]);
+        m = fs_block_reduce_max(m);
+        __shared__ float sh_m;
+        if (threadIdx.x == 0)
+        {
+            sh_m = m;
+            if (blockIdx.x == 0)
+            {
+                FSCtrl* ctrl = fs_hist_ctrl(hist, row);
+                ctrl->m = m;
+                ctrl->threshold = (filters & FS_F_MINP) ? (m + minp_log) : -RTC_INF;
+            }
+        }
+        __syncthreads();
+        m = sh_m;
+        thresh = (filters & FS_F_MINP) ? (m + minp_log) : -RTC_INF;
     }
 
     __shared__ u32 sh_cnt[FS_NB];
@@ -311,15 +359,13 @@ void fs_histogram_rtc
     }
     __syncthreads();
 
-    m = sh_m;
-    float minp_threshold = (filters & FS_F_MINP) ? (m + minp_log) : -RTC_INF;
     float bucket_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
 
     for (int i = (int) blockIdx.x * FS_THREADS + threadIdx.x; i < size; i += num_blocks * FS_THREADS)
     {
         float x = fs_load_logit(logits, row_off + i);
         x = fs_mask(x, row_mask, row_bits, i);
-        if (x < minp_threshold || x == -RTC_INF) continue;
+        if (x < thresh || x == -RTC_INF) continue;
         int b, s;
         fs_bin(x, m, bucket_scale, b, s);
         float w = __expf((x - m) * inv_temp_filter);
@@ -365,6 +411,7 @@ void fs_histogram_refine_rtc
     if (ctrl->status == FS_ST_DONE) return;
     int ref_bucket = (int) ctrl->ref_bucket;
     float m = ctrl->m;
+    float thresh = ctrl->threshold;
 
     const u64 row_off = (u64) row * dim;
     const rtc_half* row_mask = mask ? mask + (mask_per_row ? (u64) row * dim : 0u) : nullptr;
@@ -379,14 +426,15 @@ void fs_histogram_refine_rtc
     }
     __syncthreads();
 
-    float minp_threshold = (filters & FS_F_MINP) ? (m + minp_log) : -RTC_INF;
+    (void) filters;
+    (void) minp_log;
     float bucket_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
 
     for (int i = (int) blockIdx.x * FS_THREADS + threadIdx.x; i < size; i += num_blocks * FS_THREADS)
     {
         float x = fs_load_logit(logits, row_off + i);
         x = fs_mask(x, row_mask, row_bits, i);
-        if (x < minp_threshold || x == -RTC_INF) continue;
+        if (x < thresh || x == -RTC_INF) continue;
         int b, s;
         fs_bin(x, m, bucket_scale, b, s);
         if (b != ref_bucket) continue;
@@ -737,14 +785,21 @@ void fs_partial_argmax_rtc
     float threshold = -RTC_INF;
     if constexpr (MODE == 2)
     {
-        float m = -RTC_INF;
-        for (int j = threadIdx.x; j < num_blocks; j += FS_THREADS)
-            m = rtc_fmaxf(m, ws_max[row * num_blocks + j]);
-        m = fs_block_reduce_max(m);
-        __shared__ float sh_m;
-        if (threadIdx.x == 0) sh_m = m;
-        __syncthreads();
-        threshold = sh_m + minp_log;
+        if (filters & FS_F_NSIGMA)
+        {
+            threshold = ws_max[row * 2 + 1];
+        }
+        else
+        {
+            float m = -RTC_INF;
+            for (int j = threadIdx.x; j < num_blocks; j += FS_THREADS)
+                m = rtc_fmaxf(m, ws_max[row * num_blocks + j]);
+            m = fs_block_reduce_max(m);
+            __shared__ float sh_m;
+            if (threadIdx.x == 0) sh_m = m;
+            __syncthreads();
+            threshold = sh_m + minp_log;
+        }
     }
 
     float fs3_m = 0.0f, fs3_scale = 0.0f, fs3_pbias = 0.0f;
@@ -759,8 +814,7 @@ void fs_partial_argmax_rtc
         fs3_ps = ctrl->part_s;
         fs3_pbias = ctrl->part_bias;
         fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
-        if (filters & FS_F_MINP)
-            threshold = fs3_m + minp_log;
+        threshold = ctrl->threshold;
     }
 
     RtcValIdx best{-RTC_INF, FS_INT_MAX};
@@ -881,8 +935,12 @@ void fs_partial_norm_rtc
         fs3_ps = ctrl->part_s;
         fs3_pbias = ctrl->part_bias;
         fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
-        if (filters & FS_F_MINP)
-            threshold = fs3_m + minp_log;
+        threshold = ctrl->threshold;
+    }
+    else if (MODE == 2 && (filters & FS_F_NSIGMA))
+    {
+        m = ws_max[row * 2 + 0];
+        threshold = ws_max[row * 2 + 1];
     }
     else
     {
@@ -968,8 +1026,12 @@ void fs_rejection_decide_rtc
             fs3_ps = c->part_s;
             fs3_pbias = c->part_bias;
             fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
-            if (filters & FS_F_MINP)
-                threshold = fs3_m + minp_log;
+            threshold = c->threshold;
+        }
+        else if (MODE == 2 && (filters & FS_F_NSIGMA))
+        {
+            m = ws_max[r * 2 + 0];
+            threshold = ws_max[r * 2 + 1];
         }
         else
         {
@@ -1044,11 +1106,13 @@ void fs_rejection_decide_rtc
     {
         row_params(rej_row, r_m, r_thresh, r_Z, r_fs3_m, r_fs3_scale, r_fs3_pbias, r_kb, r_ks, r_pb, r_ps);
         ctrl_rej->m = r_m;
+        ctrl_rej->threshold = r_thresh;
         ctrl_rej->k_res = 0;
         return;
     }
 
     ctrl_rej->m = r_m;
+    ctrl_rej->threshold = r_thresh;
     const i64* c_row = draft_cands + (u64) rej_row * K;
     const float* q_row = draft_probs + (u64) rej_row * K;
     int k_res = 0;
@@ -1147,7 +1211,7 @@ void fs_partial_argmax_residual_rtc
 
     if constexpr (MODE == 2)
     {
-        threshold = m + minp_log;
+        threshold = ctrl_rej->threshold;
     }
     else if constexpr (MODE == 3)
     {
@@ -1159,8 +1223,7 @@ void fs_partial_argmax_residual_rtc
         fs3_ps = ctrl->part_s;
         fs3_pbias = ctrl->part_bias;
         fs3_scale = (float) FS_NB / FS_HIST_RANGE * inv_temp_filter;
-        if (filters & FS_F_MINP)
-            threshold = fs3_m + minp_log;
+        threshold = ctrl->threshold;
     }
 
     const u32 g_seed = random ^ 0x9E3779B9u;
@@ -1346,6 +1409,172 @@ void draft_topk_sample_rtc
     out_conf[idx] = u[best];
     out_idx[idx] = best;
 }
+
+// ============================================================================================
+// KERNEL_KIND 12..13: Top-n-sigma parallel stats (Chan's algorithm in double)
+// ============================================================================================
+
+#elif KERNEL_KIND == 12 || KERNEL_KIND == 13
+
+RTC_INLINE double fs_shfl_down_d(double v, int offset)
+{
+    union { double d; u32 u[2]; } x;
+    x.d = v;
+    x.u[0] = rtc_shfl_down(x.u[0], offset);
+    x.u[1] = rtc_shfl_down(x.u[1], offset);
+    return x.d;
+}
+
+RTC_INLINE FSStats fs_stats_combine(FSStats a, FSStats b)
+{
+    if (b.cnt == 0u) return a;
+    if (a.cnt == 0u) return b;
+    u32 n = a.cnt + b.cnt;
+    double d = b.mean - a.mean;
+    double nb_n = (double) b.cnt / (double) n;
+    FSStats out;
+    out.m = rtc_fmaxf(a.m, b.m);
+    out.cnt = n;
+    out.mean = a.mean + d * nb_n;
+    out.m2 = a.m2 + b.m2 + d * d * (double) a.cnt * nb_n;
+    return out;
+}
+
+RTC_INLINE FSStats fs_warp_reduce_stats(FSStats v)
+{
+    RTC_UNROLL
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        FSStats o;
+        o.mean = fs_shfl_down_d(v.mean, offset);
+        o.m2   = fs_shfl_down_d(v.m2, offset);
+        o.m    = rtc_shfl_down(v.m, offset);
+        o.cnt  = rtc_shfl_down(v.cnt, offset);
+        v = fs_stats_combine(v, o);
+    }
+    return v;
+}
+
+#if KERNEL_KIND == 12
+
+extern "C" __global__ __launch_bounds__(256)
+void fs_partial_stats_rtc
+(
+    const void* __restrict__ logits,
+    const rtc_half* __restrict__ mask,
+    const u32* __restrict__ bits,
+    FSStats* __restrict__ ws_stats,
+    const int dim,
+    const int size,
+    const int stats_blocks,
+    const int mask_per_row,
+    const int bits_words
+)
+{
+    int row = blockIdx.y;
+    const u64 row_off = (u64) row * dim;
+    const rtc_half* row_mask = mask ? mask + (mask_per_row ? (u64) row * dim : 0u) : nullptr;
+    const u32* row_bits = bits ? bits + (mask_per_row ? (u64) row * bits_words : 0u) : nullptr;
+
+    float m = -RTC_INF;
+    u32 cnt = 0u;
+    double x0 = 0.0;
+    double s1 = 0.0;
+    double s2 = 0.0;
+
+    for (int i = (int) blockIdx.x * FS_THREADS + threadIdx.x; i < size; i += stats_blocks * FS_THREADS)
+    {
+        float x = fs_load_logit(logits, row_off + i);
+        x = fs_mask(x, row_mask, row_bits, i);
+        if ((__float_as_uint(x) & 0x7f800000u) != 0x7f800000u)
+        {
+            if (cnt == 0u)
+            {
+                x0 = (double) x;
+                m = x;
+                cnt = 1u;
+            }
+            else
+            {
+                m = rtc_fmaxf(m, x);
+                double d = (double) x - x0;
+                s1 += d;
+                s2 += d * d;
+                cnt += 1u;
+            }
+        }
+    }
+
+    FSStats st;
+    st.m = m;
+    st.cnt = cnt;
+    if (cnt > 0u)
+    {
+        double inv_n = 1.0 / (double) cnt;
+        st.mean = x0 + s1 * inv_n;
+        double m2 = s2 - s1 * s1 * inv_n;
+        st.m2 = m2 > 0.0 ? m2 : 0.0;
+    }
+    else
+    {
+        st.mean = 0.0;
+        st.m2 = 0.0;
+    }
+
+    __shared__ FSStats shared[FS_THREADS / 32];
+    int lane_id = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+
+    st = fs_warp_reduce_stats(st);
+    if (lane_id == 0) shared[warp_id] = st;
+    __syncthreads();
+
+    if (warp_id == 0)
+    {
+        st = lane_id < (FS_THREADS / 32) ? shared[lane_id] : FSStats{0.0, 0.0, -RTC_INF, 0u};
+        st = fs_warp_reduce_stats(st);
+        if (lane_id == 0)
+            ws_stats[row * FS_STATS_MAX_BLOCKS + blockIdx.x] = st;
+    }
+}
+
+#else // KERNEL_KIND == 13
+
+extern "C" __global__ __launch_bounds__(32)
+void fs_stats_reduce_rtc
+(
+    const FSStats* __restrict__ ws_stats,
+    float* __restrict__ ws_max,
+    const int stats_blocks,
+    const int filters,
+    const float minp_log,
+    const float n_sigma
+)
+{
+    int row = (int) blockIdx.x;
+    int lane = (int) threadIdx.x;
+
+    FSStats st = lane < stats_blocks
+        ? ws_stats[row * FS_STATS_MAX_BLOCKS + lane]
+        : FSStats{0.0, 0.0, -RTC_INF, 0u};
+
+    st = fs_warp_reduce_stats(st);
+    if (lane == 0)
+    {
+        float thresh = -RTC_INF;
+        if (st.cnt > 0u)
+        {
+            double var = st.m2 / (double) st.cnt;
+            thresh = (float) ((double) st.m - (double) n_sigma * rtc_sqrt_d(var));
+        }
+        if ((filters & FS_F_MINP) && st.m != -RTC_INF)
+            thresh = rtc_fmaxf(thresh, st.m + minp_log);
+        ws_max[row * 2 + 0] = st.m;
+        ws_max[row * 2 + 1] = thresh;
+    }
+}
+
+#endif
 
 #else
     #error "Invalid KERNEL_KIND"

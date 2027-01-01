@@ -96,6 +96,7 @@ class ComboSampler(CustomSampler):
         dry_range: int = 0,
         dry_sequence_breakers: frozenset[int] | set[int] | list[int] | None = None,
         temperature: float = 1.0,
+        top_n_sigma: float = 0.0,
         min_p: float = 0.0,
         top_k: int = 0,
         top_p: float = 1.0,
@@ -121,6 +122,7 @@ class ComboSampler(CustomSampler):
         else:
             stack += [
                 SS_Temperature(temperature if not temp_last else 1.0),
+                SS_TopNSigma(top_n_sigma),
                 SS_MinP(min_p),
                 SS_TopK(top_k),
                 SS_TopP(top_p),

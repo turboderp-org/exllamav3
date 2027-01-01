@@ -9,10 +9,11 @@
 #define FUSED_SAMPLER_HIST_BUCKETS 1024
 #define FUSED_SAMPLER_HIST_STRIDE (2 * FUSED_SAMPLER_HIST_BUCKETS * 12 + 64)
 
-// Filter flag bits for mode 3
-#define FUSED_SAMPLER_F_TOPK 1
-#define FUSED_SAMPLER_F_TOPP 2
-#define FUSED_SAMPLER_F_MINP 4
+// Filter flag bits for mode 2/3
+#define FUSED_SAMPLER_F_TOPK   1
+#define FUSED_SAMPLER_F_TOPP   2
+#define FUSED_SAMPLER_F_MINP   4
+#define FUSED_SAMPLER_F_NSIGMA 8
 
 // Top-K rejection verification limits / control-block stride
 #define FUSED_SAMPLER_MAX_REJ_K 32
@@ -34,7 +35,8 @@ void fused_sampler
     int top_k,
     float top_p,
     float inv_temp_filter,
-    const c10::optional<at::Tensor>& histogram
+    const c10::optional<at::Tensor>& histogram,
+    float n_sigma = 0.0f
 );
 
 void fused_rejection_verify
@@ -57,7 +59,8 @@ void fused_rejection_verify
     int top_k,
     float top_p,
     float inv_temp_filter,
-    const c10::optional<at::Tensor>& histogram
+    const c10::optional<at::Tensor>& histogram,
+    float n_sigma = 0.0f
 );
 
 void draft_topk_sample

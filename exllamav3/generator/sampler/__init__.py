@@ -12,6 +12,7 @@ from .custom import (
     SS_MinP,
     SS_TopK,
     SS_TopP,
+    SS_TopNSigma,
     SS_NoOp,
     SS_RepP,
     SS_PresFreqP,

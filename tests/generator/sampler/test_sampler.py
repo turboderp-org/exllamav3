@@ -9,6 +9,7 @@ tests cannot silently fall back to the eager path, and the fused and eager paths
 for the same seed.
 """
 
+import math
 import random
 
 import numpy as np
@@ -33,6 +34,7 @@ from exllamav3.generator.sampler.custom import (
     SS_Sort,
     SS_Temperature,
     SS_TopK,
+    SS_TopNSigma,
     SS_TopP,
     SS_XTC,
 )
@@ -160,6 +162,70 @@ custom_test_cases = [
         ]),
         "input": [[3, 3.5, 4, 4.5, 5, 5.5]] * 2,
         "expect_probs": [[0, 0, 0.10154, 0.16741, 0.27600, 0.45505]] * 2,
+    },
+    {
+        # mean 1, population std sqrt(2) = 1.4142: cutoff 3 - 1.8385 = 1.1615 (sample std 1.5811 would keep 1)
+        "name": "top_n_sigma, sample",
+        "sampler": CustomSampler([
+            SS_TopNSigma(1.3),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[3, 2, ni, ni, ni]],
+    },
+    {
+        # Row 0: mean 0.8, std 1.6, cutoff 4 - 1.6 = 2.4. Row 1: mean 1, std sqrt(2), cutoff 1.5858
+        "name": "top_n_sigma, batch",
+        "sampler": CustomSampler([
+            SS_TopNSigma(1.0),
+            SS_Sample_mn()
+        ]),
+        "input": [[4, 0, 0, 0, 0], [3, 2, 1, 0, -1]],
+        "expect_logits": [[4, ni, ni, ni, ni], [3, 2, ni, ni, ni]],
+    },
+    {
+        # Banned tokens are left out of the statistics: mean 1.5, std sqrt(1.25), cutoff 3 - 1.6771 = 1.3229
+        "name": "top_n_sigma, after ban_tokens",
+        "sampler": CustomSampler([
+            SS_BanTokens([4]),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[3, 2, ni, ni, ni]],
+    },
+    {
+        # Statistics and cutoff do not depend on the order of the sorted logits
+        "name": "sort, top_n_sigma, sample",
+        "sampler": CustomSampler([
+            SS_Sort(),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[1, 3, 0, 2, -1]],
+        "expect_indices": [[1, 3, 0, 2, 4]],
+        "expect_logits": [[3, 2, 1, ni, ni]],
+    },
+    {
+        # The kept set does not depend on temperature (T > 0)
+        "name": "top_n_sigma, temperature",
+        "sampler": CustomSampler([
+            SS_Temperature(0.5),
+            SS_TopNSigma(1.5),
+            SS_Sample_mn()
+        ]),
+        "input": [[3, 2, 1, 0, -1]],
+        "expect_logits": [[6, 4, 2, ni, ni]],
+    },
+    {
+        # Zero variance (all equal finite logits) keeps all finite tokens; padded -inf stays -inf
+        "name": "top_n_sigma, zero variance",
+        "sampler": CustomSampler([
+            SS_TopNSigma(1.0),
+            SS_Sample_mn()
+        ]),
+        "input": [[2, 2, 2, ni, ni]],
+        "expect_logits": [[2, 2, 2, ni, ni]],
     },
     {
         "name": "sort, min_p, sample",
@@ -581,6 +647,13 @@ def test_fused_collapse(set_fused):
     assert fused_mode(TopPSampler(0.9, 0.8)) == SS_Fused.MODE_SAMPLE_FILTERS
     assert fused_mode(TopPSampler(0.9, 0.8, temperature_last = True)) == SS_Fused.MODE_SAMPLE_FILTERS
     assert fused_mode(ComboSampler(temperature = 0.8, min_p = 0.05, top_k = 50, top_p = 0.9)) == SS_Fused.MODE_SAMPLE_FILTERS
+    # Top-n-sigma collapses into MODE_SAMPLE_MINP (alone or with min-P) and MODE_SAMPLE_FILTERS (with top-K/top-P)
+    assert fused_mode(CustomSampler([SS_TopNSigma(1.0), SS_Sample()])) == SS_Fused.MODE_SAMPLE_MINP
+    assert fused_mode(CustomSampler([SS_Temperature(0.8), SS_TopNSigma(1.0), SS_Sample()])) == SS_Fused.MODE_SAMPLE_MINP
+    assert fused_mode(ComboSampler(temperature = 0.8, top_n_sigma = 1.0)) == SS_Fused.MODE_SAMPLE_MINP
+    assert fused_mode(ComboSampler(temperature = 0.8, top_n_sigma = 1.0, min_p = 0.05)) == SS_Fused.MODE_SAMPLE_MINP
+    assert fused_mode(ComboSampler(temperature = 0.8, top_n_sigma = 1.0, top_k = 50, top_p = 0.9)) == SS_Fused.MODE_SAMPLE_FILTERS
+    assert fused_mode(CustomSampler([SS_TopNSigma(1.0), SS_Argmax()])) == SS_Fused.MODE_GREEDY
     # Leading penalties keep a fused tail
     assert fused_mode(ComboSampler(rep_p = 1.2, temperature = 0.8, min_p = 0.05)) == SS_Fused.MODE_SAMPLE_MINP
     # A leading ban step also keeps a fused tail
@@ -600,13 +673,16 @@ def test_fused_collapse(set_fused):
     # Reference/multinomial nodes and non-canonical filter orders stay on the eager path
     assert fused_mode(CustomSampler([SS_MinP(0.1), SS_Sample_mn()])) is None
     assert fused_mode(CustomSampler([SS_TopP(0.9), SS_MinP(0.1), SS_Temperature(0.8), SS_Sample()])) is None
+    assert fused_mode(CustomSampler([SS_TopK(50), SS_TopNSigma(1.0), SS_Sample()])) is None
     # XTC needs the sorted distribution, so it has no fused form
     assert fused_mode(CustomSampler([SS_Temperature(0.8), SS_XTC(0.5, 0.1), SS_Sample()])) is None
-    # An empty ban list, a zero XTC probability, an XTC threshold above half, a zero DRY
-    # multiplier and a DRY base below 1 are no-ops, and a no-op does not keep the tail off the
-    # fused path
+    # An empty ban list, a zero/inf top-n-sigma, a zero XTC probability, an XTC threshold above
+    # half, a zero DRY multiplier and a DRY base below 1 are no-ops, and a no-op does not keep
+    # the tail off the fused path
     for neutral in [
         SS_BanTokens([]),
+        SS_TopNSigma(0.0),
+        SS_TopNSigma(float("inf")),
         SS_XTC(0.0, 0.1),
         SS_XTC(0.5, 0.6),
         SS_DRY(0.0),
@@ -692,6 +768,131 @@ def test_fused_eager_parity(dim: tuple, device, set_fused):
         if not torch.equal(fused.forward(logits.clone(), rand_u32 = seed), eager.forward(logits.clone(), rand_u32 = seed))
     ]
     assert not mismatches, f"fused and eager paths disagree for seeds {mismatches}"
+
+
+@pytest.mark.parametrize("dim", DIMS, ids = DIM_IDS)
+@pytest.mark.parametrize("n_sigma", [1.0, 2.0])
+@pytest.mark.parametrize("temp_first", [False, True])
+@torch.inference_mode()
+def test_top_n_sigma(dim: tuple, n_sigma, temp_first, device):
+    temperature = 0.8
+    logits = rand_logits(dim, device)
+
+    # Reference in float64: top-n-sigma is invariant to positive temperature scaling
+    lf = logits.double()
+    mean = lf.mean(dim = -1, keepdim = True)
+    std = ((lf - mean) ** 2).mean(dim = -1, keepdim = True).sqrt()
+    thresh = (lf.amax(dim = -1, keepdim = True) - n_sigma * std).float()
+    mask = logits.float() >= thresh
+    probs_ref = torch.softmax(logits.float() / temperature, dim = -1).masked_fill(~mask, 0.0)
+    probs_ref /= probs_ref.sum(dim = -1, keepdim = True)
+
+    sampler = ComboSampler(temperature = temperature, top_n_sigma = n_sigma, temp_last = not temp_first)
+    if sampler_custom.fused_sampler_enable:
+        assert fused_mode(sampler) == SS_Fused.MODE_SAMPLE_MINP
+
+    num_samples = min(dim[-1] * 200, 10000)
+    histogram = sample_histogram(sampler, logits, num_samples)
+    assert chi_square(histogram, probs_ref) < chi_square_bound(probs_ref, num_samples)
+
+
+@pytest.mark.parametrize("dim", DIMS, ids = DIM_IDS)
+@pytest.mark.parametrize("combo", [
+    dict(temperature = 0.8, top_n_sigma = 1.5),
+    dict(temperature = 0.8, top_n_sigma = 1.5, min_p = 0.05),
+], ids = ["nsigma", "nsigma_minp"])
+@torch.inference_mode()
+def test_top_n_sigma_fused_eager_parity(dim: tuple, combo, device, set_fused):
+    """Fused and eager paths with top-n-sigma (including shifted logits, -inf padding, and masks)
+    draw the same Philox Gumbel stream per token index, so both must pick identical tokens for
+    the same seed."""
+    logits = rand_logits(dim, device) + 50.0
+    # Mask out tail entries as -inf to verify finite-only statistics in both paths
+    if dim[-1] >= 16:
+        logits[:, -4:] = -float("inf")
+
+    set_fused(True)
+    fused = ComboSampler(**combo)
+    set_fused(False)
+    eager = ComboSampler(**combo)
+    assert fused_mode(fused) == SS_Fused.MODE_SAMPLE_MINP
+    assert fused_mode(eager) is None
+
+    # Also test with an explicit logit_mask (bans token 0) so fused mask-before-stats is covered
+    mask = torch.zeros((1, dim[-1]), dtype = torch.half, device = device)
+    mask[0, 0] = -float("inf")
+
+    mismatches = [
+        seed for seed in range(50)
+        if not torch.equal(
+            fused.forward(logits.clone(), rand_u32 = seed, logit_mask = mask),
+            eager.forward(logits.clone(), rand_u32 = seed, logit_mask = mask),
+        )
+    ]
+    assert not mismatches, f"fused and eager top-n-sigma disagree for seeds {mismatches}"
+
+
+@pytest.mark.parametrize("dim", [(1, 16), (2, 128256)], ids = ["1x16", "2x128256"])
+@torch.inference_mode()
+def test_top_n_sigma_mode3_filters(dim: tuple, device):
+    """Mode 3 fused path combining top-n-sigma with min-P, top-K, and top-P matches the exact
+    truncated distribution."""
+    temperature, n_sigma, min_p, top_k, top_p = 0.8, 1.5, 0.05, 50, 0.9
+    logits = rand_logits(dim, device)
+    logits[:, -4:] = -float("inf")
+
+    # Exact reference in float64/float32 matching ComboSampler order:
+    # TopNSigma -> MinP -> TopK -> TopP -> Temperature (temp_last=True)
+    lf = logits.double()
+    valid = torch.isfinite(lf)
+    cnt = valid.sum(dim = -1, keepdim = True)
+    mean = lf.masked_fill(~valid, 0.0).sum(dim = -1, keepdim = True) / cnt
+    std = ((lf - mean).masked_fill(~valid, 0.0) ** 2).sum(dim = -1, keepdim = True).div(cnt).sqrt()
+    m = lf.amax(dim = -1, keepdim = True)
+    thresh_ns = (m - n_sigma * std).float()
+    thresh_mp = (m.float() + math.log(min_p))
+    thresh = torch.maximum(thresh_ns, thresh_mp)
+
+    kept = logits.float().masked_fill(logits.float() < thresh, -float("inf"))
+    probs_pre = torch.softmax(kept, dim = -1)
+    sorted_p, sorted_idx = torch.sort(probs_pre, dim = -1, descending = True)
+    sorted_l = kept.gather(-1, sorted_idx)
+    if top_k < dim[-1]:
+        # SS_Fused keeps exact ties at the top-K boundary
+        kth_val = sorted_l[:, top_k - 1 : top_k]
+        sorted_p = torch.where(sorted_l >= kth_val, sorted_p, torch.zeros_like(sorted_p))
+        sorted_p /= sorted_p.sum(dim = -1, keepdim = True)
+    csum = sorted_p.cumsum(dim = -1)
+    keep_p = (csum - sorted_p) < top_p
+    keep_p[:, 0] = True
+    # SS_Fused splits a tie group at the top-P crossing uniformly across the tied tokens
+    weights_sorted = (keep_p & (sorted_p > 0)).float()
+    for r in range(dim[0]):
+        n_keep = int((keep_p[r] & (sorted_p[r] > 0)).sum().item())
+        c_val = sorted_l[r, n_keep - 1]
+        tied = (sorted_l[r] == c_val) & (sorted_p[r] > 0)
+        n_tied = int(tied.sum().item())
+        if n_tied > 1:
+            k_in = int((tied & keep_p[r]).sum().item())
+            weights_sorted[r, tied] = k_in / n_tied
+    weights = torch.zeros_like(weights_sorted).scatter(-1, sorted_idx, weights_sorted)
+    probs_ref = torch.softmax(logits.float() / temperature, dim = -1) * weights
+    probs_ref /= probs_ref.sum(dim = -1, keepdim = True)
+
+    sampler = ComboSampler(
+        temperature = temperature,
+        top_n_sigma = n_sigma,
+        min_p = min_p,
+        top_k = top_k,
+        top_p = top_p,
+        temp_last = True,
+    )
+    if sampler_custom.fused_sampler_enable:
+        assert fused_mode(sampler) == SS_Fused.MODE_SAMPLE_FILTERS
+
+    num_samples = min(dim[-1] * 200, 10000)
+    histogram = sample_histogram(sampler, logits, num_samples)
+    assert chi_square(histogram, probs_ref) < chi_square_bound(probs_ref, num_samples)
 
 
 @pytest.mark.parametrize("steps, expected", [

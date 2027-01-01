@@ -198,6 +198,7 @@ class SS_Fused(SS_Base):
     F_TOPK = 1
     F_TOPP = 2
     F_MINP = 4
+    F_NSIGMA = 8
 
     def __init__(
         self,
@@ -208,6 +209,7 @@ class SS_Fused(SS_Base):
         top_k: int = 0,
         top_p: float = 1.0,
         temp_first: bool = False,
+        n_sigma: float = 0.0,
     ):
         self.mode = mode
         self.inv_temp = 1.0 / temperature
@@ -215,6 +217,7 @@ class SS_Fused(SS_Base):
         self.filters = filters
         self.top_k = top_k
         self.top_p = top_p
+        self.n_sigma = n_sigma
         # Filters computed on the tempered distribution (temperature before truncation in the
         # stack) weigh the histogram mass with the sampling temperature
         self.inv_temp_filter = self.inv_temp if temp_first else 1.0
@@ -277,6 +280,7 @@ class SS_Fused(SS_Base):
             self.top_p,
             self.inv_temp_filter,
             histogram,
+            self.n_sigma,
         )
         state.state = SS.DONE
 
@@ -334,6 +338,7 @@ class SS_Fused(SS_Base):
             self.top_p,
             self.inv_temp_filter,
             histogram,
+            self.n_sigma,
         )
         state.state = SS.DONE
         return out
@@ -341,14 +346,15 @@ class SS_Fused(SS_Base):
 
 # Tail patterns that collapse into SS_Fused, matched against the alt()-simplified stack:
 #
-#     [Temperature?] [MinP?] [TopK?] [TopP?] [Temperature?] (Sample | Argmax)
+#     [Temperature?] [TopNSigma?] [MinP?] [TopK?] [TopP?] [Temperature?] (Sample | Argmax)
 #
 # with at most one temperature step, and the filters in the canonical (ComboSampler) order.
 # This covers all the preset samplers. A greedy tail absorbs preceding temperature/truncation
 # steps (they never change the top token). Whether temperature precedes or follows the filters
 # decides whether they truncate the tempered or the untempered distribution; both reduce to
-# logit-space thresholds (min-P at max(l) + ln(min_p), scaled by T when tempered; top-K/top-P
-# through the histogram select with mass at the filter temperature).
+# logit-space thresholds (top-n-sigma at max(l) - n * std(l), temperature-invariant for T > 0;
+# min-P at max(l) + ln(min_p), scaled by T when tempered; top-K/top-P through the histogram
+# select with mass at the filter temperature).
 
 def _match_fused_tail(tail: list) -> SS_Fused | None:
     if not tail:
@@ -361,7 +367,7 @@ def _match_fused_tail(tail: list) -> SS_Fused | None:
         return None
 
     if type(last) is SS_Argmax:
-        if all(type(s) in (SS_Temperature, SS_MinP, SS_TopK, SS_TopP) for s in pre):
+        if all(type(s) in (SS_Temperature, SS_TopNSigma, SS_MinP, SS_TopK, SS_TopP) for s in pre):
             return SS_Fused(SS_Fused.MODE_GREEDY)
         return None
 
@@ -378,15 +384,16 @@ def _match_fused_tail(tail: list) -> SS_Fused | None:
         temperature = pre[-1].temperature
         pre = pre[:-1]
 
-    # Filters must be a subsequence of (MinP, TopK, TopP)
+    # Filters must be a subsequence of (TopNSigma, MinP, TopK, TopP)
     sig = tuple(type(s) for s in pre)
-    order = (SS_MinP, SS_TopK, SS_TopP)
+    order = (SS_TopNSigma, SS_MinP, SS_TopK, SS_TopP)
     pos = -1
     for t in sig:
         if t not in order or order.index(t) <= pos:
             return None
         pos = order.index(t)
 
+    n_sigma = next((s.n_sigma for s in pre if type(s) is SS_TopNSigma), None)
     min_p = next((s.min_p for s in pre if type(s) is SS_MinP), None)
     top_k = next((s.top_k for s in pre if type(s) is SS_TopK), None)
     top_p = next((s.top_p for s in pre if type(s) is SS_TopP), None)
@@ -396,17 +403,24 @@ def _match_fused_tail(tail: list) -> SS_Fused | None:
         return SS_Fused(SS_Fused.MODE_GREEDY)
 
     minp_log = (temperature if temp_first else 1.0) * math.log(min_p) if min_p else 0.0
-
-    if top_k is None and top_p is None:
-        if min_p is None:
-            return SS_Fused(SS_Fused.MODE_SAMPLE, temperature)
-        return SS_Fused(SS_Fused.MODE_SAMPLE_MINP, temperature, minp_log)
-
     filters = (
+        (SS_Fused.F_NSIGMA if n_sigma is not None else 0) |
         (SS_Fused.F_MINP if min_p is not None else 0) |
         (SS_Fused.F_TOPK if top_k is not None else 0) |
         (SS_Fused.F_TOPP if top_p is not None else 0)
     )
+
+    if top_k is None and top_p is None:
+        if min_p is None and n_sigma is None:
+            return SS_Fused(SS_Fused.MODE_SAMPLE, temperature)
+        return SS_Fused(
+            SS_Fused.MODE_SAMPLE_MINP,
+            temperature,
+            minp_log,
+            filters,
+            n_sigma = n_sigma or 0.0,
+        )
+
     return SS_Fused(
         SS_Fused.MODE_SAMPLE_FILTERS,
         temperature,
@@ -415,6 +429,7 @@ def _match_fused_tail(tail: list) -> SS_Fused | None:
         top_k or 0,
         top_p if top_p is not None else 1.0,
         temp_first,
+        n_sigma or 0.0,
     )
 
 
@@ -596,6 +611,40 @@ class SS_MinP(SS_Base):
 
     def alt(self):
         if self.min_p == 0.0:
+            return SS_NoOp()
+        return None
+
+
+class SS_TopNSigma(SS_Base):
+    """
+    Top-n-sigma: mask out all tokens whose logit is more than n standard deviations below the top logit.
+    Statistics cover only finite logits (excluding masked, banned, and padded tokens) using population
+    standard deviation (matching llama.cpp's top_n_sigma). The kept set is invariant to positive
+    temperature scaling, so the step gives the same result before or after SS_Temperature. Values of
+    n <= 0 (or inf) disable the step.
+    """
+    def __init__(self, n_sigma: float):
+        assert not math.isnan(n_sigma), "n_sigma must not be NaN"
+        self.n_sigma = float(n_sigma)
+
+    def run(self, state: SamplingState):
+        match state.state:
+            case SS.INIT:
+                in_logits = state.in_logits
+                state.logits = torch.empty_like(in_logits, dtype = torch.float)
+                state.state = SS.LOGITS
+            case SS.LOGITS | SS.LOGITS_S:
+                in_logits = state.logits
+            case _:
+                raise ValueError("Sampling logic error")
+        if in_logits.dtype not in (torch.half, torch.float):
+            in_logits = in_logits.float()
+        if not in_logits.is_contiguous():
+            in_logits = in_logits.contiguous()
+        ext.top_n_sigma(in_logits, state.logits, self.n_sigma)
+
+    def alt(self):
+        if self.n_sigma <= 0.0 or math.isinf(self.n_sigma):
             return SS_NoOp()
         return None
 
@@ -1273,10 +1322,7 @@ class CustomSampler(Sampler):
             SS_Fused.MODE_SAMPLE_FILTERS,
         ):
             return None
-        has_minp = (
-            tail.mode == SS_Fused.MODE_SAMPLE_MINP
-            or (tail.mode == SS_Fused.MODE_SAMPLE_FILTERS and bool(tail.filters & SS_Fused.F_MINP))
-        )
+        has_minp = bool(tail.filters & SS_Fused.F_MINP)
         return tail.inv_temp, (tail.minp_log if has_minp else 0.0)
 
 

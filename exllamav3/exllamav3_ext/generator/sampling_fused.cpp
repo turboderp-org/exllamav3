@@ -14,6 +14,7 @@
 namespace {
 
 constexpr int FS_THREADS = 256;
+constexpr int FS_STATS_MAX_BLOCKS = 32;
 
 std::shared_ptr<RTCKernel> get_fs_kernel(int dev, int kind, int fp16 = -1, int mode = -1, int bx = FS_THREADS)
 {
@@ -30,6 +31,8 @@ std::shared_ptr<RTCKernel> get_fs_kernel(int dev, int kind, int fp16 = -1, int m
         "fs_finalize_residual_rtc",
         "apply_logit_bitmask_rtc",
         "draft_topk_sample_rtc",
+        "fs_partial_stats_rtc",
+        "fs_stats_reduce_rtc",
     };
 
     char key[64];
@@ -70,7 +73,8 @@ void fused_sampler
     int top_k,
     float top_p,
     float inv_temp_filter,
-    const c10::optional<at::Tensor>& histogram
+    const c10::optional<at::Tensor>& histogram,
+    float n_sigma
 )
 {
     const Exl3DeviceGuard device_guard(logits.device());
@@ -81,6 +85,9 @@ void fused_sampler
     TORCH_CHECK_DTYPE(out, kLong);
     TORCH_CHECK_DTYPE(workspace, kFloat);
     TORCH_CHECK(mode >= 0 && mode <= 3, "fused_sampler: invalid mode");
+
+    if (n_sigma <= 0.0f) filters &= ~FUSED_SAMPLER_F_NSIGMA;
+    const bool use_nsigma = (mode >= 2) && ((filters & FUSED_SAMPLER_F_NSIGMA) != 0);
 
     int bsz = (int) logits.size(0);
     int dim = (int) logits.size(1);
@@ -149,9 +156,23 @@ void fused_sampler
 
     if (mode >= 2)
     {
-        auto km = get_fs_kernel(dev, 0, fp16);
-        void* args[] = { &logits_p, &mask_ptr, &bits_ptr, &ws_max, &dim, &size, &num_blocks, &mask_per_row, &bits_words };
-        km->launch(num_blocks, bsz, 1, args, stream);
+        if (use_nsigma)
+        {
+            int stats_blocks = MIN(num_blocks, FS_STATS_MAX_BLOCKS);
+            auto kp = get_fs_kernel(dev, 12, fp16);
+            void* args_p[] = { &logits_p, &mask_ptr, &bits_ptr, &ws_vi, &dim, &size, &stats_blocks, &mask_per_row, &bits_words };
+            kp->launch(stats_blocks, bsz, 1, args_p, stream);
+
+            auto kr = get_fs_kernel(dev, 13, -1, -1, FS_STATS_MAX_BLOCKS);
+            void* args_r[] = { &ws_vi, &ws_max, &stats_blocks, &filters, &minp_log, &n_sigma };
+            kr->launch(bsz, 1, 1, args_r, stream);
+        }
+        else
+        {
+            auto km = get_fs_kernel(dev, 0, fp16);
+            void* args[] = { &logits_p, &mask_ptr, &bits_ptr, &ws_max, &dim, &size, &num_blocks, &mask_per_row, &bits_words };
+            km->launch(num_blocks, bsz, 1, args, stream);
+        }
     }
 
     if (mode == 3)
@@ -221,7 +242,8 @@ void fused_rejection_verify
     int top_k,
     float top_p,
     float inv_temp_filter,
-    const c10::optional<at::Tensor>& histogram
+    const c10::optional<at::Tensor>& histogram,
+    float n_sigma
 )
 {
     const Exl3DeviceGuard device_guard(logits.device());
@@ -243,6 +265,9 @@ void fused_rejection_verify
     TORCH_CHECK_DTYPE(rej_ctrl, kByte);
     TORCH_CHECK(rej_ctrl.numel() >= FUSED_SAMPLER_REJ_CTRL_BYTES, "fused_rejection_verify: rej_ctrl too small");
     TORCH_CHECK(mode >= 1 && mode <= 3, "fused_rejection_verify: mode must be 1, 2, or 3");
+
+    if (n_sigma <= 0.0f) filters &= ~FUSED_SAMPLER_F_NSIGMA;
+    const bool use_nsigma = (mode >= 2) && ((filters & FUSED_SAMPLER_F_NSIGMA) != 0);
 
     int W = (int) logits.size(0);
     int dim = (int) logits.size(1);
@@ -316,7 +341,19 @@ void fused_rejection_verify
     uint64_t* out_p = (uint64_t*) out.data_ptr();
     void* ctrl_ptr = rej_ctrl.data_ptr();
 
-    // Pass 1: per-row max
+    // Pass 1: per-row max (or max/mean/var stats for top-n-sigma)
+    if (use_nsigma)
+    {
+        int stats_blocks = MIN(num_blocks, FS_STATS_MAX_BLOCKS);
+        auto kp = get_fs_kernel(dev, 12, fp16);
+        void* args_p[] = { &logits_p, &mask_ptr, &bits_ptr, &ws_vi, &dim, &size, &stats_blocks, &mask_per_row, &bits_words };
+        kp->launch(stats_blocks, W, 1, args_p, stream);
+
+        auto kr = get_fs_kernel(dev, 13, -1, -1, FS_STATS_MAX_BLOCKS);
+        void* args_r[] = { &ws_vi, &ws_max, &stats_blocks, &filters, &minp_log, &n_sigma };
+        kr->launch(W, 1, 1, args_r, stream);
+    }
+    else
     {
         auto km = get_fs_kernel(dev, 0, fp16);
         void* args[] = { &logits_p, &mask_ptr, &bits_ptr, &ws_max, &dim, &size, &num_blocks, &mask_per_row, &bits_words };

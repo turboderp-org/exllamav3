@@ -319,6 +319,20 @@ def test_custom_sampler_rejection_paths(device):
     )
     assert tok_s.shape == (1, 1) and 0 <= tok_s.item() < V
 
+    # Top-n-sigma in both Mode 2 (alone / with min_p) and Mode 3 (with top_k/top_p)
+    for kw, expect_minp in [
+        (dict(temperature = 0.8, top_n_sigma = 1.2), False),
+        (dict(temperature = 0.8, top_n_sigma = 1.2, min_p = 0.05), True),
+        (dict(temperature = 0.8, top_n_sigma = 1.2, min_p = 0.05, top_k = 32, top_p = 0.9), True),
+    ]:
+        ns_sampler = ComboSampler(**kw)
+        ns_spec = ns_sampler.draft_sample_spec()
+        assert ns_spec is not None and ns_spec[0] > 0.0
+        assert (ns_spec[1] < 0.0) == expect_minp
+        out_ns = ns_sampler.verify_rejection(logits, ids[0], cands[0], probs[0], rand_u32 = 789)
+        acc_ns, tok_ns = out_ns.tolist()
+        assert 0 <= acc_ns <= 3 and 0 <= tok_ns < V
+
 
 def test_dflash2_selector_walk_sampling(device):
     """dflash2_selector_walk sampling mode matches _walk_torch probabilities, preserves greedy rows

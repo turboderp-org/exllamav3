@@ -403,17 +403,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gumbel_noise_f16", &gumbel_noise_f16, "gumbel_noise_f16");
     m.def("gumbel_noise_f32", &gumbel_noise_f32, "gumbel_noise_f32");
     m.def("gumbel_noise_log", &gumbel_noise_log, "gumbel_noise_log");
-    m.def("fused_sampler", &fused_sampler, "fused_sampler");
-    m.def("fused_rejection_verify", &fused_rejection_verify, "fused_rejection_verify");
+    m.def("fused_sampler", &fused_sampler, "fused_sampler",
+          py::arg("logits"), py::arg("logit_mask"), py::arg("logit_bitmask"), py::arg("out"),
+          py::arg("workspace"), py::arg("size"), py::arg("inv_temp"), py::arg("minp_log"),
+          py::arg("random"), py::arg("mode"), py::arg("filters"), py::arg("top_k"),
+          py::arg("top_p"), py::arg("inv_temp_filter"), py::arg("histogram"),
+          py::arg("n_sigma") = 0.0f);
+    m.def("fused_rejection_verify", &fused_rejection_verify, "fused_rejection_verify",
+          py::arg("logits"), py::arg("logit_mask"), py::arg("logit_bitmask"),
+          py::arg("draft_ids"), py::arg("draft_cands"), py::arg("draft_probs"),
+          py::arg("out"), py::arg("workspace"), py::arg("rej_ctrl"), py::arg("size"),
+          py::arg("inv_temp"), py::arg("minp_log"), py::arg("random"), py::arg("mode"),
+          py::arg("filters"), py::arg("top_k"), py::arg("top_p"), py::arg("inv_temp_filter"),
+          py::arg("histogram"), py::arg("n_sigma") = 0.0f);
     m.def("draft_topk_sample", &draft_topk_sample, "draft_topk_sample");
     m.def("apply_logit_bitmask", &apply_logit_bitmask, "apply_logit_bitmask");
     m.attr("FUSED_SAMPLER_MAX_BLOCKS") = FUSED_SAMPLER_MAX_BLOCKS;
     m.attr("FUSED_SAMPLER_HIST_STRIDE") = FUSED_SAMPLER_HIST_STRIDE;
     m.attr("FUSED_SAMPLER_REJ_CTRL_BYTES") = FUSED_SAMPLER_REJ_CTRL_BYTES;
+    m.attr("FUSED_SAMPLER_F_NSIGMA") = FUSED_SAMPLER_F_NSIGMA;
     m.def("apply_rep_pens", &apply_rep_pens, "apply_rep_pens");
     m.def("dry_penalty", &dry_penalty, "dry_penalty");
     m.def("apply_pres_freq_pens", &apply_pres_freq_pens, "apply_pres_freq_pens");
     m.def("adaptivep_gumbel_noise_f32", &adaptivep_gumbel_noise_f32, "adaptivep_gumbel_noise_f32");
+    m.def("top_n_sigma", &top_n_sigma, "top_n_sigma");
 
     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
     m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk",

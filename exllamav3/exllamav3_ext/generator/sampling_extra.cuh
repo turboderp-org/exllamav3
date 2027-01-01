@@ -12,3 +12,10 @@ void adaptivep_gumbel_noise_f32
     float peak_logit_value,
     float sharpness
 );
+
+void top_n_sigma
+(
+    const at::Tensor& logits_in,
+    at::Tensor& logits_out,
+    float n_sigma
+);
