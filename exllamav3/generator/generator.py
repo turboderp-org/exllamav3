@@ -85,6 +85,7 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
+        spec_tree_n: int | None = None,
         **kwargs
     ):
         """
@@ -322,6 +323,16 @@ class Generator:
         self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens)
         self.dynamic_draft = dynamic_draft_tokens and self.num_draft_tokens > 0
         self.draft_max_rows = max(0, draft_max_rows or 0)
+        # Opt-in ZE draft-tree budget (arXiv:2612.25280; 0 = disabled, recommended 16 for DFlash-2)
+        self.spec_tree_n = min(32, max(0, int(
+            spec_tree_n if spec_tree_n is not None else os.environ.get("EXL3_SPEC_TREE_N", "0")
+        )))
+        self._active_draft_tree = None
+        if self.draft_model is not None and self.spec_tree_n > 0:
+            if model.caps.get("recurrent_states"):
+                self.spec_tree_n = min(self.spec_tree_n, cache.max_history + 1)
+            if self.spec_tree_n >= 4:
+                self.max_draft_tokens = max(self.max_draft_tokens, self.spec_tree_n - 1)
         self._draft_window_last = None
         self.record_draft_stats = record_draft_stats
         max_q_size = max(self.max_draft_tokens + 1, max_q_size)
@@ -881,6 +892,7 @@ class Generator:
         self._mtp_stepped = False
         self._draft_probs = None
         self._hybrid_skipped_draft = False
+        self._active_draft_tree = None
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         draft_tokens = None
@@ -926,7 +938,7 @@ class Generator:
                 self._decode_hot = True
 
         # Post-draft hybrid fallback (for autoregressive drafters or partial-batch bsz > 1 matches)
-        if self.hybrid_draft_tokens and not self._hybrid_skipped_draft:
+        if self.hybrid_draft_tokens and not self._hybrid_skipped_draft and getattr(self, "_active_draft_tree", None) is None:
             draft_tokens = self.iterate_hybrid_gen(
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
@@ -1588,20 +1600,21 @@ class Generator:
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
+        self._active_draft_tree = None
 
         # Get shape of active batch
+        active_gen_jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        if not active_gen_jobs:
+            return None
         batch_size = 0
         max_seq_len = 0
-        for job in self.active_jobs:
-            if not job.is_prefill_done(): continue
+        for job in active_gen_jobs:
             max_seq_len = max(
                 max_seq_len,
                 job.get_max_seq_len() + window + 1,
                 job.get_max_seq_len() + self.draft_model.config.block_size + 1
             )
             batch_size += 1
-        if batch_size == 0:
-            return None
 
         # The diffusion drafter always runs at its fixed block size; the row ceiling and the dynamic
         # window only truncate the verified part of the drafted block
@@ -1656,6 +1669,20 @@ class Generator:
             input_ids = batch_ids,
             params = params,
         )
+
+        # ZE drafter reweighting & best-first draft tree (arXiv:2612.25280)
+        if (getattr(self, "spec_tree_n", 0) > 0 and self.draft_calibrator is None
+                and any(getattr(j.sampler, "inv_temp", 0.0) > 0.0 for j in active_gen_jobs)):
+            sel = getattr(self.draft_model, "selector", None)
+            k_top = getattr(sel, "top_k", 32) if sel is not None else 32
+            topk_res = self.draft_model.sample_topk_from_state(out_state[:, 1:window + 1, :], params, k = k_top)
+            if topk_res is not None:
+                from .spec_tree import ze_draft_from_topk
+                draft_ids, self._active_draft_tree = ze_draft_from_topk(
+                    self, topk_res, active_gen_jobs, out_state, params, batch_ids
+                )
+                return draft_ids
+
         new_ids = self.draft_model.sample_from_state(out_state, params)
         raw_len = new_ids.shape[1]
 
@@ -2129,6 +2156,8 @@ class Generator:
         self._draft_probs = None
         hybrid_skipped_draft = getattr(self, "_hybrid_skipped_draft", False)
         self._hybrid_skipped_draft = False
+        active_tree = getattr(self, "_active_draft_tree", None)
+        self._active_draft_tree = None
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -2251,6 +2280,14 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        if active_tree is not None:
+            if batch_size == 1 and draft_tokens is not None and batch_ids.shape[1] == active_tree["n_total"]:
+                pos_off = active_tree["pos_offsets"]
+                params["tree_mask"] = active_tree["tree_mask"]
+                params["pos_offsets"] = pos_off
+                params["position_ids"] = (cache_seqlens[:, None] + pos_off).to(torch.int32)
+            else:
+                active_tree = None
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
@@ -2317,13 +2354,89 @@ class Generator:
                     r -= rp
             return num_rejected
 
+        # Draft-tree verification (single-stream ZE best-first tree)
+        if active_tree is not None:
+            job = batch_jobs[0]
+            job_logits = batch_logits[0:1, :, :]
+            n_total = active_tree["n_total"]
+            children = active_tree["children"]
+            tree_draft_tokens = active_tree["draft_tokens"]
+            base_kv_pos = seq_kvp[0]
+
+            accepted_nodes = [0]
+            cur, rejected, stopped = 0, 0, False
+            while True:
+                token_logits = job_logits[:, cur:cur + 1, :]
+                next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(token_logits)
+                sampled_val = int(next_token.item())
+                matched_child = next((c for c in children[cur] if tree_draft_tokens[c - 1] == sampled_val), None)
+
+                eos, sampled_token, rq = job.receive_sample(
+                    token_logits, next_token, next_k_tokens, next_k_probs, next_prob, results,
+                )
+
+                if len(job.sequences) == 1 and rq:
+                    from .spec_tree import compact_tree_kv
+                    compact_tree_kv(self, job, batch_states, block_index, base_kv_pos, n_total,
+                                    accepted_nodes, tree_draft_tokens)
+                    rejected = reject_remainder(job, 0, len(accepted_nodes) - 1, batch_states)
+                    requeuing_jobs.append(job)
+                    stopped = True
+                    break
+
+                if eos:
+                    num_unresolved = n_total - len(accepted_nodes)
+                    if num_unresolved:
+                        job.rejected_draft_tokens += num_unresolved
+                        for r_ in reversed(results):
+                            if r_.get("eos") and r_["job"] is job:
+                                if "rejected_draft_tokens" in r_:
+                                    r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                                break
+                    completed_jobs.append(job)
+                    stopped = True
+                    break
+
+                if job.checkpoint_rewound:
+                    job.checkpoint_rewound = False
+                    rewound_jobs.add(id(job))
+                    job.rejected_draft_tokens += n_total - len(accepted_nodes)
+                    rejected = -1
+                    stopped = True
+                    break
+
+                cp_boundary = batch_states is not None and job.is_stash_boundary()
+                if matched_child is None or cp_boundary:
+                    from .spec_tree import compact_tree_kv
+                    compact_tree_kv(self, job, batch_states, block_index, base_kv_pos, n_total,
+                                    accepted_nodes, tree_draft_tokens)
+                    rejected = reject_remainder(job, 0, len(accepted_nodes) - 1, batch_states)
+                    break
+
+                job.accepted_draft_tokens += 1
+                accepted_nodes.append(matched_child)
+                cur = matched_child
+
+            accepted_length = len(accepted_nodes)
+            if not stopped and batch_states and rejected == 0:
+                batch_states[0].rewind(0)
+            if p_export_states is not None and accepted_nodes != list(range(accepted_length)):
+                p_export_states = [
+                    h[:, torch.tensor(accepted_nodes, dtype = torch.long, device = h.device), :].contiguous()
+                    for h in p_export_states
+                ]
+            if rejected != -1 and self.record_draft_stats:
+                job.draft_stats.append((job.new_tokens, n_total - 1, accepted_length - 1))
+            self.model.prefetch_tokens([sampled_token.item()])
+            accepted_lengths.append(accepted_length)
+
         # Without a draft, each job samples exactly one independent token, so all sampler chains
         # are launched first and the results collected in a second pass: the first collect
         # absorbs the whole GPU tail and the remaining reads are cheap, instead of one full
         # launch-to-readback round trip per job. Sampler launch order (and with it each job's
         # RNG draw) matches the serial loop exactly. Per-job constraints (filters, penalties)
         # are unaffected because no job's token depends on another job's result.
-        if draft_tokens is None and batch_logits.shape[1] == 1:
+        elif draft_tokens is None and batch_logits.shape[1] == 1:
             # Single-token results stage through one pinned buffer and one synchronize, so the
             # batch pays one launch-to-readback round trip instead of one per job
             pinned = self.sample_pinned

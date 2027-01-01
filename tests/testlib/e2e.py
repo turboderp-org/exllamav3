@@ -151,7 +151,8 @@ def greedy(gen, ids: torch.Tensor, new_tokens: int, return_logits: bool = False,
     are the job's "started" and final ("eos") result dicts"""
     from exllamav3 import Job
     from exllamav3.generator.sampler import ArgmaxSampler
-    job = Job(input_ids = ids, max_new_tokens = new_tokens, sampler = ArgmaxSampler(), stop_conditions = [],
+    sampler = job_kwargs.pop("sampler", None) or ArgmaxSampler()
+    job = Job(input_ids = ids, max_new_tokens = new_tokens, sampler = sampler, stop_conditions = [],
               return_logits = return_logits, **job_kwargs)
     gen.enqueue(job)
     tokens, logits, events = [], [], {}
