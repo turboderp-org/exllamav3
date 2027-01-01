@@ -47,8 +47,8 @@ def test_projection_rows(device):
 
 @torch.inference_mode()
 def test_half_rows(device):
-    """fp16 scores on the half gate (up to eight rows) are those of each row alone"""
-    for hdim, E, K in SHAPES:
+    """fp16 scores on the half gate (up to eight rows) are those of each row alone, at sizes routing_rows_ahead takes"""
+    for hdim, E, K in [s for s in SHAPES if s[0] % 256 == 0]:
         cfg = make_cfg(hdim, E, K, device)
         gate_t = cfg.gate_tensor.T.contiguous()
         x = torch.randn((8, hdim), device = device).half()
