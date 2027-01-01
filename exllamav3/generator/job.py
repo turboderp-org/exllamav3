@@ -18,6 +18,9 @@ from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
 
+# A checkpoint where prompts part takes a pass of its own, so it has to be this many tokens past the one the job resumed from
+MIN_CHECKPOINT_GAIN = 32
+
 
 class NonFiniteLogits(RuntimeError):
     """A decode step produced NaN/Inf logits. Almost always a kernel bug (e.g. a miscompiled
@@ -1596,6 +1599,13 @@ class Job:
                         prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
                     break
 
+            # Stop where prompts like this one part, for a checkpoint there
+            if prefill_start < seq.branch < prefill_end:
+                prefill_end = seq.branch
+                p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+                recurrent_last_page = False
+                prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
+
             # Inference
             if prefill_end > prefill_start:
 
@@ -1725,6 +1735,8 @@ class Job:
 
                 if recurrent_last_page:
                     self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
+                if prefill_end == seq.branch:
+                    self.commit_branch(seq)
 
 
         if progress:
@@ -1818,6 +1830,7 @@ class Job:
         for seq in self.sequences:
             if self.generator.recurrent_cache is not None:
                 seq.tail = self.pagetable.find_tail(seq, self.generator.recurrent_cache)
+                seq.branch = self.pagetable.find_branch(seq)
             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
                 seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes)
 
@@ -1842,6 +1855,8 @@ class Job:
                 self.pagetable.copy_start(seq.tail.page, seq.allocated_pages[seq.tail.pages], seq.tail.page.kv_position)
                 seq.tail.page.access_serial = self.pagetable.access_serial
                 self.cached_tokens += seq.tail.position - seq.tail.pages * PAGE_SIZE
+            if seq.branch - seq.kv_position < MIN_CHECKPOINT_GAIN or len(self.sequences) > 1 or not self.rolls_checkpoint():
+                seq.branch = 0
 
             # Metrics
             self.cached_pages += cached_pages
@@ -2083,6 +2098,21 @@ class Job:
         if page.ref_count == 1 and page.kv_position == n and not page.can_revert and not is_content_hash(page.phash):
             page.sequence[:, :n].copy_(seq.sequence_ids.torch_slice(pos - n, pos))
             self.generator.recurrent_cache.put(page.phash, state)
+
+
+    def commit_branch(self, seq: Sequence):
+        """
+        Store the state where this prompt parts from earlier ones (PageTable.find_branch). In the middle of a page that takes
+        a copy of the page so far, as the job goes on to fill its own.
+        """
+        pos = seq.kv_position
+        page = seq.allocated_pages[(pos - 1) // PAGE_SIZE]
+        if pos % PAGE_SIZE:
+            self.pipeline_flush()
+            page = self.pagetable.duplicate(page)
+        if page is not None:
+            self.generator.recurrent_cache.put(page.phash, self.recurrent_state, owner = self)
+            self.last_recurrent_checkpoint_pos = pos
 
 
     def find_recurrent_stash(self, target_pos: int):

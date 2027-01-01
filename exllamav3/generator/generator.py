@@ -249,8 +249,9 @@ class Generator:
             Leave a checkpoint at the last page boundary of every job's output, so that a follow-up prompt
             extending it replays less than a page instead of up to a checkpoint interval. States that can't
             roll back in place keep one copy per active job, updated at every page and outside
-            recurrent_cache_size until the job ends, and leave one more where the output ends. Ignored if model
-            doesn't use recurrent states
+            recurrent_cache_size until the job ends. They also leave checkpoints within a page: at the end of
+            the output, and where a prompt parts from at least two earlier ones (as after a system prompt).
+            Ignored if model doesn't use recurrent states
 
         :param pipelined_prefill:
             With the model split across devices, let them work on different prefill chunks at once, each device

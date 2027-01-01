@@ -1,6 +1,6 @@
 """
-Checkpoints of recurrent states in the middle of a page, at the end of a job's output, for a prompt that continues it. Real
-Job and PageTable logic with testlib.generator's stub.
+Checkpoints of recurrent states in the middle of a page: at the end of a job's output, for a prompt that continues it, and
+where a prompt parts from two earlier ones. Real Job and PageTable logic with testlib.generator's stub.
 """
 
 import pytest
@@ -130,3 +130,28 @@ def test_page_taken_by_another_job():
     # Its checkpoint can't be used any more, and nothing goes wrong
     assert gen.pagetable.audit_recurrent_sync(gen.recurrent_cache)["stashes_stranded"] == 1
     assert gen.run(first + ANSWER + user(1))[0][0] % PAGE_SIZE == 0
+
+
+def test_checkpoint_where_prompts_part():
+    gen = _Generator()
+    boundary, branch, n = 2 * PAGE_SIZE, len(SYSTEM), len(SYSTEM) + 19
+    gen.run(SYSTEM + user(0), ANSWER)
+    # One earlier prompt says little about the others
+    assert gen.run(SYSTEM + user(1), ANSWER) == [(boundary, n - boundary)]
+    assert gen.run(SYSTEM + user(2), ANSWER) == [(boundary, branch - boundary), (branch, n - branch)]
+    for k in range(3, 6):
+        assert gen.run(SYSTEM + user(k), ANSWER) == [(branch, n - branch)]
+
+
+def test_no_pass_for_a_checkpoint_a_few_tokens_on():
+    gen = _Generator()
+    system = SYSTEM[:2 * PAGE_SIZE + 10]
+    for k in range(4):
+        passes = gen.run(system + user(k), ANSWER)
+    assert passes == [(2 * PAGE_SIZE, 29)]
+    # Nor for the one at the last page boundary
+    first = SYSTEM[:2 * PAGE_SIZE - 50] + user(0)
+    gen.run(first, ANSWER[:21])
+    end = len(first) + 20
+    assert end == 2 * PAGE_SIZE - 10
+    assert gen.run(first + ANSWER[:21] + user(1)) == [(end, 20)]

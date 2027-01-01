@@ -239,7 +239,7 @@ class CachePage:
 @dataclass
 class OutputTail:
     """
-    The end of an earlier output, on an unfinished page (PageTable.find_tail)
+    The end of an earlier output, or of the part that prompts have in common, on an unfinished page (PageTable.find_tail)
     """
     page: CachePage
     phash: bytes        # the page has it until another job takes the page
@@ -249,8 +249,10 @@ class OutputTail:
 
 class Sequence:
 
-    # Set by Job.allocate_pages: where to resume if not at a page boundary
+    # Set by Job.allocate_pages: where to resume if not at a page boundary, and where to leave a checkpoint on the way
+    # because earlier prompts went on differently from there (0: nowhere)
     tail: OutputTail | None = None
+    branch: int = 0
 
     def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor, salt_hash: bytes | None = None):
         self.input_ids = SeqTensor.from_tensor(ids, seq_dim = -1)
@@ -630,7 +632,7 @@ class PageTable:
     def tail_page(self, phash: bytes) -> CachePage | None:
         """
         Return the unfinished page under this unique hash, if any. The state at the end of its contents may be stored
-        under the same hash (Job.commit_tail).
+        under the same hash (Job.commit_tail, Job.commit_branch).
         """
         page = self.unreferenced_pages.get(phash) or self.referenced_pages.get(phash)
         if page is not None and 0 < page.kv_position < PAGE_SIZE and not is_content_hash(phash):
@@ -664,6 +666,24 @@ class PageTable:
         return best
 
 
+    def find_branch(self, seq: Sequence) -> int:
+        """
+        Find where the sequence parts from at least two earlier ones, such as the end of a system prompt: others are
+        likely to do so too, and pages alone let them resume no closer than the page boundary before it.
+        """
+        start, prev_hash = 0, None
+        for i in reversed(range(len(seq.page_hashes))):
+            if self.get_live_page(seq.page_hashes[i]) is not None:
+                start, prev_hash = (i + 1) * PAGE_SIZE, seq.page_hashes[i]
+                break
+        ids = seq.sequence_ids.torch_slice(start, min(start + PAGE_SIZE, len(seq.sequence_ids) - 1))
+        shared = sorted(
+            ext.count_match_tensor(page.sequence, ids, page.kv_position) for page in self.all_pages
+            if page.kv_position and page.prev_hash == prev_hash and (start or page.salt_hash == seq.salt_hash)
+        )
+        return start + shared[-2] if len(shared) > 1 else 0
+
+
     def copy_start(self, source: CachePage, page: CachePage, n: int):
         """
         Begin a page with the first n tokens of another.
@@ -677,6 +697,20 @@ class PageTable:
             page.sequence[:, :n].copy_(source.sequence[:, :n])
             page.kv_position = n
             page.can_revert = False
+
+
+    def duplicate(self, source: CachePage) -> CachePage | None:
+        """
+        Copy an unfinished page to an idle one, where its contents stay as they are now. Returns None if no page is idle.
+        """
+        if not self.unreferenced_pages:
+            return None
+        page = self.build_eviction_order()[0]
+        self.evict(page)
+        page.clear()
+        page.access_serial = self.access_serial
+        self.copy_start(source, page, source.kv_position)
+        return page
 
 
     def allocate_pages(
