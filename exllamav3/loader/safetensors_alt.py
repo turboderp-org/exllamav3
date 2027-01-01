@@ -6,6 +6,8 @@ import struct
 from dataclasses import dataclass
 import torch
 
+MAX_HEADER_SIZE = 100 * 1024**2
+
 _ST_DTYPE_TO_TORCH = {
     "BOOL": torch.bool,
     "U8": torch.uint8,
@@ -13,12 +15,32 @@ _ST_DTYPE_TO_TORCH = {
     "I16": torch.int16,
     "I32": torch.int32,
     "I64": torch.int64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.uint8,
     "F16": torch.float16,
     "BF16": torch.bfloat16,
     "F32": torch.float32,
     "F64": torch.float64,
 }
-_TORCH_DTYPE_TO_ST = {v: k for k, v in _ST_DTYPE_TO_TORCH.items()}
+_TORCH_DTYPE_TO_ST = {
+    torch.bool: "BOOL",
+    torch.uint8: "U8",
+    torch.int8: "I8",
+    torch.int16: "I16",
+    torch.int32: "I32",
+    torch.int64: "I64",
+    torch.float8_e4m3fn: "F8_E4M3",
+    torch.float8_e5m2: "F8_E5M2",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.float32: "F32",
+    torch.float64: "F64",
+}
+
+
+def _is_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
 
 _U64_LE = struct.Struct("<Q")
 
@@ -48,9 +70,9 @@ def _tensor_bytes_view(t: torch.Tensor) -> memoryview:
         nbytes = _tensor_nbytes(t)
         return mv[byte_off : byte_off + nbytes]
     except TypeError:
-        if t.dtype is torch.bfloat16:
-            arr_u8 = t.view(torch.uint8).numpy()  # zero-copy
-            return memoryview(arr_u8)             # already bytes
+        if t.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2):
+            arr_u8 = t.reshape(-1).view(torch.uint8).numpy()  # zero-copy
+            return memoryview(arr_u8)                         # already bytes
         else:
             arr = t.numpy()  # zero-copy view for CPU contiguous tensors
             return memoryview(arr).cast("B")
@@ -122,60 +144,67 @@ class SafeOpen:
     def __enter__(self) -> "SafeOpen":
         self._file_size = os.path.getsize(self.path)
         self._f = open(self.path, "rb", buffering = 0)
-
-        # header length (8 bytes LE u64)
-        header_len = _U64_LE.unpack(_read_exact(self._f, 8))[0]
-
-        # header JSON
-        header_bytes = _read_exact(self._f, int(header_len))
         try:
-            header = json.loads(header_bytes.decode("utf-8"))
-        except Exception as e:
-            raise ValueError(f"Invalid safetensors header JSON: {e}") from e
+            # header length (8 bytes LE u64)
+            header_len = _U64_LE.unpack(_read_exact(self._f, 8))[0]
+            if header_len > MAX_HEADER_SIZE:
+                raise ValueError(f"Safetensors header too large: {header_len} bytes (max {MAX_HEADER_SIZE}).")
 
-        # parse header entries
-        self._data_start = 8 + int(header_len)
+            # header JSON
+            header_bytes = _read_exact(self._f, int(header_len))
+            try:
+                header = json.loads(header_bytes.decode("utf-8"))
+            except Exception as e:
+                raise ValueError(f"Invalid safetensors header JSON: {e}") from e
+            if not isinstance(header, dict):
+                raise ValueError("Invalid safetensors header: expected a JSON object.")
 
-        # optional metadata
-        md = header.get("__metadata__")
-        if md is not None:
-            if not isinstance(md, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in md.items()):
-                raise ValueError("__metadata__ must be a string->string map.")
-            self.metadata = dict(md)
+            # parse header entries
+            self._data_start = 8 + int(header_len)
 
-        for k, v in header.items():
-            if k == "__metadata__":
-                continue
-            if not isinstance(v, dict):
-                raise ValueError(f"Tensor entry {k!r} must be an object.")
-            dtype_tag = v.get("dtype")
-            shape = v.get("shape")
-            offsets = v.get("data_offsets")
-            if dtype_tag not in _ST_DTYPE_TO_TORCH:
-                raise ValueError(f"Unsupported dtype tag {dtype_tag!r} for tensor {k!r}.")
-            if not (isinstance(shape, list) and all(isinstance(x, int) for x in shape)):
-                raise ValueError(f"Invalid shape for tensor {k!r}.")
-            if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) for x in offsets)):
-                raise ValueError(f"Invalid data_offsets for tensor {k!r}.")
-            begin, end = int(offsets[0]), int(offsets[1])
-            if begin < 0 or end < begin:
-                raise ValueError(f"Invalid offsets for tensor {k!r}: {offsets}")
+            # optional metadata
+            md = header.get("__metadata__")
+            if md is not None:
+                if not isinstance(md, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in md.items()):
+                    raise ValueError("__metadata__ must be a string->string map.")
+                self.metadata = dict(md)
 
-            # validate size matches shape*dtype
-            torch_dtype = _ST_DTYPE_TO_TORCH[dtype_tag]
-            expected = _prod(shape) * torch.tensor([], dtype=torch_dtype).element_size()
-            if (end - begin) != expected:
-                raise ValueError(
-                    f"Size mismatch for {k!r}: offsets imply {end-begin} bytes, "
-                    f"but shape/dtype imply {expected} bytes."
-                )
+            for k, v in header.items():
+                if k == "__metadata__":
+                    continue
+                if not isinstance(v, dict):
+                    raise ValueError(f"Tensor entry {k!r} must be an object.")
+                dtype_tag = v.get("dtype")
+                shape = v.get("shape")
+                offsets = v.get("data_offsets")
+                if dtype_tag not in _ST_DTYPE_TO_TORCH:
+                    raise ValueError(f"Unsupported dtype tag {dtype_tag!r} for tensor {k!r}.")
+                if not (isinstance(shape, list) and all(_is_int(x) and x >= 0 for x in shape)):
+                    raise ValueError(f"Invalid shape for tensor {k!r}.")
+                if not (isinstance(offsets, list) and len(offsets) == 2 and all(_is_int(x) for x in offsets)):
+                    raise ValueError(f"Invalid data_offsets for tensor {k!r}.")
+                begin, end = int(offsets[0]), int(offsets[1])
+                if begin < 0 or end < begin:
+                    raise ValueError(f"Invalid offsets for tensor {k!r}: {offsets}")
 
-            # validate within file
-            abs_end = self._data_start + end
-            if abs_end > self._file_size:
-                raise ValueError(f"Tensor {k!r} out of bounds: needs up to {abs_end}, file is {self._file_size}")
+                # validate size matches shape*dtype
+                torch_dtype = _ST_DTYPE_TO_TORCH[dtype_tag]
+                expected = _prod(shape) * torch.tensor([], dtype=torch_dtype).element_size()
+                if (end - begin) != expected:
+                    raise ValueError(
+                        f"Size mismatch for {k!r}: offsets imply {end-begin} bytes, "
+                        f"but shape/dtype imply {expected} bytes."
+                    )
 
-            self._infos[k] = _TensorInfo(dtype_tag=dtype_tag, shape=tuple(shape), begin=begin, end=end)
+                # validate within file
+                abs_end = self._data_start + end
+                if abs_end > self._file_size:
+                    raise ValueError(f"Tensor {k!r} out of bounds: needs up to {abs_end}, file is {self._file_size}")
+
+                self._infos[k] = _TensorInfo(dtype_tag=dtype_tag, shape=tuple(shape), begin=begin, end=end)
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
 
         return self
 
@@ -266,8 +295,8 @@ def save_file(
 
     # Write file: [u64 header_len][header_json][raw bytes...]
     with open(filename, "wb", buffering = 0) as f:
-        f.write(_U64_LE.pack(header_len))
-        f.write(header_bytes)
+        _stream_write(f, memoryview(_U64_LE.pack(header_len)))
+        _stream_write(f, memoryview(header_bytes))
 
         # stream tensors in the same order we built offsets
         for name, t in tensors.items():
