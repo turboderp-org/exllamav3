@@ -88,6 +88,40 @@ void ple_gate
     ple_gate_gr(gate, value, out, gate_scale, nullptr);
 }
 
+// Gates from the normed keys and queries, (B, S, H) fp32, and values, (B, S, D)
+static std::pair<at::Tensor, at::Tensor> ple_gate_and_value
+(
+    const at::Tensor& streams,
+    const at::Tensor& emb,
+    const at::Tensor& key_w,
+    const at::Tensor& value_w,
+    const at::Tensor& norm_key_w,
+    const at::Tensor& norm_query_w,
+    float rms_eps,
+    float norm_bias
+)
+{
+    int64_t bsz = streams.size(0);
+    int64_t seq = streams.size(1);
+    int64_t H = streams.size(2);
+    int64_t D = streams.size(3);
+    int64_t R = bsz * seq;
+
+    at::Tensor emb2 = emb.view({R, emb.size(2)});
+    at::Tensor key = at::matmul(emb2, key_w);
+    at::Tensor key_n = at::empty({R * H, D}, streams.options());
+    rms_norm(key.view({R * H, D}), norm_key_w, key_n, rms_eps, norm_bias, 1.0f, false, false, (int) H);
+
+    at::Tensor query_n = at::empty({R * H, D}, streams.options());
+    at::Tensor s2 = streams.view({R * H, D});
+    rms_norm(s2, norm_query_w, query_n, rms_eps, norm_bias, 1.0f, false, false, (int) H);
+
+    at::Tensor gate = at::bmm(query_n.view({R * H, 1, D}), key_n.view({R * H, D, 1}))
+        .view({bsz, seq, H});
+    at::Tensor value = at::matmul(emb2, value_w).view({bsz, seq, D}).contiguous();
+    return {gate.contiguous(), value};
+}
+
 void ple_forward_streams_fused
 (
     const at::Tensor& streams,
@@ -109,24 +143,13 @@ void ple_forward_streams_fused
     int64_t D = streams.size(3);
     int64_t R = bsz * seq;
     int64_t hc = H * D;
-    float eps = (float) rms_eps;
-    float bias = (float) norm_bias;
     TORCH_CHECK(streams.is_contiguous() && emb.is_contiguous() && delta.is_contiguous(), "ple_forward_streams_fused: contiguous tensors");
     TORCH_CHECK(kv_w.dim() == 2 && kv_w.size(1) == hc + D, "ple_forward_streams_fused: kv_w must be (ple_dim, H * D + D)");
     TORCH_CHECK(D > 0, "ple_forward_streams_fused: norm over an empty stream dimension");
     if (!R || !H) return;
-    auto opts_f = streams.options();
-    at::Tensor emb2 = emb.view({R, emb.size(2)});
-    at::Tensor key = at::matmul(emb2, kv_w.narrow(1, 0, hc));
-    at::Tensor key_n = at::empty({R * H, D}, opts_f);
-    rms_norm(key.view({R * H, D}), norm_key_w, key_n, eps, bias, 1.0f, false, false, (int) H);
-    at::Tensor query_n = at::empty({R * H, D}, opts_f);
-    at::Tensor s2 = streams.view({R * H, D});
-    rms_norm(s2, norm_query_w, query_n, eps, bias, 1.0f, false, false, (int) H);
-    at::Tensor gate = at::bmm(query_n.view({R * H, 1, D}), key_n.view({R * H, D, 1}))
-        .view({bsz, seq, H});
-    at::Tensor value = at::matmul(emb2, kv_w.narrow(1, hc, D)).view({bsz, seq, D}).contiguous();
-    ple_gate(gate.contiguous(), value, delta, (float) gate_scale);
+    auto [gate, value] = ple_gate_and_value(streams, emb, kv_w.narrow(1, 0, hc), kv_w.narrow(1, hc, D),
+                                            norm_key_w, norm_query_w, (float) rms_eps, (float) norm_bias);
+    ple_gate(gate, value, delta, (float) gate_scale);
 }
 
 void ple_forward_streams
@@ -178,21 +201,9 @@ void ple_forward_streams
     auto opts_f = streams.options();
     auto opts_h = emb.options();
 
-    at::Tensor emb2 = emb.view({R, emb.size(2)});
-    at::Tensor key = at::matmul(emb2, key_w);
-    at::Tensor key_n = at::empty({R * H, D}, opts_f);
-    rms_norm(key.view({R * H, D}), norm_key_w, key_n, eps, 1.0f, 1.0f, false, false, (int) H);
-
-    at::Tensor query_n = at::empty({R * H, D}, opts_f);
-    at::Tensor s2 = streams.view({R * H, D});
-    rms_norm(s2, norm_query_w, query_n, eps, 1.0f, 1.0f, false, false, (int) H);
-
-    at::Tensor gate = at::bmm(query_n.view({R * H, 1, D}), key_n.view({R * H, D, 1}))
-        .view({bsz, seq, H});
-    at::Tensor value = at::matmul(emb2, value_w).view({bsz, seq, D}).contiguous();
-
+    auto [gate, value] = ple_gate_and_value(streams, emb, key_w, value_w, norm_key_w, norm_query_w, eps, 1.0f);
     at::Tensor gated = at::empty({bsz, seq, H, D}, opts_f);
-    ple_gate(gate.contiguous(), value, gated, (float) gate_scale);
+    ple_gate(gate, value, gated, (float) gate_scale);
 
     at::Tensor normed = at::empty({R * H, D}, opts_h);
     rms_norm(gated.view({R * H, D}), norm_conv_w, normed, eps, 1.0f, 1.0f, false, false, (int) H);
