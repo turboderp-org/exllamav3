@@ -189,7 +189,8 @@ RTC_INLINE uint4 rtc_ldcg_u4(const uint4* ptr)
 RTC_INLINE float rtc_ldg_f32(const float* ptr)
 {
 #if RTC_ROCM
-    return *ptr;
+    // As constant memory, for a scalar load where the address is uniform
+    return *(const __attribute__((address_space(4))) float*) ptr;
 #else
     return __ldg(ptr);
 #endif
