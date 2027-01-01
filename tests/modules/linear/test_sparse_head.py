@@ -223,7 +223,7 @@ def test_fused_argmax_matches_torch_path(tmp_path, device, bias, int8):
     module, _ = build(tmp_path, device, k, n, K, "mul1", bias, 12)
     emb = _FakeEmbedding(n, k, device)
     sh = module.make_sparse_head(1500, n, rebuild_interval = 1, min_evidence = 1.0, embedding = emb, int8 = int8)
-    assert sh.fused and sh.emb_rows is not None
+    assert sh.emb_rows is not None
     g = torch.Generator().manual_seed(13)
     ids = torch.randperm(n, generator = g)[:1100]
     sh.observe(ids, 1.0); sh.maintain()
@@ -233,10 +233,10 @@ def test_fused_argmax_matches_torch_path(tmp_path, device, bias, int8):
     gap = 2e-2 if int8 else 1e-3
     for m in (1, 2):
         x = torch.randn((m, k), generator = g).half().to(device) * 0.1
+        sh.fused = True     # Whichever path _pick_path timed as faster here
         ids_f, conf_f, emb_f = sh.argmax(x, embedding = True)
         sh.fused = False
         ids_t, conf_t, emb_t = sh.argmax(x, embedding = True)
-        sh.fused = True
         # Differences come from summation order (fp16) or group-128 quantization (int8)
         logits = sh._transform(sh._logits(x))
         top2 = logits.topk(2, dim = -1).values
