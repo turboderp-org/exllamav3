@@ -45,6 +45,24 @@ def test_projection_rows(device):
             assert torch.equal(scores, single[:R]), f"hdim={hdim} E={E} R={R}: scores depend on the row count"
 
 
+@torch.inference_mode()
+def test_half_rows(device):
+    """fp16 scores on the half gate (up to eight rows) are those of each row alone"""
+    for hdim, E, K in SHAPES:
+        cfg = make_cfg(hdim, E, K, device)
+        gate_t = cfg.gate_tensor.T.contiguous()
+        x = torch.randn((8, hdim), device = device).half()
+        def run(x):
+            R = x.shape[0]
+            scores = torch.empty((R, E), dtype = torch.half, device = device)
+            sel, w = torch.empty((R, K), dtype = torch.long, device = device), torch.empty((R, K), dtype = torch.half, device = device)
+            ext.routing_std(x, cfg.gate_tensor, scores, sel, w, None, gate_t, None, None, None)
+            return scores
+        single = torch.cat([run(r.contiguous()) for r in x.split(1)])
+        for R in range(2, 9):
+            assert torch.equal(run(x[:R].contiguous()), single[:R]), f"hdim={hdim} E={E} R={R}"
+
+
 @pytest.mark.parametrize("with_bias", [False, True], ids = ["nobias", "bias"])
 @torch.inference_mode()
 def test_selection_and_weights(device, with_bias):
