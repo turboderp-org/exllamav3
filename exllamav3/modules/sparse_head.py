@@ -640,9 +640,12 @@ class SparseHead:
             return
         self._flush()
         import tempfile
+        parent = os.path.dirname(path)
+        tmp = None
         try:
-            os.makedirs(os.path.dirname(path), exist_ok = True)
-            fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path), suffix = ".tmp")
+            if parent:
+                os.makedirs(parent, exist_ok = True)
+            fd, tmp = tempfile.mkstemp(dir = parent or ".", suffix = ".tmp")
             os.close(fd)
             torch.save({
                 "model_dir": os.path.abspath(self.linear.config.directory) if getattr(self.linear.config, "directory", None) else None,
@@ -651,9 +654,16 @@ class SparseHead:
                 "evidence": self.evidence,
             }, tmp)
             os.replace(tmp, path)
+            tmp = None
             self.since_save = 0
         except OSError as e:
             print(f" !! token stats not saved ({path}): {e}")
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
     def load_profile(self, path: str | None = None) -> bool:
