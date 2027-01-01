@@ -47,6 +47,9 @@ at::Tensor& routing_fused_counter(int device)
     return it->second;
 }
 
+// Columns to a lane for routing_rows_ahead, 0 if k does not suit it
+int routing_ahead_cols(int k) { return k % 256 || k > 4096 ? 0 : k / 64; }
+
 bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Tensor& gate_t, at::Tensor& scores, cudaStream_t stream)
 {
     int k = (int) hidden.size(-1);
@@ -79,13 +82,14 @@ bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Tensor& gate_t, a
 
     int k_m = (m == 1) ? 1 : (m <= 2 ? 2 : (m <= 4 ? 4 : 8));
     char key[64];
-    snprintf(key, sizeof(key), "routing_gemv_rdna_m%d", k_m);
+    int cols = routing_ahead_cols(k);
+    snprintf(key, sizeof(key), "routing_gemv_rdna_m%d_c%d", k_m, cols);
     auto kern = rtc_get_or_compile(
         dev,
         key,
         {"rtc_kernels/routing.cuh"},
         "routing_gemv_rdna_rtc",
-        {{"KERNEL_KIND", "10"}, {"K_M", std::to_string(k_m)}},
+        {{"KERNEL_KIND", "10"}, {"K_M", std::to_string(k_m)}, {"K_COLS", std::to_string(cols)}},
         {},
         RG_RDNA_WARPS * 32, 1, 1,
         0
@@ -293,11 +297,14 @@ void routing_proj_f32
     const void* xp = hidden.data_ptr();
     const void* wp = gate_t.data_ptr();
     void* sp = scores.data_ptr();
+    int cols = routing_ahead_cols(k);
+    char key[64];
     if (R == 1)
     {
+        snprintf(key, sizeof(key), "routing_gemv_f32_c%d", cols);
         auto kern = rtc_get_or_compile(
-            dev, "routing_gemv_f32", {"rtc_kernels/routing.cuh"},
-            "routing_gemv_f32_rtc", {{"KERNEL_KIND", "7"}}, {}, RGEMV_WARPS * 32, 1, 1, 0
+            dev, key, {"rtc_kernels/routing.cuh"},
+            "routing_gemv_f32_rtc", {{"KERNEL_KIND", "7"}, {"K_COLS", std::to_string(cols)}}, {}, RGEMV_WARPS * 32, 1, 1, 0
         );
         void* args[] = { &xp, &wp, &sp, &k, &E };
         kern->launch(CEIL_DIVIDE(E, RGEMV_WARPS), 1, 1, args, stream);
@@ -305,12 +312,11 @@ void routing_proj_f32
     else if (R <= RGEMV_ROWS_MAX)
     {
         int rt = (int) R;
-        char key[64];
-        snprintf(key, sizeof(key), "routing_gemv_rows_f32_rdna_r%d", rt);
+        snprintf(key, sizeof(key), "routing_gemv_rows_f32_rdna_r%d_c%d", rt, cols);
         auto kern = rtc_get_or_compile(
             dev, key, {"rtc_kernels/routing.cuh"},
             "routing_gemv_rows_f32_rdna_rtc",
-            {{"KERNEL_KIND", "9"}, {"K_RT", std::to_string(rt)}},
+            {{"KERNEL_KIND", "9"}, {"K_RT", std::to_string(rt)}, {"K_COLS", std::to_string(cols)}},
             {}, RGEMV_WARPS * 32, 1, 1, 0
         );
         void* args[] = { &xp, &wp, &sp, &k, &E };

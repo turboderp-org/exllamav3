@@ -44,29 +44,13 @@ RTC_INLINE float hc_clamp_fp16(float x)
 // Cross-lane moves: CUDA uses warp shuffles, RDNA uses DPP row operations for identical order.
 #if RTC_ROCM
 
-template <int CTRL>
-RTC_INLINE float hc_dpp(float v)
-{
-    return rtc_int_as_float(__builtin_amdgcn_update_dpp(0, rtc_float_as_int(v), CTRL, 0xf, 0xf, false));
-}
-
-RTC_INLINE float hc_permlanex16(float v)
-{
-    return rtc_int_as_float(__builtin_amdgcn_permlanex16(0, rtc_float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-}
-
-#define HC_DPP_ROW_SHL(n) (0x100 + (n))
-#define HC_DPP_QUAD_XOR1  0xB1
-#define HC_DPP_QUAD_XOR2  0x4E
-#define HC_DPP_ROW_XMASK(n) (0x160 + (n))
-
 RTC_INLINE float hc_warp_sum_lane0(float v)
 {
-    v += hc_permlanex16(v);
-    v += hc_dpp<HC_DPP_ROW_SHL(8)>(v);
-    v += hc_dpp<HC_DPP_ROW_SHL(4)>(v);
-    v += hc_dpp<HC_DPP_ROW_SHL(2)>(v);
-    v += hc_dpp<HC_DPP_ROW_SHL(1)>(v);
+    v += rtc_permlanex16(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(8)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(4)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(2)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(1)>(v);
     return v;
 }
 
@@ -74,10 +58,7 @@ template <int O>
 RTC_INLINE float hc_xor(float v, u32 mask = 0xffffffffu)
 {
     (void) mask;
-    if constexpr (O == 16) return hc_permlanex16(v);
-    else if constexpr (O == 1) return hc_dpp<HC_DPP_QUAD_XOR1>(v);
-    else if constexpr (O == 2) return hc_dpp<HC_DPP_QUAD_XOR2>(v);
-    else return hc_dpp<HC_DPP_ROW_XMASK(O)>(v);
+    return rtc_shfl_xor(v, O);
 }
 
 #else

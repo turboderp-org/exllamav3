@@ -688,10 +688,49 @@ RTC_INLINE float rtc_ex2(float x)
 
 // ---- Warp-level primitives (wave32 on both CUDA and RDNA) ----------------------------------
 
+#if RTC_ROCM
+
+#define RTC_DPP_ROW_SHL(n) (0x100 + (n))
+#define RTC_DPP_QUAD_XOR1  0xB1
+#define RTC_DPP_QUAD_XOR2  0x4E
+#define RTC_DPP_ROW_XMASK(n) (0x160 + (n))
+
+// Move between the lanes of each half of the warp
+template <int CTRL, typename T>
+RTC_INLINE T rtc_dpp(T v)
+{
+    return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xf, 0xf, false));
+}
+
+// Exchange the halves of the warp
+template <typename T>
+RTC_INLINE T rtc_permlanex16(T v)
+{
+    return __builtin_bit_cast(T, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(u32, v), 0x76543210u, 0xfedcba98u, false, false));
+}
+
+#endif
+
 template <typename T>
 RTC_INLINE T rtc_shfl_xor(T v, int lane_mask)
 {
 #if RTC_ROCM
+    // __shfl_xor goes through the LDS hardware. A distance known at compile time (also from an unrolled loop) is a move
+    // between registers
+    if constexpr (sizeof(T) == 4)
+    {
+        if (__builtin_constant_p(lane_mask))
+        {
+            switch (lane_mask)
+            {
+                case 1: return rtc_dpp<RTC_DPP_QUAD_XOR1>(v);
+                case 2: return rtc_dpp<RTC_DPP_QUAD_XOR2>(v);
+                case 4: return rtc_dpp<RTC_DPP_ROW_XMASK(4)>(v);
+                case 8: return rtc_dpp<RTC_DPP_ROW_XMASK(8)>(v);
+                case 16: return rtc_permlanex16(v);
+            }
+        }
+    }
     return __shfl_xor(v, lane_mask);
 #else
     return __shfl_xor_sync(0xffffffffu, v, lane_mask);

@@ -278,6 +278,66 @@ RTC_INLINE float routing_gemv_rdna_w16_row
 }
 #endif
 
+#if RTC_ROCM && (KERNEL_KIND == 7 || KERNEL_KIND == 9 || KERNEL_KIND == 10)
+#ifndef K_COLS
+#define K_COLS 0      // k / 64 if routing_rows_ahead takes this k
+#endif
+
+// Products of a few rows with one row of the transposed gate, all loads of the gate row under way before the first is needed
+template <int M, int COLS, typename T>      // rows of x; half2 columns to a lane
+RTC_INLINE void routing_rows_ahead(const rtc_half* x, const rtc_half* gate_t, T* scores, const int E, const int m, const int row, const int lane)
+{
+    constexpr int STEP = 4;
+    const rtc_half2* x2 = (const rtc_half2*) x;
+    const rtc_half2* w2 = (const rtc_half2*) (gate_t + (u64) row * COLS * 64);
+    rtc_half2 xv[2][STEP][M];
+    rtc_half2 w[COLS];
+    const auto load_x = [&](rtc_half2 (&v)[STEP][M], int j0)
+    {
+        RTC_UNROLL
+        for (int j = 0; j < STEP; ++j)
+            RTC_UNROLL
+            for (int r = 0; r < M; ++r) v[j][r] = x2[(RTC_MIN(r, m - 1) * COLS + j0 + j) * 32 + lane];
+    };
+    load_x(xv[0], 0);
+    RTC_UNROLL
+    for (int j = 0; j < COLS; ++j) w[j] = w2[j * 32 + lane];
+
+    float sum[M] = {};
+    RTC_UNROLL
+    for (int j0 = 0; j0 < COLS; j0 += STEP)
+    {
+        const int at = j0 / STEP & 1;
+        if (j0 + STEP < COLS) load_x(xv[at ^ 1], j0 + STEP);
+        RTC_UNROLL
+        for (int j = 0; j < STEP; ++j)
+        {
+            const float2 wf = rtc_h2_to_f2(w[j0 + j]);
+            RTC_UNROLL
+            for (int r = 0; r < M; ++r)
+            {
+                const float2 xf = rtc_h2_to_f2(xv[at][j][r]);
+                sum[r] = fmaf(xf.x, wf.x, sum[r]);
+                sum[r] = fmaf(xf.y, wf.y, sum[r]);
+            }
+        }
+        // The loads after this step wait for its sums: the compiler otherwise puts all sums last, and x does not fit
+        RTC_UNROLL
+        for (int r = 0; r < M; ++r) asm volatile("" : "+v"(sum[r]));
+    }
+    RTC_UNROLL
+    for (int r = 0; r < M; ++r)
+    {
+        float v = sum[r];
+        RTC_UNROLL
+        for (int offset = 16; offset > 0; offset >>= 1) v += rtc_shfl_xor(v, offset);
+        if (lane != 0 || r >= m) continue;
+        if constexpr (sizeof(T) == 4) scores[r * E + row] = v;
+        else scores[r * E + row] = rtc_det_f_to_h(v);
+    }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // KERNEL_KIND == 0: routing_gemv_rtc
 // ---------------------------------------------------------------------------
@@ -942,6 +1002,9 @@ void routing_gemv_f32_rtc
     int lane = (int) threadIdx.x % 32;
     int row = (int) blockIdx.x * RGEMV_WARPS + warp;
     if (row >= E) return;
+#if RTC_ROCM
+    if constexpr (K_COLS > 0) { routing_rows_ahead<1, K_COLS>(x, gate_t, scores, E, 1, row, lane); return; }
+#endif
 
     const rtc_half2* x2 = (const rtc_half2*) x;
     const rtc_half2* w2 = (const rtc_half2*) (gate_t + (u64) row * (u64) k);
@@ -1060,6 +1123,9 @@ void routing_gemv_rows_f32_rdna_rtc
     int lane = (int) threadIdx.x % 32;
     int row = (int) blockIdx.x * RGEMV_WARPS + warp;
     if (row >= E) return;
+#if RTC_ROCM
+    if constexpr (K_COLS > 0) { routing_rows_ahead<K_RT, K_COLS>(x, gate_t, scores, E, K_RT, row, lane); return; }
+#endif
 
     const rtc_half2* w2 = (const rtc_half2*) (gate_t + (u64) row * (u64) k);
     const rtc_half2* x2 = (const rtc_half2*) x;
@@ -1117,6 +1183,9 @@ void routing_gemv_rdna_rtc
     int lane = (int) threadIdx.x % 32;
     int row = (int) blockIdx.x * RG_RDNA_WARPS + warp;
     if (row >= E) return;
+#if RTC_ROCM
+    if constexpr (K_COLS > 0) { routing_rows_ahead<K_M, K_COLS>(x, gate_t, scores, E, m, row, lane); return; }
+#endif
 
     const int k2 = k / 2;
     const rtc_half2* x2 = (const rtc_half2*) x;
