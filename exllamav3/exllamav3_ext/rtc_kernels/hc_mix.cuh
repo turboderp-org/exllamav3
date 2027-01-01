@@ -58,10 +58,7 @@ template <int O>
 RTC_INLINE float hc_xor(float v, u32 mask = 0xffffffffu)
 {
     (void) mask;
-    if constexpr (O == 16) return rtc_permlanex16(v);
-    else if constexpr (O == 1) return rtc_dpp<RTC_DPP_QUAD_XOR1>(v);
-    else if constexpr (O == 2) return rtc_dpp<RTC_DPP_QUAD_XOR2>(v);
-    else return rtc_dpp<RTC_DPP_ROW_XMASK(O)>(v);
+    return rtc_shfl_xor(v, O);
 }
 
 #else
