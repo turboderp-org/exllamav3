@@ -1521,18 +1521,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     routing_weights = routed_w.gather(1, selected_experts).to(routing_weights.dtype)
                 if aff is not None:
                     aff_w = routed_w.clamp_min(0)
-                    # Keep the per-expert weight sums and a fixed random sample of (expert input, routing) rows
-                    # for the per-expert gate/up Hessians, built from the sample just before quantization (see
+                    # Keep the per-expert weight sums and all (expert input, routing) rows in host memory for
+                    # the per-expert gate/up Hessians, built just before quantization (see
                     # conversion/moe_affinity.py). Once per module when the capture runs in passes
                     if pass_qmaps is None or self.ups[0].qmap in pass_qmaps:
                         st = aff["layers"].setdefault(self.key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
                         st["psum"] = st["psum"] + routed_w.sum(0)
                         st["rows"] += bsz
-                        keep = (torch.rand(bsz, generator = aff["generator"]) < aff["frac"]).to(y.device)
-                        if keep.any():
-                            st["x"].append(y[keep].half().cpu())
-                            st["sel"].append(sel[keep].cpu())
-                            st["w"].append(w[keep].half().cpu())
+                        st["x"].append(y.to(torch.bfloat16 if y.dtype == torch.bfloat16 else torch.float16).cpu())
+                        st["sel"].append(sel.to(torch.int16 if self.num_experts <= 32767 else torch.int32).cpu())
+                        st["w"].append(w.half().cpu())
         elif "capture_sens" in params and self.gated and has_local_router:
             sens_weights = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
             sens_weights.scatter_(1, selected_experts, routing_weights.float())

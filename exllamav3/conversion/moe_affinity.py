@@ -16,9 +16,10 @@ softmax router the latter barely distinguishes the selected experts from the res
   - down: the capture accumulates the weighted sum next to the plain one (Linear.capture_H, capture_row_w), and the
     two are combined after the capture pass (combine_down). Both are block-packed like the plain Hessian.
   - gate/up: one n x n matrix per expert does not fit (512 x 2560^2 fp32 is 13 GB per layer), so the capture keeps
-    the plain shared Hessian plus a fixed random sample of rows (expert inputs and their routing,
-    BlockSparseMLP.forward), and quantize_gate_up builds the per-expert Hessians from the sample a few experts at a
-    time, just before quantizing them: H_e = eps * mean_t p_te * H_shared / N + sum_s p_se x_s x_s^T / n
+    the plain shared Hessian plus all (expert input, routing) rows in host memory (BlockSparseMLP.forward), and
+    quantize_gate_up builds the per-expert Hessians a wave of experts at a time just before quantizing them:
+    H_e = (eps * mean_t p_te * H_shared + sum_t p_te x_t x_t^T) / N. Inputs are staged on GPU when they fit with
+    VRAM headroom, and otherwise streamed in chunks from host memory.
 """
 import threading
 import torch
@@ -28,16 +29,13 @@ from ..util.memory import host_memory_available
 
 EXPERT_BATCH = 16
 ROW_CHUNK = 32768
+CHUNK_FP32_BYTES = 64 << 20
 
 
-def make_store(eps: float, max_rows: int, total_rows: int, seed: int = 0):
+def make_store(eps: float):
     """Store passed to the capture forward as params["moe_affinity"]; one per capture thread"""
-    g = torch.Generator()
-    g.manual_seed(seed)
     return {
         "eps": eps,
-        "frac": min(1.0, max_rows / max(total_rows, 1)),
-        "generator": g,
         "layers": {},
     }
 
@@ -108,12 +106,11 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
         H_shared /= shared["count"]
         p_mean = (st["psum"] / st["rows"]).to(device, torch.float)
         p_mean_list = p_mean.tolist()
-        X = torch.cat(st["x"]).to(device)
+        X_cpu = torch.cat(st["x"])
         S = torch.cat(st["sel"]).to(device)
         W = torch.cat(st["w"]).to(device)
         st = None
-        n = X.shape[0]
-        print(f" -- Affinity Hessians: {m.key}, {len(experts)} experts, {n:,} sampled rows, eps {eps}", flush = True)
+        n, d = X_cpu.shape[0], X_cpu.shape[1]
 
         # Pre-index all (token, weight) pairs by expert ID in one vectorized sort (1 sync instead of E)
         num_experts_total = len(p_mean_list)
@@ -137,8 +134,40 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
             offsets[idx_e + 1] = acc
         del S, W, S_flat, W_flat, tok_flat, valid_mask, order, S_sorted
 
+        # Stage X on each GPU that has generous headroom (once per layer); otherwise stream chunks from host RAM
+        x_bytes = X_cpu.numel() * X_cpu.element_size()
+        X_by_dev = {}
+        H_shared_by_dev = {}
+        tok_by_dev = {}
+        w_by_dev = {}
+        need_cpu_stream = False
+        for bd in build_devices:
+            H_shared_by_dev[bd] = H_shared if bd == H_shared.device else H_shared.to(bd)
+            stage_gpu = False
+            if bd.type == "cuda":
+                free_b, total_b = torch.cuda.mem_get_info(bd)
+                x_headroom = max(16 << 30, total_b // 4) if exl3_quantize.NO_SWAP else max(6 << 30, total_b // 4)
+                stage_gpu = x_bytes <= max(0, free_b - x_headroom) // 3
+            if stage_gpu:
+                X_by_dev[bd] = X_cpu.to(bd)
+                tok_by_dev[bd] = tok_sorted if bd == tok_sorted.device else tok_sorted.to(bd)
+                w_by_dev[bd] = w_sorted if bd == w_sorted.device else w_sorted.to(bd)
+            else:
+                X_by_dev[bd] = None
+                need_cpu_stream = True
+        tok_cpu = tok_sorted.cpu() if need_cpu_stream else None
+        w_cpu = w_sorted.cpu() if need_cpu_stream else None
+        del tok_sorted, w_sorted
+        if not need_cpu_stream:
+            X_cpu = None
+        stream_note = " (streaming from host RAM)" if need_cpu_stream else ""
+        print(f" -- Affinity Hessians: {m.key}, {len(experts)} experts, {n:,} rows, eps {eps}{stream_note}", flush = True)
+
+        # Bound transient fp32 GEMM scratch (~2x CHUNK_FP32_BYTES for xc and xc * wc) regardless of hidden size
+        row_chunk = max(1024, min(ROW_CHUNK, CHUNK_FP32_BYTES // max(d * 4, 1)))
+
         # Dynamic batch size with generous headroom: avoid pushing near VRAM or host RAM limits
-        h_bytes = X.shape[1] * X.shape[1] * 4
+        h_bytes = d * d * 4
         min_free = None
         min_total = None
         for bd in build_devices:
@@ -167,25 +196,30 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
             def build_shard(d_idx, dev, shard):
                 try:
                     with torch.inference_mode():
-                        Xd = X if dev == X.device else X.to(dev)
-                        Hd_shared = H_shared if dev == H_shared.device else H_shared.to(dev)
-                        tok_d = tok_sorted if dev == tok_sorted.device else tok_sorted.to(dev)
-                        w_d = w_sorted if dev == w_sorted.device else w_sorted.to(dev)
+                        Xd = X_by_dev[dev]
+                        Hd_shared = H_shared_by_dev[dev]
+                        tok_d = tok_by_dev.get(dev)
+                        w_d = w_by_dev.get(dev)
                         d_local = shard_locals[d_idx]
                         for e, lins in shard:
                             p = p_mean_list[e]
                             s0, s1 = offsets[e], offsets[e + 1]
                             if p <= 0 or s1 == s0:
-                                # Unrouted (or unsampled) expert: retain the unweighted shared Hessian (matching
+                                # Unrouted expert: retain the unweighted shared Hessian (matching
                                 # combine_down) instead of emitting a zero/underflowed matrix that triggers q_fallback
                                 H = Hd_shared.clone()
                             else:
-                                B = torch.zeros((Xd.shape[1], Xd.shape[1]), dtype = torch.float, device = dev)
-                                for r in range(s0, s1, ROW_CHUNK):
-                                    r_end = min(r + ROW_CHUNK, s1)
-                                    ri = tok_d[r : r_end]
-                                    xc = Xd.index_select(0, ri).float()
-                                    wc = w_d[r : r_end].unsqueeze(1)
+                                B = torch.zeros((d, d), dtype = torch.float, device = dev)
+                                for r in range(s0, s1, row_chunk):
+                                    r_end = min(r + row_chunk, s1)
+                                    if Xd is not None:
+                                        ri = tok_d[r : r_end]
+                                        xc = Xd.index_select(0, ri).float()
+                                        wc = w_d[r : r_end].unsqueeze(1)
+                                    else:
+                                        ri = tok_cpu[r : r_end]
+                                        xc = X_cpu.index_select(0, ri).to(dev).float()
+                                        wc = w_cpu[r : r_end].to(dev).unsqueeze(1)
                                     B.addmm_((xc * wc).T, xc)
                                 H = B.div_(n).add_(Hd_shared, alpha = eps * p)
                                 del B
@@ -195,8 +229,6 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
                                 "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = dev), "device": dev,
                             }
                             del H
-                        if dev != X.device:
-                            del Xd, Hd_shared, tok_d, w_d
                 except BaseException as exc:
                     errors.append(exc)
 
@@ -226,7 +258,14 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
                     lin.qmap = qmap
                     sub.append(lin)
             if is_last_wave:
-                del X, H_shared, tok_sorted, w_sorted
+                X_cpu = None
+                X_by_dev.clear()
+                H_shared_by_dev.clear()
+                tok_by_dev.clear()
+                w_by_dev.clear()
+                tok_cpu = None
+                w_cpu = None
+                del H_shared
             try:
                 quantize_fn(sub, local)
             finally:

@@ -100,8 +100,7 @@ parser.add_argument("-img", "--image_dump", action = "store_true", help = "Save 
 parser.add_argument("-cb", "--codebook", type = str, default = "mul1", help = "Codebook: mul1 (default), mcg or 3inst")
 parser.add_argument("-hess", "--hessians", type = str, default = None, help = "Directory of precomputed per-tensor Hessians (<key>.safetensors with hin (in, in) and/or hout (out, out), square or packed upper triangle, and/or hout_diag, e.g. YAQA-style Kronecker factors from a separate gradient pass, see util/yaqa_hessians.py). Tensors with hin skip the calibration forward passes; tensors with hout use two-sided LDLQ")
 parser.add_argument("-h1", "--hessians_one_sided", action = "store_true", help = "With --hessians: keep the regular one-sided LDLQ for tensors that have hout, leaving the output side to --out_scales yaqa")
-parser.add_argument("-mae", "--moe_affinity_eps", type = float, default = None, help = "Quantize each block-sparse expert against its own Hessian, with calibration tokens weighted by eps + the expert's routing weight relative to its mean (zero for tokens not routed to it, see conversion/moe_affinity.py). Typical eps: 0.01. Default (0): one shared gate/up Hessian per layer, unweighted")
-parser.add_argument("-mar", "--moe_affinity_rows", type = int, default = 262144, help = "With --moe_affinity_eps: sampled calibration tokens per layer for the per-expert gate/up Hessians, default 262144")
+parser.add_argument("-mae", "--moe_affinity_eps", type = float, default = None, help = "Quantize each block-sparse expert against its own Hessian, with calibration tokens weighted by eps + the expert's routing weight relative to its mean (zero for tokens not routed to it, see conversion/moe_affinity.py). Default: 0.05 for MoE models calibrated with all experts active (ignored for dense and repeated-layer models); pass 0 to disable and use one shared unweighted gate/up Hessian per layer")
 parser.add_argument("-sh", "--scaled_hessian", action = argparse.BooleanOptionalAction, default = None, help = "Factor the calibration Hessian per tensor with the tensor's input channel scales folded in, so LDLQ's error feedback weights each row by what its error costs at the output (one more Cholesky per tensor). On by default, so -sh and --scaled_hessian are no-ops; --no-scaled_hessian shares one factorization per input instead")
 parser.add_argument("-hreg", "--hessians_reg", type = float, default = None, help = "Diagonal regularization of the output-side Hessian, relative to its mean diagonal (default: same as input side, 0.025). Larger values blend toward plain one-sided LDLQ")
 parser.add_argument("-pm", "--parallel_mode", action = "store_true", help = "Deprecated (no-op): parallel mode is now the default; layers with fewer tensors than devices fall back to tile splitting")
@@ -321,10 +320,10 @@ def prepare(args) -> (dict, dict, bool, str):
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
             if arg in in_args and in_args[arg] != new:
-                if not new and not (new is False and parser.get_default(arg) is None):
-                    # An unset store_true flag (or a zero default) can't be told from "unspecified":
+                if not new and parser.get_default(arg) is not None:
+                    # An unset store_true flag (or a zero/empty default) can't be told from "unspecified":
                     # the resumed job's saved value stands (e.g. --hq stays on when resuming without it).
-                    # A boolean with a None default is only False when asked for
+                    # Arguments with a None default on the parser are only False/0 when explicitly passed
                     return
                 if can_override:
                     print(
@@ -364,8 +363,7 @@ def prepare(args) -> (dict, dict, bool, str):
         ("hessians_reg", False, 0.025),
         ("hessians_one_sided", False, False),
         ("scaled_hessian", False, True),
-        ("moe_affinity_eps", False, 0),  # 0 = off
-        ("moe_affinity_rows", False, 262144),
+        ("moe_affinity_eps", False, 0.05),  # 0 = off; auto-skipped for dense / repeated-layer models
         ("no_swap", True, False),
     ]:
         override(arg_, can_override if not args.override_anyway else True, default)
@@ -383,6 +381,8 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, f"--hq must be a positive promotion multiplier, got {in_args['hq']}"
     if in_args["embed_bits"] != 16 and not 1 <= in_args["embed_bits"] <= 8:
         return None, None, False, f"--embed_bits must be an integer 1-8, or 16, got {in_args['embed_bits']}"
+    if in_args["moe_affinity_eps"] < 0:
+        return None, None, False, f"--moe_affinity_eps must be non-negative (0 to disable), got {in_args['moe_affinity_eps']}"
     if recipe_tensors is not None and not half_ok and any(v in HALF_RATES for v in recipe_tensors.values()):
         return None, None, False, "Recipe uses half-integer bitrates, which need the mul1 codebook"
 
@@ -1686,14 +1686,6 @@ def main(args, job_state):
     )
     replica_models = [Model.from_config(config) for _ in devices[1:]] if parallel_calib else []
 
-    # Affinity-weighted expert Hessians: per-layer store filled by the capture forward (see moe_affinity.py)
-    moe_aff_eps = args.get("moe_affinity_eps") or None
-    if moe_aff_eps is not None and state is not None:
-        assert model.calibration_all_experts, "--moe_affinity_eps needs a model calibrated with all experts active"
-        cal_tokens = sum(t.shape[-1] for t in original_input_ids if torch.is_tensor(t))
-        print(f" -- Affinity-weighted expert Hessians: eps {moe_aff_eps}, "
-              f"up to {args['moe_affinity_rows']:,} of {cal_tokens:,} calibration tokens sampled per layer")
-
     # Conversion schedule: one (module index, layer instance, mode) per step, normally every module once in
     # "full" mode (capture, quantize, advance on the quantized weights). A model that runs a range of layers
     # several times (Model.conversion_schedule) visits those modules once per pass: the earlier visits are
@@ -1704,8 +1696,18 @@ def main(args, job_state):
     state_slot = model.caps.get("calibration_state_slot")
     schedule = model.conversion_schedule()
     pending_H = load_pending_captures(args, job_state)
-    if any(mode == "capture" for _, _, mode in schedule):
-        assert moe_aff_eps is None, "--moe_affinity_eps is not implemented for models with repeated layers"
+    has_repeated_layers = any(mode == "capture" for _, _, mode in schedule)
+
+    # Affinity-weighted expert Hessians: per-layer store filled by the capture forward (see moe_affinity.py).
+    # Enabled by default (0.05) for MoE models calibrated with all experts active and no repeated layers;
+    # silently skipped otherwise (dense or repeated-layer models), or disabled with --moe_affinity_eps 0.
+    moe_aff_eps = args.get("moe_affinity_eps") or None
+    if moe_aff_eps is not None and state is not None and model.calibration_all_experts and not has_repeated_layers:
+        cal_tokens = sum(t.shape[-1] for t in original_input_ids if torch.is_tensor(t))
+        print(f" -- Affinity-weighted expert Hessians: eps {moe_aff_eps}, "
+              f"{cal_tokens:,} calibration tokens per layer")
+    else:
+        moe_aff_eps = None
 
     # Iterate over modules
     for step, (idx, instance, mode) in enumerate(schedule):
@@ -1789,13 +1791,13 @@ def main(args, job_state):
                     capture_H = {}
                     capture_sens = {}
                     ref_states = {}
-                    # Affinity-weighted expert Hessians: one row-sample store per calibration device, merged
-                    # after the capture (see moe_affinity.py)
+                    # Affinity-weighted expert Hessians: one store per calibration device, merged after the capture
+                    # (see moe_affinity.py)
                     aff_stores = None
                     if moe_aff_eps is not None:
                         aff_stores = [
-                            make_affinity_store(moe_aff_eps, args["moe_affinity_rows"], cal_tokens, seed = idx * 256 + d)
-                            for d in range(len(calib_devices))
+                            make_affinity_store(moe_aff_eps)
+                            for _ in range(len(calib_devices))
                         ]
                     for pass_idx, pass_qmaps in enumerate(passes):
                         pass_str = f" (pass {pass_idx + 1}/{len(passes)})" if len(passes) > 1 else ""

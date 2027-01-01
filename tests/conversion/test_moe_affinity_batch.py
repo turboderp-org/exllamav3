@@ -50,11 +50,16 @@ def test_accumulate_grouped_matches_single(device, dtype, n):
 
 
 @pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("stream_host", [False, True])
 @torch.inference_mode()
-def test_quantize_gate_up_matches_reference(device, gated):
+def test_quantize_gate_up_matches_reference(device, gated, stream_host, monkeypatch):
     torch.manual_seed(7)
     E, n_rows, dim, topk = 6, 128, 64, 2
     eps = 0.05
+
+    if stream_host:
+        # Simulate tight VRAM so X streams in chunks from host RAM instead of staging on GPU
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (2 << 30, 24 << 30))
 
     class FakeMLP(BlockSparseMLP):
         def __init__(self):
@@ -71,18 +76,16 @@ def test_quantize_gate_up_matches_reference(device, gated):
 
     X = torch.randn((n_rows, dim), dtype = torch.float16)
     # Leave expert 4 completely unrouted (0 hits, psum = 0) to verify shared-H fallback
-    S = torch.randint(0, E - 1, (n_rows, topk), dtype = torch.int32)
+    S = torch.randint(0, E - 1, (n_rows, topk), dtype = torch.int16)
     S[S == 4] = 0
     W = torch.rand((n_rows, topk), dtype = torch.float32) * 0.5 + 0.1
     psum = torch.zeros(E, dtype = torch.float32)
     psum.scatter_add_(0, S.reshape(-1).long(), W.reshape(-1))
     H_shared_raw = (X.float().T @ X.float()).to(device)
     capture_H = {"mlp.in": {"H": H_shared_raw.clone(), "count": float(n_rows), "packed": False}}
-    store = {
-        "eps": eps,
-        "layers": {
-            mlp.key: {"x": [X[:64], X[64:]], "sel": [S[:64], S[64:]], "w": [W[:64], W[64:]], "psum": psum, "rows": n_rows},
-        },
+    store = ma.make_store(eps)
+    store["layers"][mlp.key] = {
+        "x": [X[:64], X[64:]], "sel": [S[:64], S[64:]], "w": [W[:64], W[64:]], "psum": psum, "rows": n_rows,
     }
 
     captured_H = {}
@@ -153,3 +156,41 @@ def test_group_quant_linears_scaled_hessian_stacks_pairs():
     for g in groups:
         for i in range(0, len(g), 2):
             assert g[i].qmap == g[i + 1].qmap
+
+
+def test_moe_affinity_eps_cli_defaults_and_resume(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    in_dir.mkdir()
+
+    # Default is 0.05
+    args = cm.parser.parse_args(["-i", str(in_dir), "-o", str(out_dir), "-w", str(work_dir), "-b", "4"])
+    in_args, _, ok, err = cm.prepare(args)
+    assert ok, err
+    assert in_args["moe_affinity_eps"] == pytest.approx(0.05)
+
+    # Resuming without -mae preserves saved 0.05
+    args_r = cm.parser.parse_args(["-w", str(work_dir), "-r"])
+    in_args_r, _, ok, err = cm.prepare(args_r)
+    assert ok, err
+    assert in_args_r["moe_affinity_eps"] == pytest.approx(0.05)
+
+    # Resuming with explicit -mae 0 is rejected (cannot override)
+    args_r0 = cm.parser.parse_args(["-w", str(work_dir), "-r", "-mae", "0"])
+    with pytest.raises(ValueError, match = "moe_affinity_eps"):
+        cm.prepare(args_r0)
+
+    # Explicit -mae 0 disables on a new job
+    work_dir2 = tmp_path / "work2"
+    args_0 = cm.parser.parse_args(["-i", str(in_dir), "-o", str(out_dir), "-w", str(work_dir2), "-b", "4", "-mae", "0"])
+    in_args_0, _, ok, err = cm.prepare(args_0)
+    assert ok, err
+    assert in_args_0["moe_affinity_eps"] == 0.0
+
+    # Negative value rejected
+    work_dir3 = tmp_path / "work3"
+    args_neg = cm.parser.parse_args(["-i", str(in_dir), "-o", str(out_dir), "-w", str(work_dir3), "-b", "4", "-mae", "-0.01"])
+    _, _, ok, err = cm.prepare(args_neg)
+    assert not ok
+    assert "moe_affinity_eps" in err
