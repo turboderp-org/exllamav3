@@ -18,6 +18,7 @@
 #endif
 #include "coop_autotune.cuh"
 #if defined(USE_ROCM)
+    #include "../rocm/quant/exl3_rdna3.cuh"
     #include "../rocm/quant/exl3_mgemv_rdna.cuh"
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
@@ -186,6 +187,15 @@ int exl3_gemm_gr
     }
 
 #if defined(USE_ROCM)
+    // RDNA3 (gfx11): split-K small-m matmul (rocm/quant/exl3_rdna3.cpp, hipRTC) ahead of the RDNA GEMVs
+    // and cooperative GEMM, in and out of graph capture. EXL3_RDNA3_GEMM=0 or non-gfx11 falls through.
+    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+        exl3_rdna3_gemm(A_ptr, B_ptr, C_ptr, size_m, size_k, size_n, K, half_k, cb, c_fp32, suh_ptr, svh_ptr,
+                        device, stream, graph))
+    {
+        return 94;
+    }
+
     if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
@@ -683,7 +693,14 @@ std::vector<std::string> exl3_gemm_list_backends
         }
     }
 
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+    if (exl3_rdna3_enabled(spec.device) && spec.suh_ptr && spec.svh_ptr &&
+        (spec.size_k % 128) == 0 && (spec.size_n % 128) == 0 &&
+        (spec.half_k ? (spec.K >= 1 && spec.K <= 3 && spec.cb == 2) : (spec.K >= 1 && spec.K <= 8)))
+    {
+        out.push_back("rdna3");
+    }
+#else
     if (rate_ok && spec.size_m <= 16 && (spec.size_k % 128) == 0 && spec.suh_ptr && spec.svh_ptr)
     {
         for (int sk_idx = 1; sk_idx <= EXL3_SPLITK_NUM_SHAPES; ++sk_idx)
@@ -805,7 +822,17 @@ int exl3_gemm_run_backend_gr
         TORCH_CHECK(false, "exl3_gemm_run_backend: gemm_regular is not eligible for this shape");
     }
 
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+    if (backend == "rdna3")
+    {
+        bool ok = exl3_rdna3_gemm(
+            spec.A_ptr, spec.B_ptr, spec.C_ptr, spec.size_m, spec.size_k, spec.size_n,
+            spec.K, spec.half_k, spec.cb, spec.c_fp32, spec.suh_ptr, spec.svh_ptr,
+            spec.device, stream, graph);
+        TORCH_CHECK(ok, "exl3_gemm_run_backend: rdna3 is not eligible for this shape");
+        return 94;
+    }
+#else
     if (backend == "splitk")
     {
         if (rate_ok)

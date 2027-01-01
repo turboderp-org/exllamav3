@@ -4,6 +4,9 @@
 #include "exl3_devctx.cuh"
 #include "../util.h"
 #include "../cuda_drv.h"
+#if defined(USE_ROCM)
+    #include "../rocm/quant/exl3_rdna3.cuh"
+#endif
 
 DevCtx& DevCtx::instance()
 {
@@ -101,4 +104,7 @@ void prepare_ctx(int device)
     DevCtx::instance().get_cc(device);
     DevCtx::instance().get_smem_max(device);
     DevCtx::instance().get_locks(device);
+#if defined(USE_ROCM)
+    exl3_rdna3_prepare(device);
+#endif
 }

@@ -176,7 +176,9 @@ def _run_gemm_route(A, trellis, suh, svh, mcg, mul1, device, out_dtype = torch.f
 @pytest.mark.parametrize("cb_name, mcg, mul1", CODEBOOKS, ids = [c[0] for c in CODEBOOKS])
 @pytest.mark.parametrize("rows", range(1, 9), ids = lambda r: f"m{r}")
 @torch.inference_mode()
-def test_gemv_multirow_routes_and_matches(device, rows, cb_name, mcg, mul1):
+def test_gemv_multirow_routes_and_matches(device, monkeypatch, rows, cb_name, mcg, mul1):
+    # Disable the gfx11 split-K fast path (94) so this test specifically exercises multi-row GEMV route 92
+    monkeypatch.setenv("EXL3_RDNA3_GEMM", "0")
     torch.manual_seed(6000 + rows + 10 * int(mcg) + 100 * int(mul1))
     K = {"plain": 4, "mcg": 2, "mul1": 6}[cb_name]
     size_k = size_n = 128
@@ -194,7 +196,8 @@ def test_gemv_multirow_routes_and_matches(device, rows, cb_name, mcg, mul1):
 @pytest.mark.parametrize("size_k, size_n", [(4096, 512), (4096, 2048)], ids = ["warps16", "warps8"])
 @pytest.mark.parametrize("rows", [1, 3, 8], ids = ["m1", "m3", "m8"])
 @torch.inference_mode()
-def test_gemv_multirow_warp_variants(device, rows, size_k, size_n):
+def test_gemv_multirow_warp_variants(device, monkeypatch, rows, size_k, size_n):
+    monkeypatch.setenv("EXL3_RDNA3_GEMM", "0")
     torch.manual_seed(7000 + rows + size_k + size_n)
     trellis = _make_trellis(3, size_k, size_n, device)
     suh, svh = _signs(size_k, device), _signs(size_n, device)
@@ -208,7 +211,8 @@ def test_gemv_multirow_warp_variants(device, rows, size_k, size_n):
 
 # Beyond the multi-row cap (m > 8) the call falls through to the cooperative GEMM.
 @torch.inference_mode()
-def test_gemv_m9_bypasses_gemv_routes(device):
+def test_gemv_m9_bypasses_gemv_routes(device, monkeypatch):
+    monkeypatch.setenv("EXL3_RDNA3_GEMM", "0")
     torch.manual_seed(9)
     size_k = size_n = 512
     trellis = _make_trellis(4, size_k, size_n, device)
