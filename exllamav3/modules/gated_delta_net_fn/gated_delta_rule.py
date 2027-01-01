@@ -102,6 +102,14 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
     save_state)
     """
     from ...util.backend import gfx_arch
+    H, HV = q.shape[2], v.shape[2]
+    if gfx_arch(q.device).startswith("gfx11") and HV * v.shape[3] * v.element_size() % 4096 == 0:
+        # Columns of rows a multiple of 4 KiB apart are slow to read on RDNA3. An unused head changes the distance
+        def pad(t, dim):
+            return torch.nn.functional.pad(t, (0, 0) * (t.dim() - 1 - dim) + (0, t.shape[dim] // H))
+        out, state = _chunked_scan(fn, *(pad(t, 2) for t in (q, k, v, g, beta)),
+                                   None if state is None else pad(state, 1), save_state)
+        return out[:, :, :HV].contiguous(), state[:, :HV] if save_state else None
     orig_dtype = q.dtype
     cast_fp16 = (orig_dtype == torch.bfloat16 and gfx_arch(q.device).startswith("gfx10"))
     if cast_fp16:
