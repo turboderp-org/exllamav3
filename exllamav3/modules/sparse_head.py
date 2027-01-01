@@ -245,26 +245,33 @@ class SparseHead:
             n_active = self.n_active
             self.n_active = self.n_alloc
             try:
-                def timed(fn, iters = 8):
-                    for _ in range(2):
-                        fn()
+                def run_once(use_fused: bool) -> float:
+                    self.fused = use_fused
+                    flush.zero_()
+                    e0 = torch.cuda.Event(enable_timing = True)
+                    e1 = torch.cuda.Event(enable_timing = True)
+                    e0.record()
+                    self.argmax(x)
+                    e1.record()
                     torch.cuda.synchronize(self.device)
-                    total_ms = 0.0
-                    for _ in range(iters):
-                        flush.zero_()
-                        e0 = torch.cuda.Event(enable_timing = True)
-                        e1 = torch.cuda.Event(enable_timing = True)
-                        e0.record()
-                        fn()
-                        e1.record()
-                        torch.cuda.synchronize(self.device)
-                        total_ms += e0.elapsed_time(e1)
-                    return total_ms
-                self.fused = True
-                t_fused = timed(lambda: self.argmax(x))
-                self.fused = False
-                t_torch = timed(lambda: self.argmax(x))
-                self.fused = t_fused <= t_torch
+                    return e0.elapsed_time(e1)
+
+                # Warm up both paths first so clocks and kernel/BLAS handles are steady
+                for use_fused in (True, False):
+                    self.fused = use_fused
+                    for _ in range(2):
+                        self.argmax(x)
+                torch.cuda.synchronize(self.device)
+
+                iters = 9
+                t_fused = []
+                t_torch = []
+                for _ in range(iters):
+                    t_fused.append(run_once(True))
+                    t_torch.append(run_once(False))
+                t_fused.sort()
+                t_torch.sort()
+                self.fused = t_fused[iters // 2] <= t_torch[iters // 2]
             finally:
                 self.n_active = n_active
                 del flush
