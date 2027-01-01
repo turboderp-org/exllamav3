@@ -245,7 +245,7 @@ class CPUPageCache:
                     if pending is not None:
                         pending.wait()
                     if self.disk_tier is not None and h in self.disk_tier.pending_pages:
-                        self.disk_tier.flush()
+                        self.disk_tier.wait_page(h)
                 self.metrics["evictions"] += 1
                 return e["slot"]
 
