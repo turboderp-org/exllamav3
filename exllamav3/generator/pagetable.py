@@ -253,7 +253,7 @@ class Sequence:
 
         # Multimodal token spans: avoid allocating a prompt-length bool mask and running a second
         # scan + nonzero() when the prompt contains no multimodal placeholder IDs (text-only jobs)
-        if ids.numel() and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
+        if ids.numel() and int(ids.numpy().max()) >= FIRST_MM_EMBEDDING_INDEX:
             self.multimodal_mask = ids[0] >= FIRST_MM_EMBEDDING_INDEX
         else:
             self.multimodal_mask = None
@@ -262,7 +262,7 @@ class Sequence:
         # from here on, generated ones included, are not persistable across processes
         if seq_ids is ids:
             mm = self.multimodal_mask.nonzero() if self.multimodal_mask is not None else None
-        elif seq_ids.numel() and int(seq_ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
+        elif seq_ids.numel() and int(seq_ids.numpy().max()) >= FIRST_MM_EMBEDDING_INDEX:
             mm = (seq_ids[0] >= FIRST_MM_EMBEDDING_INDEX).nonzero()
         else:
             mm = None

@@ -13,7 +13,7 @@ from ..util import cuda_sync_active
 from ..ext import exllamav3_ext as ext
 
 logger = logging.getLogger(__name__)
-from ..util.memory import malloc_trim
+from ..util.memory import malloc_trim_later, cancel_malloc_trim
 from .pagetable import PageTable, is_content_hash
 from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
@@ -708,6 +708,7 @@ class Generator:
                 serials.append(self.enqueue(j))
             return serials
 
+        cancel_malloc_trim()
         job.prepare_for_queue(self, self.job_serial)
         self.job_serial += 1
         self.pending_jobs.append(job)
@@ -1195,7 +1196,7 @@ class Generator:
         # numerics) and must never land mid-stream
         from ..modules.block_sparse_mlp_cpu import run_pending_swap_sweeps
         run_pending_swap_sweeps(self.model.config.infer_params)
-        malloc_trim()
+        malloc_trim_later()
 
 
     def recurrent_checkpoint(self):

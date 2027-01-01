@@ -1,3 +1,4 @@
+import ctypes
 from collections import OrderedDict
 from ..constants import PAGE_SIZE
 import torch
@@ -46,8 +47,13 @@ class HostPool:
             self.allocated += 1
         # Zero-filled, not empty: a device-to-host copy into host pages nothing has touched yet runs through the
         # driver's pageable path one fault at a time, which on unified-memory parts (GB10) stalls a job's first
-        # checkpoint; touching the pages on the CPU first costs next to nothing
-        return torch.zeros(shape, dtype = dtype)
+        # checkpoint; touching the pages on the CPU first costs next to nothing. By memset, since torch.zeros wakes every
+        # OpenMP thread for a buffer of this size, which took 6 ms per MiB on a 32-thread CPU with other work
+        buffer = torch.empty(shape, dtype = dtype)
+        nbytes = buffer.numel() * buffer.element_size()
+        if nbytes:
+            ctypes.memset(buffer.data_ptr(), 0, nbytes)
+        return buffer
 
     def give(self, obj):
         """Return every tensor inside a stashed structure (dict / list / tuple of tensors) to the pool"""
