@@ -15,6 +15,7 @@ from ..model.model_tp_alloc import TPAllocation
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..model.config import Config
 from ..util.tensor import get_for_device
+from ..util.backend import ROCM
 from ..cache.recurrent import host_copy
 
 """
@@ -140,7 +141,7 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
-_ple_conv_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "256"))
+_ple_conv_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "256" if ROCM else "512"))
 _ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
 
 
