@@ -156,6 +156,8 @@ class Tokenizer:
         self.unspecial_id_to_piece = {}
         self.vocab = None
         self.hf_tokenizer = None
+        self.chunk_cache = OrderedDict()
+        self.chunk_cache_lock = threading.Lock()
 
         # Regex
         self.ord_exp = re.compile(r"^<0x([0-9A-Fa-f]+)>$")
@@ -473,7 +475,9 @@ class Tokenizer:
             known.update((c, e.ids) for c, e in zip(new, encs))
             kept = {keys[c]: array("I", known[c]) for c in new if c in keys}
             with self.chunk_cache_lock:
-                self.chunk_cache.update(kept)
+                for k, v in kept.items():
+                    self.chunk_cache[k] = v
+                    self.chunk_cache.move_to_end(k)
                 total = sum(map(len, self.chunk_cache.values()))
                 while total > _CHUNK_CACHE_TOKENS:
                     total -= len(self.chunk_cache.popitem(last = False)[1])
