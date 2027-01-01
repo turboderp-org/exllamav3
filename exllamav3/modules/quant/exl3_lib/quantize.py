@@ -1703,6 +1703,21 @@ def scaled_ldl(H_orig: torch.Tensor, su: torch.Tensor, quant_args: dict) -> torc
     return L
 
 
+def _batch_work_bytes(device, floor: int = 128 << 20, cap: int = 1024 << 20,
+                      headroom: int = 8 << 30, frac: int = 32) -> int:
+    """Per-chunk working-set budget for batched LDL / refit / local-H retention. Keeps the
+    conservative floor on <= 16-24 GiB cards and scales up only when ample free VRAM remains
+    above headroom (since each chunk holds several (C, k, k) temporaries concurrently)."""
+    try:
+        if torch.device(device).type == "cuda":
+            free_b, _ = torch.cuda.mem_get_info(device)
+            avail = max(0, free_b - headroom)
+            return max(floor, min(cap, avail // frac))
+    except Exception:
+        pass
+    return floor
+
+
 def scaled_ldl_batch(H_orig_list: list[torch.Tensor], su_list: list[torch.Tensor],
                      quant_args_list: list[dict], shared_H: bool) -> torch.Tensor:
     """
@@ -1719,8 +1734,8 @@ def scaled_ldl_batch(H_orig_list: list[torch.Tensor], su_list: list[torch.Tensor
     load_linalg(device)
 
     Ls = torch.empty((B, k, k), dtype = torch.float, device = device)
-    # Cap per-chunk working set to ~128 MiB of (C, k, k) fp32 matrices
-    chunk = max(1, min(B, (32 << 20) // max(k * k, 1)))
+    work_floats = _batch_work_bytes(device, floor = 128 << 20, cap = 1024 << 20) // 4
+    chunk = max(1, min(B, work_floats // max(k * k, 1)))
     dr_m = torch.arange(m, device = device)
     H_shared = H_orig_list[0] if shared_H else None
 
@@ -1914,8 +1929,8 @@ def refit_scales_batch(
             return (H_shared @ X_b.transpose(0, 1).reshape(k, C_ * n)).view(k, C_, n).transpose(0, 1).contiguous()
         return torch.bmm(H_b, X_b)
 
-    # Cap per-chunk (C, k, k) solve working set to ~128 MiB
-    chunk = max(1, min(B, (32 << 20) // max(k * k, k * n, 1)))
+    work_floats = _batch_work_bytes(dev, floor = 128 << 20, cap = 1024 << 20) // 4
+    chunk = max(1, min(B, work_floats // max(k * k, k * n, 1)))
     su_out = [None] * B
     sv_out = [None] * B
     err_out = [0.0] * B
@@ -2413,7 +2428,9 @@ def quantize_exl3_batch(
         # the loser's tensor is simply collected
         dev_cache = H_datas[batch_idx[0]].setdefault("dev_cache", {}) if shared_H else None
         orig_H_local = {}
-        keep_local_H = (not shared_H) and (len(batch_idx) * size_k * size_k * 4 <= (64 << 20))
+        keep_local_H = (not shared_H) and (
+            len(batch_idx) * size_k * size_k * 4 <= _batch_work_bytes(device, floor = 64 << 20, cap = 1024 << 20)
+        )
         if shared_H and not scaled:
             L = dev_cache.get(("L", device.index))
             if L is None:
@@ -2439,12 +2456,20 @@ def quantize_exl3_batch(
             outs = {}
             for ts in by_shape.values():
                 if scaled:
-                    H_origs = [original_H(H_datas[t], device, cache = shared_H) for t in ts]
+                    _h_orig_by_id = {}
+                    H_origs = []
+                    for t in ts:
+                        hid = id(H_datas[t])
+                        ho = _h_orig_by_id.get(hid)
+                        if ho is None:
+                            ho = original_H(H_datas[t], device, cache = shared_H)
+                            _h_orig_by_id[hid] = ho
+                        H_origs.append(ho)
                     if keep_local_H:
                         for t, ho in zip(ts, H_origs):
                             orig_H_local[t] = ho
                     Ls = scaled_ldl_batch(H_origs, [regs[t][1] for t in ts], [quant_args_list[t] for t in ts], shared_H)
-                    del H_origs
+                    del H_origs, _h_orig_by_id
                 else:
                     Ls = torch.stack([finalized[t][1].to(device) for t in ts])
                 weight_r_stack = torch.stack([regs[t][0] for t in ts])

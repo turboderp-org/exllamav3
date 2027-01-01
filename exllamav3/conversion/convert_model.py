@@ -660,12 +660,32 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
     )
 
 
-def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16):
+def _dynamic_max_stack(devices) -> int:
+    """Stack cap for group_quant_linears: keeps 16 on <= 20 GiB free VRAM and scales up to 64
+    only on high-VRAM GPUs with generous headroom."""
+    min_free = None
+    for d in devices or ():
+        try:
+            dev = torch.device(d)
+            if dev.type == "cuda":
+                free_b, _ = torch.cuda.mem_get_info(dev)
+                min_free = free_b if min_free is None else min(min_free, free_b)
+        except Exception:
+            pass
+    if min_free is None or min_free < (20 << 30):
+        return 16
+    if min_free < (36 << 30):
+        return 32
+    return 64
+
+
+def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, scaled_hessian = False):
     """
     Partition linears into groups for batched quantization. Tensors sharing a Hessian (same qmap) at the same
     bitrate concatenate along out_features; leftover same-shape, same-bitrate tensors with individual Hessians
-    (block-sparse down projections) stack with per-tensor L. Group sizes are capped so the LDLQ work buffers
-    stay modest. Returns a list of groups; singleton groups take the plain per-tensor path.
+    (block-sparse down projections, or small per-expert gate/up pairs under scaled_hessian) stack with per-tensor L.
+    Group sizes are capped so the LDLQ work buffers stay modest. Returns a list of groups; singleton groups take
+    the plain per-tensor path.
     """
     if capture_H is None:
         return [[linear] for linear in linears]
@@ -681,9 +701,11 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
 
     loners = {}
     for (qmap, K, k), ls in shared.items():
-        if len(ls) == 1:
-            linear = ls[0]
-            loners.setdefault((linear.in_features, linear.out_features, K), []).append(linear)
+        if len(ls) == 1 or (
+            scaled_hessian and len(ls) <= 4 and
+            all(l.in_features == ls[0].in_features and l.out_features == ls[0].out_features for l in ls)
+        ):
+            loners.setdefault((ls[0].in_features, ls[0].out_features, K), []).extend(ls)
             continue
         # Shared-Hessian group: chunk by total column count
         cap = max(ls[0].out_features, min(max_cat_cols, int(3.5e8) // k))
@@ -698,8 +720,10 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
             groups.append(chunk)
 
     for (k, n, K), ls in loners.items():
-        # Same-shape stacking group: chunk by batch size
-        cap = max(1, min(max_stack, int(3.5e8) // (k * n)))
+        # Same-shape stacking group: chunk by batch size (keep even so gate/up pairs stay together)
+        cap = max(1, min(max_stack, int(3.5e8) // (k * n), max(2, int(2.5e8) // (k * k))))
+        if cap >= 2 and (cap % 2) == 1:
+            cap -= 1
         for i in range(0, len(ls), cap):
             groups.append(ls[i : i + cap])
 
@@ -769,7 +793,11 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
 
     # Batched group quantization has no two-sided LDLQ: per-tensor path when precomputed Hessians are in play
     allow_grouping = state is not None and not args["image_dump"] and not args["verbose"] and not args.get("hessians_two_sided")
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    groups = group_quant_linears(
+        linears, strategy, capture_H if allow_grouping else None,
+        max_stack = _dynamic_max_stack(devices),
+        scaled_hessian = args.get("scaled_hessian", False),
+    )
 
     for group in groups:
         if len(group) > 1:
@@ -859,7 +887,11 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     global curr_progress, max_progress
 
     allow_grouping = state is not None and not args["verbose"] and not args.get("hessians_two_sided")
-    groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    groups = group_quant_linears(
+        linears, strategy, capture_H if allow_grouping else None,
+        max_stack = _dynamic_max_stack(devices),
+        scaled_hessian = args.get("scaled_hessian", False),
+    )
 
     # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
     # don't divide evenly across GPUs or device speeds vary between gate/up and down groups
@@ -1295,6 +1327,7 @@ def capture_module_parallel(
     device = torch.device(devices[0])
     for cap in captures[1:]:
         for qmap, hd in cap.items():
+            hd.pop("_h_aff_group", None)
             if qmap not in capture_H:
                 hd["H"] = hd["H"].to(device)
                 if "H_aff" in hd:
@@ -1876,19 +1909,32 @@ def main(args, job_state):
             # tensors to occupy every device, else tile-split each tensor across devices
             # (single large tensors, e.g. lm_head)
             def quantize_list(linears_, capture_H_):
+                unquant = [l for l in linears_ if strategy[l.key] == 16]
+                quant = [l for l in linears_ if strategy[l.key] != 16]
+                quant_qmaps = {l.qmap for l in quant if l.qmap}
+                for linear in unquant:
+                    print(
+                        f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
+                        f"  bpw: {16:5.2f}",
+                        flush = True
+                    )
+                    if capture_H_ is not None and linear.qmap and linear.qmap not in quant_qmaps:
+                        capture_H_.pop(linear.qmap, None)
+                if not quant:
+                    return
                 if (
-                    len(linears_) >= len(devices) and
-                    all(strategy[l.key] <= 8 for l in linears_)
+                    len(quant) >= len(devices) and
+                    all(strategy[l.key] <= 8 for l in quant)
                 ):
                     quantize_linears_parallel(
-                        args, linears_, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H_, state, out_sens)
+                        args, quant, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H_, state, out_sens)
                 else:
                     quantize_linears_single(
-                        args, linears_, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H_, state, out_sens)
+                        args, quant, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H_, state, out_sens)
 
-            # Gate/up projections of experts with affinity-weighted Hessians: per expert, a few at a time
+            # Gate/up projections of experts with affinity-weighted Hessians: per expert, batched across GPUs
             if aff_store is not None and aff_store["layers"]:
-                linears = quantize_affinity_gate_up(module, linears, capture_H, aff_store, quantize_list, device)
+                linears = quantize_affinity_gate_up(module, linears, capture_H, aff_store, quantize_list, device, devices = devices)
                 aff_store = None
             if linears:
                 quantize_list(linears, capture_H)
@@ -2037,6 +2083,8 @@ def main(args, job_state):
             ckpt_dir = os.path.join(args["work_dir"], "ckpt")
             ckpt_dir_old = os.path.join(args["work_dir"], "ckpt_old")
             ckpt_dir_new = os.path.join(args["work_dir"], "ckpt_new")
+            if os.path.exists(ckpt_dir_old):
+                shutil.rmtree(ckpt_dir_old)
             if os.path.exists(ckpt_dir_new):
                 shutil.rmtree(ckpt_dir_new)
             os.makedirs(ckpt_dir_new)
@@ -2047,10 +2095,10 @@ def main(args, job_state):
             save_pending_captures(pending_H, "ckpt_new/pending_h.pt", args)
             # Written last so recover_checkpoint() can treat job.json as the completion marker
             save_dict("ckpt_new/job.json", job_state, args)
-            if os.path.exists(ckpt_dir_old):
-                shutil.rmtree(ckpt_dir_old)
             os.rename(ckpt_dir, ckpt_dir_old)
             os.rename(ckpt_dir_new, ckpt_dir)
+            if os.path.exists(ckpt_dir_old):
+                shutil.rmtree(ckpt_dir_old)
             last_checkpoint_time = time.time()
 
     # Quantize additional modules (uncalibrated side models: MTP head, vision tower)
@@ -2131,6 +2179,13 @@ def main(args, job_state):
         quantize_side_model(mtp_model, "MTP")
     if vision_model:
         quantize_side_model(vision_model, "vision model")
+
+    # Clean any stale rotation temp dirs before compiling; keep ckpt/ intact so -r can still resume
+    # if compile_model is interrupted or fails
+    for ckpt_name in ("ckpt_new", "ckpt_old"):
+        ckpt_path = os.path.join(args["work_dir"], ckpt_name)
+        if os.path.exists(ckpt_path):
+            shutil.rmtree(ckpt_path)
 
     # Compile model
     compile_model(args, model, config, tokenizer, mtp_model, vision_model)
