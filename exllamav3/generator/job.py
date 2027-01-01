@@ -469,7 +469,7 @@ class Job:
 
         # Add individually blocked tokens to mask
         blocked_tokens = []
-        if self.checkpoint and self.checkpoint["offset"] == 0:
+        if self.checkpoint and self.checkpoint["explored_tokens"]:
             blocked_tokens += self.checkpoint["explored_tokens"]
         if self.new_tokens < self.min_new_tokens:
             blocked_tokens = blocked_tokens + self.stop_tokens_list
@@ -1038,50 +1038,64 @@ class Job:
 
         ending = self.new_tokens >= self.max_new_tokens or filter_eos_condition
 
-        # Hold text while it contains an incomplete character
-        if "�" in self.held_text:
-            test_decode = self.generator.tokenizer.decode(
-                self.held_tokens.torch(),
-                decode_special_tokens = self.decode_special_tokens
-            )[0]
-            if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
-                # The trailing character may still be completed by upcoming tokens; keep holding, but not
-                # forever, in case a broken generation never completes the character
-                if not (self.checkpoint and self.checkpoint["offset"] > 0):
-                    self.hash_deferred_pages()
-                return emit(results)
-            # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
-            # remaining replacement characters are interior or at EOS and cannot be repaired later
-            self.held_text = test_decode
-
         # Hold text as long as it contains part of a banned string
+        def match_banned_text(text: str) -> int:
+            if not text:
+                return -1
+            return ext.partial_strings_match(
+                np.frombuffer(text.lower().encode("utf-32-le"), dtype = np.uint8),
+                self.banned_strings_utf32_offsets,
+                self.banned_strings_utf32_buffer
+            )
+
         def unset_checkpoint():
             self.hash_deferred_pages()
             self.checkpoint = None
 
         def set_checkpoint():
+            # Frame i (0 <= i < offset) stores the held-text state and explored tokens right before
+            # held token i; frames[-1] is the current frontier for the next token to be sampled.
             if self.checkpoint is None:
+                cur = {
+                    "held_text": held_text_before,   # not held_text[:-len(new_text)]: new_text may be empty
+                    "lower_len": len(held_text_before.lower()),
+                    "explored_tokens": [next_token_i],
+                }
+                frontier = { "explored_tokens": [] }
                 self.checkpoint = {
                     "offset": 1,
-                    "held_text": held_text_before,   # not held_text[:-len(new_text)]: new_text may be empty
-                    "held_tokens": self.held_tokens.clone(1),
-                    "held_probs": self.held_probs.clone(1),
-                    "held_k_tokens": self.held_k_tokens.clone(1),
-                    "held_k_probs": self.held_k_probs.clone(1),
-                    "held_logits": self.held_logits.clone(1),
-                    "explored_tokens": [next_token.item()],
+                    "frames": [cur, frontier],
+                    "explored_tokens": frontier["explored_tokens"],
                 }
                 # Keep the nearest recurrent stash warm in the LRU cache in case this hold ends in a rewind
                 if self.recurrent_state is not None:
                     self.find_recurrent_stash(self.sequences[0].kv_position - 1)
             else:
+                if self.checkpoint["offset"] == 0 and self.recurrent_state is not None:
+                    self.find_recurrent_stash(self.sequences[0].kv_position - 1)
+                frames = self.checkpoint["frames"]
+                cur = frames[self.checkpoint["offset"]]
+                cur["held_text"] = held_text_before
+                cur["lower_len"] = len(held_text_before.lower())
+                if next_token_i not in cur["explored_tokens"]:
+                    cur["explored_tokens"].append(next_token_i)
+                frontier = { "explored_tokens": [] }
+                frames.append(frontier)
                 self.checkpoint["offset"] += 1
-                if self.checkpoint["offset"] == 1:
-                    self.checkpoint["explored_tokens"].append(next_token.item())
+                self.checkpoint["explored_tokens"] = frontier["explored_tokens"]
 
-        def rewind_checkpoint():
+        def rewind_checkpoint(match_idx: int):
             assert self.checkpoint is not None
-            offset = self.checkpoint["offset"]
+            frames = self.checkpoint["frames"]
+            # Find the latest held token boundary at or before match_idx (in lowercased codepoint offsets).
+            # Scanning backwards stops at the latest boundary <= match_idx, preserving empty-string tokens
+            # immediately before match_idx while rewinding any token that starts after match_idx.
+            target_idx = 0
+            for i in range(self.checkpoint["offset"] - 1, -1, -1):
+                if frames[i]["lower_len"] <= match_idx:
+                    target_idx = i
+                    break
+            offset = self.checkpoint["offset"] - target_idx
             self.new_tokens -= offset
 
             # Roll back filter state over the rewound tokens (every token counted in the offset was
@@ -1125,12 +1139,14 @@ class Job:
                         self.recurrent_state = self.generator.new_recurrent_state()
                         self.last_recurrent_checkpoint_pos = None
 
+            target_pages = {}
             for seq in self.sequences:
                 p_page = seq.kv_position // PAGE_SIZE
                 seq.kv_position -= offset
                 seq.sequence_ids.truncate(len(seq.sequence_ids) - offset)
                 self.pinned_ids_valid = min(self.pinned_ids_valid, len(seq.sequence_ids))
                 n_page = seq.kv_position // PAGE_SIZE
+                target_pages[id(seq)] = n_page
                 for pi in range(n_page, len(seq.allocated_pages)):
                     page = seq.allocated_pages[pi]
                     # Pages beyond the last accepted position can hold pre-written draft tokens from an abandoned
@@ -1157,41 +1173,98 @@ class Job:
             self.mtp_last_hidden = None
             self.mtp_last_aux = []
             self.checkpoint_rewound = True
-            # Every deferred page held rewound tokens and was truncated above
-            self.deferred_pages.clear()
-            off_tokens = self.held_tokens.slice(len(self.checkpoint["held_tokens"]), None)
-            off_text = self.held_text[len(self.checkpoint["held_text"]):]
-            self.held_text = self.checkpoint["held_text"]
-            self.held_tokens = self.checkpoint["held_tokens"].clone()
-            self.held_probs = self.checkpoint["held_probs"].clone()
-            self.held_k_tokens = self.checkpoint["held_k_tokens"].clone()
-            self.held_k_probs = self.checkpoint["held_k_probs"].clone()
-            self.held_logits = self.checkpoint["held_logits"].clone()
-            # The checkpoint stays in place (offset 0, explored tokens) in case the resampled token is
-            # rejected too. The caller emits the restored buffers right away, so what a second rewind
-            # must restore is the empty state after that emit, not the pre-match contents again
+            # Drop deferred pages truncated by this rewind; keep pages strictly before the target until the
+            # remaining hold resolves or a later rewind truncates them
+            self.deferred_pages = [
+                (seq, pi) for seq, pi in self.deferred_pages
+                if pi < target_pages[id(seq)]
+            ]
+            keep_len = len(self.held_tokens) - offset
+            off_tokens = self.held_tokens.slice(keep_len, None)
+            target_frame = frames[target_idx]
+            target_text = target_frame["held_text"]
+            if self.held_text.startswith(target_text):
+                off_text = self.held_text[len(target_text):]
+            else:
+                prefix_len = 0
+                for a, b in zip(target_text, self.held_text):
+                    if a != b:
+                        break
+                    prefix_len += 1
+                off_text = self.held_text[prefix_len:]
+            self.held_text = target_text
+            self.held_tokens.truncate(keep_len)
+            for buf in (self.held_probs, self.held_k_tokens, self.held_k_probs, self.held_logits):
+                if buf:
+                    buf.truncate(len(buf) - offset)
+
+            # Truncate the frame stack to target_idx, keeping its explored tokens on the frontier in case
+            # the resampled token is rejected too.
+            del frames[target_idx + 1:]
+            target_frame.pop("held_text", None)
+            target_frame.pop("lower_len", None)
+            self.checkpoint["offset"] = target_idx
+            self.checkpoint["explored_tokens"] = target_frame["explored_tokens"]
+
+            # Keep earlier held tokens buffered if they end in an incomplete UTF-8 character or still form a
+            # partial banned-string match; otherwise no surviving deferred page can be rewound, so finalize
+            # them and emit unless held for an interior replacement character or a partial stop string.
+            if target_idx > 0 and (self.held_text.endswith("�") or match_banned_text(self.held_text) == -2):
+                return off_tokens, off_text, False
+
+            self.hash_deferred_pages()
+            del frames[:-1]
             self.checkpoint["offset"] = 0
-            self.checkpoint["held_text"] = ""
-            for k in ("held_tokens", "held_probs", "held_k_tokens", "held_k_probs", "held_logits"):
-                self.checkpoint[k].clear()
-            return off_tokens, off_text
+            self.checkpoint["explored_tokens"] = frames[0]["explored_tokens"]
+            emit_held = True
+            if self.held_text:
+                if "�" in self.held_text:
+                    emit_held = False
+                elif self.stop_strings_utf32_offsets is not None:
+                    stop_match = ext.partial_strings_match(
+                        np.frombuffer(self.held_text.encode("utf-32-le"), dtype = np.uint8),
+                        self.stop_strings_utf32_offsets,
+                        self.stop_strings_utf32_buffer
+                    )
+                    if stop_match == -2:
+                        emit_held = False
+            return off_tokens, off_text, emit_held
+
+        # Hold text while it contains an incomplete character
+        if "�" in self.held_text:
+            test_decode = self.generator.tokenizer.decode(
+                self.held_tokens.torch(),
+                decode_special_tokens = self.decode_special_tokens
+            )[0]
+            if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
+                # The trailing character may still be completed by upcoming tokens; keep holding, but not
+                # forever, in case a broken generation never completes the character
+                if self.checkpoint and self.checkpoint["offset"] > 0:
+                    if match_banned:
+                        set_checkpoint()
+                else:
+                    unset_checkpoint()
+                self.held_text = test_decode
+                return emit(results)
+            # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
+            # remaining replacement characters are interior or at EOS and cannot be repaired later
+            self.held_text = test_decode
 
         if requeue_now and not ending:
             unset_checkpoint()
 
         elif match_banned:
-            match = ext.partial_strings_match(
-                np.frombuffer(self.held_text.lower().encode("utf-32-le"), dtype = np.uint8),
-                self.banned_strings_utf32_offsets,
-                self.banned_strings_utf32_buffer
-            )
+            match = match_banned_text(self.held_text)
             if match >= 0:
                 set_checkpoint()
-                offending_tokens, offending_text = rewind_checkpoint()
+                offending_tokens, offending_text, emit_held = rewind_checkpoint(match)
                 requeue_now = self.requeue_due()
+                if requeue_now:
+                    self.checkpoint = None
+                    emit_held = True
                 return emit(
                     results,
-                    emit_held = True,
+                    emit_held = emit_held,
                     suppressed_text = offending_text,
                     suppressed_tokens = offending_tokens
                 )
