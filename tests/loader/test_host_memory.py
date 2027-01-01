@@ -1,4 +1,4 @@
-import os
+import sys
 
 import pytest
 
@@ -81,7 +81,7 @@ def test_cgroup_v1_bounded_and_unlimited_sentinel(tmp_path):
 
 
 def test_host_memory_available_caps_by_cgroup(monkeypatch):
-    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(sys, "platform", "linux")
     real_open = open
 
     class _FakeMeminfo:
@@ -110,6 +110,11 @@ def test_host_memory_available_caps_by_cgroup(monkeypatch):
     assert memory.host_memory_available() == 64 * GiB
 
     monkeypatch.setattr(memory, "_cgroup_memory_available", lambda: None)
+    assert memory.host_memory_available() == 64 * GiB
+
+    # Non-Linux platforms do not consult cgroup limits
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(memory, "_cgroup_memory_available", lambda: 1 * GiB)
     assert memory.host_memory_available() == 64 * GiB
 
 

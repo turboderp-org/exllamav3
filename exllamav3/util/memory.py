@@ -707,8 +707,6 @@ def _cgroup_memory_available(
     cgroup_root: str = "/sys/fs/cgroup",
 ) -> int | None:
     """Available bytes under the tightest Linux cgroup v2/v1 memory limit, or None if unbounded."""
-    import os
-
     v2_paths: list[str] = []
     v1_paths: list[str] = []
     try:
@@ -756,7 +754,9 @@ def _cgroup_memory_available(
         avail = max(0, limit - max(0, cur - reclaimable))
         best = avail if best is None else min(best, avail)
 
-    # cgroup v1: memory.limit_in_bytes / memory.usage_in_bytes minus reclaimable inactive file
+    # cgroup v1: memory.limit_in_bytes / memory.usage_in_bytes minus reclaimable inactive file.
+    # Note: assumes cgroup v2+ for host-ancestor limits inside private cgroup namespaces (does not
+    # parse legacy v1 memory.stat hierarchical_memory_limit).
     v1_root = os.path.join(cgroup_root, "memory")
     if os.path.isdir(v1_root):
         for d in _walk_dirs(v1_root, v1_paths):
@@ -780,8 +780,6 @@ def _cgroup_memory_available(
 # kept free on top of the request; 0 disables the check.
 def host_memory_available() -> int | None:
     """Bytes of host memory the kernel considers available, capped by Linux cgroup limits when set"""
-    import os
-
     host_avail: int | None = None
     try:
         with open("/proc/meminfo") as f:
@@ -803,7 +801,7 @@ def host_memory_available() -> int | None:
             host_avail = int(windows_memory_status()[0])
         except Exception:
             pass
-    if os.name == "nt":
+    if sys.platform != "linux":
         return host_avail
     cg_avail = _cgroup_memory_available()
     if host_avail is not None and cg_avail is not None:
