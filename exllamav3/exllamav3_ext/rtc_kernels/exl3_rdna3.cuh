@@ -123,6 +123,13 @@ void exl3_rdna3_had_rtc
 #ifndef K_C_FP32
     #define K_C_FP32 0
 #endif
+#ifndef K_LOAD_AUX
+    #if defined(__GFX12__)
+        #define K_LOAD_AUX 1  // TH_LOAD_NT (non-temporal streaming, gfx12 equivalent of slc|dlc)
+    #else
+        #define K_LOAD_AUX 6  // slc | dlc on gfx11
+    #endif
+#endif
 
 // idx * 0x83DCD12D (mod 2^32) for a 16-bit trellis window using two full-rate 24-bit multiplies
 RTC_INLINE u32 exl3_rdna3_mul1_mul(u32 x)
@@ -340,7 +347,7 @@ void exl3_rdna3_gemm_rtc
         for (int l = 0; l < LPT; ++l) voff[l] = (u32) (nt * TWORDS + lofs[l]) * 4u;
         auto ldw = [&] (int slice, int l) -> u32
         {
-            return __builtin_amdgcn_raw_buffer_load_b32(brsrc, voff[l], (u32) slice * sstride_b, 6);
+            return __builtin_amdgcn_raw_buffer_load_b32(brsrc, voff[l], (u32) slice * sstride_b, K_LOAD_AUX);
         };
 
         #pragma unroll

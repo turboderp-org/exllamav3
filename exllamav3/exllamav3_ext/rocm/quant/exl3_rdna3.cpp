@@ -32,7 +32,7 @@ namespace
     uint2* g_xh[MAX_DEVICES] = {};
     float* g_xcs[MAX_DEVICES] = {};
     Exl3Rdna3Params* g_params[MAX_DEVICES] = {};
-    int g_is_gfx11[MAX_DEVICES] = {};   // 0 = unknown, 1 = no, 2 = yes
+    int g_arch_class[MAX_DEVICES] = {};   // 0 = unknown, 1 = unsupported, 2 = gfx11 (default on), 3 = gfx12 (opt-in)
 }
 
 bool exl3_rdna3_enabled(int device)
@@ -41,26 +41,28 @@ bool exl3_rdna3_enabled(int device)
     if (device < 0 || device >= MAX_DEVICES) return false;
     const char* e = std::getenv("EXL3_RDNA3_GEMM");
     if (e && e[0] == '0') return false;
-    if (g_is_gfx11[device] == 0)
+    if (g_arch_class[device] == 0)
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        if (g_is_gfx11[device] == 0)
+        if (g_arch_class[device] == 0)
         {
-            bool ok = false;
+            int cls = 1;
             cudaDeviceProp prop;
-            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-                std::strncmp(prop.gcnArchName, "gfx11", 5) == 0)
+            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
             {
-                ok = true;
+                if (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) cls = 2;
+                else if (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) cls = 3;
             }
             else
             {
                 (void) cudaGetLastError();
             }
-            g_is_gfx11[device] = ok ? 2 : 1;
+            g_arch_class[device] = cls;
         }
     }
-    return g_is_gfx11[device] == 2;
+    if (g_arch_class[device] == 2) return true;
+    if (g_arch_class[device] == 3) return e && e[0] == '1';
+    return false;
 #else
     (void) device;
     return false;

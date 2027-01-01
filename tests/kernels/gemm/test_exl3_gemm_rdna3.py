@@ -8,6 +8,7 @@ rows go through the transformed-input workspace in several passes.
 Reference: testlib.exl3.linear_ref (fp32 product with the reconstructed weight).
 """
 
+import os
 import pytest
 import torch
 
@@ -20,9 +21,13 @@ RDNA3_PATH = 94
 
 
 @pytest.fixture(autouse = True)
-def _gfx11(device):
-    if not torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx11"):
-        pytest.skip("RDNA3 (gfx11) only")
+def _rdna_gate(device):
+    arch = torch.cuda.get_device_properties(device).gcnArchName
+    if arch.startswith("gfx11"):
+        return
+    if arch.startswith("gfx12") and os.environ.get("EXL3_RDNA3_GEMM", "0") == "1":
+        return
+    pytest.skip("RDNA3 (gfx11), or RDNA4 (gfx12) with EXL3_RDNA3_GEMM=1")
 
 
 def _gemm(A, w, codebook, c_dtype = torch.half):
