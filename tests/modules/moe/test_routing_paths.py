@@ -9,7 +9,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from exllamav3.modules.block_sparse_mlp_routing import routing_std_bias, _routing_sqrtsp_vl
+from exllamav3.modules.block_sparse_mlp_routing import (
+    ROUTING_CACHE_ROWS,
+    routing_std_bias,
+    routing_ds3,
+    _routing_ds3_torch,
+    _routing_sqrtsp_vl,
+)
 
 from testlib.routing import clear_rows, make_cfg, same_sel
 
@@ -76,3 +82,46 @@ def test_sqrtsp_vl(device, hashed):
     assert (ws - rws).abs().max().item() < 1e-2
     sel2, w2 = _routing_sqrtsp_vl(cfg, y, vl, hash_sel)
     assert torch.equal(sel, sel2) and torch.equal(w, w2)
+
+
+@pytest.mark.parametrize("bias_on_logits", [False, True], ids = ["score_bias", "logit_bias"])
+@torch.inference_mode()
+def test_ds3_batched(device, bias_on_logits):
+    K, E, topk, n_group, topk_group = 2048, 256, 8, 8, 4
+    torch.manual_seed(2 + int(bias_on_logits))
+    esb = (torch.randn(E, device = device) * (0.5 if bias_on_logits else 0.05)).half()
+    cfg = make_cfg(K, E, topk, device, esb = esb, scaling = 2.5, seed = 2)
+    cfg.n_group = n_group
+    cfg.topk_group = topk_group
+
+    y = torch.randn(ROUTING_CACHE_ROWS, K, device = device).half()
+    single_sel = torch.empty((ROUTING_CACHE_ROWS, topk), dtype = torch.long, device = device)
+    single_w = torch.empty((ROUTING_CACHE_ROWS, topk), dtype = torch.half, device = device)
+    for r in range(ROUTING_CACHE_ROWS):
+        s, w = routing_ds3(1, cfg, y[r:r + 1], {}, bias_on_logits = bias_on_logits)
+        single_sel[r].copy_(s[0])
+        single_w[r].copy_(w[0])
+
+    # Cached row counts (<= ROUTING_CACHE_ROWS) take ext.routing_gemv_f32 and stay bit-identical to bsz=1
+    for R in (2, 7, 64, ROUTING_CACHE_ROWS):
+        sel, w = routing_ds3(R, cfg, y[:R], {}, bias_on_logits = bias_on_logits)
+        assert torch.equal(sel, single_sel[:R]), R
+        assert torch.equal(w, single_w[:R]), R
+    assert cfg.gate_tensor_f32 is None
+
+    # Non-contiguous view within the GEMV path
+    y_nc = y[:16:2]
+    sel_nc, w_nc = routing_ds3(8, cfg, y_nc, {}, bias_on_logits = bias_on_logits)
+    assert torch.equal(sel_nc, single_sel[:16:2]) and torch.equal(w_nc, single_w[:16:2])
+
+    # Larger batches (> ROUTING_CACHE_ROWS) fall back to the fp32 matmul path
+    R_big = ROUTING_CACHE_ROWS + 72
+    y_big = torch.randn(R_big, K, device = device).half()
+    sel_big, w_big = routing_ds3(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
+    assert cfg.gate_tensor_f32 is not None
+    ref_sel, ref_w = _routing_ds3_torch(R_big, cfg, y_big, {}, bias_on_logits = bias_on_logits)
+    agree = same_sel(sel_big, ref_sel)
+    assert agree.float().mean().item() > 0.99
+    ws = torch.gather(w_big, 1, torch.sort(sel_big, dim = 1).indices)[agree].float()
+    rws = torch.gather(ref_w, 1, torch.sort(ref_sel, dim = 1).indices)[agree].float()
+    assert (ws - rws).abs().max().item() < 5e-3

@@ -214,27 +214,45 @@ def routing_ds3(bsz, cfg, y, params, bias_on_logits: bool = False):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
     with hundreds of experts the selection margins sit below fp16 resolution), group scores
     from each group's two best biased keys (score-space or logit-space), the topk_group best
-    groups eligible, top-K over those, weights from the unbiased scores. Single rows project
-    with the fixed-order fp32 GEMV, other row counts with an fp32 matmul; selection and
-    weights run in one kernel (routing_ds3_group). The torch composition stays for the
-    all-experts calibration pass."""
+    groups eligible, top-K over those, weights from the unbiased scores. Up to
+    ROUTING_CACHE_ROWS rows project with the fixed-order fp32 GEMV, larger batches with an
+    fp32 matmul; selection and weights run in one kernel (routing_ds3_group). The torch
+    composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params, bias_on_logits = bias_on_logits)
     E = cfg.num_experts
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
     if bsz == 1:
-        _gate_t(cfg)
         if cfg.router_logits_f32_bsz1 is None:
             cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = y.device)
         logits = cfg.router_logits_f32_bsz1
-        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
         selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+    else:
+        logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        if bsz <= ROUTING_CACHE_ROWS and logits.dtype != torch.float:
+            logits = g_tensor_cache.get(y.device, (ROUTING_CACHE_ROWS, E), torch.float, "moe_route_logits")[:bsz]
+    y2 = y.reshape(-1, y.shape[-1])
+    use_gemv = (
+        bsz <= ROUTING_CACHE_ROWS
+        and y2.dtype == torch.half
+        and cfg.gate_tensor.dtype == torch.half
+        and (y2.shape[-1] & 1) == 0
+    )
+    if use_gemv:
+        if not y2.is_contiguous():
+            y2 = y2.contiguous()
+        use_gemv = (y2.data_ptr() & 3) == 0
+    if use_gemv:
+        _gate_t(cfg)
+        ext.routing_gemv_f32(y2, cfg.gate_tensor_t, logits)
     else:
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
-        logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor_f32)
-        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        if bsz <= ROUTING_CACHE_ROWS:
+            torch.matmul(y2.float(), cfg.gate_tensor_f32, out = logits)
+        else:
+            logits = torch.matmul(y2.float(), cfg.gate_tensor_f32)
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,

@@ -350,7 +350,19 @@ class MLP(Module):
             case "relu2": self.activation_fn_call = lambda x: torch.square(F.relu(x))
             case "clamped_relu2":
                 c = float(act_limit) if act_limit else 16.0
-                self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
+                def clamped_relu2(x, _c = c):
+                    if (
+                        x.is_cuda
+                        and x.dtype in (torch.half, torch.float)
+                        and x.is_contiguous()
+                        and (x.numel() & 1) == 0
+                        and (x.data_ptr() % (2 * x.element_size())) == 0
+                    ):
+                        a = x if x.dtype == torch.half else torch.empty_like(x, dtype = torch.half)
+                        ext.clamped_relu2_mul(x, x, a, _c)
+                        return a
+                    return torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
+                self.activation_fn_call = clamped_relu2
             case "xielu": self.activation_fn_call = self.act_xielu
 
         self.tp_reduce = False
