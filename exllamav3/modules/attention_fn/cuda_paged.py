@@ -93,7 +93,7 @@ def serves_prefill(
     window_right: int = -1,
 ) -> bool:
     """Whether the CUDA RTC windowed prefill kernels cover and should serve this shape."""
-    if not _arch_ok(device) or page_size != 256 or head_dim not in (128, 256):
+    if not _arch_ok(device) or page_size != 256 or head_dim not in (128, 256, 512):
         return False
     if causal:
         if window_right > 0:
@@ -106,17 +106,17 @@ def serves_prefill(
     if quant:
         if not CUDA_PAGED_QUANT or not (2 <= k_bits <= 8 and 2 <= v_bits <= 8):
             return False
-        # HD=256 wins across all sm_80+ (1.09-10.9x); HD=128 is flat/slower on sm_86/sm_89
-        # and mixed on sm_120 (0.91x at q_len=512 on RTX 5090). =2 enables HD=128 for testing.
-        if CUDA_PAGED_QUANT == 1 and head_dim != 256:
+        # HD=256 and HD=512 win across sm_80+; HD=128 is flat/slower on sm_86/sm_89
+        # and mixed on sm_120. =2 enables HD=128 for testing.
+        if CUDA_PAGED_QUANT == 1 and head_dim not in (256, 512):
             return False
         return True
     else:
         if not CUDA_PAGED_FP16_PREFILL:
             return False
-        # FP16 prefill wins 1.11-1.56x over Triton FP16 at HD=256 across sm_86/sm_89/sm_120.
+        # FP16 prefill wins over Triton at HD=256 and HD=512 across sm_80+.
         # At HD=128 Triton is already tied or faster unless forced (=2).
-        if CUDA_PAGED_FP16_PREFILL == 1 and head_dim != 256:
+        if CUDA_PAGED_FP16_PREFILL == 1 and head_dim not in (256, 512):
             return False
         return True
 
@@ -340,11 +340,20 @@ def prefill(
         return None     # over before two launches pay off
 
     quant = (k_bits > 0 and v_bits > 0)
-    # 8 warps fill the registers of an SM; a short chunk needs fewer and leaves room for more programs
-    warps = next((w for w in (2, 4) if q_len <= w * 4096 // head_dim), 8)
-    tile, stages, psm = (32, 256 // head_dim + 1, 1) if warps == 8 else (4096 // head_dim, 2, 3)
+    # 8 warps fill the registers of an SM; a short chunk needs fewer and leaves room for more programs.
+    # For HD=512, pairs of warps cooperate per 16-row tile (DV_SPLIT=2) so each warp keeps 128 FP32 acc regs.
+    if head_dim == 512:
+        warps = 2 if q_len <= 16 else (4 if q_len <= 32 else 8)
+        rows = (warps // 2) * 16
+        tile, stages, psm = 16, 2, 1
+        xchg_bytes = (warps // 2) * 4096
+    else:
+        warps = next((w for w in (2, 4) if q_len <= w * 4096 // head_dim), 8)
+        rows = warps * 4096 // head_dim
+        tile, stages, psm = (32, 256 // head_dim + 1, 1) if warps == 8 else (4096 // head_dim, 2, 3)
+        xchg_bytes = 0
     is_tma = device_capability(q.device) >= (9, 0)
-    smem = (stages * (tile * head_dim * 4 + (16 if is_tma else 0)) + 127) & -128
+    smem = (stages * (tile * head_dim * 4 + (16 if is_tma else 0)) + xchg_bytes + 127) & -128
     if smem > smem_limit(q.device):
         return None
 
@@ -377,7 +386,7 @@ def prefill(
     programs = 4 * psm * torch.cuda.get_device_properties(q.device).multi_processor_count
     return attend_windows(
         *kernels,
-        warps * 4096 // head_dim,
+        rows,
         tile,
         programs,
         q,

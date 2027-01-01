@@ -12,6 +12,7 @@
 
 constexpr int WARPS = 4, TILE = 64;                     // tokens per tile (divides PAGE=256)
 constexpr int RT = ROWS / 16, F = HD / 32;              // 16-row mma tiles; 8-dim fragments per warp
+static_assert(HD == 128 || HD == 256, "paged_attn_quant: head_dim must be 128 or 256");
 static_assert(ROWS % 16 == 0 && ROWS <= WARPS * 32, "paged_attn_quant: invalid ROWS");
 static_assert(KB >= 2 && KB <= 8 && VB >= 2 && VB <= 8, "paged_attn_quant: bits must be 2..8");
 

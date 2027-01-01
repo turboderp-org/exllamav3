@@ -177,12 +177,29 @@ def test_prefill_quant(device, monkeypatch, head_dim, n_kv, group, bits):
     assert len(cuda_paged._kernels) == 3 and None not in cuda_paged._kernels.values()
 
 
-@pytest.mark.parametrize("head_dim, n_kv, group", [(256, 4, 6), (128, 8, 4)])
+@pytest.mark.parametrize("head_dim, n_kv, group, bits", [
+    (512, 4, 8, (6, 5)), (512, 2, 4, (4, 4)), (512, 2, 8, (8, 8)),
+])
+@torch.inference_mode()
+def test_prefill_quant_hd512(device, monkeypatch, head_dim, n_kv, group, bits):
+    """HD=512 2-warp DV-split quantized prefill across WARPS=2 (q<=16), 4 (q<=32), and 8 (q>32)."""
+    monkeypatch.setattr(triton_paged, "_qc_staging_pages", 16)
+    for case in [
+        (1, 15, 600, 1.0), (1, 16, 2000, 1.0), (1, 31, 4095, 0.05),
+        (1, 32, 5000, 4.0), (1, 65, 8192, 1.0), (1, 300, 9001, 1.0),
+        (2, 33, 8300, 1.0), (2, 100, 5000, 4.0),
+    ]:
+        chunk = random_chunk(device, head_dim, n_kv, group, bits, *case, sentinel_unused_pages = (case[0] > 1))
+        check(triton_paged.paged_attn_triton_prefill(**chunk).float(), exact_attention(**chunk).float(), ("hd512_q", *case))
+    assert len(cuda_paged._kernels) == 3 and None not in cuda_paged._kernels.values()
+
+
+@pytest.mark.parametrize("head_dim, n_kv, group", [(256, 4, 6), (128, 8, 4), (512, 4, 8), (512, 2, 4)])
 @pytest.mark.parametrize("append_kv", [False, True])
 @torch.inference_mode()
 def test_prefill_fp16(device, monkeypatch, head_dim, n_kv, group, append_kv):
     monkeypatch.setattr(triton_paged, "_qc_staging_pages", 16)
-    for case in [(1, 40, 2000, 1.0), (1, 300, 6000, 1.0), (2, 100, 5000, 1.0)]:
+    for case in [(1, 15, 1000, 1.0), (1, 32, 2000, 1.0), (1, 300, 6000, 1.0), (2, 100, 5000, 1.0)]:
         chunk = random_chunk(
             device, head_dim, n_kv, group, None, *case,
             sentinel_unused_pages = (case[0] > 1), append_fp16_kv = append_kv,
@@ -193,6 +210,7 @@ def test_prefill_fp16(device, monkeypatch, head_dim, n_kv, group, append_kv):
     assert len(cuda_paged._kernels) > 0 and None not in cuda_paged._kernels.values()
 
 
+@pytest.mark.parametrize("head_dim, n_kv, group", [(256, 4, 6), (512, 2, 8)])
 @pytest.mark.parametrize("bits", [(6, 5), None])
 @pytest.mark.parametrize("causal, window_size, softcap, sinks", [
     (True, 1024, 0.0, False),
@@ -202,28 +220,29 @@ def test_prefill_fp16(device, monkeypatch, head_dim, n_kv, group, append_kv):
     (False, None, 0.0, False),
 ])
 @torch.inference_mode()
-def test_prefill_features(device, monkeypatch, bits, causal, window_size, softcap, sinks):
+def test_prefill_features(device, monkeypatch, head_dim, n_kv, group, bits, causal, window_size, softcap, sinks):
     monkeypatch.setattr(triton_paged, "_qc_staging_pages", 16)
     for bsz, q_len, past in [(1, 100, 5000), (2, 300, 6000)]:
         chunk = random_chunk(
-            device, 256, 4, 6, bits, bsz, q_len, past, 1.0,
+            device, head_dim, n_kv, group, bits, bsz, q_len, past, 1.0,
             causal = causal, window_size = window_size, softcap = softcap, sinks = sinks,
             sentinel_unused_pages = (bsz > 1),
         )
         ref = exact_attention(**chunk).float()
         out = triton_paged.paged_attn_triton_prefill(**chunk).float()
-        check(out, ref, (bits, causal, window_size, softcap, sinks, bsz, q_len, past))
+        check(out, ref, (head_dim, bits, causal, window_size, softcap, sinks, bsz, q_len, past))
     assert len(cuda_paged._kernels) > 0 and None not in cuda_paged._kernels.values()
 
 
+@pytest.mark.parametrize("head_dim, n_kv, group", [(256, 4, 6), (512, 2, 8)])
 @torch.inference_mode()
-def test_prefill_repeats(device):
-    """Same chunk repeated yields bit-identical output (catches TMA / cp.async sync races)."""
+def test_prefill_repeats(device, head_dim, n_kv, group):
+    """Same chunk repeated yields bit-identical output (catches TMA / cp.async / bar.sync races)."""
     for q_len, past, repeat in ((17, 9000, 200), (60, 20000, 100), (300, 9000, 80)):
-        chunk = random_chunk(device, 256, 4, 6, (6, 5), 1, q_len, past, 1.0)
+        chunk = random_chunk(device, head_dim, n_kv, group, (6, 5), 1, q_len, past, 1.0)
         first = triton_paged.paged_attn_triton_prefill(**chunk).clone()
         differ = sum(((triton_paged.paged_attn_triton_prefill(**chunk) != first).any() for _ in range(repeat)), torch.zeros((), device = device))
-        assert not differ, f"{q_len} new tokens after {past}: {int(differ)} of {repeat} runs differ"
+        assert not differ, f"HD={head_dim} {q_len} new tokens after {past}: {int(differ)} of {repeat} runs differ"
 
 
 @torch.inference_mode()
@@ -247,8 +266,10 @@ def test_gating_and_fallbacks(device, tmp_path, monkeypatch):
     assert not cuda_paged.serves_decode(device, 128, 4, 4, page_size = 128)
     assert not cuda_paged.serves_decode(device, 128, 4, 4, causal = True, window_left = 1024, window_right = 64)
     assert cuda_paged.serves_prefill(device, 256, 6, 5, q_len = 512)
+    assert cuda_paged.serves_prefill(device, 512, 6, 5, q_len = 512)
     assert not cuda_paged.serves_prefill(device, 128, 6, 5, q_len = 512)
     assert cuda_paged.serves_prefill(device, 256, 0, 0, q_len = 512)
+    assert cuda_paged.serves_prefill(device, 512, 0, 0, q_len = 512)
     assert not cuda_paged.serves_prefill(device, 128, 0, 0, q_len = 512)
 
     # 3. Compiler failure fallback on both prefill and BC_Attention decode

@@ -367,19 +367,20 @@ single-kernel absorbed-form prefill for A/B testing.
 ### `EXL3_CUDA_PAGED_QUANT` (default: `1`; CUDA `sm_80+`)
 
 Runtime-compiled (NVRTC, disk-cached via `util/rtc.py`) CUDA paged attention kernels over
-quantized K/V caches (2–8 bits, `head_dim` 128 or 256; supports causal/non-causal, sliding
-window, logit softcapping, and static per-head sinks): `paged_attn_quant.cuh` for decode
-(`BC_Attention` and eager) and `paged_attn_tiles.cuh` (TMA on `sm_90+`, `cp.async.cg` on
-`sm_80–89`) for windowed prefill (`EXL3_QC_STAGING=1`, contexts > 512 tokens). `1` uses the
-measured heuristic envelope (all `sm_80+` decode except `HD=128` at `>= 128` rows where
-Triton's wide kernel wins; prefill at `HD=256` on `sm_80+`); `2` forces all supported shapes
-(testing); `0` restores Triton.
+quantized K/V caches (2–8 bits; supports causal/non-causal, sliding window, logit softcapping,
+and static per-head sinks): `paged_attn_quant.cuh` for decode (`head_dim` 128 or 256,
+`BC_Attention` and eager) and `paged_attn_tiles.cuh` (`head_dim` 128, 256, or 512 via 2-warp
+DV-split; TMA on `sm_90+`, `cp.async.cg` on `sm_80–89`) for windowed prefill
+(`EXL3_QC_STAGING=1`, contexts > 512 tokens). `1` uses the measured heuristic envelope (all
+`sm_80+` decode except `HD=128` at `>= 128` rows where Triton's wide kernel wins; prefill at
+`HD=256` and `HD=512` on `sm_80+`); `2` forces all supported shapes (testing); `0` restores
+Triton.
 
 ### `EXL3_CUDA_PAGED_FP16_PREFILL` (default: `1`; CUDA `sm_80+`)
 
 Uses `paged_attn_tiles.cuh` (`paged_attn_pack_fp16`) for FP16 paged prefill over contexts
-> 512 tokens (`1`: `head_dim == 256`, ~1.11–1.56× faster than Triton across Ampere/Ada/Blackwell;
-`2`: `head_dim` 128 and 256; `0`: Triton).
+> 512 tokens (`1`: `head_dim` 256 and 512, ~1.1–1.5× faster at 256 and ~1.7–2.0× faster at
+512 over Triton across Ampere/Ada/Blackwell; `2`: `head_dim` 128, 256, and 512; `0`: Triton).
 
 ### `EXL3_ROCM_RDNA_DECODE` (default: `1`; ROCm `gfx11*` / `gfx12*`)
 

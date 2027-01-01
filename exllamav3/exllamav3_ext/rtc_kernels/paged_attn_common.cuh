@@ -2,7 +2,7 @@
 // compiled at runtime via NVRTC (exllamav3/util/rtc.py).
 //
 // Shape / feature macros:
-//   HD          : head_dim (128 or 256)
+//   HD          : head_dim (128, 256, or 512)
 //   NKV, GROUP  : K/V heads, query heads per K/V head
 //   KB, VB      : K/V cache bits (2..8 for quantized, 0 for FP16 prefill)
 //   SCALE       : softmax scale (float)
@@ -31,7 +31,7 @@ constexpr int PAGE = 256;                               // tokens per cache page
 constexpr int G = HD / 32, W = NKV * G, GQ = HD / 128;  // 32-value groups per head, per token, and per quarter of the lanes
 constexpr float NONE = -1e30f;                          // hidden token score / initial running maximum
 constexpr float LOG2E = 1.4426950408889634f;
-static_assert(HD == 128 || HD == 256, "paged_attn: head_dim must be 128 or 256");
+static_assert(HD == 128 || HD == 256 || HD == 512, "paged_attn: head_dim must be 128, 256, or 512");
 
 FI u32 sub2(u32 a, u32 b) { u32 r; asm("sub.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
 FI u32 mul2(u32 a, u32 b) { u32 r; asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }

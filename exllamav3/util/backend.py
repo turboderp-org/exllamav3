@@ -47,10 +47,10 @@ INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
 # Runtime-compiled (NVRTC) paged attention kernels on CUDA sm_80+ (rtc_kernels/paged_attn_quant.cuh,
-# paged_attn_tiles.cuh). 1: default heuristic (decode sm_80+ except HD=128 rows>=128; prefill HD=256
+# paged_attn_tiles.cuh). 1: default heuristic (decode sm_80+ except HD=128 rows>=128; prefill HD=256/512
 # on sm_80+); 2: force across all supported shapes (testing); 0: Triton.
 CUDA_PAGED_QUANT = int(_env("EXL3_CUDA_PAGED_QUANT", 1, 0))
-# FP16 paged prefill via paged_attn_tiles.cuh (1: HD=256 on sm_80+; 2: HD=128 and 256; 0: Triton)
+# FP16 paged prefill via paged_attn_tiles.cuh (1: HD=256 and 512 on sm_80+; 2: HD=128, 256, 512; 0: Triton)
 CUDA_PAGED_FP16_PREFILL = int(_env("EXL3_CUDA_PAGED_FP16_PREFILL", 1, 0))
 
 # Runtime-compiled (hipRTC) paged attention kernels on ROCm RDNA3/4 (gfx11*, gfx12*):

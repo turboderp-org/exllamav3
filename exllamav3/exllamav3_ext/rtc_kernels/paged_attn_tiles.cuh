@@ -13,8 +13,15 @@
 constexpr bool QUANT = (KB > 0 && VB > 0);
 static_assert((KB == 0 && VB == 0) || (KB >= 2 && KB <= 8 && VB >= 2 && VB <= 8), "paged_attn_tiles: invalid KB/VB");
 
-constexpr int RW = 4096 / HD, RT = RW / 16, ROWS = WARPS * RW;
+// For HD=512, pairs of warps cooperate on each 16-row query tile (DV_SPLIT=2): each warp owns half of K (KS_W=16)
+// and half of V (VS_W=32), matching the HD=256 register footprint (128 FP32 acc + 64 Q regs) with zero spilling.
+constexpr int DV_SPLIT = (HD == 512) ? 2 : 1;
+constexpr int GROUPS = WARPS / DV_SPLIT;
+constexpr int RW = (HD == 512) ? 16 : (4096 / HD), RT = RW / 16, ROWS = GROUPS * RW;
 constexpr int KS = HD / 16, VS = HD / 8;                // mma steps of q @ K^T, and 8-dim fragments of p @ V
+constexpr int KS_W = KS / DV_SPLIT, VS_W = VS / DV_SPLIT, GQ_W = GQ / DV_SPLIT;
+static_assert(WARPS % DV_SPLIT == 0, "paged_attn_tiles: WARPS must be a multiple of DV_SPLIT");
+static_assert(GROUPS <= 15, "paged_attn_tiles: named barrier count exceeds hardware limit");
 
 // 16 tokens in fp16, as the mma operands of each lane: k [step] tokens 0-7 and 8-15, v [f / 2] fragments f and f + 1
 struct Step { uint4 k[KS][32], v[VS / 2][32]; };
@@ -163,9 +170,20 @@ extern "C" __global__ void __launch_bounds__(UW * 32) paged_attn_pack_fp16
 #endif
 
 #if USE_TMA
-struct alignas(128) Shared { Tile tile[STAGES]; unsigned long long landed[STAGES], free[STAGES]; };
+struct alignas(128) Shared {
+    Tile tile[STAGES];
+    #if HD == 512
+    float xchg[2][GROUPS][2][32][8];                    // double-buffered half-K score exchange per warp pair
+    #endif
+    unsigned long long landed[STAGES], free[STAGES];
+};
 #else
-struct alignas(128) Shared { Tile tile[STAGES]; };
+struct alignas(128) Shared {
+    Tile tile[STAGES];
+    #if HD == 512
+    float xchg[2][GROUPS][2][32][8];
+    #endif
+};
 #endif
 extern __shared__ char shared_memory[];
 
@@ -225,13 +243,19 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
         return;
     }
 
-    // The warp's RW rows of q, rotated if QUANT (H32) or raw fp16 if !QUANT, as mma operands
-    const int row0 = first + warp * RW;
-    uint4 qa[RT][KS];
-    UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int v = 0; v < 2; ++v) UNROLL for (int g = 0; g < GQ; ++g)
+    // The warp's (or warp pair's, for HD=512) RW rows of q, rotated if QUANT (H32) or raw fp16 if !QUANT, as mma operands
+    const int grp = warp / DV_SPLIT;
+    const int half = warp % DV_SPLIT;
+    const int g_base = half * GQ_W;
+    const int k_base = half * KS_W;
+    const int f_base = half * VS_W;
+    const int row0 = first + grp * RW;
+    uint4 qa[RT][KS_W];
+    UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int v = 0; v < 2; ++v) UNROLL for (int g = 0; g < GQ_W; ++g)
     {
+        const int gg = g_base + g;
         const int row = row0 + t * 16 + ln + v * 8;
-        const u16* p = q + ((size_t) (batch * q_len + row) * (NKV * GROUP) + head) * HD + (lq * GQ + g) * 32;
+        const u16* p = q + ((size_t) (batch * q_len + row) * (NKV * GROUP) + head) * HD + (lq * GQ + gg) * 32;
         if constexpr (QUANT)
         {
             float x[32];
@@ -265,8 +289,8 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
     }
 
     // Running maximum, sum of weights, and output accumulators: zero, or carry over from a non-empty previous window
-    float acc[RT][VS][4], top[RT][2], l[RT][2];
-    auto partial = [&](int t, int v) { return slot + warp * RW + t * 16 + ln + v * 8; };
+    float acc[RT][VS_W][4], top[RT][2], l[RT][2];
+    auto partial = [&](int t, int v) { return slot + grp * RW + t * 16 + ln + v * 8; };
     auto dim = [&](int f, int i) { const int n = lq * 2 + i; return (f / 8 * 2 + n / 4) * 32 + n % 4 * 8 + f % 8; };
     constexpr float K_UNIT = UNIT<KB>;
     constexpr float V_UNIT = UNIT<VB>;
@@ -277,23 +301,38 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
         const bool has_prev = window_start && (prev_m > NONE);
         top[t][v] = has_prev ? prev_m : NONE;
         l[t][v] = (has_prev && lq == 0) ? partial_ml[r * 2 + 1] : 0.0f;
-        UNROLL for (int f = 0; f < VS; ++f) UNROLL for (int i = 0; i < 2; ++i)
-            acc[t][f][v * 2 + i] = has_prev ? partial_o[r * HD + dim(f, i)] * (1.0f / V_UNIT) : 0.0f;
+        UNROLL for (int f = 0; f < VS_W; ++f) UNROLL for (int i = 0; i < 2; ++i)
+            acc[t][f][v * 2 + i] = has_prev ? partial_o[r * HD + dim(f_base + f, i)] * (1.0f / V_UNIT) : 0.0f;
     }
 
     const float scale_mul = (float) (SCALE) * K_UNIT;
     const float to_log2 = scale_mul * LOG2E;
     const Tile* from = tiles + ((size_t) batch * NKV + kv_head) * window_tiles + start / TILE;
 
-    auto compute_step = [&](const Step& step, int token)
+    auto compute_step = [&](const Step& step, int token, int step_idx)
     {
         float s[RT][2][4];                          // rows 16 t + ln + 8 (i / 2), tokens 8 h + 2 lq + i % 2
         UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int h = 0; h < 2; ++h) UNROLL for (int i = 0; i < 4; ++i) s[t][h][i] = 0;
-        UNROLL for (int k = 0; k < KS; ++k)
+        UNROLL for (int k = 0; k < KS_W; ++k)
         {
-            const uint4 x = step.k[k][lane]; const u32 b[4] = { x.x, x.y, x.z, x.w };
+            const uint4 x = step.k[k_base + k][lane]; const u32 b[4] = { x.x, x.y, x.z, x.w };
             UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int h = 0; h < 2; ++h) mma(s[t][h], qa[t][k], b + h * 2);
         }
+        #if HD == 512
+        {
+            const int ph = step_idx & 1;
+            float4* own = reinterpret_cast<float4*>(sm.xchg[ph][grp][half][lane]);
+            own[0] = make_float4(s[0][0][0], s[0][0][1], s[0][0][2], s[0][0][3]);
+            own[1] = make_float4(s[0][1][0], s[0][1][1], s[0][1][2], s[0][1][3]);
+            asm volatile("bar.sync %0, 64;" :: "r"(grp + 1) : "memory");
+            const float4* par = reinterpret_cast<const float4*>(sm.xchg[ph][grp][1 - half][lane]);
+            const float4 p0 = par[0], p1 = par[1];
+            s[0][0][0] += p0.x; s[0][0][1] += p0.y; s[0][0][2] += p0.z; s[0][0][3] += p0.w;
+            s[0][1][0] += p1.x; s[0][1][1] += p1.y; s[0][1][2] += p1.z; s[0][1][3] += p1.w;
+        }
+        #else
+        (void) step_idx;
+        #endif
 
         // Weights are held against the rows' running maxima, which move only when a score is more than 2^8 above
         bool over = false;
@@ -327,7 +366,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
                 float x = fmaxf(top[t][v], fmaxf(fmaxf(s[t][0][v * 2], s[t][0][v * 2 + 1]), fmaxf(s[t][1][v * 2], s[t][1][v * 2 + 1])));
                 x = fmaxf(x, __shfl_xor_sync(~0u, x, 1)); x = fmaxf(x, __shfl_xor_sync(~0u, x, 2));
                 const float a = ex2(top[t][v] - x); top[t][v] = x; l[t][v] *= a;
-                UNROLL for (int f = 0; f < VS; ++f) { acc[t][f][v * 2] *= a; acc[t][f][v * 2 + 1] *= a; }
+                UNROLL for (int f = 0; f < VS_W; ++f) { acc[t][f][v * 2] *= a; acc[t][f][v * 2 + 1] *= a; }
             }
         uint4 p[RT];
         UNROLL for (int t = 0; t < RT; ++t)
@@ -340,9 +379,9 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
             }
             p[t] = make_uint4(y[0], y[1], y[2], y[3]);
         }
-        UNROLL for (int f = 0; f < VS; f += 2)
+        UNROLL for (int f = 0; f < VS_W; f += 2)
         {
-            const uint4 x = step.v[f / 2][lane]; const u32 b[4] = { x.x, x.y, x.z, x.w };
+            const uint4 x = step.v[(f_base + f) / 2][lane]; const u32 b[4] = { x.x, x.y, x.z, x.w };
             UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int i = 0; i < 2; ++i) mma(acc[t][f + i], p[t], b + i * 2);
         }
     };
@@ -359,7 +398,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
         {
             // The buffer of the last tile is refilled halfway through this one, when everybody is likely to be done with it
             if (c == TILE / 32 && tid == 0 && n) { wait(&sm.free[(n - 1) % STAGES], (n - 1) / STAGES); fetch(n - 1 + STAGES); }
-            compute_step(sm.tile[n % STAGES].step[c], window_start + start + n * TILE + c * 16);
+            compute_step(sm.tile[n % STAGES].step[c], window_start + start + n * TILE + c * 16, n * (TILE / 16) + c);
         }
         __threadfence_block();          // or the signal overtakes the warp's last reads of the tile, and the refill them
         if (lane == 0) arrive(&sm.free[n % STAGES]);
@@ -386,7 +425,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
         __syncthreads();
         fetch_cp(n + STAGES - 1);
         UNROLL for (int c = 0; c < TILE / 16; ++c)
-            compute_step(sm.tile[n % STAGES].step[c], window_start + start + n * TILE + c * 16);
+            compute_step(sm.tile[n % STAGES].step[c], window_start + start + n * TILE + c * 16, n * (TILE / 16) + c);
     }
     cp_wait<0>();
 #endif
@@ -394,8 +433,11 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) paged_attn_tiles
     UNROLL for (int t = 0; t < RT; ++t) UNROLL for (int v = 0; v < 2; ++v)
     {
         const size_t r = partial(t, v);
-        float x = l[t][v]; x += __shfl_xor_sync(~0u, x, 1); x += __shfl_xor_sync(~0u, x, 2);
-        if (lq == 0) { partial_ml[r * 2] = top[t][v] == NONE ? __int_as_float(0xff800000) : top[t][v]; partial_ml[r * 2 + 1] = x; }
-        UNROLL for (int f = 0; f < VS; ++f) UNROLL for (int i = 0; i < 2; ++i) partial_o[r * HD + dim(f, i)] = acc[t][f][v * 2 + i] * V_UNIT;
+        if (half == 0)
+        {
+            float x = l[t][v]; x += __shfl_xor_sync(~0u, x, 1); x += __shfl_xor_sync(~0u, x, 2);
+            if (lq == 0) { partial_ml[r * 2] = top[t][v] == NONE ? __int_as_float(0xff800000) : top[t][v]; partial_ml[r * 2 + 1] = x; }
+        }
+        UNROLL for (int f = 0; f < VS_W; ++f) UNROLL for (int i = 0; i < 2; ++i) partial_o[r * HD + dim(f_base + f, i)] = acc[t][f][v * 2 + i] * V_UNIT;
     }
 }
