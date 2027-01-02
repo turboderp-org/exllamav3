@@ -2257,8 +2257,10 @@ def _paged_attn_prefill_kernel(
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
     sequence tail run with masking."""
-    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if CAUSAL else tl.program_id(0)
-    bh = tl.program_id(1)
+    # Heads come first: programs that run together then read the kv of several heads. The tokens of one kv head are
+    # n_kv_heads * head_dim apart, which at a power of two can be the same one or two memory channels (Strix Halo)
+    bh = tl.program_id(0)
+    pid_m = (tl.num_programs(1) - 1) - tl.program_id(1) if CAUSAL else tl.program_id(1)
     split = tl.program_id(2)
     batch = bh // n_q_heads
     q_head = bh - batch * n_q_heads
@@ -2298,9 +2300,9 @@ def _paged_attn_prefill_kernel(
             # without loading q_tile or writing partial_o.
             if not resume:
                 if WIDE_INDEX:
-                    pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+                    pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
                 else:
-                    pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+                    pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
                 rows = tl.arange(0, BLOCK_M)
                 ml_base = pid_lin * BLOCK_M * 2
                 tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32))
@@ -2338,9 +2340,9 @@ def _paged_attn_prefill_kernel(
         # Sliced staging: continue the running softmax state of the earlier slices, in the same
         # slot the combine pass reads back
         if WIDE_INDEX:
-            pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+            pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
         else:
-            pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+            pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
         rows = tl.arange(0, BLOCK_M)
         acc = tl.load(partial_o + pid_lin * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :]).to(tl.float32)
         ml_base = pid_lin * BLOCK_M * 2
@@ -2550,9 +2552,9 @@ def _paged_attn_prefill_kernel(
     if IS_SPLIT:
         # partial_o offsets reach programs * num_splits * BLOCK_M * head_dim: widen
         if WIDE_INDEX:
-            pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+            pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
         else:
-            pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+            pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
         po_base = pid_lin * BLOCK_M * HD_PAD
         tl.store(partial_o + po_base + tl.arange(0, BLOCK_M)[:, None] * HD_PAD + offs_d[None, :], acc)
         ml_base = pid_lin * BLOCK_M * 2
@@ -3523,31 +3525,32 @@ def paged_attn_triton_prefill(
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
     sms = _decode_sm_count[dev]
 
+    # Programs that run at once: two on an SM or an RDNA WGP. Three fit on a WGP at head_dim 512, and on an SM with a
+    # tile of 32 rows up to head_dim 128
+    slots = sms
+    if not ROCM or gfx_arch(q.device).startswith("gfx1"):
+        slots *= 3 if (hd_pad > 256 if ROCM else hd_pad <= 128 and stock[0] == 32) else 2
+
     def kv_splits(block_m, num_pages_):
-        """Split the kv range when the grid would quantize badly against the SM count (uniform
-        full-length programs at 1 block/SM leave a mostly idle trailing wave). Pick the split
-        count minimizing ceil-waves per unit of work, with a small penalty per extra split"""
+        """Split the kv range where an estimate in keys says it is faster: waves of slots, each walking its share of
+        the keys plus 384 for the query and partials, and 128 + 16 per split for the combine pass"""
         programs = triton.cdiv(q_len, block_m) * bsz * n_q_heads
         splits = num_splits
         if splits is None:
             bound_kv = num_pages_ * page_size + kv_append_len
             if max_kv_len is not None:
                 bound_kv = min(bound_kv, max_kv_len + kv_append_len)
+            if window_left >= 0:
+                bound_kv = min(bound_kv, window_left + block_m + max(window_right, 0))
             splits = 1
-            if bound_kv >= 8192 and programs:
+            if programs:
                 best = None
-                for cand in (1, 2, 3, 4, 5, 6, 8):
-                    cost = math.ceil(programs * cand / sms) / cand + 0.03 * (cand - 1)
+                # The fp32 partials are bound to 128 MB
+                for cand in range(1, max(1, min(32, (1 << 27) // (programs * block_m * hd_pad * 4))) + 1):
+                    cost = math.ceil(programs * cand / slots) * (bound_kv / cand + 384) + (cand > 1) * (16 * cand + 128)
                     if best is None or cost < best[0]:
                         best = (cost, cand)
                 splits = best[1]
-                # Splitting fixes grid quantization when programs are few; at large program counts
-                # the ceil-noise in the cost model can still pick a high split count whose fp32
-                # partial buffer is enormous (64k q_len x 32 heads: ~2 GB per split). The gain there
-                # is negligible by construction, so bound the buffer rather than trust the penalty
-                max_partial_bytes = 128 * 1024 * 1024
-                max_splits = max(1, max_partial_bytes // (programs * block_m * hd_pad * 4))
-                splits = min(splits, max_splits)
         return splits
 
     def prepare(cfg, slice = None, alloc_partials = True):
@@ -3577,7 +3580,7 @@ def paged_attn_triton_prefill(
             partial_o = q   # unused
             partial_ml = q  # unused
 
-        grid = (q_blocks, bsz * n_q_heads, splits)
+        grid = (bsz * n_q_heads, q_blocks, splits)
         # int64 index math only when an element offset can actually cross 2^31 (q/out, the fp32
         # partial buffer, or a paged cache past 2^31 elements); common geometries keep pure int32 codegen
         wide_index = max(
