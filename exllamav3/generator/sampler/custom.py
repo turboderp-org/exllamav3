@@ -1308,6 +1308,16 @@ class CustomSampler(Sampler):
                 or (type(self.steps[0]) is SS_Fused and self.steps[0].mode == SS_Fused.MODE_GREEDY)
             )
         )
+        self.inv_temp = 0.0
+        if not self.is_greedy:
+            for step in self.steps:
+                if isinstance(step, SS_Fused) and step.mode != SS_Fused.MODE_GREEDY:
+                    self.inv_temp = float(step.inv_temp)
+                elif isinstance(step, SS_Temperature) and step.temperature > 0.0:
+                    self.inv_temp = 1.0 / float(step.temperature)
+            if self.inv_temp == 0.0 and any(isinstance(step, SS_Sample) for step in self.steps):
+                # Temperature 1.0 simplifies to SS_NoOp before collapsing
+                self.inv_temp = 1.0
 
 
     def draft_sample_spec(self) -> tuple[float, float] | None:

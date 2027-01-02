@@ -601,6 +601,17 @@ samples from the same distribution. Stacks the collapse does not recognize fall 
 step-by-step path by design. Set to `0` to disable collapsing entirely, e.g. for A/B validation
 against the reference implementation.
 
+## Speculative decoding
+
+### `EXL3_SPEC_TREE_N` (default: `0`)
+
+Opt-in Zero-Entropy best-first draft-tree budget (total nodes including anchor, clamped to 32; also
+settable via `spec_tree_n` on `Generator`, recommended `16` for DFlash-2). Peeks the next `W`
+sampler seeds from `job.rng` so the drafter reweights candidates against the exact Gumbel noise the
+verifier will roll (seeded or unseeded, token-for-token exact vs. plain decode). Single-stream
+`spec_tree_n >= 4` builds a best-first tree (using a loaded DFlash-2 pairwise `CandidateSelector`
+automatically when available); multi-stream batches fall back to a ZE-reweighted linear chain.
+
 ## CPU MoE offload
 
 Experimental: `-mcl`/`--moe_cpu_offload` (main model) and `-dmcl`/`--draft_moe_cpu_layers`

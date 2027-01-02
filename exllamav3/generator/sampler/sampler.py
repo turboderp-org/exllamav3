@@ -7,6 +7,7 @@ class Sampler:
         self.reqs_past_ids = False
         self.reqs_torch_seed = False
         self.is_greedy = False
+        self.inv_temp = 0.0
 
     @abstractmethod
     def forward(
