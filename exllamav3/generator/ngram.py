@@ -9,6 +9,7 @@ import logging
 import numpy as np
 import torch
 from ..ext import exllamav3_ext as ext
+from ..util.file import resolve_tokenizer_dir
 
 logger = logging.getLogger(__name__)
 _NAMES = ('link', 'max_len', 'min_end', 'edge_offsets', 'edge_token', 'edge_to', 'root', 'corpus', 'document_ends')
@@ -63,14 +64,25 @@ class NgramCorpus:
         logger.info('Loaded frozen SAM %s (%s tokens) in %.2fs', path, m['token_count'], time.perf_counter()-start)
 
     def check_tokenizer(self, tokenizer):
-        files = self.metadata.get('tokenizer', {}).get('files', {})
-        directory = Path(tokenizer.config.directory)
-        # Model config/quantization and library versions may differ. Token IDs may not.
-        if 'tokenizer.json' not in files:
+        files = {k.replace('\\', '/'): v for k, v in self.metadata.get('tokenizer', {}).get('files', {}).items()}
+        root = Path(tokenizer.config.directory)
+        tok_dir = Path(resolve_tokenizer_dir(str(root)))
+        rel_dir = tok_dir.relative_to(root) if tok_dir != root else None
+        use_rel = rel_dir is not None and (rel_dir / 'tokenizer.json').as_posix() in files
+        if not use_rel and 'tokenizer.json' not in files:
             raise ValueError('Corpus lacks a tokenizer.json identity')
+        # Model config/quantization and library versions may differ. Token IDs may not.
+        def _path(name):
+            attr = getattr(tokenizer, f'path_{name.replace(".", "_")}', None)
+            if attr is not None:
+                return Path(attr)
+            p = tok_dir / name
+            return p if p.exists() else root / name
+
         for name in ('tokenizer.json', 'tokenizer_config.json', 'added_tokens.json'):
-            path = directory / name
-            expected = files.get(name)
+            compat_key = (rel_dir / name).as_posix() if use_rel else None
+            expected = files[compat_key] if (compat_key and compat_key in files) else files.get(name)
+            path = _path(name)
             actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
             if expected != actual:
                 raise ValueError(f'Frozen SAM tokenizer mismatch: {name}')

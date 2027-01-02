@@ -80,8 +80,9 @@ def yarn_inv_freq(
     Inverse frequency table for one rope family: plain 1 / base^(2i/dim) when rope_scaling
     is absent or not yarn, else the HF _compute_yarn_parameters interpolation ramp.
     Frequency table ONLY -- the yarn attention factor is the caller's concern:
-    RoPE._rope_params_yarn resolves and applies it (legacy HF semantics, including the
-    max_position-derived factor override it passes in explicitly), while DeepSeek-V4 pins
+    RoPE._rope_params_yarn resolves and applies it (respecting explicit config factor, or
+    deriving max_position_embeddings / original_max_position_embeddings when factor is
+    omitted or override_max_position_embeddings is set), while DeepSeek-V4 pins
     it to 1.0 by never applying one and calls this with the raw config dict per rope
     family (main theta unscaled, compress theta yarn-ramped).
     factor / original_max_position_embeddings override the dict values when given.
@@ -302,10 +303,11 @@ class RoPE:
             )
         original_max_position_embeddings = original_max_position_embeddings_int
 
-        if has_original_max_position_embeddings:
+        factor = rs.rope_scaling.get("factor")
+        if has_original_max_position_embeddings and (
+            factor is None or rs.override_max_position_embeddings is not None
+        ):
             factor = max_position_embeddings / original_max_position_embeddings
-        else:
-            factor = rs.rope_scaling.get("factor")
 
         attn_factor = rs.rope_scaling.get("attention_factor")
         if attn_factor is None:

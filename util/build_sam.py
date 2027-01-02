@@ -237,7 +237,7 @@ def tokenizer_metadata(model_dir, tokenizer, kwargs):
         with path.open('rb') as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b''):
                 h.update(chunk)
-        files[str(path.relative_to(model_dir))] = h.hexdigest()
+        files[path.relative_to(model_dir).as_posix()] = h.hexdigest()
     identity = dict(files=files, tokenizer_class=type(tokenizer).__name__,
                     chat_template=tokenizer.chat_template, chat_template_kwargs=kwargs,
                     transformers=transformers.__version__, tokenizers=tokenizers.__version__)
@@ -322,9 +322,10 @@ def main(argv=None):
     # Support both `python util/build_sam.py` and module invocation from a checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from exllamav3.ext import exllamav3_ext as ext
+    from exllamav3.util.file import resolve_tokenizer_dir
     if not hasattr(ext.BC_SAM, 'export_csr'):
         raise RuntimeError('Rebuild the exllamav3 extension: BC_SAM.export_csr is missing')
-    tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), local_files_only=True, trust_remote_code=False)
+    tokenizer = AutoTokenizer.from_pretrained(resolve_tokenizer_dir(str(args.model_dir)), local_files_only=True, trust_remote_code=False)
     if not tokenizer.chat_template:
         raise ValueError('Model tokenizer has no chat template')
     identity = tokenizer_metadata(args.model_dir, tokenizer, recipe['chat_template_kwargs'])

@@ -7,8 +7,9 @@ static factor, and validation of original_max_position_embeddings. Expected valu
 import math
 
 import pytest
+import torch
 
-from exllamav3.util.rope import RoPE, RopeSettings
+from exllamav3.util.rope import RoPE, RopeSettings, yarn_inv_freq
 
 pytestmark = pytest.mark.nogpu
 
@@ -77,3 +78,51 @@ def test_yarn_rejects_fractional_original_context():
 def test_yarn_rejects_nonnumeric_original_context():
     with pytest.raises(ValueError, match = "original_max_position_embeddings must be an integer"):
         RoPE("cpu", yarn_settings(original_max_position_embeddings = "16384"))
+
+
+def test_yarn_factor_precedence():
+    # Explicit factor wins over max_position_embeddings / original_max_position_embeddings (e.g. Agnes-3.1-Pro)
+    rs = RopeSettings(
+        head_dim = 256,
+        partial_rotary_factor = 0.25,
+        rope_theta = 10_000_000.0,
+        rope_scaling = {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 262144,
+        },
+        max_position_embeddings = 1_000_000,
+    )
+    rope = RoPE("cpu", rs)
+    assert rope.attn_factor == pytest.approx(0.1 * math.log(4.0) + 1.0)
+    expected_inv = yarn_inv_freq(64, 10_000_000.0, "cpu", rs.rope_scaling, factor = 4.0, original_max_position_embeddings = 262144)
+    assert torch.equal(rope.inv_freq, expected_inv)
+
+    # Omitting factor derives max_position_embeddings / original_max_position_embeddings
+    rs_no_factor = RopeSettings(
+        head_dim = 256,
+        partial_rotary_factor = 0.25,
+        rope_theta = 10_000_000.0,
+        rope_scaling = {
+            "rope_type": "yarn",
+            "original_max_position_embeddings": 262144,
+        },
+        max_position_embeddings = 1_000_000,
+    )
+    derived = 1_000_000 / 262144
+    assert RoPE("cpu", rs_no_factor).attn_factor == pytest.approx(0.1 * math.log(derived) + 1.0)
+
+    # Explicit override_max_position_embeddings supersedes config factor
+    rs_override = RopeSettings(
+        head_dim = 256,
+        partial_rotary_factor = 0.25,
+        rope_theta = 10_000_000.0,
+        rope_scaling = {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 262144,
+        },
+        max_position_embeddings = 1_000_000,
+        override_max_position_embeddings = 524288,
+    )
+    assert RoPE("cpu", rs_override).attn_factor == pytest.approx(0.1 * math.log(2.0) + 1.0)

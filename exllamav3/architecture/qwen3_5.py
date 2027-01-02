@@ -25,15 +25,23 @@ from .qwen3_vl import read_qwen3_vl_vision_config, read_qwen3_vl_pp_config, Qwen
 from .qwen3_5_mtp import Qwen3_5MTPModel, Qwen3_5MoeMTPModel
 
 
+_LAYER_TYPE_ALIASES = {
+    # "indexed_attention": what transformers renames the QSA full-attention layers of the qwen4 family to, and
+    # writes back when it saves a config
+    "indexed_attention": "full_attention",
+    # Agnes 3.1 checkpoints name the same GDN and QSA layers after their mechanisms
+    "agnes_delta_attention": "linear_attention",
+    "agnes_global_attention": "full_attention",
+}
+
+
 def read_qwen3_5_layer_types(config: Config, text_config_path: str, num_layers: int, full_attention_interval: int) -> list[str]:
     key = f"{text_config_path}->layer_types" if text_config_path else "layer_types"
     layer_types = config.read_cfg(list, key, None)
     if layer_types is not None:
         assert len(layer_types) == num_layers, \
             "Length of text_config->layer_types key doesn't match number of hidden layers"
-        # "indexed_attention": what transformers renames the QSA full-attention layers of the qwen4 family to, and
-        # writes back when it saves a config
-        layer_types = ["full_attention" if t == "indexed_attention" else t for t in layer_types]
+        layer_types = [_LAYER_TYPE_ALIASES.get(t, t) for t in layer_types]
         for t in layer_types:
             if t not in ["linear_attention", "full_attention"]:
                 raise ValueError(f"Unknown layer type in text_config->layer_types: {t}")
@@ -126,9 +134,10 @@ class Qwen3_5VLBaseConfig(Config):
             self.vision_pp = None
 
         # MTP (multi-token prediction) head — informational; head loaded as separate draft model
+        # Drop the component when the checkpoint carries no mtp.* tensors (e.g. Agnes-3.1-Pro)
         self.mtp_num_hidden_layers = self.read_cfg(int, pfx("mtp_num_hidden_layers"), 0)
         self.mtp_use_dedicated_embeddings = self.read_cfg(bool, pfx("mtp_use_dedicated_embeddings"), False)
-        if self.mtp_num_hidden_layers == 0:
+        if self.mtp_num_hidden_layers == 0 or not self.stc.has_tensor("mtp.pre_fc_norm_hidden.weight"):
             self.model_classes.pop("mtp", None)   # only registered by the configs that pass an mtp_model
 
 
@@ -252,12 +261,13 @@ class Qwen3_5VLMoeBaseConfig(Config):
             self.vision_pp = None
 
         # MTP (multi-token prediction) head — informational; head loaded as separate draft model
+        # Drop the component when the checkpoint carries no mtp.* tensors (e.g. Agnes-3.1-Pro)
         self.mtp_num_hidden_layers = self.read_cfg(int, pfx("mtp_num_hidden_layers"), 0)
         self.mtp_use_dedicated_embeddings = self.read_cfg(bool, pfx("mtp_use_dedicated_embeddings"), False)
-        if self.mtp_num_hidden_layers == 0:
+        if self.mtp_num_hidden_layers == 0 or not self.stc.has_tensor("mtp.pre_fc_norm_hidden.weight"):
             self.model_classes.pop("mtp", None)   # only registered by the configs that pass an mtp_model
-
-        assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
+        else:
+            assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
 
 
 class Qwen3_5VLMoeConfig(Qwen3_5VLMoeBaseConfig):

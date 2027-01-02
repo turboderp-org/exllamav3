@@ -4,6 +4,7 @@ import json
 from ..loader.safetensors import SafetensorsCollection
 from ..version import __version__
 from ..loader.safetensors_alt import save_file
+from ..util.file import resolve_tokenizer_dir
 from ..util.memory import free_mem
 from ..modules import Module, Linear
 from .quant_config import update_config, create_quantization_config_json
@@ -169,6 +170,11 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         source_file_path = os.path.join(in_dir, f)
         target_file_path = os.path.join(out_dir, f)
         shutil.copy(source_file_path, target_file_path)
+    tok_dir = resolve_tokenizer_dir(in_dir)
+    if tok_dir != in_dir:
+        rel_dir = os.path.relpath(tok_dir, in_dir)
+        print(f"     - {rel_dir}/")
+        shutil.copytree(tok_dir, os.path.join(out_dir, rel_dir), dirs_exist_ok = True)
     if ignored_files:
         print(f" !! Warning, the following file(s) will not be included in output model:")
         for f in ignored_files[:10]:
