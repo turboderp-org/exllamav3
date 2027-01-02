@@ -3124,6 +3124,7 @@ def paged_attn_triton_prefill(
     num_splits: int | None = None,
     max_kv_len: int | None = None,
     staging_pages: int | None = None,
+    stage_host: bool = False,
     qc: tuple | None = None,
     pre_appended_len: int = 0,
     n_kv_heads_override: int | None = None,
@@ -3301,7 +3302,9 @@ def paged_attn_triton_prefill(
         # tile once per (q block x sibling q head) -- measured 6-26% slower than fp16 depending
         # on bitrate, unrecoverable by tile/stage tuning -- while the one-shot dequant pass costs
         # ~2% of the kernel and the fp16 kernel runs at full speed. Compute-bound chunks only;
-        # short query batches stay on the direct path, which reads less gmem
+        # short query batches stay on the direct path, which reads less gmem -- unless the cache is
+        # in host RAM (stage_host), where that path would pull the window over PCIe once per
+        # (q block x sibling q head) and this one does it once
         # (causal only: VLM span chunks fan out into several wrapper calls over the same window,
         # which would repeat the dequant pass per span -- those keep the direct path.) The
         # scratch is a per-call transient of a fixed size per layer: _qc_staging_pages pages per
@@ -3312,7 +3315,7 @@ def paged_attn_triton_prefill(
         # span (a job's pages, not the pool), narrowed further when the caller bounds the past
         # length. Workspaces are not kept as statics: the old pool-sized static held a full fp16
         # copy of the cache for the life of the process
-        if (_qc_staging == 1 and q_len >= qc_prefill_two_pass_min_q(q.device)
+        if (_qc_staging == 1 and (stage_host or q_len >= qc_prefill_two_pass_min_q(q.device))
                 and new_kv_mode == 0 and k is None and causal):
             from ...ext import exllamav3_ext as ext
             npps_w = block_table.shape[1]
@@ -4171,4 +4174,5 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
         n_kv_heads_override=args.num_kv_heads,
         max_kv_len=args.max_kv_len,
         staging_pages=args.staging_pages,
+        stage_host=args.stage_host,
     )

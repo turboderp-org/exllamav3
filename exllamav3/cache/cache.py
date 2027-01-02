@@ -150,6 +150,15 @@ class CacheLayer(ABC):
         """Whether this cache layer supports offloading its large KV/pool tensors to pinned host RAM."""
         return False
 
+    @classmethod
+    def can_sysmem_dense(cls, attention, **kwargs) -> bool:
+        """
+        Whether this cache layer supports the same offload on a dense attention layer. Kept apart from
+        can_sysmem() because it is opt-in (sysmem_dense): with no indexer to pick rows, every pass reads the
+        layer's whole context over PCIe. Takes the layer's constructor arguments as kwargs.
+        """
+        return False
+
     @abstractmethod
     def tp_export(self, plan):
         pass
@@ -167,6 +176,7 @@ class Cache:
         recurrent_dtype: torch.dtype = torch.half,
         sysmem: bool | None = None,
         sysmem_num_layers: int | None = None,
+        sysmem_dense: bool | None = None,
         **kwargs
     ):
         """
@@ -214,10 +224,17 @@ class Cache:
             unset). Setting sysmem=False disables offload even if an environment variable is set
 
         :param sysmem_num_layers:
-            Maximum number of eligible sparse layers to offload to pinned host RAM (first N layers;
+            Maximum number of eligible layers to offload to pinned host RAM (first N layers;
             -1 for all, 0 for none). When given (and sysmem is not False), enables sysmem offload for
             up to that many layers. Defaults to EXL3_SPARSE_KV_SYSMEM_LAYERS if set, else all eligible
             layers when sysmem is True
+
+        :param sysmem_dense:
+            If True, dense (full attention) layers of a CacheLayer_quant cache are eligible for sysmem offload
+            too. All of such a layer's K/V go to host RAM, and every decode pass reads the layer's whole
+            context back over PCIe, so the time per pass grows with context length. Only widens what sysmem /
+            sysmem_num_layers apply to, does not enable the offload by itself. Defaults to
+            EXL3_DENSE_KV_SYSMEM=1 (False if unset)
         """
         self.model = model
         # Set by Model.load() / cleared by Model.unload(): cache tensors are allocated by the
@@ -241,6 +258,8 @@ class Cache:
                 sysmem_budget = -1
             else:
                 sysmem_budget = 0
+        if sysmem_dense is None:
+            sysmem_dense = os.environ.get("EXL3_DENSE_KV_SYSMEM", "0") == "1"
 
         from .fp16 import CacheLayer_fp16
         self.layer_type = layer_type or CacheLayer_fp16
@@ -258,7 +277,9 @@ class Cache:
                 attn.cache_layer_type(self.layer_type, kwargs)
                 if hasattr(attn, "cache_layer_type") else (self.layer_type, kwargs)
             )
-            eligible = layer_type.can_sysmem(attn)
+            eligible = layer_type.can_sysmem(attn) or (
+                sysmem_dense and layer_type.can_sysmem_dense(attn, **layer_kwargs)
+            )
             for instance in self.model.get_layer_instances(attn.layer_idx):
                 if eligible and (sysmem_budget < 0 or offloaded < sysmem_budget):
                     inst_kwargs = {**layer_kwargs, "sysmem": True}

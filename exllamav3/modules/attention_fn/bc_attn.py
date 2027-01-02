@@ -202,7 +202,7 @@ class BCAttn:
         return w
 
     def __init__(self, module, cache_k, cache_v, k_scales = None, v_scales = None,
-                 k_bits = 0, v_bits = 0, qsa_layer = None, hot = None):
+                 k_bits = 0, v_bits = 0, qsa_layer = None, hot = None, sysmem = False):
         self.module = module
         self.device = torch.device(module.device)
         self.head_dim = module.head_dim
@@ -219,6 +219,7 @@ class BCAttn:
         self.cache_k, self.cache_v = cache_k, cache_v
         self.k_scales, self.v_scales = k_scales, v_scales
         self.k_bits, self.v_bits = k_bits, v_bits
+        self.sysmem = sysmem
         if self.quant:
             from .triton_paged import _get_h32
             h32 = _get_h32(self.device)
@@ -598,7 +599,7 @@ class BCAttn:
         """Whether the split kernels may assume 32-bit buffer offsets (AMD buffer loads): every
         allocation they address is under 2 GB. The caches (and QSA planes) are the only ones that
         can be larger; the rest are graph statics, partials and the block table"""
-        if not ROCM or (self.qsa and getattr(self.qsa_layer, "sysmem", False)):
+        if not ROCM or self.sysmem:
             return False
         caches = [self.cache_k, self.cache_v, self.k_scales, self.v_scales]
         if self.qsa:
@@ -1406,11 +1407,12 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
     hot = layer.hot if (qsa_idx is not None and layer.sysmem and layer.hot is not None) else None
     if hot is not None and _hot_rows(hot, qsa_idx.sparse_threshold(), _qsa_kp_pool(qsa_idx.block_topk)) == 0:
         hot = None
+    sysmem = getattr(layer, "sysmem", False)
     if isinstance(layer, CacheLayer_quant):
         bca = BCAttn(m, layer.qk, layer.qv, layer.sk, layer.sv, layer.k_bits, layer.v_bits,
-                     qsa_layer = layer if qsa_idx is not None else None, hot = hot)
+                     qsa_layer = layer if qsa_idx is not None else None, hot = hot, sysmem = sysmem)
     else:
         bca = BCAttn(m, layer.k, layer.v,
-                     qsa_layer = layer if qsa_idx is not None else None, hot = hot)
+                     qsa_layer = layer if qsa_idx is not None else None, hot = hot, sysmem = sysmem)
     _trace_build(m, bca, "attn")
     return bca

@@ -1,5 +1,6 @@
 import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
+from ...cache.qsa import QSAPlanes
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
 from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
@@ -51,6 +52,16 @@ _fns_per_query_qc: list[AttnFn] = [
 # EXL3_QC_STAGING level, see triton_paged); level 2 restores the dequantize-then-attend path
 # with full-size fp16 temporaries for A/B testing
 _qc_attn = _qc_staging < 2
+
+
+def qc_attn_supported(dim: int, compand_a: float) -> bool:
+    """
+    Whether cached attention reads the packed tensors of a CacheLayer_quant in place. If not, every call
+    dequantizes the whole cache into fp16 temporaries (CacheLayer_quant.get_kv)
+    """
+    # packed groups of 32; non-pow2 dims run zero-padded
+    return _qc_attn and compand_a == 0.0 and dim <= 512 and dim % 32 == 0
+
 
 attn_fns: list[AttnFn] = _fns_triton_fast + [
     fn_triton_attn_nocache,
@@ -129,21 +140,21 @@ def attn_dispatch(
     # kernels when possible: new K/V are quantized into the cache up front and never
     # materialized as full fp16 cache-sized temporaries
     q_cache = None
+    stage_host = False
     if cache is not None:
         assert block_table is not None
         assert cache_seqlens is not None
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[cache_idx, cache_instance or 0]
         if (
-            _qc_attn and
             isinstance(layer, CacheLayer_quant) and
-            layer.compand_a == 0.0 and
+            qc_attn_supported(dim, layer.compand_a) and
             q.dtype == torch.float16 and
-            dim <= 512 and dim % 32 == 0 and   # packed groups of 32; non-pow2 dims run zero-padded
             cu_seqlens is None
         ):
             layer.update_kv_direct(cache_seqlens, block_table, k, v, q_len)
             q_cache = layer.get_qkv()
             k_cache, v_cache = None, None
+            stage_host = layer.sysmem and not isinstance(layer, QSAPlanes)
         else:
             k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, window_size if window_size is not None else -1)
     else:
@@ -173,6 +184,7 @@ def attn_dispatch(
         sink_key0 = sink_key0,
         staging_pages = staging_pages,
         rel_bias = rel_bias,
+        stage_host = stage_host,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
