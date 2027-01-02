@@ -137,6 +137,115 @@ def test_hadamard_rotate():
     assert hadamard_rotate(x.view(3, 3, GROUP_DIM)).shape == (3, 3, GROUP_DIM)
 
 
+def _hadamard_rotate_ref(x: torch.Tensor) -> torch.Tensor:
+    shape = x.shape
+    n = shape[-1]
+    y = x.reshape(-1, n)
+    h = 1
+    while h < n:
+        y = y.view(-1, n // (2 * h), 2, h)
+        y = torch.stack((y[:, :, 0] + y[:, :, 1], y[:, :, 0] - y[:, :, 1]), dim = 2)
+        h *= 2
+    return y.reshape(shape) * (n ** -0.5)
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K", range(1, 9))
+@pytest.mark.parametrize("dim", (16, 48, ROW_DIM, GROUP_DIM))
+@pytest.mark.parametrize("dtype", (torch.int16, torch.int32, torch.int64))
+def test_pack_unpack_edges_and_no_mutate(K, dim, dtype):
+    gen = torch.Generator().manual_seed(K * 31 + dim)
+    raw = torch.randint(-32768, 32768, (29, dim), generator = gen, dtype = torch.int16)
+    states = raw.to(dtype)
+    states_snap = states.clone()
+    scales = (torch.rand((29,), generator = gen) * 0.1 + 0.01).half()
+    packed = pack_rows(states, scales, K)
+    assert torch.equal(states, states_snap)
+    states2, scales2 = unpack_rows(packed, K)
+    assert torch.equal(states2, unpack_rows_bitwise(packed, K))
+    assert torch.equal(scales2.view(torch.int16), scales.view(torch.int16))
+    # Non-contiguous input slices
+    packed_nc = packed.t().contiguous().t()
+    states_nc, scales_nc = unpack_rows(packed_nc, K)
+    assert torch.equal(states_nc, states2)
+    assert torch.equal(scales_nc.view(torch.int16), scales.view(torch.int16))
+    # Empty batch
+    empty_p = pack_rows(states[:0], scales[:0], K)
+    assert empty_p.shape == (0, words_per_row(K, dim)) and empty_p.dtype == torch.int16
+    empty_s, empty_sc = unpack_rows(empty_p, K)
+    assert empty_s.shape == (0, dim) and empty_sc.shape == (0,)
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K,dim", [(2, 8), (3, 16), (5, 16), (6, 8), (7, 16)])
+def test_pack_unpack_small_or_non_group16_dims(K, dim):
+    """Cover non-group16 pack fallback (dim % 16 != 0) and small-dim unpack."""
+    gen = torch.Generator().manual_seed(K * 97 + dim)
+    states = torch.randint(-32768, 32768, (19, dim), generator = gen, dtype = torch.int16)
+    scales = (torch.rand((19,), generator = gen) * 0.1 + 0.01).half()
+    packed = pack_rows(states, scales, K)
+    states2, scales2 = unpack_rows(packed, K)
+    assert torch.equal(states2, unpack_rows_bitwise(packed, K))
+    assert torch.equal(scales2.view(torch.int16), scales.view(torch.int16))
+
+
+def _unpack_rows_ref(packed: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
+    dev = packed.device
+    words = packed.shape[1] - 1
+    dim = (words * 16) // K
+    scales = packed[:, 0].contiguous().view(torch.float16)
+    stream = packed[:, 1:].contiguous().view(torch.uint16).to(torch.int64)
+    bit = torch.arange(dim, device = dev) * K
+    window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
+    symbols = (window >> (bit & 15)) & ((1 << K) - 1)
+    states = torch.zeros_like(symbols)
+    for j in range((15 + K) // K):
+        states |= torch.roll(symbols, j, dims = 1) << (j * K)
+    return states & 0xFFFF, scales
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K", (3, 5, 6, 7))
+def test_unpack_short_word_dim_lt_nsteps(K):
+    """Cover unpack fallback when dim = 16 // K < (15 + K) // K."""
+    gen = torch.Generator().manual_seed(K * 131)
+    packed = torch.randint(-32768, 32768, (17, 2), generator = gen, dtype = torch.int16)
+    states2, scales2 = unpack_rows(packed, K)
+    ref_states, ref_scales = _unpack_rows_ref(packed, K)
+    assert torch.equal(states2, ref_states)
+    assert torch.equal(scales2.view(torch.int16), ref_scales.view(torch.int16))
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K,words", [(5, 3), (6, 2), (6, 5), (6, 17), (7, 5), (3, 2), (5, 2)])
+def test_unpack_odd_and_small_word_dims(K, words):
+    """Cover odd ring dimensions (e.g. dim = 5, 9, 11, 13, 45) in binary-doubling unpack."""
+    gen = torch.Generator().manual_seed(K * 157 + words)
+    packed = torch.randint(-32768, 32768, (13, 1 + words), generator = gen, dtype = torch.int16)
+    states2, scales2 = unpack_rows(packed, K)
+    ref_states, ref_scales = _unpack_rows_ref(packed, K)
+    assert torch.equal(states2, ref_states)
+    assert torch.equal(scales2.view(torch.int16), ref_scales.view(torch.int16))
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64, torch.bfloat16))
+@pytest.mark.parametrize("n", (1, 2, 4, 16, GROUP_DIM))
+def test_hadamard_rotate_bit_exact_and_no_mutate(dtype, n):
+    gen = torch.Generator().manual_seed(n * 17)
+    base = torch.randn((11, n), generator = gen, dtype = dtype)
+    if n == GROUP_DIM:
+        # Exercise multi-chunk path as well
+        base = base.repeat(60, 1)
+    x = base.t().contiguous().t()  # non-contiguous
+    snap = x.clone()
+    got = hadamard_rotate(x)
+    assert torch.equal(x, snap)
+    assert torch.equal(got, _hadamard_rotate_ref(base))
+    empty = torch.empty((0, n), dtype = dtype)
+    assert hadamard_rotate(empty).shape == (0, n)
+
+
 @pytest.mark.parametrize("K", range(1, 9))
 def test_kernel_ngram_rows(K):
     gen = torch.Generator().manual_seed(K)
