@@ -39,20 +39,21 @@ class Qwen3_5MTPInputLayer(Module):
         self.key_fc = key_fc
 
         # Pre-fc norms applied to incoming hidden state and embeddings before they get concatenated
+        # (absent with key None, e.g. EAGLE)
         self.pre_fc_norm_hidden = RMSNorm(
             config = config,
             key = f"{key_pre_fc_norm_hidden}",
             rms_norm_eps = rms_norm_eps,
             constant_bias = constant_bias,
             out_dtype = torch.half,
-        )
+        ) if key_pre_fc_norm_hidden else None
         self.pre_fc_norm_embedding = RMSNorm(
             config = config,
             key = f"{key_pre_fc_norm_embedding}",
             rms_norm_eps = rms_norm_eps,
             constant_bias = constant_bias,
             out_dtype = torch.half,
-        )
+        ) if key_pre_fc_norm_embedding else None
 
         # 2H -> H projection
         self.fc = Linear(
@@ -93,11 +94,11 @@ class Qwen3_5MTPInputLayer(Module):
     ):
         # Norm for input state
         target_hidden = params.get("target_hidden")
-        assert target_hidden is not None, "Qwen3.5 MTP requires target_hidden"
+        assert target_hidden is not None, "MTP input layer requires target_hidden"
         assert target_hidden.shape[:-1] == x.shape, \
-            f"Qwen3.5 MTP token/state shape mismatch: {tuple(x.shape)} vs {tuple(target_hidden.shape)}"
+            f"MTP input layer token/state shape mismatch: {tuple(x.shape)} vs {tuple(target_hidden.shape)}"
         y = get_for_device(params, "target_hidden", self.device)
-        y = self.pre_fc_norm_hidden.forward(y, params)
+        y = self.pre_fc_norm_hidden.forward(y, params) if self.pre_fc_norm_hidden is not None else y.half()
 
         # Token embedding
         attached = self.attached_model()
@@ -106,7 +107,9 @@ class Qwen3_5MTPInputLayer(Module):
         else:
             emb_mod = attached.tp_output_rank_modules()[0]
             x = emb_mod.forward(emb_mod.prepare_for_device(x, params), params, out_dtype = torch.half)
-        x = self.pre_fc_norm_embedding.forward(to_device(x, self.device), params)
+        x = to_device(x, self.device)
+        if self.pre_fc_norm_embedding is not None:
+            x = self.pre_fc_norm_embedding.forward(x, params)
 
         # Project
         x = torch.cat((to_device(x, y.device), y), dim = -1)
@@ -114,16 +117,14 @@ class Qwen3_5MTPInputLayer(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
+    def _compile_keys(self):
+        return [k for k in (self.key_pre_fc_norm_hidden, self.key_pre_fc_norm_embedding, self.key_fc) if k]
+
     def get_compile_sizes(self, stc):
-        return (
-            stc.get_tensor_sizes(self.key_pre_fc_norm_hidden) +
-            stc.get_tensor_sizes(self.key_pre_fc_norm_embedding) +
-            stc.get_tensor_sizes(self.key_fc)
-        )
+        return sum((stc.get_tensor_sizes(k) for k in self._compile_keys()), [])
 
     def get_compile_tensors(self, stc):
         r = {}
-        r.update(stc.get_tensors(self.key_pre_fc_norm_hidden, allow_bf16 = True))
-        r.update(stc.get_tensors(self.key_pre_fc_norm_embedding, allow_bf16 = True))
-        r.update(stc.get_tensors(self.key_fc, allow_bf16 = True))
+        for k in self._compile_keys():
+            r.update(stc.get_tensors(k, allow_bf16 = True))
         return r

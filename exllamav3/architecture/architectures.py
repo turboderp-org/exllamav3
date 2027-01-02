@@ -11,6 +11,7 @@ from .dflash import DFlashModel
 from .dflash2 import DFlash2Model
 from .dflash_laguna import DFlashLagunaModel
 from .dots1 import Dots1Model
+from .eagle import EagleModel
 from .ernie4_5 import Ernie4_5Model
 from .ernie4_5_moe import Ernie4_5MoEModel
 from .ernie5_5 import Ernie5_5Model
@@ -93,6 +94,7 @@ ARCHITECTURES = {
         DFlash2Model,
         DFlashLagunaModel,
         Dots1Model,
+        EagleModel,
         Ernie4_5Model,
         Ernie4_5MoEModel,
         Ernie5_5Model,
