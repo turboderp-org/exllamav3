@@ -161,7 +161,7 @@ def test_count_inf_nan_rows_kernel(device, dtype, zero_inplace):
         torch.testing.assert_close(x, x_orig, equal_nan = True, rtol = 0, atol = 0)
 
 
-@pytest.mark.parametrize("n", [64, 96, 256, 300])
+@pytest.mark.parametrize("n", [64, 96, 256, 300, 2112, 4096])
 @pytest.mark.parametrize("dtype", [torch.half, torch.float])
 @torch.inference_mode()
 def test_syrk_packed_add_matches_triton(device, n, dtype):
@@ -169,7 +169,7 @@ def test_syrk_packed_add_matches_triton(device, n, dtype):
     x = torch.randn((320, n), dtype = dtype, device = device) * 0.5
     h_triton = torch.zeros((packed_numel(n),), dtype = torch.float, device = device)
     h_cublas = torch.zeros((packed_numel(n),), dtype = torch.float, device = device)
-    gram = torch.empty((n, n), dtype = torch.float, device = device)
+    gram = torch.full((n, n), float("nan"), dtype = torch.float, device = device)
     accumulate_(h_triton, x)
     ext.syrk_packed_add(h_cublas, x, gram)
     torch.testing.assert_close(unpack(h_cublas, n), unpack(h_triton, n), rtol = 5e-4, atol = 5e-4)
@@ -279,3 +279,115 @@ def test_capture_all_experts_thread_safe(tmp_path, device):
     finally:
         m1.unload()
         m2.unload()
+
+
+@pytest.mark.parametrize("packed_mxfp4", [False, True])
+@pytest.mark.parametrize("use_cpp", [True, False])
+@pytest.mark.parametrize("partial_pass", [False, True])
+@torch.inference_mode()
+def test_capture_all_experts_gateless_latent_packed(tmp_path, device, monkeypatch, packed_mxfp4, use_cpp, partial_pass):
+    """Parity test for gateless clamped_relu2 + latent_out routed sum + LinearFP16Packed MXFP4."""
+    from exllamav3.modules.quant.fp16 import FMT_E2M1, LinearFP16Packed, PackedSegment
+
+    E, H, L, I, T = 8, 256, 128, 256, 64
+    g = torch.Generator().manual_seed(123)
+    t = {
+        f"{KEY}.gate.weight": (torch.randn(E, H, generator = g) * 0.05).half(),
+        f"{KEY}.latent_in.weight": (torch.randn(L, H, generator = g) * 0.05).half(),
+        f"{KEY}.latent_out.weight": (torch.randn(H, L, generator = g) * 0.05).half(),
+    }
+    for e in range(E):
+        t[f"{KEY}.experts.{e}.up_proj.weight"] = (torch.randn(I, L, generator = g) * 0.05).half()
+        t[f"{KEY}.experts.{e}.down_proj.weight"] = (torch.randn(L, I, generator = g) * 0.05).half()
+
+    m = BlockSparseMLP(
+        config = module_config(t, tmp_path), key = KEY, hidden_size = H, intermediate_size = I,
+        latent_size = L, key_latent_in = "latent_in", key_latent_out = "latent_out",
+        num_experts = E, num_experts_per_tok = 2,
+        key_up = "experts.{expert_idx}.up_proj", key_down = "experts.{expert_idx}.down_proj",
+        key_routing_gate = "gate", qmap = "block.mlp",
+        activation_fn = "clamped_relu2", act_limit = 16.0,
+        interm_dtype = torch.half, out_dtype = torch.float,
+    )
+    m.load(device)
+    try:
+        if packed_mxfp4:
+            # Replace each expert's inner with an MXFP4 LinearFP16Packed (matching NemoChonk)
+            pg = torch.Generator(device = device).manual_seed(456)
+            for e in range(E):
+                for lin, (out_f, in_f) in ((m.ups[e], (I, L)), (m.downs[e], (L, I))):
+                    pk = torch.randint(0, 256, (out_f, in_f // 2), dtype = torch.uint8, device = device, generator = pg)
+                    sc = torch.randint(118, 124, (out_f, in_f // 32), dtype = torch.uint8, device = device, generator = pg)
+                    seg = PackedSegment(pk, sc, FMT_E2M1, col0 = 0, src_transposed = False, block = (1, 32))
+                    lin.inner = LinearFP16Packed(in_f, out_f, [seg], None, None, global_scale = 1.0,
+                                                 out_dtype = lin.out_dtype, key = lin.key)
+
+        rg = torch.Generator(device = device).manual_seed(777)
+        y = (torch.randn((T, L), device = device, generator = rg) * 0.5).half()
+        y[5, 3] = float("inf")
+        routed_w = torch.zeros((T, E), dtype = torch.float, device = device)
+        sel = torch.rand((T, E), device = device, generator = rg).topk(2, dim = 1).indices
+        routed_w.scatter_(1, sel, torch.rand((T, 2), device = device, generator = rg))
+        allsel = torch.arange(E, device = device).view(1, -1).expand(T, -1)
+        pass_qmaps = {m.ups[0].qmap, m.downs[0].qmap, m.downs[1].qmap, m.downs[2].qmap} if partial_pass else None
+
+        # Exact eager reference: up + gateless_act + down Hessian on captured experts, routed down sum on all
+        ref_cap = {}
+        ref_out = torch.zeros((T, L), dtype = torch.float, device = device)
+        no_cap = {}
+        for e in range(E):
+            if pass_qmaps is None or m.ups[e].qmap in pass_qmaps:
+                if m.ups[e].qmap not in ref_cap:
+                    ref_cap[m.ups[e].qmap] = m.ups[e].init_H_data(True)
+                ref_cap[m.ups[e].qmap]["num_total"] += y.numel()
+                ext.count_inf_nan(y, ref_cap[m.ups[e].qmap]["inf_nan"])
+                if ref_cap[m.ups[e].qmap]["first_key"] == m.ups[e].key:
+                    fin = torch.isfinite(y).all(dim = 1)
+                    yc = y[fin] if not fin.all() else y
+                    accumulate_(ref_cap[m.ups[e].qmap]["H"], yc)
+                    ref_cap[m.ups[e].qmap]["count"] += yc.shape[0]
+            u = m.ups[e].forward(y, no_cap)
+            a = m.gateless_act(u).half()
+            down = m.downs[e]
+            if pass_qmaps is None or down.qmap in pass_qmaps:
+                if down.qmap not in ref_cap:
+                    ref_cap[down.qmap] = down.init_H_data(True)
+                ref_cap[down.qmap]["num_total"] += a.numel()
+                ext.count_inf_nan(a, ref_cap[down.qmap]["inf_nan"])
+                if ref_cap[down.qmap]["first_key"] == down.key:
+                    fin = torch.isfinite(a).all(dim = 1)
+                    aa = a[fin] if not fin.all() else a
+                    accumulate_(ref_cap[down.qmap]["H"], aa)
+                    ref_cap[down.qmap]["count"] += aa.shape[0]
+                    # Affinity-weighted down Hessian on the same captured experts
+                    w_e = routed_w[:, e].clamp_min(0)
+                    w_fin = torch.where(fin, w_e, w_e.new_zeros(()))
+                    w_pos = fin & (w_fin > 0)
+                    ref_cap[down.qmap]["H_aff"] = torch.zeros_like(ref_cap[down.qmap]["H"])
+                    ref_cap[down.qmap]["aff_sum"] = w_fin.sum()
+                    if w_pos.any():
+                        xw = a[w_pos] * w_fin[w_pos].sqrt().unsqueeze(1).to(a.dtype)
+                        accumulate_(ref_cap[down.qmap]["H_aff"], xw)
+            rt = routed_w[:, e].nonzero().flatten()
+            if rt.numel():
+                yr = down.forward(a[rt], no_cap).float() * routed_w[rt, e].unsqueeze(1)
+                ref_out.index_add_(0, rt, yr)
+
+        aff_w = routed_w.clamp_min(0)
+        assert m._can_capture_cpp(y, list(range(E)), aff_w, ref_out) is True
+        if not use_cpp:
+            monkeypatch.setattr(m, "_can_capture_cpp", lambda *a, **kw: False)
+
+        got_out = torch.zeros((T, L), dtype = torch.float, device = device)
+        got_params = {"capture": {}}
+        if pass_qmaps is not None:
+            got_params["capture_qmaps"] = pass_qmaps
+        m._capture_all_experts(y, allsel, None, aff_w, got_params, routed_out = got_out, routed_w = routed_w)
+
+        if use_cpp:
+            expected_aff_rows = 3 if partial_pass else E
+            assert got_params["capture"][m.downs[0].qmap]["_h_aff_group"][0].shape[0] == expected_aff_rows
+        _assert_capture_matches({"capture": ref_cap, "capture_sens": {}}, {"capture": got_params["capture"], "capture_sens": {}})
+        torch.testing.assert_close(got_out, ref_out, rtol = 5e-3, atol = 5e-3, equal_nan = True)
+    finally:
+        m.unload()

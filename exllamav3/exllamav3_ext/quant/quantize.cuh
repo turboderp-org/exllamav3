@@ -36,3 +36,18 @@ void test_distribution
     bool mul1
 );
 void quantize_tiles_frac(at::Tensor input_tiles, at::Tensor output_tiles, at::Tensor output_indices, at::Tensor temp_costs, at::Tensor temp_edges, int KA, int64_t MASK);
+
+void ldlq_run
+(
+    at::Tensor weights,
+    at::Tensor Ls,
+    at::Tensor weight_q,
+    at::Tensor encoded,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    int K,
+    bool half_k,
+    bool mcg,
+    bool mul1,
+    int buf_size_k
+);

@@ -660,9 +660,10 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
     )
 
 
-def _dynamic_max_stack(devices) -> int:
-    """Stack cap for group_quant_linears: keeps 16 on <= 20 GiB free VRAM and scales up to 64
-    only on high-VRAM GPUs with generous headroom."""
+def _dynamic_stack_limits(devices) -> tuple[int, int]:
+    """Stack count and L-factor float budget for group_quant_linears: keeps conservative
+    (16, 2.5e8) on <= 20 GiB free VRAM and scales up on higher-VRAM GPUs so stacked LDLQ
+    steps fill full GPU waves without tail waste."""
     min_free = None
     for d in devices or ():
         try:
@@ -673,13 +674,18 @@ def _dynamic_max_stack(devices) -> int:
         except Exception:
             pass
     if min_free is None or min_free < (20 << 30):
-        return 16
+        return 16, int(2.5e8)
     if min_free < (36 << 30):
-        return 32
-    return 64
+        return 32, int(6.0e8)
+    return 64, int(1.1e9)
 
 
-def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16, scaled_hessian = False):
+def _dynamic_max_stack(devices) -> int:
+    return _dynamic_stack_limits(devices)[0]
+
+
+def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_stack = 16,
+                        scaled_hessian = False, max_l_floats = int(2.5e8)):
     """
     Partition linears into groups for batched quantization. Tensors sharing a Hessian (same qmap) at the same
     bitrate concatenate along out_features; leftover same-shape, same-bitrate tensors with individual Hessians
@@ -721,7 +727,7 @@ def group_quant_linears(linears, strategy, capture_H, max_cat_cols = 32768, max_
 
     for (k, n, K), ls in loners.items():
         # Same-shape stacking group: chunk by batch size (keep even so gate/up pairs stay together)
-        cap = max(1, min(max_stack, int(3.5e8) // (k * n), max(2, int(2.5e8) // (k * k))))
+        cap = max(1, min(max_stack, int(3.5e8) // (k * n), max(2, max_l_floats // (k * k))))
         if cap >= 2 and (cap % 2) == 1:
             cap -= 1
         for i in range(0, len(ls), cap):
@@ -793,10 +799,12 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
 
     # Batched group quantization has no two-sided LDLQ: per-tensor path when precomputed Hessians are in play
     allow_grouping = state is not None and not args["image_dump"] and not args["verbose"] and not args.get("hessians_two_sided")
+    max_stack, max_l_floats = _dynamic_stack_limits(devices)
     groups = group_quant_linears(
         linears, strategy, capture_H if allow_grouping else None,
-        max_stack = _dynamic_max_stack(devices),
+        max_stack = max_stack,
         scaled_hessian = args.get("scaled_hessian", False),
+        max_l_floats = max_l_floats,
     )
 
     for group in groups:
@@ -887,10 +895,12 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     global curr_progress, max_progress
 
     allow_grouping = state is not None and not args["verbose"] and not args.get("hessians_two_sided")
+    max_stack, max_l_floats = _dynamic_stack_limits(devices)
     groups = group_quant_linears(
         linears, strategy, capture_H if allow_grouping else None,
-        max_stack = _dynamic_max_stack(devices),
+        max_stack = max_stack,
         scaled_hessian = args.get("scaled_hessian", False),
+        max_l_floats = max_l_floats,
     )
 
     # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
@@ -1118,7 +1128,7 @@ def run_row_workers(title, num_rows, workers, progress_count):
         raise errors[0]
 
 
-def capture_passes(module, devices, headroom_min = 1536 << 20, headroom_frac = 0.06, moe_affinity = False):
+def capture_passes(module, devices, headroom_min = 2560 << 20, headroom_frac = 0.08, moe_affinity = False):
     """
     Split a module's Hessian capture into passes whose block-packed fp32 Hessians fit beside the loaded weights on
     every device: a block-sparse layer captures one Hessian per expert down projection, which for hundreds of wide
@@ -1161,6 +1171,23 @@ def capture_passes(module, devices, headroom_min = 1536 << 20, headroom_frac = 0
         current_bytes += nbytes
     if current:
         passes.append(current)
+    if len(passes) > 1:
+        # Rebalance across the same number of passes so earlier passes don't crowd the VRAM
+        # ceiling while the final pass is lightly loaded (e.g. [230, 226, 63] -> [175, 172, 172])
+        n_passes = len(passes)
+        bal, cur, cur_b, rem_b = [], set(), 0, total
+        for qmap, nbytes in sizes.items():
+            rem_p = n_passes - len(bal)
+            if cur and (cur_b + nbytes > budget or (rem_p > 1 and cur_b >= (cur_b + rem_b) / rem_p)):
+                bal.append(cur)
+                cur, cur_b = set(), 0
+            cur.add(qmap)
+            cur_b += nbytes
+            rem_b -= nbytes
+        if cur:
+            bal.append(cur)
+        if len(bal) == n_passes and all(sum(sizes[q] for q in p) <= budget for p in bal):
+            passes = bal
     print(f" -- Capturing in {len(passes)} passes: {total / 2**30:.1f} GB of Hessians, {budget / 2**30:.1f} GB free")
     return passes
 

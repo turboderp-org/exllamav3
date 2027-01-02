@@ -1516,6 +1516,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         )
         sens_weights = None
         aff_w = None
+        routed_w_cap = None
         if has_local_router and params.get("activate_all_experts"):
             need_sens = "capture_sens" in params and self.gated
             if need_sens or aff is not None or latent_routed_cap:
@@ -1527,6 +1528,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     sens_weights = routed_w
                 if latent_routed_cap:
                     routing_weights = routed_w.gather(1, selected_experts).to(routing_weights.dtype)
+                    routed_w_cap = routed_w
                 if aff is not None:
                     aff_w = routed_w.clamp_min(0)
                     # Keep the per-expert weight sums and all (expert input, routing) rows in host memory for
@@ -1607,15 +1609,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # discards the capture pass's output and advances the state with the quantized
             # layer): only the experts' input statistics matter. Every expert sees every row in
             # order, so no gather; the down projection only needs its input captured, so no down
-            # matmul, no weighting and no scatter-add. The routed output stays zero, so not with a
-            # latent MoE, whose latent_out projection is calibrated on that output
+            # matmul on unrouted rows. For latent MoEs on the pass capturing latent_out, the down
+            # projection runs only on each expert's routed rows (~top_k/E of tokens) and scatters
+            # into final_hidden_states so latent_out still captures the exact routed sum.
             capture_fast = (
                 params.get("capture_only") and params.get("activate_all_experts") and "capture" in params and
-                self.gated and self.latent_out is None and
                 (self.num_local_experts is None or self.num_local_experts == self.num_experts)
             )
             if capture_fast:
-                self._capture_all_experts(y, selected_experts, sens_weights, aff_w, params)
+                self._capture_all_experts(
+                    y, selected_experts, sens_weights, aff_w, params,
+                    routed_out = final_hidden_states if latent_routed_cap else None,
+                    routed_w = routed_w_cap,
+                )
 
             # if self.routing_device is None or self.num_local_experts == self.num_experts:
             #     expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes = self.num_local_experts)
@@ -2211,14 +2217,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         return final_hidden_states
 
 
-    def _capture_all_experts(self, y, selected_experts, sens_weights, aff_w, params):
+    def _capture_all_experts(
+        self, y, selected_experts, sens_weights, aff_w, params,
+        routed_out = None, routed_w = None,
+    ):
         """
-        Calibration capture with every expert active when the routed output is not needed: for
+        Calibration capture with every expert active when the full routed output is not needed: for
         each expert of the current capture pass (every row holds the same experts, see
         capture_pass_experts) the gate/up inputs (all rows, as they are) and the down input (the
-        gated activation) are captured exactly as the general path does, with the same per-row
-        routing weights for the down Hessian and the same output-sensitivity capture, but without
-        the down matmul, the routing weighting and the scatter-add.
+        activation) are captured exactly as the general path does, with the same per-row routing
+        weights for the down Hessian and the same output-sensitivity capture. When routed_out is
+        given (latent MoE capturing latent_out), the down projection runs only on the routed rows
+        (~top_k / num_experts of tokens) and accumulates into routed_out.
         """
         x = y if y.dtype == torch.half else y.half()
         experts = selected_experts[0].tolist()
@@ -2227,10 +2237,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Deduplicate input capture_H across experts sharing the same qmap (typically all ups/gates
         # share one input qmap and receive the exact same x): call capture_H once per (qmap, width)
-        # instead of 2*E redundant count_inf_nan launches, while still running real Linear.forward
+        # instead of E/2*E redundant count_inf_nan launches
         groups = {}
         for e in experts:
-            for l in (self.ups[e], self.gates[e]):
+            projs = (self.ups[e], self.gates[e]) if self.gated else (self.ups[e],)
+            for l in projs:
                 if l.out_features and l.qmap and (pass_qmaps is None or l.qmap in pass_qmaps):
                     groups.setdefault((l.qmap, l.in_features), []).append(l)
         for (qmap, in_f), ls in groups.items():
@@ -2250,22 +2261,28 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         no_cap_params = {k: v for k, v in params.items() if k != "capture"}
 
         # Pre-extract routed (expert, token) pairs once across all experts (1 sync instead of E)
-        # so output sensitivity and affinity-weighted down Hessians run over only the routed rows
-        sens = params.get("capture_sens") if sens_weights is not None else None
+        # so output sensitivity, affinity-weighted down Hessians, and latent_out routed sums run
+        # over only the routed rows
+        sens = params.get("capture_sens") if (sens_weights is not None and self.gated) else None
+        need_routed_out = routed_out is not None and routed_w is not None
         r_counts = None
         r_counts_t = None
-        tok_all = exp_all = w_all = w_aff_all = g_routed = u_routed = None
-        if (sens is not None or aff_w is not None) and len(experts):
-            n_exp_full = sens_weights.shape[1] if sens is not None else aff_w.shape[1]
+        tok_all = exp_all = w_all = w_aff_all = w_routed_all = g_routed = u_routed = None
+        if (sens is not None or aff_w is not None or need_routed_out) and len(experts):
+            ref_m = sens_weights if sens is not None else (aff_w if aff_w is not None else routed_w)
+            n_exp_full = ref_m.shape[1]
             full_range = (len(experts) == n_exp_full and experts == list(range(len(experts))))
             sw_sel = (sens_weights if full_range else sens_weights[:, experts]) if sens is not None else None
             aw_sel = (aff_w if full_range else aff_w[:, experts]) if aff_w is not None else None
-            if sw_sel is not None and aw_sel is not None:
-                rmask = (sw_sel != 0) | (aw_sel > 0)
-            elif sw_sel is not None:
-                rmask = sw_sel != 0
-            else:
-                rmask = aw_sel > 0
+            rw_sel = (routed_w if full_range else routed_w[:, experts]) if need_routed_out else None
+            rmask = None
+            for cond in (
+                (sw_sel != 0) if sw_sel is not None else None,
+                (aw_sel > 0) if aw_sel is not None else None,
+                (rw_sel != 0) if rw_sel is not None else None,
+            ):
+                if cond is not None:
+                    rmask = cond if rmask is None else (rmask | cond)
             nz = rmask.t().nonzero()
             if nz.numel():
                 exp_all = nz[:, 0]
@@ -2274,22 +2291,59 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     w_all = sw_sel[tok_all, exp_all]
                 if aw_sel is not None:
                     w_aff_all = aw_sel[tok_all, exp_all]
+                if rw_sel is not None:
+                    w_routed_all = rw_sel[tok_all, exp_all].float().contiguous()
                 r_counts_t = torch.bincount(exp_all, minlength = len(experts))
                 r_counts = r_counts_t.tolist()
+            else:
+                r_counts = [0] * len(experts)
 
         # Defer per-expert non-finite row count sync to one .tolist() after the loop
         down_bad = torch.zeros((len(experts),), dtype = torch.long, device = x.device)
         down_slots = []
         T = x.shape[0]
-        use_cpp = self._can_capture_cpp(x, experts, aff_w)
-        if use_cpp:
-            from .quant.fp16 import LinearFP16  # noqa: F401
-            act_id = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn]
+        cpp_info = self._capture_cpp_info(x, experts, aff_w, routed_out if need_routed_out else None) \
+            if self._can_capture_cpp(x, experts, aff_w, routed_out if need_routed_out else None) else None
+        if cpp_info is not None:
+            packed_ug, packed_down, up_meta, up_gs, down_meta, down_gs = cpp_info
+            if self.gated:
+                act_id = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn]
+            else:
+                act_id = {"relu2": 5, "clamped_relu2": 6}[self.activation_fn]
             interm_n = self.ups[experts[0]].out_features
             interm_fp32 = self.interm_dtype == torch.float
             xc = x if x.is_contiguous() else x.contiguous()
-            ups_bc = [self.ups[e].inner.bc for e in experts]
-            gates_bc = [self.gates[e].inner.bc for e in experts]
+            if packed_ug:
+                ups_bc = []
+                gates_bc = []
+                up_packed = [self.ups[e].inner.segments[0].packed.view(torch.uint8) for e in experts]
+                up_scales = [self.ups[e].inner.segments[0].scale for e in experts]
+                up_biases = [self.ups[e].inner.bias for e in experts]
+                if self.gated:
+                    gate_packed = [self.gates[e].inner.segments[0].packed.view(torch.uint8) for e in experts]
+                    gate_scales = [self.gates[e].inner.segments[0].scale for e in experts]
+                    gate_biases = [self.gates[e].inner.bias for e in experts]
+                else:
+                    gate_packed, gate_scales, gate_biases = [], [], []
+            else:
+                ups_bc = [self.ups[e].inner.bc for e in experts]
+                gates_bc = [self.gates[e].inner.bc for e in experts] if self.gated else []
+                up_packed, up_scales, up_biases = [], [], []
+                gate_packed, gate_scales, gate_biases = [], [], []
+
+            if need_routed_out:
+                if packed_down:
+                    downs_bc = []
+                    down_packed = [self.downs[e].inner.segments[0].packed.view(torch.uint8) for e in experts]
+                    down_scales = [self.downs[e].inner.segments[0].scale for e in experts]
+                    down_biases = [self.downs[e].inner.bias for e in experts]
+                else:
+                    downs_bc = [self.downs[e].inner.bc for e in experts]
+                    down_packed, down_scales, down_biases = [], [], []
+            else:
+                downs_bc = []
+                down_packed, down_scales, down_biases = [], [], []
+
             down_H = []
             down_inf = []
             for j, e in enumerate(experts):
@@ -2308,56 +2362,108 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 else:
                     down_inf.append(None)
                     down_H.append(None)
-            if r_counts is not None:
+            cap_js = [j for j, h in enumerate(down_H) if h is not None]
+            if tok_all is not None and (sens is not None or (aff_w is not None and cap_js)):
                 total_r = tok_all.shape[0]
                 dt = torch.float if interm_fp32 else torch.half
-                g_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
                 u_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
+                if self.gated:
+                    g_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
             ext.moe_capture_experts(
                 xc, ups_bc, gates_bc, act_id, float(self.act_limit), float(self.act_limit2), interm_fp32,
                 down_H, down_inf, down_bad, tok_all, r_counts or [], g_routed, u_routed,
+                downs = downs_bc,
+                routed_out = routed_out if (need_routed_out and tok_all is not None) else None,
+                routed_w_all = w_routed_all,
+                up_packed = up_packed, up_scales = up_scales, up_biases = up_biases,
+                gate_packed = gate_packed, gate_scales = gate_scales, gate_biases = gate_biases,
+                down_packed = down_packed, down_scales = down_scales, down_biases = down_biases,
+                up_meta = up_meta, up_gs = up_gs,
+                down_meta = down_meta, down_gs = down_gs,
+                interm_dim = interm_n,
             )
-            if aff_w is not None:
+            if aff_w is not None and cap_js:
                 from .quant.exl3_lib.hessian_packed import accumulate_grouped_
-                first_j = next((j for j, h in enumerate(down_H) if h is not None), None)
-                if first_j is not None:
-                    first_hd = cap[self.downs[experts[first_j]].qmap]
-                    grp = first_hd.get("_h_aff_group")
-                    if grp is None:
-                        h_aff_buf = torch.zeros((len(experts), first_hd["H"].numel()), dtype = torch.float, device = xc.device)
-                        aff_sum_buf = torch.zeros((len(experts),), dtype = torch.float, device = xc.device)
-                        first_hd["_h_aff_group"] = (h_aff_buf, aff_sum_buf)
-                        for j, e in enumerate(experts):
-                            if down_H[j] is not None:
-                                hd = cap[self.downs[e].qmap]
-                                hd["H_aff"] = h_aff_buf[j]
-                                hd["aff_sum"] = aff_sum_buf[j]
+                first_hd = cap[self.downs[experts[cap_js[0]]].qmap]
+                grp = first_hd.get("_h_aff_group")
+                if grp is None:
+                    # Only allocate affinity Hessians for experts captured in this pass (multi-pass
+                    # latent capture passes all experts for routed_out while capturing a subset)
+                    n_cap = len(cap_js)
+                    h_aff_buf = torch.zeros((n_cap, first_hd["H"].numel()), dtype = torch.float, device = xc.device)
+                    aff_sum_buf = torch.zeros((n_cap,), dtype = torch.float, device = xc.device)
+                    cap_idx_t = None if n_cap == len(experts) else torch.tensor(cap_js, dtype = torch.long, device = xc.device)
+                    first_hd["_h_aff_group"] = (h_aff_buf, aff_sum_buf, cap_idx_t)
+                    for ci, j in enumerate(cap_js):
+                        hd = cap[self.downs[experts[j]].qmap]
+                        hd["H_aff"] = h_aff_buf[ci]
+                        hd["aff_sum"] = aff_sum_buf[ci]
+                else:
+                    h_aff_buf, aff_sum_buf, cap_idx_t = grp
+                if u_routed is not None and r_counts_t is not None:
+                    # Reuse u_routed in-place when sensitivity doesn't need it and interm is already fp16
+                    if sens is None and not interm_fp32 and (not self.gated or self.activation_fn != "swiglu_softcap"):
+                        a_routed = u_routed
                     else:
-                        h_aff_buf, aff_sum_buf = grp
-                    if g_routed is not None and r_counts_t is not None:
-                        a_routed = torch.empty((g_routed.shape[0], interm_n), dtype = torch.half, device = xc.device)
+                        a_routed = torch.empty((u_routed.shape[0], interm_n), dtype = torch.half, device = xc.device)
+                    if self.gated:
                         self.activation_fn_call(g_routed, u_routed, a_routed, self.act_limit)
-                        fin_r = torch.isfinite(a_routed).all(dim = 1)
-                        w_fin = torch.where(fin_r, w_aff_all.to(torch.float).clamp_min(0), w_aff_all.new_zeros((), dtype = torch.float))
-                        w_pos = fin_r & (w_fin > 0)
-                        xw_all = torch.where(
-                            w_pos.unsqueeze(1),
-                            a_routed * w_fin.sqrt().unsqueeze(1).to(a_routed.dtype),
-                            a_routed.new_zeros(()),
-                        )
-                        ends = torch.cumsum(r_counts_t, dim = 0)
-                        starts = ends - r_counts_t
-                        accumulate_grouped_(h_aff_buf, xw_all, starts, ends)
+                    else:
+                        self.activation_fn_call(u_routed, u_routed, a_routed, self.act_limit)
+                    fin_r = torch.isfinite(a_routed).all(dim = 1)
+                    w_fin = torch.where(fin_r, w_aff_all.to(torch.float).clamp_min(0), w_aff_all.new_zeros((), dtype = torch.float))
+                    w_pos = fin_r & (w_fin > 0)
+                    # Zero non-finite / zero-weight rows before scaling in-place (avoids 0 * inf = nan and saves ~2x peak VRAM)
+                    scale = torch.where(w_pos, w_fin.sqrt(), w_fin.new_zeros(())).unsqueeze(1).to(a_routed.dtype)
+                    a_routed.masked_fill_(~w_pos.unsqueeze(1), 0)
+                    a_routed.mul_(scale)
+                    ends = torch.cumsum(r_counts_t, dim = 0)
+                    starts = ends - r_counts_t
+                    if cap_idx_t is not None:
+                        starts_c = starts.index_select(0, cap_idx_t)
+                        ends_c = ends.index_select(0, cap_idx_t)
+                        accumulate_grouped_(h_aff_buf, a_routed, starts_c, ends_c)
+                        all_sums = torch.zeros((len(experts),), dtype = torch.float, device = xc.device)
+                        all_sums.scatter_add_(0, exp_all, w_fin)
+                        aff_sum_buf.add_(all_sums.index_select(0, cap_idx_t))
+                        del starts_c, ends_c, all_sums
+                    else:
+                        accumulate_grouped_(h_aff_buf, a_routed, starts, ends)
                         aff_sum_buf.scatter_add_(0, exp_all, w_fin)
-                        del a_routed, fin_r, w_pos, xw_all, w_fin, starts, ends
+                    del a_routed, fin_r, w_pos, w_fin, scale, starts, ends
+                    if sens is None:
+                        u_routed = None
         else:
             r_off = 0
             for j, e in enumerate(experts):
+                down = self.downs[e]
+                need_down_cap = bool(down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps))
+                cnt = r_counts[j] if r_counts is not None else 0
+                if not need_down_cap and (not need_routed_out or cnt == 0):
+                    r_off += cnt
+                    continue
+                if not need_down_cap and need_routed_out and cnt > 0:
+                    rt = tok_all[r_off : r_off + cnt]
+                    xr = x.index_select(0, rt)
+                    u = self.ups[e].forward(xr, no_cap_params)
+                    if self.gated:
+                        g = self.gates[e].forward(xr, no_cap_params)
+                        a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                        self.activation_fn_call(g, u, a, self.act_limit)
+                    else:
+                        a = self.gateless_act(u)
+                        if a.dtype != torch.half:
+                            a = a.half()
+                    yr = down.forward(a, no_cap_params)
+                    yr.mul_(w_routed_all[r_off : r_off + cnt].unsqueeze(1).to(yr.dtype))
+                    _index_accum(routed_out, rt, yr)
+                    r_off += cnt
+                    continue
+
                 u = self.ups[e].forward(x, no_cap_params)
-                g = self.gates[e].forward(x, no_cap_params)
-                if sens is not None and r_counts is not None:
-                    cnt = r_counts[j]
-                    if cnt:
+                if self.gated:
+                    g = self.gates[e].forward(x, no_cap_params)
+                    if sens is not None and cnt:
                         if g_routed is None:
                             total_r = tok_all.shape[0]
                             g_routed = torch.empty((total_r, g.shape[-1]), dtype = g.dtype, device = g.device)
@@ -2365,13 +2471,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         rt = tok_all[r_off : r_off + cnt]
                         torch.index_select(g, 0, rt, out = g_routed[r_off : r_off + cnt])
                         torch.index_select(u, 0, rt, out = u_routed[r_off : r_off + cnt])
-                        r_off += cnt
-                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
-                self.activation_fn_call(g, u, a, self.act_limit)
-                if a.shape[-1] < self.downs[e].in_features:
-                    a = F.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
-                down = self.downs[e]
-                if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
+                    a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                    self.activation_fn_call(g, u, a, self.act_limit)
+                else:
+                    a = self.gateless_act(u)
+                    if a.dtype != torch.half:
+                        a = a.half()
+                if a.shape[-1] < down.in_features:
+                    a = F.pad(a, (0, down.in_features - a.shape[-1]))
+                if need_routed_out and cnt > 0:
+                    rt = tok_all[r_off : r_off + cnt]
+                    ar = a.index_select(0, rt)
+                    yr = down.forward(ar, no_cap_params)
+                    yr.mul_(w_routed_all[r_off : r_off + cnt].unsqueeze(1).to(yr.dtype))
+                    _index_accum(routed_out, rt, yr)
+                if need_down_cap:
                     if aff_w is not None:
                         params["capture_row_w"] = aff_w[:, e]
                     try:
@@ -2380,6 +2494,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         params.pop("capture_row_w", None)
                     if cap[down.qmap]["first_key"] == down.key:
                         down_slots.append((j, down.qmap))
+                r_off += cnt
 
         if down_slots:
             bad_list = down_bad.tolist()
@@ -2399,34 +2514,116 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             )
 
 
-    def _can_capture_cpp(self, x, experts, aff_w) -> bool:
-        """True when ext.moe_capture_experts runs the exact same BC_LinearFP16 + C++ activation +
-        down Hessian capture without Python inner-loop overhead (zero weight duplication)."""
-        if not experts or x.dim() != 2 or x.dtype != torch.half:
-            return False
-        if self.activation_fn not in ("silu", "gelu", "relu2", "swiglu_oai", "swiglu_softcap"):
-            return False
+    def _can_capture_cpp(self, x, experts, aff_w, routed_out = None) -> bool:
+        """True when ext.moe_capture_experts can run the capture loop in C++ without Python overhead."""
+        return self._capture_cpp_info(x, experts, aff_w, routed_out) is not None
+
+
+    def _capture_cpp_info(self, x, experts, aff_w, routed_out = None):
+        """Return (packed_ug, packed_down, up_meta, up_gs, down_meta, down_gs) when
+        ext.moe_capture_experts can run the capture loop in C++ without Python overhead,
+        or None to fall back to Python."""
+        if not experts or x.dim() != 2 or x.dtype != torch.half or x.device.type != "cuda":
+            return None
+        if self.gated:
+            if self.activation_fn not in ("silu", "gelu", "relu2", "swiglu_oai", "swiglu_softcap"):
+                return None
+        else:
+            if self.activation_fn not in ("relu2", "clamped_relu2"):
+                return None
         if self.interm_dtype not in (torch.half, torch.float):
-            return False
-        from .quant.fp16 import LinearFP16
+            return None
+        from .quant.fp16 import LinearFP16, LinearFP16Packed
         interm_n = self.ups[experts[0]].out_features
         if interm_n <= 0 or interm_n > 4096:
-            return False
+            return None
         in_f = x.shape[-1]
-        for e in experts:
-            u, g, d = self.ups[e], self.gates[e], self.downs[e]
-            if u.out_features != interm_n or g.out_features != interm_n or d.in_features != interm_n:
-                return False
-            for l in (u, g):
+
+        def check_proj_group(linears, exp_in, exp_out, exp_dtype):
+            first_type = type(linears[0].inner)
+            if first_type not in (LinearFP16, LinearFP16Packed):
+                return None
+            is_packed = first_type is LinearFP16Packed
+            meta = None
+            gs = 1.0
+            for l in linears:
                 inn = l.inner
-                if (type(inn) is not LinearFP16 or inn._pinned_store is not None or
-                    inn.weight.device != x.device or inn.weight.dtype != torch.half or
-                    l.in_features != in_f or l.lora_a_tensors or
-                    l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
-                    (l.out_dtype or torch.half) != self.interm_dtype or
+                if (type(inn) is not first_type or l.in_features != exp_in or l.out_features != exp_out or
+                    l.lora_a_tensors or l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
+                    (l.out_dtype or torch.half) != exp_dtype or
                     (l.trim_padded_out and l.out_features != l.out_features_unpadded)):
-                    return False
-        return True
+                    return None
+                if is_packed:
+                    if len(inn.segments) != 1:
+                        return None
+                    seg = inn.segments[0]
+                    if seg.col0 != 0 or seg.packed.device != x.device:
+                        return None
+                    if seg.scale is not None and seg.scale.device != x.device:
+                        return None
+                    if inn.bias is not None and inn.bias.device != x.device:
+                        return None
+                    m = [int(seg.fmt), 1 if seg.src_transposed else 0, int(seg.br), int(seg.bc)]
+                    if meta is None:
+                        meta = m
+                        gs = float(inn.global_scale)
+                    elif m != meta or float(inn.global_scale) != gs:
+                        return None
+                else:
+                    if inn._pinned_store is not None or inn.weight.device != x.device or inn.weight.dtype != torch.half:
+                        return None
+            return is_packed, (meta or []), gs
+
+        ug_linears = [self.ups[e] for e in experts] + ([self.gates[e] for e in experts] if self.gated else [])
+        ug_res = check_proj_group(ug_linears, in_f, interm_n, self.interm_dtype)
+        if ug_res is None:
+            return None
+        packed_ug, up_meta, up_gs = ug_res
+
+        for e in experts:
+            if self.downs[e].in_features != interm_n:
+                return None
+
+        packed_down, down_meta, down_gs = False, [], 1.0
+        if routed_out is not None:
+            if routed_out.dim() != 2 or routed_out.dtype != torch.float or routed_out.device != x.device:
+                return None
+            out_f = routed_out.shape[1]
+            d_linears = [self.downs[e] for e in experts]
+            # Allow down.out_dtype to be fp16 or fp32 (run_linear writes directly into fp32 y_r_buf)
+            first_type = type(d_linears[0].inner)
+            if first_type not in (LinearFP16, LinearFP16Packed):
+                return None
+            packed_down = first_type is LinearFP16Packed
+            down_meta_chk = None
+            for l in d_linears:
+                inn = l.inner
+                if (type(inn) is not first_type or l.in_features != interm_n or l.out_features != out_f or
+                    l.lora_a_tensors or l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
+                    (l.trim_padded_out and l.out_features != l.out_features_unpadded)):
+                    return None
+                if packed_down:
+                    if len(inn.segments) != 1:
+                        return None
+                    seg = inn.segments[0]
+                    if seg.col0 != 0 or seg.packed.device != x.device:
+                        return None
+                    if seg.scale is not None and seg.scale.device != x.device:
+                        return None
+                    if inn.bias is not None and inn.bias.device != x.device:
+                        return None
+                    m = [int(seg.fmt), 1 if seg.src_transposed else 0, int(seg.br), int(seg.bc)]
+                    if down_meta_chk is None:
+                        down_meta_chk = m
+                        down_gs = float(inn.global_scale)
+                    elif m != down_meta_chk or float(inn.global_scale) != down_gs:
+                        return None
+                else:
+                    if inn._pinned_store is not None or inn.weight.device != x.device or inn.weight.dtype != torch.half:
+                        return None
+            down_meta = down_meta_chk or []
+
+        return packed_ug, packed_down, up_meta, up_gs, down_meta, down_gs
 
 
     @override

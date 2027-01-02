@@ -84,7 +84,7 @@ RTC_INLINE int qt_branch_grouped(const u8* __restrict__ history, int ri, int edg
 
 template <int K, int cb, int NT, typename Solve>
 RTC_INLINE void qt_solve_grouped(
-    const float* __restrict__ input,
+    const float* __restrict__ & input,
     rtc_half* __restrict__ costs,
     u8* __restrict__ history,
     const rtc_half2* __restrict__ lut,
@@ -428,7 +428,8 @@ void quantize_tiles_generic_rtc(
     rtc_half* __restrict__ temp_costs_ptr,
     u16* __restrict__ temp_edges_ptr,
     const rtc_half2* __restrict__ lut,
-    const int tile_len)
+    const int tile_len,
+    const int num_tiles)
 {
     using namespace rtc_qt_ns;
     constexpr int K = K_BITS;
@@ -446,23 +447,17 @@ void quantize_tiles_generic_rtc(
     extern __shared__ u8 shbuf[];
     u8* sh = shbuf;
 
-    const int tile_idx = blockIdx.x;
+    const int slot = blockIdx.x;
     const int thread = threadIdx.x;
-    const float* input_tile = input_tiles_ptr + (u64) L * tile_idx;
-    float* output_tile = output_tiles_ptr + (u64) L * tile_idx;
-    u16* output_indices = output_indices_ptr + (u64) L * tile_idx;
-    u16* temp_edges = temp_edges_ptr + (u64) L * edges * tile_idx;
+    u16* temp_edges = temp_edges_ptr + (u64) L * edges * slot;
 
     rtc_half* sh_input_tile = (rtc_half*) sh; sh += L * sizeof(rtc_half);
     sh += 32 * sizeof(rtc_half);
     int* sh_idx = (int*) sh; sh += 32 * sizeof(int);
 
     rtc_half* sh_temp_costs = (rtc_half*) sh;
-    rtc_half* temp_costs = K >= QT_SHARED_COSTS_MIN_K ? sh_temp_costs : temp_costs_ptr + (u64) 2 * edges * tile_idx;
+    rtc_half* temp_costs = K >= QT_SHARED_COSTS_MIN_K ? sh_temp_costs : temp_costs_ptr + (u64) 2 * edges * slot;
     rtc_half* temp_costs_inc = temp_costs + edges;
-
-    for (int i = thread; i < L; i += NT) sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
-    __syncthreads();
 
     auto ring = [&](int i, int roll)
     {
@@ -659,10 +654,12 @@ void quantize_tiles_generic_rtc(
         return best >= 0x7c000000u ? 0 : (int) (((rank & 31u) << 10) | v);
     };
 
-    auto backward = [&](int roll, bool write, int edge)
+    auto backward = [&](int roll, bool write, int edge, int tile_idx)
     {
         if (thread == 0)
         {
+            float* output_tile = write ? (output_tiles_ptr + (u64) L * tile_idx) : nullptr;
+            u16* output_indices = write ? (output_indices_ptr + (u64) L * tile_idx) : nullptr;
             for (int i = L - 1; i >= 0; --i)
             {
                 const int ri = ring(i, roll);
@@ -682,10 +679,22 @@ void quantize_tiles_generic_rtc(
         return sh_idx[0];
     };
 
-    forward(L / 2, -1);
-    int end_state = backward(L / 2, false, argmin_cost());
-    forward(0, end_state);
-    backward(0, true, end_state);
+#if RTC_ROCM && (K_LT == 0)
+    const int tile_idx = (int) blockIdx.x;
+    if (tile_idx < num_tiles)
+#else
+    #pragma unroll 1
+    for (int tile_idx = (int) blockIdx.x; tile_idx < num_tiles; tile_idx += (int) gridDim.x)
+#endif
+    {
+        const float* input_tile = input_tiles_ptr + (u64) L * tile_idx;
+        for (int i = thread; i < L; i += NT) sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
+        __syncthreads();
+        forward(L / 2, -1);
+        int end_state = backward(L / 2, false, argmin_cost(), tile_idx);
+        forward(0, end_state);
+        backward(0, true, end_state, tile_idx);
+    }
 }
 
 #elif KERNEL_KIND == 1
@@ -698,7 +707,8 @@ RTC_INLINE void qt_opt_body(
     rtc_half* __restrict__ temp_costs_ptr,
     u16* __restrict__ temp_edges_ptr,
     const rtc_half2* __restrict__ lut,
-    const int tile_len)
+    const int tile_len,
+    const int num_tiles)
 {
     using namespace rtc_qt_ns;
     constexpr int NW = NT / 32;
@@ -710,12 +720,12 @@ RTC_INLINE void qt_opt_body(
 
     const int L = LT ? LT : tile_len;
     const int history_bytes = L * qt_history_stride(K, NT, GROUPED);
-    const int tile_idx = blockIdx.x;
+    const int slot = blockIdx.x;
     const int thread = threadIdx.x;
-    const float* input_tile = input_tiles_ptr + (u64) L * tile_idx;
-    float* output_tile = output_tiles_ptr + (u64) L * tile_idx;
-    u16* output_indices = output_indices_ptr + (u64) L * tile_idx;
-    u8* temp_edges = reinterpret_cast<u8*>(temp_edges_ptr) + (u64) history_bytes * tile_idx;
+    const float* input_tile = nullptr;
+    float* output_tile = nullptr;
+    u16* output_indices = nullptr;
+    u8* temp_edges = reinterpret_cast<u8*>(temp_edges_ptr) + (u64) history_bytes * slot;
 
     extern __shared__ u8 shbuf[];
 #if QT_OPTIMIZED_COSTS_ONLY
@@ -726,9 +736,6 @@ RTC_INLINE void qt_opt_body(
     rtc_half* sh_input_tile = reinterpret_cast<rtc_half*>(shbuf);
     int* sh_idx = reinterpret_cast<int*>(shbuf + L * sizeof(rtc_half) + 64);
     rtc_half* temp_costs = reinterpret_cast<rtc_half*>(shbuf + L * sizeof(rtc_half) + 64 + 128);
-    for (int i = thread; i < L; i += NT)
-        sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
-    __syncthreads();
     auto in_w = [&](int idx) { return sh_input_tile[idx]; };
 #endif
     rtc_half* temp_costs_inc = temp_costs + (K == 1 ? 0 : edges);
@@ -803,10 +810,30 @@ RTC_INLINE void qt_opt_body(
 
     auto solve = [&](auto& forward)
     {
-        forward(L / 2, -1);
-        int end_state = backward(L / 2, false, argmin_cost());
-        forward(0, end_state);
-        backward(0, true, end_state);
+#if RTC_ROCM && (K_LT == 0)
+        const int tile_idx = (int) blockIdx.x;
+        if (tile_idx < num_tiles)
+#else
+        #pragma unroll 1
+        for (int tile_idx = (int) blockIdx.x; tile_idx < num_tiles; tile_idx += (int) gridDim.x)
+#endif
+        {
+            input_tile = input_tiles_ptr + (u64) L * tile_idx;
+            output_tile = output_tiles_ptr + (u64) L * tile_idx;
+            output_indices = output_indices_ptr + (u64) L * tile_idx;
+#if !QT_OPTIMIZED_COSTS_ONLY
+            if constexpr (!GROUPED)
+            {
+                for (int i = thread; i < L; i += NT)
+                    sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
+                __syncthreads();
+            }
+#endif
+            forward(L / 2, -1);
+            int end_state = backward(L / 2, false, argmin_cost());
+            forward(0, end_state);
+            backward(0, true, end_state);
+        }
     };
 
     if constexpr (GROUPED)
@@ -1222,11 +1249,12 @@ void quantize_tiles_opt_rtc(
     rtc_half* __restrict__ temp_costs_ptr,
     u16* __restrict__ temp_edges_ptr,
     const rtc_half2* __restrict__ lut,
-    const int tile_len)
+    const int tile_len,
+    const int num_tiles)
 {
     qt_opt_body<K_BITS, K_CB, K_LT, (K_GROUPED != 0), K_NT>(
         input_tiles_ptr, output_tiles_ptr, output_indices_ptr,
-        temp_costs_ptr, temp_edges_ptr, lut, tile_len);
+        temp_costs_ptr, temp_edges_ptr, lut, tile_len, num_tiles);
 }
 
 #elif KERNEL_KIND == 2
@@ -1245,7 +1273,8 @@ void quantize_tiles_frac_generic_rtc(
     rtc_half* __restrict__ temp_costs_ptr,
     u16* __restrict__ temp_edges_ptr,
     const rtc_half2* __restrict__ lut,
-    const int tile_len)
+    const int tile_len,
+    const int num_tiles)
 {
     using namespace rtc_qt_ns;
     constexpr int KA = K_KA;
@@ -1261,22 +1290,19 @@ void quantize_tiles_frac_generic_rtc(
 
     extern __shared__ u8 shbuf[];
     u8* sh = shbuf;
-    const int tile_idx = blockIdx.x;
+    const int slot = blockIdx.x;
     const int thread = threadIdx.x;
-    const float* input_tile = input_tiles_ptr + (u64) L * tile_idx;
-    float* output_tile = output_tiles_ptr + (u64) L * tile_idx;
-    u16* output_indices = output_indices_ptr + (u64) L * tile_idx;
+    const float* input_tile = nullptr;
+    float* output_tile = nullptr;
+    u16* output_indices = nullptr;
     constexpr int row_bytes = QTF_HISTORY_WORDS * (int) sizeof(u16);
-    u8* history = reinterpret_cast<u8*>(temp_edges_ptr) + (u64) L * row_bytes * tile_idx;
+    u8* history = reinterpret_cast<u8*>(temp_edges_ptr) + (u64) L * row_bytes * slot;
 
     rtc_half* sh_input_tile = (rtc_half*) sh; sh += L * sizeof(rtc_half);
     int* sh_idx = (int*) sh;
 
-    rtc_half* temp_costs = temp_costs_ptr + (u64) 2 * edges_max * tile_idx;
+    rtc_half* temp_costs = temp_costs_ptr + (u64) 2 * edges_max * slot;
     rtc_half* temp_costs_inc = temp_costs + edges_max;
-
-    for (int i = thread; i < L; i += NT) sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
-    __syncthreads();
 
     auto ring = [&](int i, int roll)
     {
@@ -1363,10 +1389,18 @@ void quantize_tiles_frac_generic_rtc(
         return sh_idx[0];
     };
 
-    forward(L / 2, -1);
-    int end_state = backward(L / 2, false, argmin_cost());
-    forward(0, end_state);
-    backward(0, true, end_state);
+    for (int tile_idx = (int) blockIdx.x; tile_idx < num_tiles; tile_idx += (int) gridDim.x)
+    {
+        input_tile = input_tiles_ptr + (u64) L * tile_idx;
+        output_tile = output_tiles_ptr + (u64) L * tile_idx;
+        output_indices = output_indices_ptr + (u64) L * tile_idx;
+        for (int i = thread; i < L; i += NT) sh_input_tile[i] = rtc_f_to_h(input_tile[i]);
+        __syncthreads();
+        forward(L / 2, -1);
+        int end_state = backward(L / 2, false, argmin_cost());
+        forward(0, end_state);
+        backward(0, true, end_state);
+    }
 }
 
 #elif KERNEL_KIND == 3
@@ -1379,7 +1413,8 @@ void quantize_tiles_frac_opt_rtc(
     rtc_half* temp_costs,
     u16* __restrict__ hist,
     const rtc_half2* lut,
-    const int tile_len)
+    const int tile_len,
+    const int num_tiles)
 {
     using namespace rtc_qt_ns;
     constexpr int K = K_KA;
@@ -1403,8 +1438,7 @@ void quantize_tiles_frac_opt_rtc(
     rtc_half* narrow = wide + N;
 #endif
     const int t = threadIdx.x;
-    const int base = blockIdx.x * 256;
-    u32* history = reinterpret_cast<u32*>(hist) + (u64) base * NT;
+    u32* history = reinterpret_cast<u32*>(hist) + (u64) (blockIdx.x * 256) * NT;
 
     rtc_half2 values[32];
     RTC_UNROLL
@@ -1414,86 +1448,91 @@ void quantize_tiles_frac_opt_rtc(
         values[j] = rtc_decode_3inst_2<2>(s, s + 1u);
     }
 
-    for (int pass = 0; pass < 2; ++pass)
+    for (int tile_idx = (int) blockIdx.x; tile_idx < num_tiles; tile_idx += (int) gridDim.x)
     {
-        const int start = pass ? (int) shared[0] : 0;
-        if (pass) __syncthreads();
-        RTC_UNROLL
-        for (int i = t; i < N / 2; i += NT)
+        const u64 base = (u64) tile_idx * 256;
+        for (int pass = 0; pass < 2; ++pass)
         {
-            u32 a = (!pass || start == i * 2) ? 0u : 0x7c00u;
-            u32 b = (!pass || start == i * 2 + 1) ? 0u : 0x7c00u;
-            shared[i] = a | (b << 16);
-        }
-        __syncthreads();
+            const int start = pass ? (int) shared[0] : 0;
+            if (pass) __syncthreads();
+            RTC_UNROLL
+            for (int i = t; i < N / 2; i += NT)
+            {
+                u32 a = (!pass || start == i * 2) ? 0u : 0x7c00u;
+                u32 b = (!pass || start == i * 2 + 1) ? 0u : 0x7c00u;
+                shared[i] = a | (b << 16);
+            }
+            __syncthreads();
 
 #if RTC_ROCM
-        constexpr int UNROLL_STEPS = (K == 3) ? 1 : 2;
-        #pragma unroll UNROLL_STEPS
+            constexpr int UNROLL_STEPS = (K == 3) ? 1 : 2;
+            #pragma unroll UNROLL_STEPS
 #else
-        #pragma unroll 2
+            #pragma unroll 2
 #endif
-        for (int i = 0; i < 256; ++i)
-        {
-            const int r = i ^ (pass ? 0 : 128);
-            rtc_half2 x = rtc_h2_splat(rtc_f_to_h(in[base + r]));
-            if (pass || i >= 128)
-                history[r * NT + t] = (i & 1)
-                    ? qt_frac_opt_transition<K + 1, K, V, INPLACE, true>(x, narrow, wide, values)
-                    : qt_frac_opt_transition<K, K + 1, V, INPLACE, true>(x, wide, narrow, values);
-            else if (i & 1)
-                qt_frac_opt_transition<K + 1, K, V, INPLACE, false>(x, narrow, wide, values);
-            else
-                qt_frac_opt_transition<K, K + 1, V, INPLACE, false>(x, wide, narrow, values);
-            __syncthreads();
-        }
-
-        if (!pass)
-        {
-            u32 best = 0x7c00ffffu;
-            for (int e = t; e < N; e += NT)
+            for (int i = 0; i < 256; ++i)
             {
-                u32 v = (u32) (e & 1023);
-                u32 rank = ((rtc_brev(v >> 5) >> 27) << 10) | ((rtc_brev(v & 31u) >> 27) << 5) | (u32) (e >> 10);
-                best = min_u32(best, ((u32) wide[e].raw << 16) | rank);
+                const int r = i ^ (pass ? 0 : 128);
+                rtc_half2 x = rtc_h2_splat(rtc_f_to_h(in[base + r]));
+                if (pass || i >= 128)
+                    history[r * NT + t] = (i & 1)
+                        ? qt_frac_opt_transition<K + 1, K, V, INPLACE, true>(x, narrow, wide, values)
+                        : qt_frac_opt_transition<K, K + 1, V, INPLACE, true>(x, wide, narrow, values);
+                else if (i & 1)
+                    qt_frac_opt_transition<K + 1, K, V, INPLACE, false>(x, narrow, wide, values);
+                else
+                    qt_frac_opt_transition<K, K + 1, V, INPLACE, false>(x, wide, narrow, values);
+                __syncthreads();
             }
-            best = rtc_reduce_min_u32(best);
-            __syncthreads();
-            if ((t & 31) == 0) shared[t >> 5] = best;
-            __syncthreads();
-            if (t < 32)
+
+            if (!pass)
             {
-                best = rtc_reduce_min_u32(shared[t]);
-                if (t == 0)
+                u32 best = 0x7c00ffffu;
+                for (int e = t; e < N; e += NT)
                 {
-                    u32 rank = best & 65535u;
-                    u32 v = ((rtc_brev(rank >> 10) >> 27) << 5) | (rtc_brev((rank >> 5) & 31u) >> 27);
-                    u32 edge = best >= 0x7c000000u ? 0u : (((rank & 31u) << 10) | v);
-                    #pragma unroll 1
-                    for (int i = 127; i >= 0; --i)
-                        edge = qt_frac_opt_window<K, V>(history, i, edge) >> (K + (i & 1));
-                    shared[0] = edge;
+                    u32 v = (u32) (e & 1023);
+                    u32 rank = ((rtc_brev(v >> 5) >> 27) << 10) | ((rtc_brev(v & 31u) >> 27) << 5) | (u32) (e >> 10);
+                    best = min_u32(best, ((u32) wide[e].raw << 16) | rank);
+                }
+                best = rtc_reduce_min_u32(best);
+                __syncthreads();
+                if ((t & 31) == 0) shared[t >> 5] = best;
+                __syncthreads();
+                if (t < 32)
+                {
+                    best = rtc_reduce_min_u32(shared[t]);
+                    if (t == 0)
+                    {
+                        u32 rank = best & 65535u;
+                        u32 v = ((rtc_brev(rank >> 10) >> 27) << 5) | (rtc_brev((rank >> 5) & 31u) >> 27);
+                        u32 edge = best >= 0x7c000000u ? 0u : (((rank & 31u) << 10) | v);
+                        #pragma unroll 1
+                        for (int i = 127; i >= 0; --i)
+                            edge = qt_frac_opt_window<K, V>(history, i, edge) >> (K + (i & 1));
+                        shared[0] = edge;
+                    }
                 }
             }
-        }
-        else if (t == 0)
-        {
-            u32 edge = (u32) start;
-            #pragma unroll 1
-            for (int i = 255; i >= 0; --i)
+            else if (t == 0)
             {
-                u32 code = qt_frac_opt_window<K, V>(history, i, edge);
-                shared[i] = code;
-                edge = code >> (K + (i & 1));
+                u32 edge = (u32) start;
+                #pragma unroll 1
+                for (int i = 255; i >= 0; --i)
+                {
+                    u32 code = qt_frac_opt_window<K, V>(history, i, edge);
+                    shared[i] = code;
+                    edge = code >> (K + (i & 1));
+                }
             }
+            __syncthreads();
+        }
+        if (t < 256)
+        {
+            u32 code = shared[t];
+            ids[base + t] = (u16) code;
+            out[base + t] = rtc_h_to_f(rtc_decode_3inst<2>(code));
         }
         __syncthreads();
-    }
-    if (t < 256)
-    {
-        u32 code = shared[t];
-        ids[base + t] = (u16) code;
-        out[base + t] = rtc_h_to_f(rtc_decode_3inst<2>(code));
     }
 }
 
@@ -1580,6 +1619,75 @@ void test_distribution_rtc(
         count(input_ptr[i]);
     __syncthreads();
     write_histogram(dist_output_ptr, numel);
+}
+
+#elif KERNEL_KIND == 7
+
+// Fused LDLQ tile gather + add compensation + tensor-core 16x16 permute:
+// reads weights[b, gi:gi+16, :] + comp[b, comp_r0:comp_r0+16, :] and writes tiles_in[B * tiles_n, 256]
+extern "C" __global__ __launch_bounds__(256)
+void ldlq_pack_tiles_rtc(
+    const float* __restrict__ weights,
+    const float* __restrict__ comp,
+    float* __restrict__ tiles_in,
+    const int size_n,
+    const int tiles_n,
+    const i64 w_bstride,
+    const i64 comp_bstride,
+    const int gi,
+    const int comp_r0)
+{
+    const int tile = (int) blockIdx.x;
+    const int t = (int) threadIdx.x;
+    const int b = tile / tiles_n;
+    const int tn = tile - b * tiles_n;
+    const int l = t >> 3;
+    const int e = t & 7;
+    const int r = (l & 3) * 2 + (e & 1) + ((e & 2) ? 8 : 0);
+    const int c = (l >> 2) + ((e & 4) ? 8 : 0);
+    const u64 col = (u64) tn * 16u + (u64) c;
+    const u64 w_idx = (u64) b * (u64) w_bstride + (u64) (gi + r) * (u64) size_n + col;
+    const u64 c_idx = (u64) b * (u64) comp_bstride + (u64) (comp_r0 + r) * (u64) size_n + col;
+    tiles_in[(u64) tile * 256u + (u64) t] = weights[w_idx] + comp[c_idx];
+}
+
+#elif KERNEL_KIND == 8
+
+// Fused LDLQ tile inverse permute + scatter weight_q + copy encoded + compute err_buf = weights - weight_q
+extern "C" __global__ __launch_bounds__(256)
+void ldlq_unpack_tiles_rtc(
+    const float* __restrict__ weights,
+    const float* __restrict__ tiles_out,
+    const u16* __restrict__ tiles_idx,
+    float* __restrict__ weight_q,
+    u16* __restrict__ encoded,
+    float* __restrict__ err_buf,
+    const int size_n,
+    const int tiles_k,
+    const int tiles_n,
+    const i64 w_bstride,
+    const i64 err_bstride,
+    const int gi,
+    const int bi)
+{
+    const int tile = (int) blockIdx.x;
+    const int t = (int) threadIdx.x;
+    const int b = tile / tiles_n;
+    const int tn = tile - b * tiles_n;
+    const int l = t >> 3;
+    const int e = t & 7;
+    const int r = (l & 3) * 2 + (e & 1) + ((e & 2) ? 8 : 0);
+    const int c = (l >> 2) + ((e & 4) ? 8 : 0);
+    const u64 col = (u64) tn * 16u + (u64) c;
+    const u64 w_idx = (u64) b * (u64) w_bstride + (u64) (gi + r) * (u64) size_n + col;
+    const u64 e_idx = (u64) b * (u64) err_bstride + (u64) (bi + r) * (u64) size_n + col;
+    const u64 t_idx = (u64) tile * 256u + (u64) t;
+    const float qv = tiles_out[t_idx];
+    weight_q[w_idx] = qv;
+    err_buf[e_idx] = weights[w_idx] - qv;
+    const int tk = gi >> 4;
+    const u64 enc_idx = (((u64) b * (u64) tiles_k + (u64) tk) * (u64) tiles_n + (u64) tn) * 256u + (u64) t;
+    encoded[enc_idx] = tiles_idx[t_idx];
 }
 
 #endif

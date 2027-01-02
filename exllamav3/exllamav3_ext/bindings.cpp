@@ -232,6 +232,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("quantize_tiles", &quantize_tiles, "quantize_tiles");
     m.def("quantize_tiles_scratch", &quantize_tiles_scratch, "quantize_tiles_scratch");
     m.def("quantize_tiles_frac", &quantize_tiles_frac, "quantize_tiles_frac");
+    m.def("ldlq_run", &ldlq_run, "ldlq_run");
     m.def("test_distribution", &test_distribution, "test_distribution");
     m.def("decode", &decode, "decode");
     m.def("pack_trellis", &pack_trellis, "pack_trellis");
@@ -468,7 +469,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("row_finite") = py::none(), py::arg("bad_rows") = py::none(),
           py::arg("zero_bad_inplace") = false);
     m.def("syrk_packed_add", &syrk_packed_add, "syrk_packed_add");
-    m.def("moe_capture_experts", &moe_capture_experts, "moe_capture_experts");
+    m.def("moe_capture_experts", &moe_capture_experts, "moe_capture_experts",
+          py::arg("x"), py::arg("ups"), py::arg("gates"),
+          py::arg("act_id"), py::arg("act_limit"), py::arg("act_limit2"), py::arg("interm_fp32"),
+          py::arg("down_H"), py::arg("down_inf_nan"), py::arg("down_bad_rows"),
+          py::arg("tok_all"), py::arg("r_counts"), py::arg("g_routed"), py::arg("u_routed"),
+          py::arg("downs") = std::vector<std::shared_ptr<BC_LinearFP16>>{},
+          py::arg("routed_out") = c10::nullopt, py::arg("routed_w_all") = c10::nullopt,
+          py::arg("up_packed") = std::vector<at::Tensor>{},
+          py::arg("up_scales") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("up_biases") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("gate_packed") = std::vector<at::Tensor>{},
+          py::arg("gate_scales") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("gate_biases") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("down_packed") = std::vector<at::Tensor>{},
+          py::arg("down_scales") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("down_biases") = std::vector<c10::optional<at::Tensor>>{},
+          py::arg("up_meta") = std::vector<int64_t>{}, py::arg("up_gs") = 1.0,
+          py::arg("down_meta") = std::vector<int64_t>{}, py::arg("down_gs") = 1.0,
+          py::arg("interm_dim") = 0);
     m.def("histogram", &histogram, "histogram");
 
     m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");

@@ -145,3 +145,55 @@ def test_store_state_reuses_cpu_buffer_and_casts_on_gpu(device, monkeypatch):
     out3 = cm.store_state(rs, cpu_3d)
     assert out3.shape == (1, 16, 4, 32) and out3.dtype == torch.half
     torch.testing.assert_close(out3, rs.half().cpu(), rtol = 0, atol = 0)
+
+
+@pytest.mark.parametrize("B", [1, 4])
+@pytest.mark.parametrize("K", [2, 2.5, 4])
+@torch.inference_mode()
+def test_ldlq_run_matches_python_reference(device, B, K):
+    """C++ GIL-free ldlq_run (with fused tile pack/unpack + persistent quantize_tiles) matches
+    the reference Python LDLQ recursion bit-for-bit on indices and quantized weights."""
+    k, n = 256, 256
+    buf_size_k = 128
+    g = torch.Generator(device = device).manual_seed(300 + B * 17 + int(K * 10))
+    W = torch.randn((B, k, n), dtype = torch.float, device = device, generator = g) * 0.5
+    Ls = []
+    for b in range(B):
+        H = _spd_matrix(k, device, 100 + b)
+        L, _ = qlib.block_ldl(H, 16, {"sigma_reg": 0.025}, False, keep_H = False)
+        L.diagonal().zero_()
+        Ls.append(L)
+    L_stack = torch.stack(Ls)
+    qa = {"K": K, "devices": [device.index or 0], "mcg": False, "mul1": True, "buf_size_k": buf_size_k}
+
+    # Reference Python recursion
+    tiles_k, tiles_n = k // 16, n // 16
+    perm = qlib.tensor_core_perm(device)
+    perm_i = qlib.tensor_core_perm_i(device)
+    prod = torch.zeros_like(W)
+    ref_q = torch.zeros_like(W)
+    ref_enc = torch.zeros((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+    for j in range(k, 0, -buf_size_k):
+        i = j - buf_size_k
+        for bj in range(buf_size_k, 0, -16):
+            bi = bj - 16
+            gi, gj = i + bi, i + bj
+            bb_err = W[:, gj:j] - ref_q[:, gj:j]
+            bb_L = L_stack[:, gj:j, gi:gj]
+            comp = torch.baddbmm(prod[:, gi:gj], bb_L.transpose(1, 2), bb_err)
+            rows = W[:, gi:gj] + comp
+            tiles = rows.reshape(B, 16, tiles_n, 16).permute(0, 2, 1, 3).reshape(B * tiles_n, 256)[:, perm]
+            qw, qi = qlib.quantize_tiles(tiles, qa)
+            qw = qw[:, perm_i].reshape(B, tiles_n, 16, 16).permute(0, 2, 1, 3).reshape(B, 16, n)
+            ref_q[:, gi:gj] = qw
+            ref_enc[:, gi // 16] = qi.view(B, tiles_n, 256)
+        prod.baddbmm_(L_stack[:, i:j].transpose(1, 2), W[:, i:j] - ref_q[:, i:j])
+
+    if B == 1:
+        got_q, got_enc = qlib.ldlq(W[0], L_stack[0], qa)
+        got_q, got_enc = got_q.unsqueeze(0), got_enc.unsqueeze(0)
+    else:
+        got_q, got_enc = qlib.ldlq_batched(W, L_stack, qa)
+
+    assert torch.equal(got_enc, ref_enc), f"encoded mismatch for B={B}, K={K}"
+    torch.testing.assert_close(got_q, ref_q, rtol = 0, atol = 0)

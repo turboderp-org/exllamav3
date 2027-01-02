@@ -159,8 +159,8 @@ def quantize_tiles_frac(tiles, quant_args: dict):
     assert tiles.shape[1] == 256 and tiles.dtype == torch.float
     assert quant_codebook(quant_args)[1], "fractional bitrates require the mul1 codebook"
     ka, mask = frac_k(quant_args["K"])
-    quantized_tiles = torch.zeros_like(tiles)
-    quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
+    quantized_tiles = torch.empty_like(tiles)
+    quantized_idx = torch.empty_like(tiles, dtype = torch.short)
     temp_costs, temp_edges = get_temp_buffers_frac(tiles.device, ka)
     ext.quantize_tiles_frac(tiles, quantized_tiles, quantized_idx, temp_costs, temp_edges, ka, mask)
     return quantized_tiles, quantized_idx
@@ -185,8 +185,8 @@ def quantize_tiles(tiles, quant_args: dict):
     assert tiles.shape[1] == 256 or (mul1 and tiles.shape[1] % 2 == 0), \
         "quantize_tiles: tile length must be 256, or an even row length with the mul1 codebook"
     cb = 2 if mul1 else 1 if mcg else 0
-    quantized_tiles = torch.zeros_like(tiles)
-    quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
+    quantized_tiles = torch.empty_like(tiles)
+    quantized_idx = torch.empty_like(tiles, dtype = torch.short)
     temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb)
     ext.quantize_tiles(
         tiles,
@@ -675,32 +675,58 @@ def ldlq(
     """
 
     devices = quant_args["devices"]
-    for device in devices:
-        torch.cuda.synchronize(device)
+    device = L.device
+    assert device == torch.device(devices[0])
+
+    buffer_device = weight.device
+    size_k, size_n = weight.shape  # Row-major
+    assert size_k % 16 == 0
+    assert size_n % 128 == 0
+    tiles_k = size_k // 16
+    tiles_n = size_n // 16
+
+    buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
+    assert buf_size_k % 16 == 0
+    assert size_k % buf_size_k == 0
+
+    # Single-GPU on-device fast path: GIL-free C++ loop with fused tile pack/unpack and zero host syncs
+    if len(devices) == 1 and buffer_device == device:
+        w_c = weight.contiguous()
+        L_c = L.contiguous()
+        weight_q = torch.empty_like(w_c)
+        encoded = torch.empty((tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        fk = frac_k(quant_args["K"])
+        mcg, mul1 = quant_codebook(quant_args)
+        if fk is not None:
+            ka = fk[0]
+            temp_costs, temp_edges = get_temp_buffers_frac(device, ka)
+            ext.ldlq_run(
+                w_c.unsqueeze(0), L_c.unsqueeze(0), weight_q.unsqueeze(0), encoded.unsqueeze(0),
+                temp_costs, temp_edges, ka, True, mcg, mul1, buf_size_k,
+            )
+        else:
+            K = quant_args["K"]
+            cb = 2 if mul1 else 1 if mcg else 0
+            temp_costs, temp_edges = get_temp_buffers(device, K, 256, cb)
+            ext.ldlq_run(
+                w_c.unsqueeze(0), L_c.unsqueeze(0), weight_q.unsqueeze(0), encoded.unsqueeze(0),
+                temp_costs, temp_edges, K, False, mcg, mul1, buf_size_k,
+            )
+        if pb:
+            pb.update(tiles_k)
+        return weight_q, encoded
+
+    for d in devices:
+        torch.cuda.synchronize(d)
     main_stream = get_quant_stream(devices[0])
     with torch.cuda.stream(main_stream):
-
-        devices = quant_args["devices"]
-        device = L.device
-        assert device == torch.device(devices[0])
-
-        buffer_device = weight.device
-        size_k, size_n = weight.shape  # Row-major
-        assert size_k % 16 == 0
-        assert size_n % 128 == 0
-        tiles_k = size_k // 16
-        tiles_n = size_n // 16
-
-        buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
-        assert buf_size_k % 16 == 0
-        assert size_k % buf_size_k == 0
 
         p_row = 0
 
         # Work buffers
         prod_cache = torch.zeros((size_k, size_n), dtype = torch.float, device = device)
-        weight_q = torch.zeros((size_k, size_n), dtype = torch.float, device = buffer_device)
-        encoded = torch.zeros((tiles_k, tiles_n, 256), dtype = torch.short, device = buffer_device)
+        weight_q = torch.empty((size_k, size_n), dtype = torch.float, device = buffer_device)
+        encoded = torch.empty((tiles_k, tiles_n, 256), dtype = torch.short, device = buffer_device)
 
         for j in range(size_k, 0, -buf_size_k):
             i = j - buf_size_k
@@ -708,9 +734,9 @@ def ldlq(
             # Current span is rows i:j
             b_weight = weight[i:j].to(device)
             b_weight_q = weight_q[i:j] if device == buffer_device else \
-                torch.zeros_like(weight_q[i:j], device = device)
+                torch.empty_like(weight_q[i:j], device = device)
             b_encoded = encoded[i // 16 : j // 16] if device == buffer_device else \
-                torch.zeros_like(encoded[i // 16 : j // 16], device = device)
+                torch.empty_like(encoded[i // 16 : j // 16], device = device)
             b_prod_cache = prod_cache[i:j]
             b_L = L[i:j]
 
@@ -718,15 +744,12 @@ def ldlq(
             for bj in range(buf_size_k, 0, -16):
                 bi = bj - 16
 
-                # Error so far for the current span
-                bb_err = b_weight[bj:] - b_weight_q[bj:]
-
-                # Corresponding slice of LDL decomposition of H
-                bb_L = b_L[bj:, i + bi:i + bj]
-
                 # Input tiles for quantization
                 compensation_term = b_prod_cache[bi:bj]
-                compensation_term.addmm_(bb_L.T, bb_err,  alpha = 1.0, beta = 1.0)
+                if bj < buf_size_k:
+                    bb_err = b_weight[bj:] - b_weight_q[bj:]
+                    bb_L = b_L[bj:, i + bi:i + bj]
+                    compensation_term.addmm_(bb_L.T, bb_err, alpha = 1.0, beta = 1.0)
                 rows = b_weight[bi:bj] + compensation_term
 
                 tiles = rows.reshape(16, tiles_n, 16).permute(1, 0, 2).reshape(tiles_n, 256)
@@ -755,12 +778,13 @@ def ldlq(
                 weight_q[i:j] = b_weight_q.to(buffer_device)
                 encoded[i // 16 : j // 16] = b_encoded.to(buffer_device)
 
-            # Cache error term for the rest of the matrix
-            b_err = b_weight - b_weight_q
-            prod_cache.addmm_(b_L.T, b_err, alpha = 1.0, beta = 1.0)
+            # Cache error term for remaining rows [0:i] only
+            if i > 0:
+                b_err = b_weight - b_weight_q
+                prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
 
-        for device in devices:
-            torch.cuda.synchronize(device)
+        for d in devices:
+            torch.cuda.synchronize(d)
 
     return weight_q, encoded
 
@@ -1028,31 +1052,58 @@ def ldlq_batched(
          - indices (unpacked), shape (B, k // 16, n // 16, 256), int16
     """
     devices = quant_args["devices"]
-    for device in devices:
-        torch.cuda.synchronize(device)
+    device = weights.device
+    assert device == torch.device(devices[0]) and Ls.device == device
+    B, size_k, size_n = weights.shape
+    assert Ls.shape == (B, size_k, size_k)
+    assert size_k % 16 == 0
+    assert size_n % 128 == 0
+    tiles_k = size_k // 16
+    tiles_n = size_n // 16
+
+    buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
+    assert buf_size_k % 16 == 0
+    assert size_k % buf_size_k == 0
+
+    # Single-GPU fast path: GIL-free C++ loop with fused tile pack/unpack and zero host syncs
+    if len(devices) == 1:
+        w_c = weights.contiguous()
+        L_c = Ls.contiguous()
+        weight_q = torch.empty_like(w_c)
+        encoded = torch.empty((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        fk = frac_k(quant_args["K"])
+        mcg, mul1 = quant_codebook(quant_args)
+        if fk is not None:
+            ka = fk[0]
+            temp_costs, temp_edges = get_temp_buffers_frac(device, ka)
+            ext.ldlq_run(
+                w_c, L_c, weight_q, encoded,
+                temp_costs, temp_edges, ka, True, mcg, mul1, buf_size_k,
+            )
+        else:
+            K = quant_args["K"]
+            cb = 2 if mul1 else 1 if mcg else 0
+            temp_costs, temp_edges = get_temp_buffers(device, K, 256, cb)
+            ext.ldlq_run(
+                w_c, L_c, weight_q, encoded,
+                temp_costs, temp_edges, K, False, mcg, mul1, buf_size_k,
+            )
+        if pb:
+            pb.update(tiles_k)
+        return weight_q, encoded
+
+    for d in devices:
+        torch.cuda.synchronize(d)
     main_stream = get_quant_stream(devices[0])
     with torch.cuda.stream(main_stream):
-
-        device = weights.device
-        assert device == torch.device(devices[0]) and Ls.device == device
-        B, size_k, size_n = weights.shape
-        assert Ls.shape == (B, size_k, size_k)
-        assert size_k % 16 == 0
-        assert size_n % 128 == 0
-        tiles_k = size_k // 16
-        tiles_n = size_n // 16
-
-        buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
-        assert buf_size_k % 16 == 0
-        assert size_k % buf_size_k == 0
 
         p_row = 0
         perm = tensor_core_perm(device)
         perm_i = tensor_core_perm_i(device)
 
         prod_cache = torch.zeros((B, size_k, size_n), dtype = torch.float, device = device)
-        weight_q = torch.zeros_like(weights)
-        encoded = torch.zeros((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        weight_q = torch.empty_like(weights)
+        encoded = torch.empty((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
 
         for j in range(size_k, 0, -buf_size_k):
             i = j - buf_size_k
@@ -1061,15 +1112,12 @@ def ldlq_batched(
                 bi = bj - 16
                 gi, gj = i + bi, i + bj
 
-                # Error so far for the remaining rows of the current span
-                bb_err = weights[:, gj:j] - weight_q[:, gj:j]
-
-                # Corresponding slice of the LDL decompositions
-                bb_L = Ls[:, gj:j, gi:gj]
-
-                # Input tiles for quantization; out-of-place equivalent of ldlq()'s in-place accumulation
-                # (the mutated prod_cache rows are never read again there)
-                compensation = torch.baddbmm(prod_cache[:, gi:gj], bb_L.transpose(1, 2), bb_err)
+                if bj < buf_size_k:
+                    bb_err = weights[:, gj:j] - weight_q[:, gj:j]
+                    bb_L = Ls[:, gj:j, gi:gj]
+                    compensation = torch.baddbmm(prod_cache[:, gi:gj], bb_L.transpose(1, 2), bb_err)
+                else:
+                    compensation = prod_cache[:, gi:gj]
                 rows = weights[:, gi:gj] + compensation
 
                 tiles = rows.reshape(B, 16, tiles_n, 16).permute(0, 2, 1, 3).reshape(B * tiles_n, 256)
@@ -1086,12 +1134,13 @@ def ldlq_batched(
                     p_row += 1
                     pb.update(p_row)
 
-            # Cache error term for the rest of the matrices
-            b_err = weights[:, i:j] - weight_q[:, i:j]
-            prod_cache.baddbmm_(Ls[:, i:j].transpose(1, 2), b_err)
+            # Cache error term for remaining rows [0:i] only
+            if i > 0:
+                b_err = weights[:, i:j] - weight_q[:, i:j]
+                prod_cache[:, :i].baddbmm_(Ls[:, i:j, :i].transpose(1, 2), b_err)
 
-        for device in devices:
-            torch.cuda.synchronize(device)
+        for d in devices:
+            torch.cuda.synchronize(d)
 
     return weight_q, encoded
 
@@ -1404,6 +1453,8 @@ def block_rms(x: torch.Tensor, dim: int, keepdim: bool = False, blocksize: int =
     """
     Compute blockwise x.square().mean(dim, keepdim).sqrt()
     """
+    if x.numel() <= 64_000_000:
+        return x.square().mean(dim = dim, keepdim = keepdim).sqrt()
     n = x.size(dim)
     sq = None
     for block in torch.split(x, blocksize, dim = dim):

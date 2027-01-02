@@ -1,11 +1,13 @@
 // Pure-C++ host launcher for EXL3 trellis quantization, decode, and codebook distribution.
 // All device kernels are runtime-compiled via NVRTC / hipRTC from rtc_kernels/quantize_tiles.cuh.
 
+#include <Python.h>
 #include <cuda_fp16.h>
 #include "quantize.cuh"
 #include "../gpu_guard.h"
+#include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/ops/empty.h>
+#include <torch/extension.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cmath>
 #include <cstdio>
@@ -13,7 +15,9 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -245,13 +249,32 @@ bool quantize_tiles_use_optimized(int major, int minor, int K, int cb)
 
 static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
 {
+    const char* opt_env_s = std::getenv("EXL3_QT_OPTIMIZED");
+    const int opt_env = opt_env_s ? (opt_env_s[0] == '1' ? 1 : 0) : -1;
+#if defined(USE_ROCM)
+    const auto* props = at::cuda::getDeviceProperties(device);
+    const bool small_k8 = (K == 8 && tiles > 0 && tiles <= props->multiProcessorCount);
+#else
+    (void) tiles;
+    const bool small_k8 = false;
+#endif
+
+    static std::mutex cache_mu;
+    static std::map<std::tuple<int, int, int, int, bool, int>, QtLaunch> cache;
+    const auto key = std::make_tuple(device, K, cb, L, small_k8, opt_env);
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto it = cache.find(key);
+        if (it != cache.end())
+            return it->second;
+    }
+
     const int edges = 65536 >> K;
     bool grouped = false;
 #if defined(USE_ROCM)
-    const auto* props = at::cuda::getDeviceProperties(device);
     const int major = props->major;
     const int minor = props->minor;
-    grouped = L == 256 && (K != 8 || !tiles || tiles > props->multiProcessorCount) && qt_use_gfx1201(props);
+    grouped = L == 256 && !small_k8 && qt_use_gfx1201(props);
 #else
     const int major = exl3_gpu_cc_major(device);
     const int minor = exl3_gpu_cc_minor(device);
@@ -288,7 +311,12 @@ static QtLaunch qt_launch(int device, int K, int cb, int L, int tiles = 0)
     }
     if (shmem > 0) k->set_max_dynamic_smem((size_t) shmem);
     const int blocks_per_sm = k->max_active_blocks_per_sm(shmem);
-    return {optimized, std::move(k), nt, shmem, blocks_per_sm, qt_history_stride(K, cb, grouped)};
+    QtLaunch res = {optimized, std::move(k), nt, shmem, blocks_per_sm, qt_history_stride(K, cb, grouped)};
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        cache.emplace(key, res);
+    }
+    return res;
 }
 
 std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
@@ -379,16 +407,29 @@ void quantize_tiles
     void* edge_ptr = temp_edges.data_ptr();
     const void* lut_ptr = (const void*) lut;
     int tile_len = L;
-
-    for (int batch_i = 0; batch_i < num_tiles; batch_i += max_batch_size)
+#if defined(USE_ROCM)
+    if (L != 256)
     {
-        const int bsz = MIN(max_batch_size, num_tiles - batch_i);
-        const float* in_ptr = ((const float*) input_tiles.data_ptr()) + (int64_t) L * batch_i;
-        float* out_ptr = ((float*) output_tiles.data_ptr()) + (int64_t) L * batch_i;
-        uint16_t* idx_ptr = ((uint16_t*) output_indices.data_ptr()) + (int64_t) L * batch_i;
-        void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len };
-        launch.kernel->launch(bsz, 1, 1, args, stream, shmem);
+        for (int i = 0; i < num_tiles; i += max_batch_size)
+        {
+            const int batch = MIN(max_batch_size, num_tiles - i);
+            const float* in_ptr = (const float*) input_tiles.data_ptr() + (int64_t) i * L;
+            float* out_ptr = (float*) output_tiles.data_ptr() + (int64_t) i * L;
+            uint16_t* idx_ptr = (uint16_t*) output_indices.data_ptr() + (int64_t) i * L;
+            int n_tiles = batch;
+            void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len, &n_tiles };
+            launch.kernel->launch(batch, 1, 1, args, stream, shmem);
+        }
+        return;
     }
+#endif
+    int n_tiles = num_tiles;
+    const float* in_ptr = (const float*) input_tiles.data_ptr();
+    float* out_ptr = (float*) output_tiles.data_ptr();
+    uint16_t* idx_ptr = (uint16_t*) output_indices.data_ptr();
+    const int grid = MIN(max_batch_size, num_tiles);
+    void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len, &n_tiles };
+    launch.kernel->launch(grid, 1, 1, args, stream, shmem);
 }
 
 void quantize_tiles_frac
@@ -461,16 +502,13 @@ void quantize_tiles_frac
     void* edge_ptr = temp_edges.data_ptr();
     const void* lut_ptr = nullptr;
     int tile_len = L;
-
-    for (int batch_i = 0; batch_i < num_tiles; batch_i += max_batch_size)
-    {
-        const int bsz = MIN(max_batch_size, num_tiles - batch_i);
-        const float* in_ptr = ((const float*) input_tiles.data_ptr()) + (int64_t) L * batch_i;
-        float* out_ptr = ((float*) output_tiles.data_ptr()) + (int64_t) L * batch_i;
-        uint16_t* idx_ptr = ((uint16_t*) output_indices.data_ptr()) + (int64_t) L * batch_i;
-        void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len };
-        kernel->launch(bsz, 1, 1, args, stream, shmem);
-    }
+    int n_tiles = num_tiles;
+    const float* in_ptr = (const float*) input_tiles.data_ptr();
+    float* out_ptr = (float*) output_tiles.data_ptr();
+    uint16_t* idx_ptr = (uint16_t*) output_indices.data_ptr();
+    const int grid = MIN(max_batch_size, num_tiles);
+    void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len, &n_tiles };
+    kernel->launch(grid, 1, 1, args, stream, shmem);
 }
 
 void decode
@@ -560,4 +598,162 @@ void test_distribution
     float* dist_ptr = (float*) dist_output.data_ptr();
     void* args[] = { &in_ptr, &dist_ptr, &ref_output_ptr, &numel, &num_bins, &min_value, &max_value };
     k->launch(1, 1, 1, args, stream, 0);
+}
+
+void ldlq_run
+(
+    at::Tensor weights,
+    at::Tensor Ls,
+    at::Tensor weight_q,
+    at::Tensor encoded,
+    at::Tensor temp_costs,
+    at::Tensor temp_edges,
+    int K,
+    bool half_k,
+    bool mcg,
+    bool mul1,
+    int buf_size_k
+)
+{
+    const Exl3DeviceGuard device_guard(weights.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(weights.dim() == 3 && Ls.dim() == 3 && weight_q.dim() == 3 && encoded.dim() == 4,
+                "ldlq_run: expected weights/weight_q (B,k,n), Ls (B,k,k), encoded (B,k/16,n/16,256)");
+    for (const auto& t : {weights, Ls, weight_q, encoded, temp_costs, temp_edges})
+        TORCH_CHECK(t.is_contiguous() && t.device() == weights.device(), "ldlq_run: contiguous same-device tensors required");
+    TORCH_CHECK_DTYPE(weights, kFloat);
+    TORCH_CHECK_DTYPE(Ls, kFloat);
+    TORCH_CHECK_DTYPE(weight_q, kFloat);
+    TORCH_CHECK_DTYPE(encoded, kShort);
+
+    const int B = (int) weights.size(0);
+    const int size_k = (int) weights.size(1);
+    const int size_n = (int) weights.size(2);
+    TORCH_CHECK(Ls.size(0) == B && Ls.size(1) == size_k && Ls.size(2) == size_k, "ldlq_run: Ls shape mismatch");
+    TORCH_CHECK(weight_q.sizes() == weights.sizes(), "ldlq_run: weight_q shape mismatch");
+    TORCH_CHECK(size_k % 16 == 0 && size_n % 16 == 0 && buf_size_k >= 16 && buf_size_k % 16 == 0 && size_k % buf_size_k == 0,
+                "ldlq_run: invalid tile or buffer dimensions");
+    const int tiles_k = size_k / 16;
+    const int tiles_n = size_n / 16;
+    TORCH_CHECK(encoded.size(0) == B && encoded.size(1) == tiles_k && encoded.size(2) == tiles_n && encoded.size(3) == 256,
+                "ldlq_run: encoded shape mismatch");
+    if (!B || !size_k || !size_n) return;
+
+    const int device = weights.get_device();
+    auto pack_k = rtc_get_or_compile(
+        device, "qt_ldlq_pack", {"rtc_kernels/quantize_tiles.cuh"}, "ldlq_pack_tiles_rtc",
+        {{"KERNEL_KIND", "7"}}, {}, 256, 1, 1, 0
+    );
+    auto unpack_k = rtc_get_or_compile(
+        device, "qt_ldlq_unpack", {"rtc_kernels/quantize_tiles.cuh"}, "ldlq_unpack_tiles_rtc",
+        {{"KERNEL_KIND", "8"}}, {}, 256, 1, 1, 0
+    );
+
+    py::gil_scoped_release release;
+
+    auto f32_opts = weights.options();
+    at::Tensor prod_cache = at::zeros({B, size_k, size_n}, f32_opts);
+    at::Tensor err_buf = at::empty({B, buf_size_k, size_n}, f32_opts);
+    at::Tensor comp_buf = at::empty({B, 16, size_n}, f32_opts);
+    const int num_tiles = B * tiles_n;
+    at::Tensor tiles_in = at::empty({num_tiles, 256}, f32_opts);
+    at::Tensor tiles_out = at::empty({num_tiles, 256}, f32_opts);
+    at::Tensor tiles_idx = at::empty({num_tiles, 256}, weights.options().dtype(at::kShort));
+
+    const float* w_ptr = (const float*) weights.data_ptr();
+    float* wq_ptr = (float*) weight_q.data_ptr();
+    uint16_t* enc_ptr = (uint16_t*) encoded.data_ptr();
+    float* err_ptr = (float*) err_buf.data_ptr();
+    float* tin_ptr = (float*) tiles_in.data_ptr();
+    const float* tout_ptr = (const float*) tiles_out.data_ptr();
+    const uint16_t* tidx_ptr = (const uint16_t*) tiles_idx.data_ptr();
+
+    int64_t w_bstride = (int64_t) size_k * (int64_t) size_n;
+    int64_t err_bstride = (int64_t) buf_size_k * (int64_t) size_n;
+    const int64_t comp_buf_bstride = (int64_t) 16 * (int64_t) size_n;
+    int sn = size_n, tk = tiles_k, tn = tiles_n;
+
+    at::Tensor prod_2d_full = (B == 1) ? prod_cache.squeeze(0) : at::Tensor();
+    at::Tensor L_2d_full = (B == 1) ? Ls.squeeze(0) : at::Tensor();
+    at::Tensor err_2d_full = (B == 1) ? err_buf.squeeze(0) : at::Tensor();
+    at::Tensor comp_2d = (B == 1) ? comp_buf.squeeze(0) : at::Tensor();
+
+    for (int j = size_k; j > 0; j -= buf_size_k)
+    {
+        const int i = j - buf_size_k;
+        for (int bj = buf_size_k; bj > 0; bj -= 16)
+        {
+            const int bi = bj - 16;
+            const int gi = i + bi;
+            const int gj = i + bj;
+
+            const float* comp_ptr;
+            int64_t comp_bstride;
+            int comp_r0;
+            if (bj == buf_size_k)
+            {
+                // First 16-row block in span: no intra-span error yet, read directly from prod_cache[:, gi:gj]
+                comp_ptr = (const float*) prod_cache.data_ptr();
+                comp_bstride = w_bstride;
+                comp_r0 = gi;
+            }
+            else
+            {
+                const int span_rem = buf_size_k - bj;
+                if (B == 1)
+                {
+                    at::Tensor prod_s = prod_2d_full.narrow(0, gi, 16);
+                    at::Tensor bb_L = L_2d_full.narrow(0, gj, span_rem).narrow(1, gi, 16);
+                    at::Tensor bb_err = err_2d_full.narrow(0, bj, span_rem);
+                    at::addmm_out(comp_2d, prod_s, bb_L.transpose(0, 1), bb_err, 1.0, 1.0);
+                }
+                else
+                {
+                    at::Tensor prod_s = prod_cache.narrow(1, gi, 16);
+                    at::Tensor bb_L = Ls.narrow(1, gj, span_rem).narrow(2, gi, 16);
+                    at::Tensor bb_err = err_buf.narrow(1, bj, span_rem);
+                    at::baddbmm_out(comp_buf, prod_s, bb_L.transpose(1, 2), bb_err, 1.0, 1.0);
+                }
+                comp_ptr = (const float*) comp_buf.data_ptr();
+                comp_bstride = comp_buf_bstride;
+                comp_r0 = 0;
+            }
+
+            int gi_arg = gi, bi_arg = bi;
+            void* pack_args[] = {
+                &w_ptr, &comp_ptr, &tin_ptr,
+                &sn, &tn, &w_bstride, &comp_bstride, &gi_arg, &comp_r0
+            };
+            pack_k->launch(num_tiles, 1, 1, pack_args, stream, 0);
+
+            if (half_k)
+                quantize_tiles_frac(tiles_in, tiles_out, tiles_idx, temp_costs, temp_edges, K, 0xAAAA);
+            else
+                quantize_tiles(tiles_in, tiles_out, tiles_idx, temp_costs, temp_edges, K, mcg, mul1);
+
+            void* unpack_args[] = {
+                &w_ptr, &tout_ptr, &tidx_ptr, &wq_ptr, &enc_ptr, &err_ptr,
+                &sn, &tk, &tn, &w_bstride, &err_bstride, &gi_arg, &bi_arg
+            };
+            unpack_k->launch(num_tiles, 1, 1, unpack_args, stream, 0);
+        }
+
+        // Update prod_cache only for rows [0:i] (rows >= i are already quantized and never read again)
+        if (i > 0)
+        {
+            if (B == 1)
+            {
+                at::Tensor prod_top = prod_2d_full.narrow(0, 0, i);
+                at::Tensor L_top = L_2d_full.narrow(0, i, buf_size_k).narrow(1, 0, i);
+                prod_top.addmm_(L_top.transpose(0, 1), err_2d_full, 1.0, 1.0);
+            }
+            else
+            {
+                at::Tensor prod_top = prod_cache.narrow(1, 0, i);
+                at::Tensor L_top = Ls.narrow(1, i, buf_size_k).narrow(2, 0, i);
+                prod_top.baddbmm_(L_top.transpose(1, 2), err_buf, 1.0, 1.0);
+            }
+        }
+    }
 }

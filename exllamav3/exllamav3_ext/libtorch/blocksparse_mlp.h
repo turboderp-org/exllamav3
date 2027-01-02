@@ -296,5 +296,22 @@ void moe_capture_experts
     const c10::optional<at::Tensor>& tok_all,
     const std::vector<int64_t>& r_counts,
     const c10::optional<at::Tensor>& g_routed,
-    const c10::optional<at::Tensor>& u_routed
+    const c10::optional<at::Tensor>& u_routed,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& downs = {},
+    const c10::optional<at::Tensor>& routed_out = c10::nullopt,
+    const c10::optional<at::Tensor>& routed_w_all = c10::nullopt,
+    const std::vector<at::Tensor>& up_packed = {},
+    const std::vector<c10::optional<at::Tensor>>& up_scales = {},
+    const std::vector<c10::optional<at::Tensor>>& up_biases = {},
+    const std::vector<at::Tensor>& gate_packed = {},
+    const std::vector<c10::optional<at::Tensor>>& gate_scales = {},
+    const std::vector<c10::optional<at::Tensor>>& gate_biases = {},
+    const std::vector<at::Tensor>& down_packed = {},
+    const std::vector<c10::optional<at::Tensor>>& down_scales = {},
+    const std::vector<c10::optional<at::Tensor>>& down_biases = {},
+    const std::vector<int64_t>& up_meta = {},
+    double up_gs = 1.0,
+    const std::vector<int64_t>& down_meta = {},
+    double down_gs = 1.0,
+    int64_t interm_dim = 0
 );

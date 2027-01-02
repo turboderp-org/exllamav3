@@ -134,18 +134,50 @@ void syrk_packed_add
     float beta = 0.0f;
     cudaDataType_t x_type = x.dtype() == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
     TORCH_CHECK(x.dtype() == at::kHalf || x.dtype() == at::kFloat, "syrk_packed_add: unsupported dtype");
-    auto r = CublasDrv::instance().gemm_ex
-    (
-        handle,
-        CUBLAS_OP_N, CUBLAS_OP_T,
-        n, n, T,
-        &alpha, x.data_ptr(), x_type, n,
-                x.data_ptr(), x_type, n,
-        &beta,  gram_scratch.data_ptr(), CUDA_R_32F, n,
-        CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT
-    );
-    TORCH_CHECK(r == CUBLAS_STATUS_SUCCESS, "syrk_packed_add: cublasGemmEx failed with status ", (int) r);
+    const size_t x_elem = (x.dtype() == at::kHalf) ? sizeof(uint16_t) : sizeof(float);
+    const char* x_bytes = (const char*) x.data_ptr();
+    float* g_ptr = (float*) gram_scratch.data_ptr();
+
+    // pack_upper_add_rtc only consumes upper-triangle PACK_BLOCK x PACK_BLOCK tiles.
+    // For large n, compute upper row-strips of height SYRK_STRIP (a multiple of PACK_BLOCK)
+    // to skip redundant lower-triangle FLOPs while keeping large GEMM shapes.
+    constexpr int SYRK_STRIP = 1024;
+    static_assert(SYRK_STRIP % PACK_BLOCK == 0, "SYRK_STRIP must be a multiple of PACK_BLOCK");
+    if (n > 2048)
+    {
+        for (int r0 = 0; r0 < n; r0 += SYRK_STRIP)
+        {
+            const int rm = MIN(SYRK_STRIP, n - r0);
+            const int cn = n - r0;
+            auto r = CublasDrv::instance().gemm_ex
+            (
+                handle,
+                CUBLAS_OP_N, CUBLAS_OP_T,
+                cn, rm, T,
+                &alpha, x_bytes + (size_t) r0 * x_elem, x_type, n,
+                        x_bytes + (size_t) r0 * x_elem, x_type, n,
+                &beta,  g_ptr + (int64_t) r0 * n + r0, CUDA_R_32F, n,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT
+            );
+            TORCH_CHECK(r == CUBLAS_STATUS_SUCCESS, "syrk_packed_add: cublasGemmEx failed with status ", (int) r);
+        }
+    }
+    else
+    {
+        auto r = CublasDrv::instance().gemm_ex
+        (
+            handle,
+            CUBLAS_OP_N, CUBLAS_OP_T,
+            n, n, T,
+            &alpha, x_bytes, x_type, n,
+                    x_bytes, x_type, n,
+            &beta,  g_ptr, CUDA_R_32F, n,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT
+        );
+        TORCH_CHECK(r == CUBLAS_STATUS_SUCCESS, "syrk_packed_add: cublasGemmEx failed with status ", (int) r);
+    }
 
     auto k = rtc_get_or_compile(
         x.get_device(),
@@ -159,7 +191,7 @@ void syrk_packed_add
     );
 
     float* ph_ptr = (float*) packed_H.data_ptr();
-    const float* g_ptr = (const float*) gram_scratch.data_ptr();
-    void* args[] = { &ph_ptr, &g_ptr, &n, &nb };
+    const float* g_cptr = (const float*) gram_scratch.data_ptr();
+    void* args[] = { &ph_ptr, &g_cptr, &n, &nb };
     k->launch(num_blks, 1, 1, args, stream, 0);
 }

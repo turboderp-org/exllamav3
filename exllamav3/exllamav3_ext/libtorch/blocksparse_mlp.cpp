@@ -19,6 +19,7 @@
 #include "../activation.cuh"
 #include "../add.cuh"
 #include "../routing.cuh"
+#include "../dequant_blocks.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
@@ -1007,21 +1008,67 @@ void moe_capture_experts
     const c10::optional<at::Tensor>& tok_all,
     const std::vector<int64_t>& r_counts,
     const c10::optional<at::Tensor>& g_routed,
-    const c10::optional<at::Tensor>& u_routed
+    const c10::optional<at::Tensor>& u_routed,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& downs,
+    const c10::optional<at::Tensor>& routed_out,
+    const c10::optional<at::Tensor>& routed_w_all,
+    const std::vector<at::Tensor>& up_packed,
+    const std::vector<c10::optional<at::Tensor>>& up_scales,
+    const std::vector<c10::optional<at::Tensor>>& up_biases,
+    const std::vector<at::Tensor>& gate_packed,
+    const std::vector<c10::optional<at::Tensor>>& gate_scales,
+    const std::vector<c10::optional<at::Tensor>>& gate_biases,
+    const std::vector<at::Tensor>& down_packed,
+    const std::vector<c10::optional<at::Tensor>>& down_scales,
+    const std::vector<c10::optional<at::Tensor>>& down_biases,
+    const std::vector<int64_t>& up_meta,
+    double up_gs,
+    const std::vector<int64_t>& down_meta,
+    double down_gs,
+    int64_t interm_dim
 )
 {
-    const size_t E = ups.size();
+    const bool packed_ug = !up_packed.empty();
+    const size_t E = packed_ug ? up_packed.size() : ups.size();
     if (!E) return;
-    TORCH_CHECK(gates.size() == E && down_H.size() == E && down_inf_nan.size() == E,
+    const bool gated = packed_ug ? !gate_packed.empty() : !gates.empty();
+    const bool has_routed_out = routed_out.has_value();
+    const bool packed_down = !down_packed.empty();
+    TORCH_CHECK(down_H.size() == E && down_inf_nan.size() == E,
                 "moe_capture_experts: mismatched expert list lengths");
+    if (gated)
+        TORCH_CHECK((packed_ug ? gate_packed.size() : gates.size()) == E,
+                    "moe_capture_experts: mismatched gate list length");
+    if (packed_ug)
+    {
+        TORCH_CHECK(up_scales.size() == E && up_biases.size() == E && up_meta.size() == 4,
+                    "moe_capture_experts: invalid packed up descriptors");
+        if (gated)
+            TORCH_CHECK(gate_scales.size() == E && gate_biases.size() == E,
+                        "moe_capture_experts: invalid packed gate descriptors");
+    }
+    if (has_routed_out)
+    {
+        TORCH_CHECK(tok_all.has_value() && routed_w_all.has_value(),
+                    "moe_capture_experts: routed_out requires tok_all and routed_w_all");
+        TORCH_CHECK((packed_down ? down_packed.size() : downs.size()) == E,
+                    "moe_capture_experts: mismatched down list length");
+        if (packed_down)
+            TORCH_CHECK(down_scales.size() == E && down_biases.size() == E && down_meta.size() == 4,
+                        "moe_capture_experts: invalid packed down descriptors");
+    }
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.dtype() == at::kHalf,
                 "moe_capture_experts: x must be 2D contiguous fp16");
 
     const Exl3DeviceGuard device_guard(x.device());
     const int64_t T = x.size(0);
-    const int64_t I = ups[0]->weight.size(1);
-    const bool has_sens = tok_all.has_value() && g_routed.has_value() && u_routed.has_value();
-    if (has_sens)
+    const int64_t in_f = x.size(1);
+    const int64_t I = packed_ug ? interm_dim : ups[0]->weight.size(1);
+    TORCH_CHECK(I > 0, "moe_capture_experts: interm_dim must be positive");
+    const bool has_u_routed = tok_all.has_value() && u_routed.has_value();
+    const bool has_g_routed = tok_all.has_value() && g_routed.has_value() && gated;
+    const bool has_routed = has_u_routed || has_g_routed || has_routed_out;
+    if (has_routed)
         TORCH_CHECK(r_counts.size() == E, "moe_capture_experts: r_counts length mismatch");
 
     py::gil_scoped_release release;
@@ -1030,7 +1077,7 @@ void moe_capture_experts
 
     auto interm_opts = x.options().dtype(interm_fp32 ? at::kFloat : at::kHalf);
     at::Tensor u = at::empty({T, I}, interm_opts);
-    at::Tensor g = at::empty({T, I}, interm_opts);
+    at::Tensor g = gated ? at::empty({T, I}, interm_opts) : at::Tensor();
     at::Tensor a = interm_fp32 ? at::empty({T, I}, x.options()) : u;
     at::Tensor gram;
     for (size_t j = 0; j < E; ++j)
@@ -1042,40 +1089,171 @@ void moe_capture_experts
         }
     }
 
+    // Reused FP16 weight scratch buffers when weights stay packed (MXFP4/FP8). Zero-initialized once so
+    // any padded border stays zero across experts while dequant_blocks overwrites the active region.
+    at::Tensor w_ug_scratch = packed_ug ? at::zeros({in_f, I}, x.options()) : at::Tensor();
+    at::Tensor w_down_scratch = (has_routed_out && packed_down)
+        ? at::zeros({I, routed_out->size(1)}, x.options()) : at::Tensor();
+
+    int64_t max_r = 0;
+    if (has_routed)
+        for (size_t j = 0; j < E; ++j)
+            if (r_counts[j] > max_r) max_r = r_counts[j];
+
+    at::Tensor a_r_buf = (has_routed_out && max_r > 0) ? at::empty({max_r, I}, x.options()) : at::Tensor();
+    at::Tensor y_r_buf = (has_routed_out && max_r > 0)
+        ? at::empty({max_r, routed_out->size(1)}, x.options().dtype(at::kFloat)) : at::Tensor();
+    at::Tensor x_r_buf;
+    at::Tensor u_r_buf;
+    at::Tensor g_r_buf;
+
+    auto run_linear = [&](const at::Tensor& inp, const at::Tensor& w, const c10::optional<at::Tensor>& bias, at::Tensor& out)
+    {
+        if (inp.dtype() == out.dtype())
+            at::matmul_out(out, inp, w);
+        else
+            hgemm(inp, w, out);
+        if (bias.has_value())
+            add(out, *bias, out);
+    };
+
+    auto run_up = [&](size_t j, const at::Tensor& inp, at::Tensor& out)
+    {
+        if (packed_ug)
+        {
+            dequant_blocks(up_packed[j], up_scales[j], w_ug_scratch,
+                           up_meta[0], up_gs, 0, up_meta[1] != 0, up_meta[2], up_meta[3]);
+            run_linear(inp, w_ug_scratch, up_biases[j], out);
+        }
+        else
+        {
+            ups[j]->run(inp, out);
+        }
+    };
+
+    auto run_gate = [&](size_t j, const at::Tensor& inp, at::Tensor& out)
+    {
+        if (packed_ug)
+        {
+            dequant_blocks(gate_packed[j], gate_scales[j], w_ug_scratch,
+                           up_meta[0], up_gs, 0, up_meta[1] != 0, up_meta[2], up_meta[3]);
+            run_linear(inp, w_ug_scratch, gate_biases[j], out);
+        }
+        else
+        {
+            gates[j]->run(inp, out);
+        }
+    };
+
+    auto run_down = [&](size_t j, const at::Tensor& inp, at::Tensor& out)
+    {
+        if (packed_down)
+        {
+            dequant_blocks(down_packed[j], down_scales[j], w_down_scratch,
+                           down_meta[0], down_gs, 0, down_meta[1] != 0, down_meta[2], down_meta[3]);
+            run_linear(inp, w_down_scratch, down_biases[j], out);
+        }
+        else
+        {
+            downs[j]->run(inp, out);
+        }
+    };
+
+    auto run_act = [&](const at::Tensor& g_in, const at::Tensor& u_in, at::Tensor& a_out)
+    {
+        switch (act_id)
+        {
+            case 0: silu_mul(g_in, u_in, a_out, act_limit); break;
+            case 1: gelu_mul(g_in, u_in, a_out, act_limit); break;
+            case 2: relu2_mul(g_in, u_in, a_out, act_limit); break;
+            case 3: silu_oai_mul(g_in, u_in, a_out, act_limit); break;
+            case 4: softcap_swiglu_mul(g_in, u_in, a_out, act_limit, act_limit2); break;
+            case 5: relu_mul(u_in, u_in, a_out, act_limit); break;
+            case 6: clamped_relu2_mul(u_in, u_in, a_out, act_limit); break;
+            default: TORCH_CHECK(false, "moe_capture_experts: unsupported act_id");
+        }
+    };
+
     int64_t r_off = 0;
     for (size_t j = 0; j < E; ++j)
     {
-        ups[j]->run(x, u);
-        gates[j]->run(x, g);
+        const bool need_H = down_H[j].has_value();
+        const bool need_inf = down_inf_nan[j].has_value();
+        const bool need_full = need_H || need_inf;
+        const int64_t cnt = has_routed ? r_counts[j] : 0;
 
-        if (has_sens)
+        if (!need_full)
         {
-            int64_t cnt = r_counts[j];
-            if (cnt > 0)
+            // Non-captured expert on pass 0 of a multi-pass latent MoE: only compute the routed rows
+            if (cnt > 0 && (has_routed_out || has_u_routed || has_g_routed))
             {
+                if (!x_r_buf.defined())
+                {
+                    x_r_buf = at::empty({max_r, in_f}, x.options());
+                    u_r_buf = at::empty({max_r, I}, interm_opts);
+                    if (gated) g_r_buf = at::empty({max_r, I}, interm_opts);
+                }
                 at::Tensor rt = tok_all->narrow(0, r_off, cnt);
-                at::Tensor gr_s = g_routed->narrow(0, r_off, cnt);
+                at::Tensor x_r = x_r_buf.narrow(0, 0, cnt);
+                at::Tensor u_r = u_r_buf.narrow(0, 0, cnt);
+                at::index_select_out(x_r, x, 0, rt);
+                run_up(j, x_r, u_r);
+                if (has_u_routed) u_routed->narrow(0, r_off, cnt).copy_(u_r);
+                at::Tensor g_r;
+                if (gated)
+                {
+                    g_r = g_r_buf.narrow(0, 0, cnt);
+                    run_gate(j, x_r, g_r);
+                    if (has_g_routed) g_routed->narrow(0, r_off, cnt).copy_(g_r);
+                }
+                if (has_routed_out)
+                {
+                    at::Tensor a_r = a_r_buf.narrow(0, 0, cnt);
+                    run_act(g_r, u_r, a_r);
+                    at::Tensor y_r = y_r_buf.narrow(0, 0, cnt);
+                    run_down(j, a_r, y_r);
+                    y_r.mul_(routed_w_all->narrow(0, r_off, cnt).unsqueeze(1));
+                    routed_out->index_add_(0, rt, y_r);
+                }
+            }
+            r_off += cnt;
+            continue;
+        }
+
+        run_up(j, x, u);
+        if (gated) run_gate(j, x, g);
+
+        if (cnt > 0 && (has_u_routed || has_g_routed))
+        {
+            at::Tensor rt = tok_all->narrow(0, r_off, cnt);
+            if (has_u_routed)
+            {
                 at::Tensor ur_s = u_routed->narrow(0, r_off, cnt);
-                at::index_select_out(gr_s, g, 0, rt);
                 at::index_select_out(ur_s, u, 0, rt);
-                r_off += cnt;
+            }
+            if (has_g_routed)
+            {
+                at::Tensor gr_s = g_routed->narrow(0, r_off, cnt);
+                at::index_select_out(gr_s, g, 0, rt);
             }
         }
 
-        switch (act_id)
+        run_act(g, u, a);
+
+        // Extract routed activations before count_inf_nan_rows zeroes non-finite rows in-place for SYRK
+        if (has_routed_out && cnt > 0)
         {
-            case 0: silu_mul(g, u, a, act_limit); break;
-            case 1: gelu_mul(g, u, a, act_limit); break;
-            case 2: relu2_mul(g, u, a, act_limit); break;
-            case 3: silu_oai_mul(g, u, a, act_limit); break;
-            case 4: softcap_swiglu_mul(g, u, a, act_limit, act_limit2); break;
-            case 6: clamped_relu2_mul(u, u, a, act_limit); break;
-            default: TORCH_CHECK(false, "moe_capture_experts: unsupported act_id");
+            at::Tensor rt = tok_all->narrow(0, r_off, cnt);
+            at::Tensor a_r = a_r_buf.narrow(0, 0, cnt);
+            at::index_select_out(a_r, a, 0, rt);
+            at::Tensor y_r = y_r_buf.narrow(0, 0, cnt);
+            run_down(j, a_r, y_r);
+            y_r.mul_(routed_w_all->narrow(0, r_off, cnt).unsqueeze(1));
+            routed_out->index_add_(0, rt, y_r);
         }
 
-        if (down_inf_nan[j].has_value())
+        if (need_inf)
         {
-            bool need_H = down_H[j].has_value();
             count_inf_nan_rows(
                 a,
                 *down_inf_nan[j],
@@ -1086,5 +1264,7 @@ void moe_capture_experts
             if (need_H)
                 syrk_packed_add(*down_H[j], a, gram);
         }
+
+        r_off += cnt;
     }
 }
