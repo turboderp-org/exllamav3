@@ -316,6 +316,9 @@ jobs:
           choco install unzip -y
 
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip" "cuda_cudart.zip"
+          # CUDA 12.8 bundles include/crt/* (host_config.h, host_defines.h) and cuda_fp16.h inside
+          # cuda_nvcc; CUDA 13 split them out into the separate cuda_crt package.
+          Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip" "cuda_nvcc.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip" "libcublas.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip" "cuda_cccl.zip"
           Download-WithRetry "https://developer.download.nvidia.com/compute/cuda/redist/libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.7.53-archive.zip" "libcusparse.zip"
@@ -333,6 +336,9 @@ jobs:
           $required = @(
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cuda.h",
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cuda_runtime_api.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\crt\host_config.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\crt\host_defines.h",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cuda_fp16.h",
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cublas_v2.h",
             "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\cublasLt.h"
           )
@@ -414,7 +420,9 @@ jobs:
           $required = @(
             "$cudaRoot\include\cuda.h",
             "$cudaRoot\include\cuda_runtime_api.h",
+            "$cudaRoot\include\crt\host_config.h",
             "$cudaRoot\include\crt\host_defines.h",
+            "$cudaRoot\include\cuda_fp16.h",
             "$cudaRoot\include\cublas_v2.h",
             "$cudaRoot\include\cublasLt.h"
           )
