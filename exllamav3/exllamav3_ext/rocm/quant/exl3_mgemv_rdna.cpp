@@ -123,7 +123,7 @@ bool exl3_mgemv_try_launch
         int tpb = splitk ? exl3_gemv_tiles_tpb(lds_core, device, n_tiles, bszm, warps) : 1;
 
         int grid_x = splitk ? (n_tiles / tpb) : CEIL_DIVIDE(n_tiles, warps);
-        size_t smem = exl3_gemv_smem_bytes_fused(warps, splitk, size_k);
+        size_t smem = exl3_gemv_smem_bytes_fused(lds_core, warps, splitk, size_k);
 
         char key[96];
         snprintf(key, sizeof(key), "exl3_mgemv_rdna_%s_b%d_f%d_cb%d_w%d",

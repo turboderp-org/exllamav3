@@ -18,6 +18,18 @@
 #define RTC_EXL3_GEMV_CORE_TILES    2
 #define RTC_EXL3_GEMV_TILES_TMAX    2
 
+RTC_INLINE u64 rtc_exl3_gemv_smem_bytes(int warps_per_block)
+{
+    return (u64) warps_per_block *
+           (16 * RTC_EXL3_GEMV_SH_STRIDE * sizeof(u16) +
+            RTC_EXL3_GEMV_SH_QUANT_U16 * sizeof(u16));
+}
+
+RTC_INLINE u64 rtc_exl3_gemv_smem_bytes_lds_b(int core, int warps_per_block)
+{
+    return core == RTC_EXL3_GEMV_CORE_LDS ? rtc_exl3_gemv_smem_bytes(warps_per_block) : 0;
+}
+
 #define RTC_EXL3_GEMV_SEG_COUNTERS  1024
 #define RTC_EXL3_MGEMV_SEG_COUNTERS (128 * 256)
 #define RTC_EXL3_MGEMV_RED_COUNTERS 1024
@@ -102,20 +114,37 @@ RTC_INLINE constexpr int rtc_exl3_tiles_u_half_splitk()
     return EXL3_HALF_U_T1;
 }
 
+#ifndef EXL3_TILES_U_SPLITK_HIGHK
+    #define EXL3_TILES_U_SPLITK_HIGHK 2
+#endif
+#ifndef EXL3_TILES_U_SINGLE_HIGHK
+    #define EXL3_TILES_U_SINGLE_HIGHK 2
+#endif
+#ifndef EXL3_TILES_U_SINGLE_T2_HIGHK
+    #define EXL3_TILES_U_SINGLE_T2_HIGHK 2
+#endif
+
 template <int bits, int M, int T>
 RTC_INLINE constexpr int rtc_exl3_tiles_u_splitk()
 {
     if constexpr (RtcExl3Width<bits>::half) return rtc_exl3_tiles_u_half_splitk<RtcExl3Width<bits>::ka, M, T>();
     if constexpr (M >= 8) return 1;
     if constexpr (T >= 2) return (bits <= 3) ? 2 : 1;
-    return (bits <= 3) ? 4 : (bits <= 6 ? 2 : 1);
+    return (bits <= 3) ? 4 : (bits <= 6 ? 2 : EXL3_TILES_U_SPLITK_HIGHK);
 }
 
 template <int bits>
 RTC_INLINE constexpr int rtc_exl3_tiles_u_single()
 {
     if constexpr (RtcExl3Width<bits>::half) return 4;
-    return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : 1));
+    return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : EXL3_TILES_U_SINGLE_HIGHK));
+}
+
+template <int bits>
+RTC_INLINE constexpr int rtc_exl3_tiles_u_single_t2()
+{
+    if constexpr (RtcExl3Width<bits>::half) return 2;
+    return (bits <= 6) ? 2 : EXL3_TILES_U_SINGLE_T2_HIGHK;
 }
 
 // =============================================================================
