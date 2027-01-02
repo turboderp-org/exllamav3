@@ -1579,6 +1579,7 @@ class SlidingAttention(Module):
                 "out_dtype": self.out_dtype,
                 "sliding_window": self.sliding_window,
                 "sliding_window_overp": self.sliding_window_overp,
+                "window_right": self.window_right,
                 "logit_softcapping": self.logit_softcapping,
                 "full_gate": self.full_gate,
                 "gate_softplus": self.gate_softplus,
