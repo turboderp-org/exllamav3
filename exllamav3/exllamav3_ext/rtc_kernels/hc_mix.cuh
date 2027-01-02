@@ -2402,11 +2402,9 @@ void gr_finalize_decode_mma_rtc
 #endif // !RTC_ROCM
 
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 14: gr_mix_norm_apply_rtc (CUDA only)
+// KERNEL_KIND == 14: gr_mix_norm_apply_rtc
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 14
-
-#if !RTC_ROCM
 
 #ifndef K_HAS_APPLY
 #define K_HAS_APPLY 0
@@ -2450,32 +2448,36 @@ void gr_mix_norm_apply_rtc
 
     if (fits_reg)
     {
-        int iter = 0;
-        for (int v = tid; v < n_vec; v += 256, ++iter)
+        RTC_UNROLL
+        for (int iter = 0; iter < 4; ++iter)
         {
-            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
-            if constexpr (HAS_APPLY)
+            int v = tid + (iter << 8);
+            if (v < n_vec)
             {
-                float4 yv;
-                if constexpr (Y_F32)
+                float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+                if constexpr (HAS_APPLY)
                 {
-                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (i64) r * D + (v << 2));
+                    float4 yv;
+                    if constexpr (Y_F32)
+                    {
+                        yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (i64) r * D + (v << 2));
+                    }
+                    else
+                    {
+                        const rtc_half* yp = reinterpret_cast<const rtc_half*>(y_prev) + (i64) r * D + (v << 2);
+                        float2 f01 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(yp));
+                        float2 f23 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(yp + 2));
+                        yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                    }
+                    sv.x += p_prev * yv.x;
+                    sv.y += p_prev * yv.y;
+                    sv.z += p_prev * yv.z;
+                    sv.w += p_prev * yv.w;
+                    *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
                 }
-                else
-                {
-                    const rtc_half* yp = reinterpret_cast<const rtc_half*>(y_prev) + (i64) r * D + (v << 2);
-                    float2 f01 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(yp));
-                    float2 f23 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(yp + 2));
-                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
-                }
-                sv.x += p_prev * yv.x;
-                sv.y += p_prev * yv.y;
-                sv.z += p_prev * yv.z;
-                sv.w += p_prev * yv.w;
-                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+                reg[iter] = sv;
+                ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
             }
-            reg[iter] = sv;
-            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
         }
     }
     else
@@ -2525,16 +2527,20 @@ void gr_mix_norm_apply_rtc
 
     if (fits_reg)
     {
-        int iter = 0;
-        for (int v = tid; v < n_vec; v += 256, ++iter)
+        RTC_UNROLL
+        for (int iter = 0; iter < 4; ++iter)
         {
-            float4 sv = reg[iter];
-            const rtc_half* wp = w_row + (v << 2);
-            float2 w01 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(wp));
-            float2 w23 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(wp + 2));
-            rtc_half* dst = xw_row + (v << 2);
-            *reinterpret_cast<rtc_half2*>(dst)     = rtc_f2_to_h2(sv.x * scale * w01.x, sv.y * scale * w01.y);
-            *reinterpret_cast<rtc_half2*>(dst + 2) = rtc_f2_to_h2(sv.z * scale * w23.x, sv.w * scale * w23.y);
+            int v = tid + (iter << 8);
+            if (v < n_vec)
+            {
+                float4 sv = reg[iter];
+                const rtc_half* wp = w_row + (v << 2);
+                float2 w01 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(wp));
+                float2 w23 = rtc_h2_to_f2(*reinterpret_cast<const rtc_half2*>(wp + 2));
+                rtc_half* dst = xw_row + (v << 2);
+                *reinterpret_cast<rtc_half2*>(dst)     = rtc_f2_to_h2(sv.x * scale * w01.x, sv.y * scale * w01.y);
+                *reinterpret_cast<rtc_half2*>(dst + 2) = rtc_f2_to_h2(sv.z * scale * w23.x, sv.w * scale * w23.y);
+            }
         }
     }
     else
@@ -2552,14 +2558,10 @@ void gr_mix_norm_apply_rtc
     }
 }
 
-#endif // !RTC_ROCM
-
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 15: gr_mix_silu_post_rtc (CUDA only)
+// KERNEL_KIND == 15: gr_mix_silu_post_rtc
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 15
-
-#if !RTC_ROCM
 
 extern "C" __global__ __launch_bounds__(256)
 void gr_mix_silu_post_rtc
@@ -2589,10 +2591,8 @@ void gr_mix_silu_post_rtc
     }
 }
 
-#endif // !RTC_ROCM
-
 // ---------------------------------------------------------------------------
-// KERNEL_KIND == 16: gr_mix_gate_upx_rtc (CUDA only, sm_80+)
+// KERNEL_KIND == 16: gr_mix_gate_upx_rtc (CUDA sm_80+ & ROCm RDNA3/4 WMMA)
 // ---------------------------------------------------------------------------
 #elif KERNEL_KIND == 16
 
@@ -2713,6 +2713,242 @@ void gr_mix_gate_upx_rtc
     {
         *reinterpret_cast<rtc_half2*>(mixed_out + (i64) gr1 * D + gd0) = rtc_f2_to_h2(out2, out3);
     }
+}
+
+#else // RTC_ROCM
+
+#define GR_GATE_WMMA_BM 64
+#define GR_GATE_WMMA_BK 32
+
+extern "C" __global__ __launch_bounds__(128)
+void gr_mix_gate_upx_rtc
+(
+    const rtc_half* __restrict__ t_in,
+    const rtc_half* __restrict__ upx_h,
+    const rtc_half* __restrict__ xw_in,
+    rtc_half* __restrict__ mixed_out,
+    const int R,
+    const int H,
+    const int D,
+    const int RANK
+)
+{
+#if defined(__GFX11__) || defined(__GFX12__)
+    constexpr int BM = GR_GATE_WMMA_BM;
+    constexpr int BK = GR_GATE_WMMA_BK;
+    constexpr int TM = BM / 16;
+    constexpr int TS = BK + 16;
+    constexpr int US = BK + 16;
+    constexpr int T_ITERS = (BM * (BK / 8)) / 128;
+    using half8_t  = _Float16 __attribute__((ext_vector_type(8)));
+    using half16_t = _Float16 __attribute__((ext_vector_type(16)));
+    using float8_t = float    __attribute__((ext_vector_type(8)));
+
+    __shared__ __align__(16) rtc_half t_sh[2][BM][TS];
+    __shared__ __align__(16) rtc_half sh_u[4][16][US];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row_a = lane & 15;
+    const int q_sel = lane >> 4;
+    const int kp = lane & 15;
+#if defined(__GFX12__)
+    const int kh = (lane & 16) >> 1;
+#endif
+
+    const int r_base = (int) blockIdx.y * BM;
+    const int d_base = (int) blockIdx.x * 64;
+    const int n0w = warp * 16;
+    const bool warp_valid = (d_base + n0w) < D;
+    const int dq0w = (d_base + n0w) >> 2;
+    const int D4 = D >> 2;
+    const int lr2 = RANK >> 1;
+    const int mt_act = (R - r_base < BM) ? ((R - r_base + 15) >> 4) : TM;
+
+    float out[TM][8];
+    RTC_UNROLL
+    for (int mt = 0; mt < TM; ++mt)
+        RTC_UNROLL
+        for (int i = 0; i < 8; ++i) out[mt][i] = 0.0f;
+
+    const rtc_half* su_row = (const rtc_half*) sh_u[warp][row_a];
+    int buf = 0;
+
+    for (int h = 0; h < H; ++h)
+    {
+        const int4* ua = (const int4*) (upx_h + (((u64) h * (u64) D4 + (u64) (dq0w + q_sel)) * (u64) RANK) * 4);
+        const int4* ub = (const int4*) (upx_h + (((u64) h * (u64) D4 + (u64) (dq0w + 2 + q_sel)) * (u64) RANK) * 4);
+
+        int4 tv[T_ITERS];
+        RTC_UNROLL
+        for (int it = 0; it < T_ITERS; ++it)
+        {
+            const int idx = tid + (it << 7);
+            const int gr = r_base + (idx >> 2);
+            const int kk = (idx & 3) << 3;
+            tv[it] = (gr < R && kk < RANK) ? *reinterpret_cast<const int4*>(t_in + (u64) gr * (u64) RANK + kk)
+                                           : make_int4(0, 0, 0, 0);
+        }
+
+        int4 pa = (kp < lr2 && warp_valid) ? ua[kp] : make_int4(0, 0, 0, 0);
+        int4 pb = (kp < lr2 && warp_valid) ? ub[kp] : make_int4(0, 0, 0, 0);
+
+        float8_t fragC[TM];
+        RTC_UNROLL
+        for (int mt = 0; mt < TM; ++mt)
+            fragC[mt] = (float8_t){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int k0 = 0; k0 < RANK; k0 += BK)
+        {
+            RTC_UNROLL
+            for (int it = 0; it < T_ITERS; ++it)
+            {
+                const int idx = tid + (it << 7);
+                *reinterpret_cast<int4*>(&t_sh[buf][idx >> 2][(idx & 3) << 3]) = tv[it];
+            }
+
+            if (warp_valid)
+            {
+                const rtc_half2* ha = reinterpret_cast<const rtc_half2*>(&pa);
+                ((rtc_half2*) sh_u[warp][q_sel * 4 + 0])[kp] = rtc_h2_lows(ha[0], ha[2]);
+                ((rtc_half2*) sh_u[warp][q_sel * 4 + 1])[kp] = rtc_h2_highs(ha[0], ha[2]);
+                ((rtc_half2*) sh_u[warp][q_sel * 4 + 2])[kp] = rtc_h2_lows(ha[1], ha[3]);
+                ((rtc_half2*) sh_u[warp][q_sel * 4 + 3])[kp] = rtc_h2_highs(ha[1], ha[3]);
+                const rtc_half2* hb = reinterpret_cast<const rtc_half2*>(&pb);
+                ((rtc_half2*) sh_u[warp][8 + q_sel * 4 + 0])[kp] = rtc_h2_lows(hb[0], hb[2]);
+                ((rtc_half2*) sh_u[warp][8 + q_sel * 4 + 1])[kp] = rtc_h2_highs(hb[0], hb[2]);
+                ((rtc_half2*) sh_u[warp][8 + q_sel * 4 + 2])[kp] = rtc_h2_lows(hb[1], hb[3]);
+                ((rtc_half2*) sh_u[warp][8 + q_sel * 4 + 3])[kp] = rtc_h2_highs(hb[1], hb[3]);
+            }
+
+            const int k1 = k0 + BK;
+            int4 tv2[T_ITERS];
+            RTC_UNROLL
+            for (int it = 0; it < T_ITERS; ++it)
+            {
+                const int idx = tid + (it << 7);
+                const int gr = r_base + (idx >> 2);
+                const int kk = k1 + ((idx & 3) << 3);
+                tv2[it] = (gr < R && kk < RANK) ? *reinterpret_cast<const int4*>(t_in + (u64) gr * (u64) RANK + kk)
+                                                : make_int4(0, 0, 0, 0);
+            }
+            int4 pa2 = make_int4(0, 0, 0, 0), pb2 = make_int4(0, 0, 0, 0);
+            if (warp_valid)
+            {
+                const int j = (k1 >> 1) + kp;
+                if (j < lr2) pa2 = ua[j];
+                if (j < lr2) pb2 = ub[j];
+            }
+
+            __syncthreads();
+
+            if (warp_valid)
+            {
+                RTC_UNROLL
+                for (int kk = 0; kk < BK; kk += 16)
+                {
+#if defined(__GFX12__)
+                    half8_t fragB = *((const half8_t*) (su_row + kk + kh));
+                    RTC_UNROLL
+                    for (int mt = 0; mt < TM; ++mt)
+                    {
+                        if (mt < mt_act)
+                        {
+                            half8_t fragA = *((const half8_t*) (&t_sh[buf][mt * 16 + row_a][kk + kh]));
+                            fragC[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fragB, fragA, fragC[mt]);
+                        }
+                    }
+#else
+                    half16_t fragB = *((const half16_t*) (su_row + kk));
+                    RTC_UNROLL
+                    for (int mt = 0; mt < TM; ++mt)
+                    {
+                        if (mt < mt_act)
+                        {
+                            half16_t fragA = *((const half16_t*) (&t_sh[buf][mt * 16 + row_a][kk]));
+                            fragC[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fragB, fragA, fragC[mt]);
+                        }
+                    }
+#endif
+                }
+            }
+
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+            RTC_UNROLL
+            for (int it = 0; it < T_ITERS; ++it) tv[it] = tv2[it];
+            pa = pa2;
+            pb = pb2;
+            buf ^= 1;
+        }
+
+        if (warp_valid)
+        {
+            RTC_UNROLL
+            for (int mt = 0; mt < TM; ++mt)
+            {
+                if (mt < mt_act)
+                {
+                    const int gr = r_base + (mt << 4) + row_a;
+                    if (gr < R)
+                    {
+                        const rtc_half* xw_row = xw_in + ((u64) gr * H + h) * (u64) D + d_base + n0w;
+#if defined(__GFX12__)
+                        const int4 xw_v = *reinterpret_cast<const int4*>(xw_row + kh);
+                        const rtc_half2* xw_h2 = reinterpret_cast<const rtc_half2*>(&xw_v);
+                        RTC_UNROLL
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            const float2 xf = rtc_h2_to_f2(xw_h2[i]);
+                            out[mt][2 * i + 0] = fmaf(hc_sigmoidf(fragC[mt][2 * i + 0]), xf.x, out[mt][2 * i + 0]);
+                            out[mt][2 * i + 1] = fmaf(hc_sigmoidf(fragC[mt][2 * i + 1]), xf.y, out[mt][2 * i + 1]);
+                        }
+#else
+                        RTC_UNROLL
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            const int col = (i << 1) + (lane >> 4);
+                            out[mt][i] = fmaf(hc_sigmoidf(fragC[mt][i]),
+                                              rtc_h_to_f(xw_row[col]),
+                                              out[mt][i]);
+                        }
+#endif
+                    }
+                }
+            }
+        }
+    }
+
+    if (warp_valid)
+    {
+        RTC_UNROLL
+        for (int mt = 0; mt < TM; ++mt)
+        {
+            const int gr = r_base + (mt << 4) + row_a;
+            if (mt < mt_act && gr < R)
+            {
+                rtc_half* o = mixed_out + (u64) gr * (u64) D + d_base + n0w;
+#if defined(__GFX12__)
+                rtc_half2 ov[4];
+                RTC_UNROLL
+                for (int i = 0; i < 4; ++i)
+                    ov[i] = rtc_f2_to_h2(out[mt][2 * i + 0], out[mt][2 * i + 1]);
+                *reinterpret_cast<int4*>(o + kh) = *reinterpret_cast<const int4*>(ov);
+#else
+                RTC_UNROLL
+                for (int i = 0; i < 8; ++i)
+                    o[(i << 1) + (lane >> 4)] = rtc_f_to_h(out[mt][i]);
+#endif
+            }
+        }
+    }
+#else
+    (void) t_in; (void) upx_h; (void) xw_in; (void) mixed_out;
+    (void) R; (void) H; (void) D; (void) RANK;
+#endif
 }
 
 #endif // !RTC_ROCM
