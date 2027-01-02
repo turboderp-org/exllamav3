@@ -43,8 +43,8 @@
 struct BC_Attention
 {
     static constexpr int MAX_BSZ = 32;
-    static constexpr int MAX_QLEN = 16;
-    static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
+    static constexpr int MAX_QLEN = 32;
+    static constexpr int MAX_REGIMES = 4;   // QSA: dense / sparse; kv_conv: the three conv modes; 3: tree-masked dense
 
     // Model config. hidden_size_padded > hidden_size when the model dim is not a multiple of
     // the EXL3 tile alignment (gpt-oss): the projections' K/N pad to 128 and the graph stages
@@ -280,7 +280,7 @@ struct BC_Attention
 
         std::unique_ptr<Graph> graph[2];   // [0] base (no LoRA), [1] with LoRA (lazy)
     };
-    std::vector<Slot> slots;
+    std::vector<std::unique_ptr<Slot>> slots;
 
     bool any_lora() const
     {
@@ -544,7 +544,9 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
         bool use_lora = true,
-        const c10::optional<at::Tensor>& qsa_scores = c10::nullopt
+        const c10::optional<at::Tensor>& qsa_scores = c10::nullopt,
+        const c10::optional<at::Tensor>& tree_mask = c10::nullopt,
+        const c10::optional<at::Tensor>& pos_offsets = c10::nullopt
     );
 
     void run_gr
@@ -569,6 +571,8 @@ struct BC_Attention
         const c10::optional<at::Tensor>& clip_positions,
         const c10::optional<at::Tensor>& qsa_scores_override,
         bool active_lora,
+        const c10::optional<at::Tensor>& tree_mask,
+        const c10::optional<at::Tensor>& pos_offsets,
         Graph* graph
     );
 
@@ -583,6 +587,13 @@ struct BC_Attention
     );
 
 private:
+    int slot_idx(int bsz, int q_len, int regime) const
+        { return (regime * MAX_BSZ + bsz - 1) * MAX_QLEN + (q_len - 1); }
+
     Slot& slot(int bsz, int q_len, int regime)
-        { return slots[(regime * MAX_BSZ + bsz - 1) * MAX_QLEN + (q_len - 1)]; }
+    {
+        auto& p = slots[slot_idx(bsz, q_len, regime)];
+        if (!p) p = std::make_unique<Slot>();
+        return *p;
+    }
 };

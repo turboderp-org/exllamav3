@@ -1119,6 +1119,8 @@ class Attention(Module):
         positions = get_for_device(params, "positions", self.device, None)
         position_ids = get_for_device(params, "position_ids", self.device, None)
         inv_freq = get_for_device(params, "inv_freq", self.device, None)
+        tree_mask = get_for_device(params, "tree_mask", self.device, None)
+        pos_offsets = get_for_device(params, "pos_offsets", self.device, None)
         position = params.get("position", 0)
 
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
@@ -1132,7 +1134,8 @@ class Attention(Module):
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
             causal = params.get("causal", True), host_seqlens = host_seqlens,
-            xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras
+            xk = xk, xv = xv, use_lora = params.get("use_lora", True),
+            tree_mask = tree_mask, pos_offsets = pos_offsets, **extras
         )
 
 
@@ -1528,6 +1531,8 @@ class Attention(Module):
                 non_causal_spans = non_causal_spans,
                 sinks = sinks,
                 rel_bias = rel_bias,
+                tree_mask = get_for_device(params, "tree_mask", self.device, None),
+                pos_offsets = get_for_device(params, "pos_offsets", self.device, None),
                 dispatch_cache = self.dispatch_cache,
                 max_kv_len = max_kv_len,
                 staging_pages = staging_pages,
