@@ -1406,7 +1406,8 @@ void draft_topk_sample_rtc
     }
 
     out_ids[idx] = c_row[best];
-    out_conf[idx] = u[best];
+    // Of the best candidate, drawn or not: a block cut by the score of the token drawn would favor high scores
+    out_conf[idx] = max_u;
     out_idx[idx] = best;
 }
 

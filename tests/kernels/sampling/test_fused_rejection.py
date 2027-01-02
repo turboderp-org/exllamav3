@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.generator.draft_confidence import DraftConfidenceCalibrator
 from exllamav3.generator.sampler import (
     ComboSampler,
     CustomSampler,
@@ -385,7 +386,7 @@ def test_dflash2_selector_walk_sampling(device):
         picked = out_s[0, step + 1].item()
         pick_idx = (cands[0, step] == picked).nonzero(as_tuple = False)[0, 0].item()
         assert expected_p[pick_idx].item() > 0.0
-        torch.testing.assert_close(conf_s[0, step + 1], scores[pick_idx], atol = 1e-4, rtol = 0)
+        torch.testing.assert_close(conf_s[0, step + 1], m, atol = 1e-4, rtol = 0)
 
 
 @pytest.mark.parametrize("mode,filters", [(1, 0), (2, 0), (3, F_MINP | F_TOPK | F_TOPP)])
@@ -413,6 +414,50 @@ def test_rejection_large_vocab(device, mode, filters):
     assert 0 <= acc <= W - 1 and 0 <= tok < V
 
 
+@pytest.mark.parametrize("kernel", ["walk", "topk", "cpu"])
+def test_draft_cut_keeps_target_distribution(device, kernel):
+    """Cutting a sampled block by its confidence scores (reach_cut) leaves the distribution of the emitted token as it is:
+    whether a position is verified must not depend on the token drawn for it."""
+    if kernel == "walk" and not ext.HAS_DFLASH2:
+        pytest.skip("dflash2 extension not available")
+    N, K, V = 12000, 4, 32
+    torch.manual_seed(5)
+    logits = torch.full((1, V), -float("inf"), device = device)
+    logits[0, :K] = torch.tensor([2.6, 2.4, 1.5, 1.0])
+    target = torch.softmax(logits[0], dim = -1)
+    unary = torch.tensor([3.0, 2.2, 1.5, 0.5], device = device).expand(N, 1, K).contiguous()
+    cands = torch.arange(K, device = device).expand(N, 1, K).contiguous()
+    ones, zeros = torch.ones(N), torch.zeros(N)
+
+    if kernel == "walk":
+        flat = torch.zeros((V, 32), dtype = torch.half, device = device)
+        ids, conf = torch.empty((N, 2), dtype = torch.long, device = device), torch.empty((N, 2), device = device)
+        probs = torch.empty((N, 1, K), device = device)
+        ext.dflash2_selector_walk(
+            unary, cands, torch.zeros((N, 1, 32), dtype = torch.half, device = device), flat, flat,
+            torch.zeros(N, dtype = torch.long, device = device), ids, conf,
+            inv_temp = ones.to(device), minp_log = zeros.to(device), out_probs = probs, seed = 3,
+        )
+        ids, conf = ids[:, 1:], conf[:, 1:]
+    else:
+        dev = device if kernel == "topk" else "cpu"
+        ids, conf, probs = draft_sample_topk(unary.to(dev), cands.to(dev), {"inv_temp": ones, "minp_log": zeros, "seed": 3})
+        ids, probs = ids.to(device), probs.to(device)
+
+    # Scores below 2 are seldom accepted, the others always
+    cal = DraftConfidenceCalibrator(confidence = 0.25, burn_in = 0.0)
+    for score in (0.5, 1.5, 2.5, 3.5):
+        for _ in range(20): cal.add_label(score, score > 2.0)
+    kept = [cal.reach_cut(row) == 1 for row in conf.tolist()]
+
+    emitted = torch.multinomial(target, N, replacement = True)
+    for i in (i for i in range(N) if kept[i]):
+        n, token = _run_rej(logits, ids[i], cands[i], probs[i], mode = 1, seed = i + 17).unbind()
+        emitted[i] = torch.where(n == 1, ids[i, 0], token)
+    tv = 0.5 * (torch.bincount(emitted, minlength = V) / N - target).abs().sum().item()
+    assert tv < 0.025, f"TV={tv:.4f}"
+
+
 def test_draft_topk_sample_cuda_matches_cpu(device):
     """CUDA draft_topk_sample kernel matches CPU PyTorch reference probabilities, greedy fallback,
     un-noised conf, and winning index."""
@@ -437,7 +482,7 @@ def test_draft_topk_sample_cuda_matches_cpu(device):
     assert (probs_g[1] == 0.0).all()
     # Selected ids/conf must match gathered cands/unary at idx_g and have positive prob on sampling rows
     torch.testing.assert_close(ids_g, cands.gather(-1, idx_g.unsqueeze(-1)).squeeze(-1))
-    torch.testing.assert_close(conf_g, unary.gather(-1, idx_g.unsqueeze(-1)).squeeze(-1))
+    torch.testing.assert_close(conf_g, unary.amax(dim = -1))
     picked_p = probs_g.gather(-1, idx_g.unsqueeze(-1)).squeeze(-1)
     assert (picked_p[0] > 0.0).all() and (picked_p[2] > 0.0).all()
 
