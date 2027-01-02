@@ -2029,6 +2029,18 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
 
 
 @triton.jit
+def _sum_parts(x, never, PARTS: tl.constexpr, ROWS: tl.constexpr, KEYS: tl.constexpr):
+    """Scores (PARTS, ROWS, KEYS) with a part in each warp -> sum over the parts (ROWS, KEYS). tl.sum would pass them
+    through shared memory twice. Here each warp first takes its share of the scores from all parts: the layout of a
+    product's result, which a product that never runs gives them"""
+    LOW: tl.constexpr = ROWS * KEYS // (PARTS * 16)
+    x = tl.reshape(tl.permute(tl.reshape(x, (PARTS, PARTS, 16, LOW)), (1, 2, 0, 3)), (PARTS, 16, PARTS * LOW))
+    if never:
+        x = tl.dot(tl.zeros((PARTS, 16, 16), tl.float16), tl.zeros((PARTS, 16, PARTS * LOW), tl.float16), x)
+    return tl.reshape(tl.sum(tl.reshape(x, (PARTS, 16, PARTS, LOW)), axis = 2), (ROWS, KEYS))
+
+
+@triton.jit
 def _paged_attn_prefill_inner(
     q_tile, acc, m, l,
     k_cache, v_cache, block_table_b,
@@ -2059,7 +2071,9 @@ def _paged_attn_prefill_inner(
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
     With SRC_NEW the k_cache/v_cache arguments are contiguous (rows, kv_heads, head_dim) base
     pointers pre-offset so the absolute kv index addresses them directly (block table unused).
-    HD_PAD > head_dim zero-pads the head width (masked loads, fp16 sources only need it)."""
+    HD_PAD > head_dim zero-pads the head width (masked loads, fp16 sources only need it).
+    q_tile and acc may come as a batch of PARTS of the head: (PARTS, rows, HD_PAD // PARTS)."""
+    PARTS: tl.constexpr = HD_PAD // acc.shape[-1]
     offs_d = tl.arange(0, HD_PAD)
     d_mask = offs_d < head_dim
     gpt = n_kv_heads * head_dim // 32
@@ -2124,7 +2138,11 @@ def _paged_attn_prefill_inner(
                 else:
                     k_tile = tl.load(k_ptrs)
 
-        scores = tl.dot(q_tile, k_tile)
+        if PARTS > 1:
+            scores = tl.dot(q_tile, tl.reshape(k_tile, (PARTS, HD_PAD // PARTS, BLOCK_N)))
+            scores = _sum_parts(scores, total_k_len < 0, PARTS, q_tile.shape[1], BLOCK_N)
+        else:
+            scores = tl.dot(q_tile, k_tile)
         if SOFTCAP > 0.0:
             scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
@@ -2157,6 +2175,10 @@ def _paged_attn_prefill_inner(
         else:
             alpha = tl.exp2(m - m_exp)
         l = l * alpha + tl.sum(p, axis = 1)
+        if PARTS > 1:
+            # Every warp gets the weights before the values are loaded: so acc is scaled while they arrive
+            p = tl.broadcast_to(p.to(tl.float16)[None, :, :], (PARTS, q_tile.shape[1], BLOCK_N))
+            alpha = tl.broadcast_to(alpha[None, :], (PARTS, q_tile.shape[1]))
 
         if SRC_NEW:
             v_ptrs = v_cache + ((offs_n[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
@@ -2201,7 +2223,9 @@ def _paged_attn_prefill_inner(
                     v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end, other = 0.0)
                 else:
                     v_tile = tl.load(v_ptrs)
-        acc *= alpha[:, None]
+        acc *= tl.expand_dims(alpha, -1)
+        if PARTS > 1:
+            v_tile = tl.permute(tl.reshape(v_tile, (BLOCK_N, PARTS, HD_PAD // PARTS)), (1, 0, 2))
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
     return acc, m, l
@@ -2253,6 +2277,7 @@ def _paged_attn_prefill_kernel(
     BLOCK_N: tl.constexpr,
     SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
     REL_EXTENT: tl.constexpr,  # > 0: relative bias on the logits of the REL_EXTENT nearest keys (rel)
+    PARTS: tl.constexpr,       # > 1: the head as a batch of parts, one per warp (fp16 only)
 ):
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
@@ -2312,6 +2337,8 @@ def _paged_attn_prefill_kernel(
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HD_PAD)
+    if PARTS > 1:
+        offs_d = tl.arange(0, PARTS)[:, None] * (HD_PAD // PARTS) + tl.arange(0, HD_PAD // PARTS)[None, :]
     d_mask = offs_d < head_dim
     valid_row = offs_m < q_len
 
@@ -2322,8 +2349,8 @@ def _paged_attn_prefill_kernel(
         row64 = (batch * q_len + offs_m[:, None]).to(tl.int64)
     else:
         row64 = batch * q_len + offs_m[:, None]
-    q_ptrs = q + ((row64 * n_q_heads + q_head) * head_dim + offs_d[None, :])
-    q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & d_mask[None, :], other = 0.0)
+    q_ptrs = q + ((row64 * n_q_heads + q_head) * head_dim + tl.expand_dims(offs_d, -2))
+    q_tile = tl.load(q_ptrs, mask = valid_row[:, None] & tl.expand_dims(d_mask, -2), other = 0.0)
     if QCK > 0:
         q_tile = _rot_h32(q_tile, h32, BLOCK_M, HD_PAD)
 
@@ -2342,14 +2369,14 @@ def _paged_attn_prefill_kernel(
         else:
             pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
         rows = tl.arange(0, BLOCK_M)
-        acc = tl.load(partial_o + pid_lin * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :]).to(tl.float32)
+        acc = tl.load(partial_o + pid_lin * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + tl.expand_dims(offs_d, -2)).to(tl.float32)
         ml_base = pid_lin * BLOCK_M * 2
         m = tl.load(partial_ml + ml_base + rows * 2).to(tl.float32)
         l = tl.load(partial_ml + ml_base + rows * 2 + 1).to(tl.float32)
     else:
         m = tl.full((BLOCK_M,), -float("inf"), tl.float32)
         l = tl.full((BLOCK_M,), 0.0, tl.float32)
-        acc = tl.zeros((BLOCK_M, HD_PAD), tl.float32)
+        acc = tl.zeros(q_tile.shape, tl.float32)
     offs_n_base = tl.arange(0, BLOCK_N)
     block_table_b = block_table + batch * num_pages_per_seq
 
@@ -2554,7 +2581,7 @@ def _paged_attn_prefill_kernel(
         else:
             pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
         po_base = pid_lin * BLOCK_M * HD_PAD
-        tl.store(partial_o + po_base + tl.arange(0, BLOCK_M)[:, None] * HD_PAD + offs_d[None, :], acc)
+        tl.store(partial_o + po_base + tl.arange(0, BLOCK_M)[:, None] * HD_PAD + tl.expand_dims(offs_d, -2), acc)
         ml_base = pid_lin * BLOCK_M * 2
         tl.store(partial_ml + ml_base + tl.arange(0, BLOCK_M) * 2, m)
         tl.store(partial_ml + ml_base + tl.arange(0, BLOCK_M) * 2 + 1, l)
@@ -2573,8 +2600,8 @@ def _paged_attn_prefill_kernel(
         out_tile = acc / tl.where(l[:, None] == 0.0, 1.0, l[:, None])
         if QCV > 0:
             out_tile = _rot_h32(out_tile, h32, BLOCK_M, HD_PAD)
-        out_ptrs = out + ((row64 * n_q_heads + q_head) * head_dim + offs_d[None, :])
-        tl.store(out_ptrs, out_tile, mask = valid_row[:, None] & d_mask[None, :])
+        out_ptrs = out + ((row64 * n_q_heads + q_head) * head_dim + tl.expand_dims(offs_d, -2))
+        tl.store(out_ptrs, out_tile, mask = valid_row[:, None] & tl.expand_dims(d_mask, -2))
 
 
 @triton.jit
@@ -3462,6 +3489,7 @@ def paged_attn_triton_prefill(
         cfg = (64, 32, 4, 2)
     else:
         cfg = (32, 16, 4, 2)
+    parts = 1
     # Relative bias: every thread also carries its share of a (q tile, kv tile) bias tile, which puts the stock
     # tiles past the register cliff on Ampere, Ada and Blackwell alike. Eight warps over a wide kv tile stay
     # below it. A windowed call takes the bias on every tile and wants half the q rows; without a window most
@@ -3472,6 +3500,7 @@ def paged_attn_triton_prefill(
     # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS. Sliced staging
     # reloads the BLOCK_M x 256 fp32 accumulator on resume (128 KB at BLOCK_M=128 > 64 KB LDS), so skip
     # straight to (64, 32, 8, 1) instead of letting tile_ladder step down to the spilling 4-warp (64, 32, 4, 2).
+    codegen = {}
     if ROCM:
         if hd_pad <= 128:
             cfg = (128, 32, 8, 2)
@@ -3480,6 +3509,12 @@ def paged_attn_triton_prefill(
                 cfg = (128, 32, 8, 2 if gfx_arch(q.device) == "gfx1100" else 1)
             else:
                 cfg = (64, 32, 8, 1)
+        elif hd_pad == 512 and qc is None and gfx_arch(q.device).startswith("gfx11"):
+            # RDNA3 holds the operands of a product twice, and spills with 512 dimensions in a warp. With 64 it
+            # doesn't, and below 241 registers three programs fit on a WGP instead of two
+            cfg, parts = (32, 16, 8, 1), 8
+            if gfx_arch(q.device) in ("gfx1100", "gfx1101", "gfx1151"):
+                codegen["waves_per_eu"] = 6
     # Pre-Ampere (Turing/Volta, 64 KB per-block smem; the C++ EXL3_SM75 gate is
     # __CUDA_ARCH__ < 800, the same class): the stock tiles overcommit the device's budget,
     # and the ladder's first fit starves the mma pipeline -- at hd_pad 256 it is
@@ -3594,7 +3629,7 @@ def paged_attn_triton_prefill(
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
             window_left >= 0, window_right >= 0, float(softcap or 0.0),
-            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent,
+            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent, parts,
         )
         return grid, args, num_warps, num_stages, q_blocks, splits, partial_o, partial_ml, block_m, wide_index
 
@@ -3624,7 +3659,7 @@ def paged_attn_triton_prefill(
             need = 0
             for s in launches:
                 _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
-                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
+                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns, **codegen))
             return need
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
@@ -3696,7 +3731,7 @@ def paged_attn_triton_prefill(
                 grid, args, num_warps, num_stages, _, _, _, _, _, wide_index = prepare(
                     cfg, slice = _StagingSlice(kd_, vd_, id_bt, p0 * page_size, int(p0 > 0), slice_splits, part_o, part_ml),
                 )
-                _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = num_stages)
+                _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = num_stages, **codegen)
             _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
                 part_o, part_ml, out, h32, sinks,
                 slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
@@ -3712,7 +3747,7 @@ def paged_attn_triton_prefill(
                              n_kv_heads, page_size, head_dim)
 
         def launch(ns):
-            _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = ns)
+            _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = ns, **codegen)
 
         if qc is not None and not num_stages_forced:
             if _qc_prefill_ns_env:
