@@ -32,6 +32,9 @@ class Conv(Module):
         self.kernel_size = kernel_size
         self.weight = None
         self.bias = None
+        self._w_flat: torch.Tensor | None = None
+        self._w_flat_src: torch.Tensor | None = None
+        self._w_flat_ver: int = -1
         self.out_dtype = out_dtype
         self._numel = None
         self.flat = flat
@@ -40,9 +43,21 @@ class Conv(Module):
         self.dims = len(kernel_size)
         assert self.dims in [2, 3], "Convolution must be 2D or 3D"
 
-        self.flat = flat
         self.dim = in_channels
         for d in self.kernel_size: self.dim *= d
+
+
+    def _get_flat_weight(self) -> torch.Tensor:
+        w = self.weight
+        if (
+            self._w_flat is None
+            or self._w_flat_src is not w
+            or self._w_flat_ver != w._version
+        ):
+            self._w_flat = w.reshape(w.shape[0], -1).T.contiguous()
+            self._w_flat_src = w
+            self._w_flat_ver = w._version
+        return self._w_flat
 
 
     @override
@@ -53,6 +68,11 @@ class Conv(Module):
         self._numel = weight.numel() + (bias.numel() if bias is not None else 0)
         self.weight = weight
         self.bias = bias
+        self._w_flat = None
+        self._w_flat_src = None
+        self._w_flat_ver = -1
+        if self.dims == 3 and self.flat:
+            self._get_flat_weight()
 
 
     @override
@@ -60,6 +80,9 @@ class Conv(Module):
         self.device = None
         self.weight = None
         self.bias = None
+        self._w_flat = None
+        self._w_flat_src = None
+        self._w_flat_ver = -1
 
 
     @override
@@ -86,7 +109,7 @@ class Conv(Module):
 
         if self.dims == 2:
             if self.reshape2d:
-                x = x.view(-1, self.kernel_size[0], self.kernel_size[1], x.shape[-1]).permute(0, 3, 1, 2)
+                x = x.reshape(-1, self.kernel_size[0], self.kernel_size[1], x.shape[-1]).permute(0, 3, 1, 2)
             y = F.conv2d(x.to(self.weight.dtype), self.weight, self.bias, self.kernel_size)
             y = y.flatten(2).permute(0, 2, 1).contiguous()
 
@@ -94,20 +117,31 @@ class Conv(Module):
             bsz, seqlen, dim = x.shape
 
             if self.flat:
-                x_flat = x.view(-1, self.dim)
-                w_flat = self.weight.view(self.weight.shape[0], -1).T.contiguous()
-                out_dtype = out_dtype or self.out_dtype
-                assert x_flat.dtype == torch.half
-                assert w_flat.dtype == torch.half
-                y = torch.empty((x_flat.shape[0], w_flat.shape[1]), dtype = out_dtype, device = x_flat.device)
-                ext.hgemm(x_flat, w_flat, y)
+                x_flat = x.reshape(-1, self.dim)
+                w_flat = self._get_flat_weight()
+                target_dtype = out_dtype or self.out_dtype or self.weight.dtype
+                if (
+                    x_flat.is_cuda
+                    and x_flat.device == w_flat.device
+                    and x_flat.dtype == torch.half
+                    and w_flat.dtype == torch.half
+                    and target_dtype in (torch.half, torch.float)
+                    and callable(getattr(ext, "hgemm", None))
+                ):
+                    y = torch.empty((x_flat.shape[0], w_flat.shape[1]), dtype = target_dtype, device = x_flat.device)
+                    ext.hgemm(x_flat, w_flat, y)
+                else:
+                    compute_dtype = torch.promote_types(x_flat.dtype, w_flat.dtype)
+                    y = torch.mm(x_flat.to(compute_dtype), w_flat.to(compute_dtype))
                 y = y.view(bsz, seqlen, self.out_channels)
                 if self.bias is not None:
-                    y += self.bias
+                    if torch.promote_types(y.dtype, self.bias.dtype) == y.dtype:
+                        y.add_(self.bias)
+                    else:
+                        y = y + self.bias
             else:
-                # Extremely inefficient for Qwen3
-                x = x.view(-1, self.in_channels, self.kernel_size[0], self.kernel_size[1], self.kernel_size[2])
-                y = F.conv3d(x, self.weight, self.bias, self.kernel_size)
+                x = x.reshape(-1, self.in_channels, self.kernel_size[0], self.kernel_size[1], self.kernel_size[2])
+                y = F.conv3d(x.to(self.weight.dtype), self.weight, self.bias, self.kernel_size)
                 y = y.view(bsz, seqlen, self.out_channels)
 
         return to2(y, out_dtype, self.out_dtype)
