@@ -34,7 +34,13 @@ def roundtrip(cls, first, last, **flags):
     return exported, imported
 
 
-@pytest.mark.parametrize("flags", [{"full_gate": True}, {"gate_softplus": True}, {"use_cu_seqlens": True}])
+@pytest.mark.parametrize("flags", [
+    {"full_gate": True},
+    {"gate_softplus": True},
+    {"use_cu_seqlens": True},
+    {"window_right": 16},
+    {"window_right": 0},
+])
 def test_attention_flags_survive_export(flags):
     exported, imported = roundtrip(Attention, 0, 2, **flags)
     for k, v in flags.items():
@@ -44,7 +50,12 @@ def test_attention_flags_survive_export(flags):
     assert imported.num_q_heads == 2 * GQA
 
 
-@pytest.mark.parametrize("flags", [{"full_gate": True}, {"gate_softplus": True}])
+@pytest.mark.parametrize("flags", [
+    {"full_gate": True},
+    {"gate_softplus": True},
+    {"window_right": 16},
+    {"window_right": 0},
+])
 def test_sliding_attention_flags_survive_export(flags):
     exported, imported = roundtrip(SlidingAttention, 1, 3, **flags)
     for k, v in flags.items():
