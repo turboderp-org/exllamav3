@@ -1,3 +1,4 @@
+import math
 import os
 import shelve
 import sys
@@ -93,31 +94,31 @@ def read_dict(
 
         key_split = key.split("->")
         for subk in key_split[:-1]:
-            input_dict_s = input_dict_s.get(subk, None)
-            if not input_dict_s:
-                key = None
+            if not isinstance(input_dict_s, dict):
+                input_dict_s = None
                 break
-        if key is None: continue
-        key = key_split[-1]
+            input_dict_s = input_dict_s.get(subk, None)
+        if not isinstance(input_dict_s, dict):
+            continue
 
-        x = input_dict_s.get(key, None)
+        x = input_dict_s.get(key_split[-1], None)
         if x is not None:
             if expected_types is None:
                 return x
             else:
                 for t in expected_types:
-                    # Always cast int to float
-                    if t == float and isinstance(x, int):
-                        x = float(x)
-                    # Allow casting float to int if no rounding error
-                    if t == int and isinstance(x, float) and x == int(x):
-                        x = int(x)
-                    if isinstance(x, t):
+                    # Always cast int (not bool) to float
+                    if t is float and isinstance(x, int) and not isinstance(x, bool):
+                        return cast(T, float(x))
+                    # Allow casting finite integral float to int
+                    if t is int and isinstance(x, float) and math.isfinite(x) and x == int(x):
+                        return cast(T, int(x))
+                    if isinstance(x, t) and not (t is int and isinstance(x, bool)):
                         return cast(T, x)
             if not wrong_type_as_missing:
                 raise TypeError(f"Value for {key} is not of expected type: {expected_types}")
 
-    if default != no_default:
+    if default is not no_default:
         return default
     raise ValueError(f"Missing any of the following keys: {keys}")
 
