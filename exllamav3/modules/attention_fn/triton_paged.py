@@ -2257,8 +2257,10 @@ def _paged_attn_prefill_kernel(
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
     sequence tail run with masking."""
-    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if CAUSAL else tl.program_id(0)
-    bh = tl.program_id(1)
+    # Heads come first: programs that run together then read the kv of several heads. The tokens of one kv head are
+    # n_kv_heads * head_dim apart, which at a power of two can be the same one or two memory channels (Strix Halo)
+    bh = tl.program_id(0)
+    pid_m = (tl.num_programs(1) - 1) - tl.program_id(1) if CAUSAL else tl.program_id(1)
     split = tl.program_id(2)
     batch = bh // n_q_heads
     q_head = bh - batch * n_q_heads
@@ -2298,9 +2300,9 @@ def _paged_attn_prefill_kernel(
             # without loading q_tile or writing partial_o.
             if not resume:
                 if WIDE_INDEX:
-                    pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+                    pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
                 else:
-                    pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+                    pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
                 rows = tl.arange(0, BLOCK_M)
                 ml_base = pid_lin * BLOCK_M * 2
                 tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32))
@@ -2338,9 +2340,9 @@ def _paged_attn_prefill_kernel(
         # Sliced staging: continue the running softmax state of the earlier slices, in the same
         # slot the combine pass reads back
         if WIDE_INDEX:
-            pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+            pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
         else:
-            pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+            pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
         rows = tl.arange(0, BLOCK_M)
         acc = tl.load(partial_o + pid_lin * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :]).to(tl.float32)
         ml_base = pid_lin * BLOCK_M * 2
@@ -2550,9 +2552,9 @@ def _paged_attn_prefill_kernel(
     if IS_SPLIT:
         # partial_o offsets reach programs * num_splits * BLOCK_M * head_dim: widen
         if WIDE_INDEX:
-            pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+            pid_lin = ((pid_m * tl.num_programs(0) + bh) * num_splits + split).to(tl.int64)
         else:
-            pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+            pid_lin = (pid_m * tl.num_programs(0) + bh) * num_splits + split
         po_base = pid_lin * BLOCK_M * HD_PAD
         tl.store(partial_o + po_base + tl.arange(0, BLOCK_M)[:, None] * HD_PAD + offs_d[None, :], acc)
         ml_base = pid_lin * BLOCK_M * 2
@@ -3577,7 +3579,7 @@ def paged_attn_triton_prefill(
             partial_o = q   # unused
             partial_ml = q  # unused
 
-        grid = (q_blocks, bsz * n_q_heads, splits)
+        grid = (bsz * n_q_heads, q_blocks, splits)
         # int64 index math only when an element offset can actually cross 2^31 (q/out, the fp32
         # partial buffer, or a paged cache past 2^31 elements); common geometries keep pure int32 codegen
         wide_index = max(
