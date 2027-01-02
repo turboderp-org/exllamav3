@@ -815,9 +815,9 @@ _qc_staging = int(os.environ.get("EXL3_QC_STAGING", "1"))
 _qc_staging_pages = int(os.environ.get("EXL3_QC_STAGING_PAGES", "256"))
 
 # Launch overrides of one bounded-staging slice of the paged prefill window (paged_attn_triton_prefill):
-# the slice's dequantized cache, its block table, the window offset, the resume flag, the pinned split
-# count and the shared fp32 partials
-_StagingSlice = namedtuple("_StagingSlice", "kc vc bt kv_offset resume force_splits part_o part_ml")
+# the slice's dequantized cache, its block table, the window offset, the pinned split count and the
+# shared fp32 partials
+_StagingSlice = namedtuple("_StagingSlice", "kc vc bt kv_offset force_splits part_o part_ml")
 
 # Query-length threshold for the prefill staging pass at EXL3_QC_STAGING=1: below it the direct
 # path reads less gmem (short trailing chunks over long contexts, low bitrates). Per device:
@@ -2225,7 +2225,6 @@ def _paged_attn_prefill_kernel(
     sinks,
     rel,                 # (bsz, q_len, n_q_heads, REL_EXTENT) fp16 relative bias table, unused without
     num_splits,          # runtime: only enters the split-span arithmetic; IS_SPLIT gates the code
-    resume: tl.constexpr,              # constexpr: reload the running state of the earlier kv slices (staging)
     IS_SPLIT: tl.constexpr,   # num_splits > 1: store partials for the combine pass
     NEW_KV: tl.constexpr,     # 0: all kv in cache; 1: kv >= cache_seqlens[b] read from k_new/v_new;
                               # 2: like 1 but the cache is known empty (keeps the maskless split)
@@ -2293,18 +2292,16 @@ def _paged_attn_prefill_kernel(
         s_lo = n_lo + split * span
         s_hi = tl.minimum(s_lo + span, n_hi)
         if s_lo >= s_hi:
-            # Empty split (or staging slice with no keys for this block): if resuming, existing
-            # partial_o/partial_ml stay intact; otherwise write -inf/0 to partial_ml and exit
+            # Empty split (or staging slice with no keys for this block): write -inf/0 to partial_ml and exit
             # without loading q_tile or writing partial_o.
-            if not resume:
-                if WIDE_INDEX:
-                    pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
-                else:
-                    pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
-                rows = tl.arange(0, BLOCK_M)
-                ml_base = pid_lin * BLOCK_M * 2
-                tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32))
-                tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_M,), tl.float32))
+            if WIDE_INDEX:
+                pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
+            else:
+                pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
+            rows = tl.arange(0, BLOCK_M)
+            ml_base = pid_lin * BLOCK_M * 2
+            tl.store(partial_ml + ml_base + rows * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32))
+            tl.store(partial_ml + ml_base + rows * 2 + 1, tl.zeros((BLOCK_M,), tl.float32))
             return
     else:
         s_lo = n_lo
@@ -2334,22 +2331,9 @@ def _paged_attn_prefill_kernel(
     else:
         rel_row = ((batch * q_len + offs_m) * n_q_heads + q_head) * REL_EXTENT
 
-    if resume:
-        # Sliced staging: continue the running softmax state of the earlier slices, in the same
-        # slot the combine pass reads back
-        if WIDE_INDEX:
-            pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits + split).to(tl.int64)
-        else:
-            pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits + split
-        rows = tl.arange(0, BLOCK_M)
-        acc = tl.load(partial_o + pid_lin * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :]).to(tl.float32)
-        ml_base = pid_lin * BLOCK_M * 2
-        m = tl.load(partial_ml + ml_base + rows * 2).to(tl.float32)
-        l = tl.load(partial_ml + ml_base + rows * 2 + 1).to(tl.float32)
-    else:
-        m = tl.full((BLOCK_M,), -float("inf"), tl.float32)
-        l = tl.full((BLOCK_M,), 0.0, tl.float32)
-        acc = tl.zeros((BLOCK_M, HD_PAD), tl.float32)
+    m = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+    l = tl.full((BLOCK_M,), 0.0, tl.float32)
+    acc = tl.zeros((BLOCK_M, HD_PAD), tl.float32)
     offs_n_base = tl.arange(0, BLOCK_N)
     block_table_b = block_table + batch * num_pages_per_seq
 
@@ -2594,6 +2578,8 @@ def _paged_attn_prefill_combine_kernel(
     WIDE_INDEX: tl.constexpr,
     BLOCK_M: tl.constexpr,
     SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head)
+    resume = 0,          # runtime: 1 merges the state of the earlier kv slices too (staging)
+    last = 1,            # runtime: 0 keeps the merged state for the next kv slice instead of writing out
 ):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
@@ -2605,14 +2591,17 @@ def _paged_attn_prefill_combine_kernel(
     d_mask = offs_d < head_dim
     rows = tl.arange(0, BLOCK_M)
     # same int32 overflow considerations as the prefill kernel: partial and out offsets widen
+    program = pid_m * tl.num_programs(1) + bh
     if WIDE_INDEX:
-        pid_lin = ((pid_m * tl.num_programs(1) + bh) * num_splits).to(tl.int64)
-    else:
-        pid_lin = (pid_m * tl.num_programs(1) + bh) * num_splits
+        program = program.to(tl.int64)
+    pid_lin = program * num_splits
+    # the state has a slot per program behind those of all splits
+    state = tl.num_programs(0) * tl.num_programs(1) * num_splits + program
 
     m_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
-    for sp in range(num_splits):
-        m_s = tl.load(partial_ml + (pid_lin + sp) * BLOCK_M * 2 + rows * 2)
+    for sp in range(num_splits + resume):
+        slot = tl.where(sp < num_splits, pid_lin + sp, state)
+        m_s = tl.load(partial_ml + slot * BLOCK_M * 2 + rows * 2)
         m_max = tl.maximum(m_max, m_s)
     if HAS_SINKS:
         # partials are in the log2 domain; scale the sink logit by log2(e)
@@ -2626,17 +2615,26 @@ def _paged_attn_prefill_combine_kernel(
 
     l_sum = tl.zeros((BLOCK_M,), tl.float32)
     acc = tl.zeros((BLOCK_M, HD_PAD), tl.float32)
-    for sp in range(num_splits):
-        ml_base = (pid_lin + sp) * BLOCK_M * 2
+    for sp in range(num_splits + resume):
+        slot = tl.where(sp < num_splits, pid_lin + sp, state)
+        ml_base = slot * BLOCK_M * 2
         m_s = tl.load(partial_ml + ml_base + rows * 2)
         if tl.max(m_s, axis = 0) > -float("inf"):
             l_s = tl.load(partial_ml + ml_base + rows * 2 + 1)
             active = m_s != -float("inf")
             w = tl.where(active, tl.exp2(m_s - m_safe), 0.0)
-            o_s = tl.load(partial_o + (pid_lin + sp) * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :],
+            o_s = tl.load(partial_o + slot * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :],
                           mask = active[:, None], other = 0.0)
             acc += o_s * w[:, None]
             l_sum += l_s * w
+
+    if last == 0:
+        # The state is replaced in place: every warp must have read it
+        tl.debug_barrier()
+        tl.store(partial_ml + state * BLOCK_M * 2 + rows * 2, m_max)
+        tl.store(partial_ml + state * BLOCK_M * 2 + rows * 2 + 1, l_sum)
+        tl.store(partial_o + state * BLOCK_M * HD_PAD + rows[:, None] * HD_PAD + offs_d[None, :], acc)
+        return
 
     if HAS_SINKS:
         l_sum += tl.exp2(sink - m_safe)
@@ -3469,14 +3467,12 @@ def paged_attn_triton_prefill(
     if rel_extent and hd_pad <= 128:
         cfg = (64, 128, 8, 1) if window_left >= 0 else (128, 128, 8, 1)
     # RDNA (wave32): eight warps over a 128-row q tile, so each wave still owns whole 16-row WMMA tiles;
-    # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS. Sliced staging
-    # reloads the BLOCK_M x 256 fp32 accumulator on resume (128 KB at BLOCK_M=128 > 64 KB LDS), so skip
-    # straight to (64, 32, 8, 1) instead of letting tile_ladder step down to the spilling 4-warp (64, 32, 4, 2).
+    # at head_dim 256 (fp16 cache) a single stage keeps the tile inside the 64 KB LDS.
     if ROCM:
         if hd_pad <= 128:
             cfg = (128, 32, 8, 2)
         elif hd_pad <= 256 and qc is None:
-            if q.shape[1] >= 128 and staging_slices is None:
+            if q.shape[1] >= 128:
                 cfg = (128, 32, 8, 2 if gfx_arch(q.device) == "gfx1100" else 1)
             else:
                 cfg = (64, 32, 8, 1)
@@ -3553,11 +3549,11 @@ def paged_attn_triton_prefill(
     def prepare(cfg, slice = None, alloc_partials = True):
         """Launch geometry for one tile config: grid, kv split count, partial buffers and the
         kernel argument list (the probe compiles with exactly the launch's arguments). A staging
-        slice overrides the cache tensors, block table, kv offset, resume flag and split count,
+        slice overrides the cache tensors, block table, kv offset and split count,
         and reuses the shared fp32 accumulator."""
         block_m, block_n, num_warps, num_stages = cfg
-        s = slice or _StagingSlice(k_cache, v_cache, block_table, 0, 0, None, None, None)
-        kc_, vc_, bt_, kv_offset, resume, force_splits, part_o, part_ml = s
+        s = slice or _StagingSlice(k_cache, v_cache, block_table, 0, None, None, None)
+        kc_, vc_, bt_, kv_offset, force_splits, part_o, part_ml = s
         num_pages_ = bt_.shape[1]
         q_blocks = triton.cdiv(q_len, block_m)
         programs = q_blocks * bsz * n_q_heads
@@ -3582,14 +3578,14 @@ def paged_attn_triton_prefill(
         # partial buffer, or a paged cache past 2^31 elements); common geometries keep pure int32 codegen
         wide_index = max(
             bsz * q_len * n_q_heads * head_dim,
-            q_blocks * bsz * n_q_heads * splits * block_m * hd_pad,
+            programs * (splits + 1) * block_m * hd_pad,
             0 if new_kv_mode == 2 else max(kc_.numel(), vc_.numel()),
         ) >= 1 << 31
         args = (
             q, kc_, vc_, bt_, cache_seqlens, out,
             partial_o, partial_ml, k_scales, v_scales, h32,
             k_new if new_kv_mode else q, v_new if new_kv_mode else q, sinks, rel,
-            splits, resume, is_split, new_kv_mode, qck, qcv,
+            splits, is_split, new_kv_mode, qck, qcv,
             q_len, kv_append_len, kv_offset, n_q_heads, n_kv_heads,
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
@@ -3607,32 +3603,21 @@ def paged_attn_triton_prefill(
                     window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
-            if staging_slices is None:
-                launches = (None,)
-            else:
-                # Sliced staging launches the split form whatever the split count, and from the second slice
-                # on its resume form, which reloads the running accumulator: its own footprint (the reload of
-                # a BLOCK_M x HD_PAD fp32 tile goes through shared memory on some backends)
+            slice = None
+            if staging_slices is not None:
+                # Sliced staging launches the split form whatever the split count
                 kd_, vd_, w_ = staging_slices[4], staging_slices[5], staging_slices[7]
                 id_bt = _get_identity_bt(q.device, bsz * w_).view(bsz, w_)
                 dummy = _get_dummy_f32(q.device)
-                splits = kv_splits(cfg[0], w_)
-                launches = tuple(
-                    _StagingSlice(kd_, vd_, id_bt, resume * w_ * page_size, resume, splits, dummy, dummy)
-                    for resume in (0, 1)
-                )
-            need = 0
-            for s in launches:
-                _, args, nw, ns, *_ = prepare(cfg, slice = s, alloc_partials = False)
-                need = max(need, shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns))
-            return need
+                slice = _StagingSlice(kd_, vd_, id_bt, 0, kv_splits(cfg[0], w_), dummy, dummy)
+            _, args, nw, ns, *_ = prepare(cfg, slice = slice, alloc_partials = False)
+            return shared_bytes(_paged_attn_prefill_kernel, args, num_warps = nw, num_stages = ns)
         cfg = pick_config(q.device, "paged_attn_prefill", pick_key, candidates, probe)
 
         if staging_slices is not None:
             # Bounded staging: dequantize and attend one block-table slice at a time into the
-            # fixed scratch, accumulating the softmax state across slices in the shared fp32
-            # partials, then normalise once. The kv splits stay: each split's partial carries the
-            # running state of that split across slices, and the combine merges the splits
+            # fixed scratch. After each one the combine pass merges its splits with the softmax state of
+            # the slices before it, and normalises after the last
             sk_cache, sk_scales, sv_cache, sv_scales, kd_, vd_, sbt, w, npps = staging_slices
 
             # sm_75 fa75 sub-path: fa75 writes the unnormalized (o, m, l) of a slice, so the same
@@ -3679,13 +3664,10 @@ def paged_attn_triton_prefill(
             block_m = cfg[0]
             q_blocks = triton.cdiv(q_len, block_m)
             programs = q_blocks * bsz * n_q_heads
-            # The kv split count of a full-width slice, kept for every slice: split s of slice i
-            # resumes from split s of slice i-1 (the partial slot carries the split index), and the
-            # combine merges the splits once at the end, so slicing costs no grid parallelism
             slice_splits = kv_splits(block_m, w)
-            part_o = torch.empty(programs * slice_splits * block_m * hd_pad, dtype = torch.float32, device = q.device)
-            part_ml = torch.empty(programs * slice_splits * block_m * 2, dtype = torch.float32, device = q.device)
-            wide_index = False
+            rows = programs * (slice_splits + 1) * block_m
+            part_o = torch.empty(rows * hd_pad, dtype = torch.float32, device = q.device)
+            part_ml = torch.empty(rows * 2, dtype = torch.float32, device = q.device)
             for p0 in range(0, npps, w):
                 pw = min(w, npps - p0)
                 ext.dequant_cache_paged_window(
@@ -3694,14 +3676,15 @@ def paged_attn_triton_prefill(
                 )
                 id_bt = _get_identity_bt(q.device, bsz * pw).view(bsz, pw)
                 grid, args, num_warps, num_stages, _, _, _, _, _, wide_index = prepare(
-                    cfg, slice = _StagingSlice(kd_, vd_, id_bt, p0 * page_size, int(p0 > 0), slice_splits, part_o, part_ml),
+                    cfg, slice = _StagingSlice(kd_, vd_, id_bt, p0 * page_size, slice_splits, part_o, part_ml),
                 )
                 _paged_attn_prefill_kernel[grid](*args, num_warps = num_warps, num_stages = num_stages)
-            _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
-                part_o, part_ml, out, h32, sinks,
-                slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
-                num_warps = 8, num_stages = 1,
-            )
+                _paged_attn_prefill_combine_kernel[(q_blocks, bsz * n_q_heads)](
+                    part_o, part_ml, out, h32, sinks,
+                    slice_splits, qcv, has_sinks, q_len, n_q_heads, head_dim, hd_pad, wide_index, block_m, sink_rows,
+                    int(p0 > 0), int(p0 + w >= npps),
+                    num_warps = 8, num_stages = 1,
+                )
             return out
 
         grid, args, num_warps, num_stages, q_blocks, num_splits, partial_o, partial_ml, block_m, wide_index = prepare(cfg)
