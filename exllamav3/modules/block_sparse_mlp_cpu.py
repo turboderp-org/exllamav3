@@ -59,7 +59,7 @@ def _expert_stats_path(config, num_experts):
     import hashlib
     key = hashlib.sha1(f"{os.path.abspath(config.directory)}|{num_experts}".encode()).hexdigest()[:16]
     root = EXPERT_STATS_DIR
-    if root is None:
+    if not root:
         cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         root = os.path.join(cache, "exllamav3", "expert_stats")
     return os.path.join(root, key + ".json")
@@ -104,12 +104,29 @@ def save_expert_stats(infer_params):
         layers = _expert_stats_load(config, E)
         layers.update(counted)
         path = _expert_stats_path(config, E)
+        parent = os.path.dirname(path)
         try:
-            os.makedirs(os.path.dirname(path), exist_ok = True)
-            fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path), suffix = ".tmp")
-            with os.fdopen(fd, "w") as f:
-                json.dump({"model_dir": os.path.abspath(config.directory), "layers": layers}, f)
-            os.replace(tmp, path)
+            if parent:
+                os.makedirs(parent, exist_ok = True)
+            fd, tmp = tempfile.mkstemp(dir = parent or None, suffix = ".tmp")
+            f = None
+            try:
+                f = os.fdopen(fd, "w")
+                with f:
+                    json.dump({"model_dir": os.path.abspath(config.directory), "layers": layers}, f)
+                os.replace(tmp, path)
+                tmp = None
+            finally:
+                if f is None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
         except OSError as e:
             print(f" !! expert stats not saved ({path}): {e}")
 
