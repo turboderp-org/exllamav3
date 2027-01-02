@@ -33,6 +33,20 @@ void reconstruct_had_slice
     int64_t n_offset
 );
 
+#if defined(USE_ROCM)
+void reconstruct_had_slice_t
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    at::Tensor suh,
+    at::Tensor svh,
+    float K,
+    bool mcg,
+    bool mul1,
+    int64_t n_offset
+);
+#endif
+
 void reconstruct_had_batch
 (
     at::Tensor unpacked,
