@@ -527,16 +527,15 @@ reconstructed weight matrix fits inside ~60% of L2 cache (ROCm: `64` INT8 / `96`
 Override the path of the on-disk autotune cache for the cooperative GEMM kernels (kernel shape
 selection results, persisted across runs).
 
-### `EXL3_RDNA3_GEMM` (ROCm; default: `1` on gfx11, `0` on gfx12)
+### `EXL3_RDNA3_GEMM` (ROCm; default: `1` on gfx11 and gfx12)
 
-On RDNA3 (`gfx11`), the EXL3 matmul for small `m` up to the reconstruct threshold runs on a
-hipRTC-compiled split-K kernel (`rocm/quant/exl3_rdna3.cpp`, `rtc_kernels/exl3_rdna3.cuh`,
-adapted from PR #547 / `exllamav3-rocm`) ahead of the RDNA GEMVs and the cooperative GEMM:
-the input transform runs once per matmul, each block owns 128 output columns of up to 16 rows
-and a k-range sized to fill one residency wave, `mul1` at 2–6 bits decodes raw byte sums with
-the codebook's affine map folded into the epilogue, and products accumulate in fp32. `0`
-restores the generic RDNA paths on `gfx11`; `1` also opts in on RDNA4 (`gfx12`) for
-benchmarking/testing; other architectures never take it.
+On RDNA3 (`gfx11`) and RDNA4 (`gfx12`), the EXL3 matmul for small `m` up to the reconstruct
+threshold runs on a hipRTC-compiled split-K kernel (`rocm/quant/exl3_rdna3.cpp`,
+`rtc_kernels/exl3_rdna3.cuh`, adapted from PR #547 / `exllamav3-rocm`) ahead of the RDNA GEMVs and
+the cooperative GEMM: the input transform runs once per matmul, each block owns 128 output columns
+of up to 16 rows and a k-range sized to fill one residency wave, `mul1` at 2–6 bits decodes raw
+byte sums with the codebook's affine map folded into the epilogue, and products accumulate in fp32.
+`0` disables it and restores the generic RDNA paths; other architectures never take it.
 
 ### `EXL3_RDNA_OCC_MAX` (ROCm; default: `1`)
 

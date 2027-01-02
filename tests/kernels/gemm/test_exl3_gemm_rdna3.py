@@ -1,5 +1,5 @@
 """
-ext.exl3_gemm on gfx11 through the RDNA3 split-K matmul (rocm/quant/exl3_rdna3.cpp,
+ext.exl3_gemm on gfx11/gfx12 through the RDNA3/RDNA4 split-K matmul (rocm/quant/exl3_rdna3.cpp,
 rtc_kernels/exl3_rdna3.cuh), which exl3_gemm takes ahead of every other path (return code 94)
 for any m: every bitrate and codebook, every rows-per-pass instance (m = 1..16 and multi-chunk
 tail above), k-splits from none to many, fp16 and fp32 output, and a k large enough that the
@@ -8,7 +8,6 @@ rows go through the transformed-input workspace in several passes.
 Reference: testlib.exl3.linear_ref (fp32 product with the reconstructed weight).
 """
 
-import os
 import pytest
 import torch
 
@@ -23,11 +22,9 @@ RDNA3_PATH = 94
 @pytest.fixture(autouse = True)
 def _rdna_gate(device):
     arch = torch.cuda.get_device_properties(device).gcnArchName
-    if arch.startswith("gfx11"):
+    if arch.startswith("gfx11") or arch.startswith("gfx12"):
         return
-    if arch.startswith("gfx12") and os.environ.get("EXL3_RDNA3_GEMM", "0") == "1":
-        return
-    pytest.skip("RDNA3 (gfx11), or RDNA4 (gfx12) with EXL3_RDNA3_GEMM=1")
+    pytest.skip("RDNA3 (gfx11) or RDNA4 (gfx12) only")
 
 
 def _gemm(A, w, codebook, c_dtype = torch.half):

@@ -1,11 +1,10 @@
 #pragma once
 
-// EXL3 split-K small-m matmul for AMD RDNA3 (gfx11, wave32), compiled via hipRTC
+// EXL3 split-K small-m matmul for AMD RDNA3/RDNA4 (gfx11/gfx12, wave32), compiled via hipRTC
 // from rtc_kernels/exl3_rdna3.cuh. Adapted from PR #547 / exllamav3-rocm (MIT).
 //
-// Dispatched by exl3_gemm ahead of the RDNA GEMVs on gfx11 by default (return code 94).
-// EXL3_RDNA3_GEMM=0 disables it; EXL3_RDNA3_GEMM=1 also opts in on RDNA4 (gfx12) for testing.
-// Other architectures never take it.
+// Dispatched by exl3_gemm ahead of the RDNA GEMVs on gfx11 and gfx12 by default (return code 94).
+// EXL3_RDNA3_GEMM=0 disables it. Other architectures never take it.
 
 #include <cstdint>
 #include <cuda_runtime.h>
