@@ -192,3 +192,58 @@ void paged_kv_cache_update
     void* args[] = { &k_p, &v_p, &kc_p, &vc_p, &bt_p, &sl_p, &B, &S, &H, &D, &max_blocks_per_seq, &total_vecs };
     kern->launch(grid, 1, 1, args, stream);
 }
+
+void paged_kv_compact
+(
+    at::Tensor& k_cache,
+    at::Tensor& v_cache,
+    const at::Tensor& block_table,
+    int64_t base_pos,
+    const at::Tensor& src_indices
+)
+{
+    const Exl3DeviceGuard device_guard(k_cache.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(k_cache.is_contiguous() && block_table.is_contiguous() && src_indices.is_contiguous(),
+                "paged_kv_compact: tensors must be contiguous");
+    TORCH_CHECK(k_cache.dim() >= 2, "paged_kv_compact: k_cache must have at least 2 dims (pages, page_size, ...)");
+    TORCH_CHECK_DTYPE(block_table, kInt);
+    TORCH_CHECK_DTYPE(src_indices, kInt);
+
+    int L = (int) src_indices.numel();
+    if (L == 0) return;
+
+    int page_size = (int) k_cache.size(1);
+    int64_t row_elems = 1;
+    for (int d = 2; d < k_cache.dim(); ++d) row_elems *= k_cache.size(d);
+    int64_t row_bytes = row_elems * k_cache.element_size();
+    TORCH_CHECK(row_bytes % 4 == 0, "paged_kv_compact: row byte size must be a multiple of 4");
+    int64_t row_u32 = row_bytes / 4;
+
+    uint32_t* v_ptr = nullptr;
+    if (v_cache.defined() && v_cache.numel() > 0)
+    {
+        TORCH_CHECK(v_cache.is_contiguous() && v_cache.sizes() == k_cache.sizes() && v_cache.dtype() == k_cache.dtype(),
+                    "paged_kv_compact: v_cache must match k_cache");
+        v_ptr = (uint32_t*) v_cache.data_ptr();
+    }
+
+    auto kern = rtc_get_or_compile(
+        k_cache.get_device(),
+        "gen_paged_kv_compact",
+        {"rtc_kernels/gen_misc.cuh"},
+        "paged_kv_compact_rtc",
+        {{"KERNEL_KIND", "13"}},
+        {},
+        KV_THREADS, 1, 1,
+        0
+    );
+
+    uint32_t* k_ptr = (uint32_t*) k_cache.data_ptr();
+    const int32_t* bt_ptr = (const int32_t*) block_table.data_ptr();
+    const int32_t* src_ptr = (const int32_t*) src_indices.data_ptr();
+    int bt_len = (int) block_table.numel();
+    void* args[] = { &k_ptr, &v_ptr, &bt_ptr, &src_ptr, &base_pos, &L, &page_size, &row_u32, &bt_len };
+    kern->launch((int) CEIL_DIVIDE(row_u32, (int64_t) KV_THREADS), 1, 1, args, stream);
+}

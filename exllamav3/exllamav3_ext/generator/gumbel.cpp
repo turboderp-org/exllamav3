@@ -3,6 +3,7 @@
 
 #include "gumbel.cuh"
 #include "../gpu_guard.h"
+#include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cstdint>
 #include "../util.h"
@@ -114,4 +115,46 @@ void gumbel_noise_log
     float* out_p = (float*) logits.data_ptr();
     void* args[] = { &in_p, &out_p, &size, &random };
     k->launch(CEIL_DIVIDE(size, GN_THREADS), 1, 1, args, stream);
+}
+
+at::Tensor curand_tape_uniforms
+(
+    const at::Tensor& rand_u32,
+    const at::Tensor& token_ids
+)
+{
+    const Exl3DeviceGuard device_guard(token_ids.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(rand_u32.is_cuda() && token_ids.is_cuda(), "curand_tape_uniforms: inputs must be CUDA tensors");
+    TORCH_CHECK_DTYPE(rand_u32, kLong);
+    TORCH_CHECK_DTYPE(token_ids, kLong);
+    TORCH_CHECK(rand_u32.dim() == 1 && token_ids.dim() == 2 && rand_u32.size(0) == token_ids.size(0),
+                "curand_tape_uniforms: expected rand_u32 (P,) and token_ids (P, K)");
+
+    auto r_cont = rand_u32.contiguous();
+    auto t_cont = token_ids.contiguous();
+    int P = (int) t_cont.size(0);
+    int K = (int) t_cont.size(1);
+    auto out = at::empty({P, K}, token_ids.options().dtype(at::kFloat));
+    int total = P * K;
+    if (total == 0) return out;
+
+    auto k = rtc_get_or_compile(
+        token_ids.get_device(),
+        "gen_curand_tape_uniforms",
+        {"rtc_kernels/gen_misc.cuh"},
+        "curand_tape_uniforms_rtc",
+        {{"KERNEL_KIND", "14"}},
+        {},
+        GN_THREADS, 1, 1,
+        0
+    );
+
+    const int64_t* r_ptr = (const int64_t*) r_cont.data_ptr();
+    const int64_t* t_ptr = (const int64_t*) t_cont.data_ptr();
+    float* out_ptr = (float*) out.data_ptr();
+    void* args[] = { &r_ptr, &t_ptr, &out_ptr, &P, &K };
+    k->launch(CEIL_DIVIDE(total, GN_THREADS), 1, 1, args, stream);
+    return out;
 }

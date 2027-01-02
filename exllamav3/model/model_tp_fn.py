@@ -259,6 +259,8 @@ def mp_model_forward(
         "cache_seqlens",
         "positions",
         "position_ids",
+        "tree_mask",
+        "pos_offsets",
         "recurrent_slots",
         "recurrent_slots_scan",
         "recurrent_slots_scan_in",
@@ -530,6 +532,52 @@ def mp_cache_page_copy(
     for idx, module in enumerate(kv_modules):
         for cache_layer in module.tp_cache_lookup.get(cache_id, ()):
             cache_layer.copy_page(cache_layer, from_page, to_page, num_tokens)
+
+
+def mp_cache_tree_compact(
+    local_context: dict,
+    cache_id: int,
+    block_list: list[int],
+    base_kv_pos: int,
+    accepted_nodes: list[int],
+    swa_slot: int | None,
+    swa_base: int,
+):
+    """Compact non-contiguous accepted tree KV rows across all TP ranks."""
+    from ..cache import CacheLayer_fp16, CacheLayer_quant
+    from ..cache.recurrent import mp_recurrent_layers
+    from ..ext import exllamav3_ext as ext
+    dev = local_context["device"]
+    n_acc = len(accepted_nodes)
+    n_bt = len(block_list)
+    bufs = local_context.get("_tree_compact_bufs")
+    if bufs is None or bufs[0].shape[0] < n_acc or bufs[1].shape[0] < n_bt:
+        src_buf = torch.empty((max(n_acc, 32),), dtype = torch.int32, device = dev)
+        bt_buf = torch.empty((max(n_bt, 64),), dtype = torch.int32, device = dev)
+        zbt = torch.zeros(1, dtype = torch.int32, device = dev)
+        bufs = (src_buf, bt_buf, zbt)
+        local_context["_tree_compact_bufs"] = bufs
+    src_buf, bt_buf, zbt = bufs
+    src = src_buf[:n_acc]
+    src.copy_(torch.tensor(accepted_nodes, dtype = torch.int32), non_blocking = True)
+    bt = bt_buf[:n_bt]
+    bt.copy_(torch.tensor(block_list, dtype = torch.int32), non_blocking = True)
+    for module in local_context["kv_modules"]:
+        for layer in module.tp_cache_lookup.get(cache_id, ()):
+            if isinstance(layer, CacheLayer_fp16) and layer.k is not None:
+                ext.paged_kv_compact(layer.k, layer.v, bt, base_kv_pos, src)
+            elif isinstance(layer, CacheLayer_quant) and layer.qk is not None:
+                ext.paged_kv_compact(layer.qk, layer.qv, bt, base_kv_pos, src)
+                ext.paged_kv_compact(layer.sk, layer.sv, bt, base_kv_pos, src)
+    if swa_slot is not None:
+        for rsl in mp_recurrent_layers(local_context, cache_id):
+            k_states, v_states = rsl.get_state_tensors()
+            if k_states is not None:
+                ext.paged_kv_compact(
+                    k_states[swa_slot : swa_slot + 1],
+                    v_states[swa_slot : swa_slot + 1],
+                    zbt, swa_base, src,
+                )
 
 
 def mp_rotate_cache_pages(

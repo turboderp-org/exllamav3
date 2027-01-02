@@ -346,6 +346,23 @@ class Model_TPMixin:
             self.tp_worker_result(device)
 
 
+    def tp_cache_tree_compact(
+        self,
+        cache_id: int,
+        block_list: list[int],
+        base_kv_pos: int,
+        accepted_nodes: list[int],
+        swa_slot: int | None,
+        swa_base: int,
+    ):
+        for device in self.active_devices:
+            self.tp_worker_dispatch(device, mp_cache_tree_compact, (
+                cache_id, block_list, base_kv_pos, accepted_nodes, swa_slot, swa_base
+            ))
+        for device in self.active_devices:
+            self.tp_worker_result(device)
+
+
     def tp_cpu_cache_init(self, cache_ids: list[int], max_slots: int = 0):
         """
         Size of one whole cache page across every rank, in bytes, allocating each rank's slot pool if max_slots
@@ -742,6 +759,8 @@ class Model_TPMixin:
             "cache_seqlens",
             "positions",
             "position_ids",
+            "tree_mask",
+            "pos_offsets",
             "recurrent_slots",
             "recurrent_slots_scan",
             "recurrent_slots_scan_in",
