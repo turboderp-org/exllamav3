@@ -102,7 +102,7 @@ void pg_gather_small
         &ctx_p, &device_mask, &this_device, &out_device,
         &data_ptr, &out_data_ptr, &all_offsets, &batch, &shbuf_ptr, &send_size, &abort_p
     };
-    k->launch_cooperative(1, 1, 1, args, stream);
+    k->launch(1, 1, 1, args, stream);
 }
 
 void pg_gather
@@ -168,5 +168,9 @@ void pg_gather
         &ctx_p, &device_mask, &this_device, &out_device,
         &data_ptr, &out_data_ptr, &all_offsets, &batch, &shbuf_ptr, &send_size, &shbuf_sz, &abort_p, &barrier_p
     };
+#if defined(USE_ROCM)
+    k->launch(num_blocks, 1, 1, args, stream);
+#else
     k->launch_cooperative(num_blocks, 1, 1, args, stream);
+#endif
 }
