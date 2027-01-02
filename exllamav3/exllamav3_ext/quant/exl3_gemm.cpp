@@ -624,8 +624,13 @@ int exl3_gemm_gr
     );
     if (!kernel) return 0;
 
-    kernel->set_max_dynamic_smem((size_t) smem_max);
-    kernel->launch_cooperative(num_sms, 1, 1, kernelArgs, stream, smem_max);
+#if defined(USE_ROCM)
+    int launch_smem = smem_max;
+#else
+    int launch_smem = kernel->shared_bytes;
+#endif
+    kernel->set_max_dynamic_smem((size_t) launch_smem);
+    kernel->launch_cooperative(num_sms, 1, 1, kernelArgs, stream, launch_smem);
     add_graph_args(kernel->handle());
 
     return shape_idx;
@@ -1242,6 +1247,9 @@ int exl3_mgemm_gr
                 int max_slices = MAX(size_k / tilesize_k * size_n / tilesize_n, 1);
                 int max_candidate_sms = MAX(MIN(max_slices, total_sms), 1);
 
+#if !defined(USE_ROCM)
+                int cand_smem = candidate_kernel->shared_bytes;
+#endif
                 candidates.push_back
                 ({
                     (void*) candidate_kernel,
@@ -1251,7 +1259,11 @@ int exl3_mgemm_gr
                     total_sms,
                     candidate_shape_idx,
                     size_n / tilesize_n,
+#if defined(USE_ROCM)
                     -1,
+#else
+                    cand_smem,
+#endif
                     false,
                     0,
                     0,
@@ -1301,8 +1313,13 @@ int exl3_mgemm_gr
     if (num_sms <= total_sms && tiles / num_sms > 48) num_sms = MIN(total_sms, num_sms * 2);
     concurrency = MIN(total_sms / num_sms, bszm);
 
-    kernel->set_max_dynamic_smem((size_t) smem_max);
-    kernel->launch_cooperative(num_sms, 1, concurrency, kernelArgs, stream, smem_max);
+#if defined(USE_ROCM)
+    int launch_smem = smem_max;
+#else
+    int launch_smem = kernel->shared_bytes;
+#endif
+    kernel->set_max_dynamic_smem((size_t) launch_smem);
+    kernel->launch_cooperative(num_sms, 1, concurrency, kernelArgs, stream, launch_smem);
     add_graph_args(kernel->handle());
 
     return shape_idx;
