@@ -7,8 +7,8 @@
 //   KERNEL_KIND == 5:  scan_replay_rtc                     (K_MAX_HEAD_DIM, K_V_SPLIT, K_MAMBA2, K_STATE_HALF)
 //   KERNEL_KIND == 6:  scan_replay_128_rtc                 (K_V_SPLIT, K_CHANNELWISE, K_STATE_HALF)
 //   KERNEL_KIND == 7:  mamba2_fused_op_rtc
-//   KERNEL_KIND == 8:  conv1d_update_rtc                   (K_ACT, K_HISTORY, K_INCREMENTAL, K_TX, K_TS, K_TW, K_TO, K_TOKEN_MAJOR, K_DYN)
-//   KERNEL_KIND == 9:  conv1d_settle_runs_rtc              (K_TX, K_TO, K_DYN, K_STACK)
+//   KERNEL_KIND == 8:  conv1d_update_rtc                   (K_CONV, K_ACT, K_HISTORY, K_INCREMENTAL, K_TX, K_TS, K_TW, K_TO, K_TOKEN_MAJOR, K_DYN)
+//   KERNEL_KIND == 9:  conv1d_settle_runs_rtc              (K_CONV, K_TX, K_TO, K_DYN, K_STACK)
 //   KERNEL_KIND == 10: gated_delta_net_fused_op_3_rtc      (K_ALOG_BF16)
 //   KERNEL_KIND == 11: gdn_ba_gemv_rtc
 //   KERNEL_KIND == 12: gdn_ba_gemv_rows_rtc                (K_ROWS)
@@ -1000,6 +1000,9 @@ RTC_INLINE void conv1d_st(void* ptr, u64 idx, float v)
 #ifndef K_TO
 #define K_TO 0
 #endif
+#ifndef K_CONV
+#define K_CONV 4
+#endif
 #ifndef K_TOKEN_MAJOR
 #define K_TOKEN_MAJOR 0
 #endif
@@ -1026,6 +1029,9 @@ void conv1d_update_rtc
     const int dyn_group
 )
 {
+    (void) K;
+    constexpr int KW = K_CONV;
+    constexpr int KW_ARR = KW > 0 ? KW : 1;
     constexpr bool ACT = (K_ACT != 0);
     constexpr bool HISTORY = (K_HISTORY != 0);
     constexpr bool INCREMENTAL = (K_INCREMENTAL != 0);
@@ -1048,64 +1054,74 @@ void conv1d_update_rtc
             return conv1d_ld<K_TX>(x, ((u64) b * (u64) dim + (u64) d) * (u64) seqlen + (u64) s);
     };
 
-    float w[CONV1D_MAX_K];
-    RTC_UNROLL
-    for (int k = 0; k < CONV1D_MAX_K; ++k)
-        if (k < K) w[k] = conv1d_ld<K_TW>(weight, (u64) d * (u64) K + (u64) k);
+    float w[KW_ARR];
+    if constexpr (KW > 0)
+    {
+        RTC_UNROLL
+        for (int k = 0; k < KW; ++k)
+            w[k] = conv1d_ld<K_TW>(weight, (u64) d * (u64) KW + (u64) k);
+    }
 
     const float bias_d = bias ? conv1d_ld<K_TW>(bias, (u64) d) : 0.0f;
 
-    float old_state[CONV1D_MAX_K];
-    float win[CONV1D_MAX_K];
-    const int win_off = INCREMENTAL ? state_size - K : 0;
-    RTC_UNROLL
-    for (int k = 0; k < CONV1D_MAX_K; ++k)
-        if (k < K) old_state[k] = conv1d_ld<K_TS>(state_d_raw, (u64) (win_off + k));
-    RTC_UNROLL
-    for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
-        if (k < K - 1) win[k] = old_state[k + 1];
+    float win[KW_ARR];
+    if constexpr (KW > 0)
+    {
+        const int win_off = INCREMENTAL ? state_size - KW : 0;
+        RTC_UNROLL
+        for (int k = 0; k < KW; ++k)
+            win[k] = conv1d_ld<K_TS>(state_d_raw, (u64) (win_off + k));
+    }
 
-    const int last = K > 0 ? K - 1 : 0;
+    float old_state[(HISTORY && !INCREMENTAL && KW > 0) ? KW : 1];
+    if constexpr (HISTORY && !INCREMENTAL && KW > 0)
+    {
+        RTC_UNROLL
+        for (int k = 0; k < KW; ++k)
+            old_state[k] = win[k];
+    }
+
     for (int s = 0; s < seqlen; ++s)
     {
-        win[last] = x_in(s);
+        if constexpr (KW > 0)
+        {
+            RTC_UNROLL
+            for (int k = 0; k < KW - 1; ++k)
+                win[k] = win[k + 1];
+            win[KW - 1] = x_in(s);
+        }
 
         float acc = bias_d;
-        if constexpr (DYN)
+        if constexpr (KW > 0)
         {
-            const float* dyn_s = dyn + (((u64) b * (u64) seqlen + (u64) s) * (u64) (dim / dyn_group) + (u64) (d / dyn_group)) * (u64) K;
-            RTC_UNROLL
-            for (int k = 0; k < CONV1D_MAX_K; ++k)
-                if (k < K) acc = fmaf(w[k] + dyn_s[K - 1 - k], win[k], acc);
-        }
-        else
-        {
-            RTC_UNROLL
-            for (int k = 0; k < CONV1D_MAX_K; ++k)
-                if (k < K) acc = fmaf(w[k], win[k], acc);
+            if constexpr (DYN)
+            {
+                const float* dyn_s = dyn + (((u64) b * (u64) seqlen + (u64) s) * (u64) (dim / dyn_group) + (u64) (d / dyn_group)) * (u64) KW;
+                RTC_UNROLL
+                for (int k = 0; k < KW; ++k)
+                    acc = fmaf(w[k] + dyn_s[KW - 1 - k], win[k], acc);
+            }
+            else
+            {
+                RTC_UNROLL
+                for (int k = 0; k < KW; ++k)
+                    acc = fmaf(w[k], win[k], acc);
+            }
         }
 
         if constexpr (ACT)
             acc *= gdn_sigmoid_fast_exp(acc);
 
         conv1d_st<K_TO>(out, ((u64) b * (u64) seqlen + (u64) s) * (u64) dim + (u64) d, acc);
-
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
-            if (k < K - 1) win[k] = win[k + 1];
     }
 
     if constexpr (!HISTORY)
     {
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K; ++k)
+        if constexpr (KW > 0)
         {
-            if (k < K)
-            {
-                const int src_t = seqlen + k;
-                const float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
-                conv1d_st<K_TS>(state_d_raw, (u64) k, v);
-            }
+            RTC_UNROLL
+            for (int k = 0; k < KW; ++k)
+                conv1d_st<K_TS>(state_d_raw, (u64) k, win[k]);
         }
     }
     else if constexpr (INCREMENTAL)
@@ -1118,14 +1134,32 @@ void conv1d_update_rtc
     }
     else
     {
-        const int total = K + seqlen;
+        const int total = KW + seqlen;
         const int write_size = state_size < total ? state_size : total;
         const int dst_start = state_size - write_size;
         const int src_start = total - write_size;
         for (int j = 0; j < write_size; ++j)
         {
             const int src_t = src_start + j;
-            const float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+            float v;
+            if constexpr (KW > 0)
+            {
+                if (src_t < KW)
+                {
+                    v = old_state[0];
+                    RTC_UNROLL
+                    for (int c = 1; c < KW; ++c)
+                        if (src_t == c) v = old_state[c];
+                }
+                else
+                {
+                    v = x_in(src_t - KW);
+                }
+            }
+            else
+            {
+                v = x_in(src_t);
+            }
             conv1d_st<K_TS>(state_d_raw, (u64) (dst_start + j), v);
         }
     }
@@ -1133,6 +1167,9 @@ void conv1d_update_rtc
 
 #else // KERNEL_KIND == 9
 
+#ifndef K_CONV
+#define K_CONV 4
+#endif
 #ifndef K_TX
 #define K_TX 1
 #endif
@@ -1166,6 +1203,9 @@ void conv1d_settle_runs_rtc
     const int push_slot
 )
 {
+    (void) K;
+    constexpr int KW = K_CONV;
+    constexpr int KW_ARR = KW > 0 ? KW : 1;
     constexpr bool DYN = (K_DYN != 0);
     constexpr bool STACK = (K_STACK != 0);
 
@@ -1180,50 +1220,59 @@ void conv1d_settle_runs_rtc
         return conv1d_ld<K_TX>(x, ((u64) b * (u64) seqlen + (u64) s) * (u64) dim + (u64) d);
     };
 
-    float w[CONV1D_MAX_K];
-    RTC_UNROLL
-    for (int k = 0; k < CONV1D_MAX_K; ++k)
-        if (k < K) w[k] = weight[(u64) d * (u64) K + (u64) k];
+    float w[KW_ARR];
+    if constexpr (KW > 0)
+    {
+        RTC_UNROLL
+        for (int k = 0; k < KW; ++k)
+            w[k] = weight[(u64) d * (u64) KW + (u64) k];
+    }
 
-    float old_state[CONV1D_MAX_K];
-    float win[CONV1D_MAX_K];
+    float old_state[KW_ARR];
+    float win[KW_ARR];
     rtc_half* state_d = nullptr;
-    if (s0 == 0)
+    if constexpr (KW > 0)
     {
-        const int slot = slots ? slots[b] : b;
-        state_d = conv_state + ((u64) slot * (u64) state_dim + (u64) (state_off + d)) * (u64) state_size;
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K; ++k)
-            if (k < K) old_state[k] = rtc_h_to_f(state_d[k]);
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
-            if (k < K - 1) win[k] = old_state[k + 1];
-    }
-    else
-    {
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
-            if (k < K - 1) win[k] = x_in(s0 - (K - 1) + k);
-    }
-
-    const int last = K > 0 ? K - 1 : 0;
-    for (int s = s0; s < s1; ++s)
-    {
-        win[last] = x_in(s);
-
-        float acc = 0.0f;
-        if constexpr (DYN)
+        if (s0 == 0)
         {
-            const float* dyn_s = dyn + (((u64) b * (u64) seqlen + (u64) s) * (u64) (dim / dyn_group) + (u64) (d / dyn_group)) * (u64) K;
+            const int slot = slots ? slots[b] : b;
+            state_d = conv_state + ((u64) slot * (u64) state_dim + (u64) (state_off + d)) * (u64) state_size;
             RTC_UNROLL
-            for (int k = 0; k < CONV1D_MAX_K; ++k)
-                if (k < K) acc = fmaf(w[k] + dyn_s[K - 1 - k], win[k], acc);
+            for (int k = 0; k < KW; ++k)
+                old_state[k] = rtc_h_to_f(state_d[k]);
+            RTC_UNROLL
+            for (int k = 0; k < KW - 1; ++k)
+                win[k] = old_state[k + 1];
         }
         else
         {
             RTC_UNROLL
-            for (int k = 0; k < CONV1D_MAX_K; ++k)
-                if (k < K) acc = fmaf(w[k], win[k], acc);
+            for (int k = 0; k < KW - 1; ++k)
+                win[k] = x_in(s0 - (KW - 1) + k);
+        }
+    }
+
+    for (int s = s0; s < s1; ++s)
+    {
+        if constexpr (KW > 0)
+            win[KW - 1] = x_in(s);
+
+        float acc = 0.0f;
+        if constexpr (KW > 0)
+        {
+            if constexpr (DYN)
+            {
+                const float* dyn_s = dyn + (((u64) b * (u64) seqlen + (u64) s) * (u64) (dim / dyn_group) + (u64) (d / dyn_group)) * (u64) KW;
+                RTC_UNROLL
+                for (int k = 0; k < KW; ++k)
+                    acc = fmaf(w[k] + dyn_s[KW - 1 - k], win[k], acc);
+            }
+            else
+            {
+                RTC_UNROLL
+                for (int k = 0; k < KW; ++k)
+                    acc = fmaf(w[k], win[k], acc);
+            }
         }
 
         if constexpr (STACK)
@@ -1242,20 +1291,34 @@ void conv1d_settle_runs_rtc
             conv1d_st<K_TO>(out, ((u64) b * (u64) seqlen + (u64) s) * (u64) dim + (u64) d, acc);
         }
 
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K - 1; ++k)
-            if (k < K - 1) win[k] = win[k + 1];
+        if constexpr (KW > 0)
+        {
+            RTC_UNROLL
+            for (int k = 0; k < KW - 1; ++k)
+                win[k] = win[k + 1];
+        }
     }
 
-    if (s0 == 0)
+    if constexpr (KW > 0)
     {
-        RTC_UNROLL
-        for (int k = 0; k < CONV1D_MAX_K; ++k)
+        if (s0 == 0)
         {
-            if (k < K)
+            RTC_UNROLL
+            for (int k = 0; k < KW; ++k)
             {
                 const int src_t = seqlen + k;
-                const float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+                float v;
+                if (src_t < KW)
+                {
+                    v = old_state[0];
+                    RTC_UNROLL
+                    for (int c = 1; c < KW; ++c)
+                        if (src_t == c) v = old_state[c];
+                }
+                else
+                {
+                    v = x_in(src_t - KW);
+                }
                 state_d[k] = rtc_f_to_h(v);
             }
         }

@@ -128,7 +128,15 @@ void exl3_mgemm_rtc
     const int num_had_src
 )
 {
-    int bszm = RTC_MAX(bszm_in, bszm_out);
+    auto cur_bszm = [&]() -> int {
+        return min_index >= 0 ? bszm_sync : RTC_MAX(bszm_in, bszm_out);
+    };
+    auto cur_indices = [&]() -> const i64* {
+        return min_index >= 0 ? (const i64*) v_indices : (const i64*) B_indices;
+    };
+    auto cur_weights = [&]() -> const rtc_half* {
+        return (min_index >= 0 && B_weights) ? (const rtc_half*) v_weights : (const rtc_half*) B_weights;
+    };
 
 #if (!RTC_ROCM && (RTC_SM > 890)) || RTC_ROCM
     int* barrier_counters_sense = locks + RTC_BARRIER_LOCKS_OFFSET;
@@ -136,23 +144,24 @@ void exl3_mgemm_rtc
 
     if (min_index >= 0)
     {
+        int bszm_init = RTC_MAX(bszm_in, bszm_out);
         if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0)
         {
             if (num_tokens > 1)
             {
-                for (int i = 0; i < bszm; ++i)
+                for (int i = 0; i < bszm_init; ++i)
                 {
                     int idx = (int) B_indices[i];
                     bool keep = idx >= min_index && idx < max_index;
                     v_indices[i] = keep ? (i64) (idx - min_index) : -1;
                     if (B_weights) v_weights[i] = keep ? B_weights[i] : rtc_f_to_h(0.0f);
                 }
-                bszm_sync = bszm;
+                bszm_sync = bszm_init;
             }
             else
             {
                 int j = 0;
-                for (int i = 0; i < bszm; ++i)
+                for (int i = 0; i < bszm_init; ++i)
                 {
                     int idx = (int) B_indices[i];
                     if (idx >= min_index && idx < max_index)
@@ -163,15 +172,12 @@ void exl3_mgemm_rtc
                     }
                 }
                 bszm_sync = j;
-                for (; j < bszm; ++j)
+                for (; j < bszm_init; ++j)
                     v_indices[j] = -1;
             }
         }
         rtc_threadfence();
         RTC_EXL3_GRID_SYNC();
-        B_indices = v_indices;
-        if (B_weights) B_weights = v_weights;
-        bszm = bszm_sync;
     }
 
     if (had_src_list)
@@ -194,70 +200,97 @@ void exl3_mgemm_rtc
         RTC_EXL3_GRID_SYNC();
     }
 
-    for (int i = 0; i < bszm; i += gridDim.z)
+#if !RTC_ROCM
+    // Keep outer loop indices in shared memory on CUDA so they don't add live registers across
+    // exl3_gemm_kernel_inner_rtc (avoiding 8-48 B stack spills on 512-thread shapes). On ROCm,
+    // RDNA3 shapes can use the full 64 KiB LDS dynamically, so keep loop indices in registers.
+    __shared__ int sh_i;
+    __shared__ int sh_m_off;
+    if (threadIdx.x == 0) sh_i = 0;
+    __syncthreads();
+    while (sh_i < cur_bszm())
     {
-        int j = i + blockIdx.z;
-        int mat_index = -1;
-        const u16* B = nullptr;
-        if (j >= bszm) j = -1;
-        else
+        const int i_cur = sh_i;
+#else
+    for (int i_cur = 0; i_cur < cur_bszm(); i_cur += (int) gridDim.z)
+    {
+#endif
+        if (!had_src_list)
         {
-            mat_index = B_indices ? (int) B_indices[j] : j;
-            if (mat_index >= 0) B = B_list[mat_index];
+            int j = i_cur + (int) blockIdx.z;
+            const i64* idx_p = cur_indices();
+            int mat_index = (j < cur_bszm()) ? (idx_p ? (int) idx_p[j] : j) : -1;
+            const u16* B = mat_index >= 0 ? B_list[mat_index] : nullptr;
+            if (B)
+            {
+                int total_warps = size_m * size_k / 128;
+                int warps_grid = gridDim.x * blockDim.x / 32;
+                int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
+
+                const rtc_half* suh = suh_list[mat_index];
+                const rtc_half* A_ = bszm_in == 1 ? A : A + j * size_m * size_k;
+                rtc_half* A_had_ = A_had + j * size_m * size_k;
+
+                for (; this_warp < total_warps; this_warp += warps_grid)
+                    rtc_had_hf_r_128_inner<true, false>(
+                        A_ + this_warp * 128,
+                        A_had_ + this_warp * 128,
+                        suh + (this_warp * 128) % size_k,
+                        0.088388347648f
+                    );
+            }
         }
 
-        if (B && !had_src_list)
-        {
-            int total_warps = size_m * size_k / 128;
-            int warps_grid = gridDim.x * blockDim.x / 32;
-            int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
-
-            const rtc_half* suh = suh_list[mat_index];
-            const rtc_half* A_ = bszm_in == 1 ? A : A + j * size_m * size_k;
-            rtc_half* A_had_ = A_had + j * size_m * size_k;
-
-            for (; this_warp < total_warps; this_warp += warps_grid)
-                rtc_had_hf_r_128_inner<true, false>(
-                    A_ + this_warp * 128,
-                    A_had_ + this_warp * 128,
-                    suh + (this_warp * 128) % size_k,
-                    0.088388347648f
-                );
-        }
-
+#if !RTC_ROCM
+        if (threadIdx.x == 0) sh_m_off = 0;
+#endif
 #if (!RTC_ROCM && (RTC_SM > 890)) || RTC_ROCM
         rtc_group_barrier(blockIdx.z, gridDim.x, barrier_counters_sense);
 #else
         RTC_EXL3_GRID_SYNC();
 #endif
 
-        int n_j = (size_n_list && mat_index >= 0) ? size_n_list[mat_index] : size_n;
-        int n_stride_j = (n_stride_list && mat_index >= 0) ? n_stride_list[mat_index] : n_j;
-        int size_m_ = size_m;
-        rtc_half* A_ = A_had + ((had_src_list && mat_index >= 0) ? had_src_list[mat_index] : j) * size_m * size_k;
-        void* C_;
-        if (C_list && mat_index >= 0) C_ = C_list[mat_index];
-        else if constexpr (K_C_FP32 != 0) C_ = (void*) (((float*) C) + j * size_m * size_n);
-        else                              C_ = (void*) (((rtc_half*) C) + j * size_m * size_n);
-        void* C_base = C_;
-
-        while (size_m_ > 0)
+#if !RTC_ROCM
+        while (sh_m_off < size_m)
         {
+            int m_off = sh_m_off;
+            int j = sh_i + (int) blockIdx.z;
+#else
+        for (int m_off = 0; m_off < size_m; m_off += K_TM)
+        {
+            int j = i_cur + (int) blockIdx.z;
+#endif
+            const i64* idx_p = cur_indices();
+            int mat_index = (j < cur_bszm()) ? (idx_p ? (int) idx_p[j] : j) : -1;
+            const u16* B = mat_index >= 0 ? B_list[mat_index] : nullptr;
             if (B)
             {
+                int n_j = size_n_list ? size_n_list[mat_index] : size_n;
+                int n_stride_j = n_stride_list ? n_stride_list[mat_index] : n_j;
+                rtc_half* A_ = A_had + ((had_src_list ? had_src_list[mat_index] : j) * size_m + m_off) * size_k;
+                void* C_;
+                if (C_list)
+                {
+                    if constexpr (K_C_FP32 != 0) C_ = (void*) (((float*) C_list[mat_index]) + m_off * n_stride_j);
+                    else                         C_ = (void*) (((rtc_half*) C_list[mat_index]) + m_off * n_stride_j);
+                }
+                else
+                {
+                    if constexpr (K_C_FP32 != 0) C_ = (void*) (((float*) C) + j * size_m * size_n + m_off * n_stride_j);
+                    else                         C_ = (void*) (((rtc_half*) C) + j * size_m * size_n + m_off * n_stride_j);
+                }
                 int lock_offs = blockIdx.z * size_n / 128;
 
                 exl3_gemm_kernel_inner_rtc
                 <K_BITS, (K_HALF != 0), (K_C_FP32 != 0), K_CB, K_TM, K_TK, K_TN, K_SH_STAGES, K_FRAG_STAGES, false>
-                (A_, B, C_, RTC_MIN(size_m_, K_TM), size_k, n_j, locks + lock_offs, nullptr, n_stride_j
+                (A_, B, C_, RTC_MIN(size_m - m_off, K_TM), size_k, n_j, locks + lock_offs, nullptr, n_stride_j
                  RTC_EXL3_SLOT_ARGS(blockIdx.z * gridDim.x));
             }
 
-            A_ += K_TM * size_k;
-            if constexpr (K_C_FP32 != 0) C_ = (void*) (((float*) C_) + K_TM * n_stride_j);
-            else                         C_ = (void*) (((rtc_half*) C_) + K_TM * n_stride_j);
-            size_m_ -= K_TM;
-
+#if !RTC_ROCM
+            __syncthreads();
+            if (threadIdx.x == 0) sh_m_off += K_TM;
+#endif
 #if (!RTC_ROCM && (RTC_SM > 890)) || RTC_ROCM
             rtc_group_barrier(blockIdx.z, gridDim.x, barrier_counters_sense);
 #else
@@ -265,40 +298,60 @@ void exl3_mgemm_rtc
 #endif
         }
 
-        if (B)
         {
-            int total_warps = size_m * n_j / 128;
-            int warps_grid = gridDim.x * blockDim.x / 32;
-            int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
-
-            const rtc_half* svh = svh_list[mat_index];
-            float scale = 0.088388347648f;
-            if (B_weights) scale *= rtc_h_to_f(B_weights[j]);
-
-            C_ = C_base;
-
-            int cols = n_j / 128;
-            for (; this_warp < total_warps; this_warp += warps_grid)
+#if !RTC_ROCM
+            int j = sh_i + (int) blockIdx.z;
+#else
+            int j = i_cur + (int) blockIdx.z;
+#endif
+            const i64* idx_p = cur_indices();
+            int mat_index = (j < cur_bszm()) ? (idx_p ? (int) idx_p[j] : j) : -1;
+            if (mat_index >= 0 && B_list[mat_index])
             {
-                int row = this_warp / cols;
-                int col = this_warp - row * cols;
-                int offs = row * n_stride_j + col * 128;
-                if constexpr (K_C_FP32 != 0)
-                    rtc_had_ff_r_128_inner<false, true>(
-                        ((const float*) C_) + offs,
-                        ((float*) C_) + offs,
-                        svh + col * 128,
-                        scale
-                    );
-                else
-                    rtc_had_hf_r_128_inner<false, true>(
-                        ((const rtc_half*) C_) + offs,
-                        ((rtc_half*) C_) + offs,
-                        svh + col * 128,
-                        scale
-                    );
+                int n_j = size_n_list ? size_n_list[mat_index] : size_n;
+                int n_stride_j = n_stride_list ? n_stride_list[mat_index] : n_j;
+                int total_warps = size_m * n_j / 128;
+                int warps_grid = gridDim.x * blockDim.x / 32;
+                int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
+
+                const rtc_half* svh = svh_list[mat_index];
+                const rtc_half* w_p = cur_weights();
+                float scale = 0.088388347648f;
+                if (w_p) scale *= rtc_h_to_f(w_p[j]);
+
+                void* C_;
+                if (C_list) C_ = C_list[mat_index];
+                else if constexpr (K_C_FP32 != 0) C_ = (void*) (((float*) C) + j * size_m * size_n);
+                else                              C_ = (void*) (((rtc_half*) C) + j * size_m * size_n);
+
+                int cols = n_j / 128;
+                for (; this_warp < total_warps; this_warp += warps_grid)
+                {
+                    int row = this_warp / cols;
+                    int col = this_warp - row * cols;
+                    int offs = row * n_stride_j + col * 128;
+                    if constexpr (K_C_FP32 != 0)
+                        rtc_had_ff_r_128_inner<false, true>(
+                            ((const float*) C_) + offs,
+                            ((float*) C_) + offs,
+                            svh + col * 128,
+                            scale
+                        );
+                    else
+                        rtc_had_hf_r_128_inner<false, true>(
+                            ((const rtc_half*) C_) + offs,
+                            ((rtc_half*) C_) + offs,
+                            svh + col * 128,
+                            scale
+                        );
+                }
             }
         }
+#if !RTC_ROCM
+        __syncthreads();
+        if (threadIdx.x == 0) sh_i += (int) gridDim.z;
+        __syncthreads();
+#endif
     }
 
     if (B_weights)
@@ -310,7 +363,8 @@ void exl3_mgemm_rtc
         int warps_grid = gridDim.x * blockDim.x / 32;
         int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
         int this_lane = threadIdx.x % 32;
-        int stride = bszm / num_tokens;
+        int stride = cur_bszm() / num_tokens;
+        const i64* idx_p = cur_indices();
 
         for (; this_warp < total_warps; this_warp += warps_grid)
         {
@@ -323,7 +377,7 @@ void exl3_mgemm_rtc
                     float sum = 0.0f;
                     for (int j = 0; j < stride; ++j)
                     {
-                        if (!B_indices || B_indices[t * stride + j] >= 0)
+                        if (!idx_p || idx_p[t * stride + j] >= 0)
                             sum += *C___;
                         C___ += size_m * size_n;
                     }
@@ -335,7 +389,7 @@ void exl3_mgemm_rtc
                     float sum = 0.0f;
                     for (int j = 0; j < stride; ++j)
                     {
-                        if (!B_indices || B_indices[t * stride + j] >= 0)
+                        if (!idx_p || idx_p[t * stride + j] >= 0)
                             sum += rtc_h_to_f(*C___);
                         C___ += size_m * size_n;
                     }

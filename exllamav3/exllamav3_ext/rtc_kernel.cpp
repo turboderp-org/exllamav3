@@ -34,7 +34,9 @@ void init_rtc_kernel(RTCKernel& k, const void* image_data, size_t image_size)
         TORCH_CHECK(false, "CUDA driver error ", (int) fn_res, " (", msg, ") looking up kernel '", k.name, "'");
     }
 #if !defined(USE_ROCM)
-    if (k.shared_bytes > 48 * 1024)
+    // Opt into >48 KiB shared memory whenever dynamic smem approaches 48 KiB, since even a few
+    // bytes of static __shared__ plus 48 KiB dynamic exceeds the default 48 KiB limit.
+    if (k.shared_bytes > 47 * 1024)
         k.set_max_dynamic_smem((size_t) k.shared_bytes);
 #endif
 }

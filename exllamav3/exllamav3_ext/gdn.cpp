@@ -180,10 +180,11 @@ std::shared_ptr<RTCKernel> get_mamba2_fused_op_kernel(int device)
 }
 
 std::shared_ptr<RTCKernel> get_conv1d_update_kernel(
-    int device, bool act, bool history, bool incremental,
+    int device, int k_conv, bool act, bool history, bool incremental,
     int tx, int ts, int tw, int to, bool token_major, bool dyn)
 {
-    std::string key = "conv1d_upd_a" + std::string(act ? "1" : "0")
+    std::string key = "conv1d_upd_k" + std::to_string(k_conv)
+                    + "_a" + std::string(act ? "1" : "0")
                     + "_h" + (history ? "1" : "0")
                     + "_i" + (incremental ? "1" : "0")
                     + "_tx" + std::to_string(tx)
@@ -196,6 +197,7 @@ std::shared_ptr<RTCKernel> get_conv1d_update_kernel(
         device, key, {"rtc_kernels/gdn.cuh"}, "conv1d_update_rtc",
         {
             {"KERNEL_KIND", "8"},
+            {"K_CONV", std::to_string(k_conv)},
             {"K_ACT", act ? "1" : "0"},
             {"K_HISTORY", history ? "1" : "0"},
             {"K_INCREMENTAL", incremental ? "1" : "0"},
@@ -211,9 +213,10 @@ std::shared_ptr<RTCKernel> get_conv1d_update_kernel(
 }
 
 std::shared_ptr<RTCKernel> get_conv1d_settle_runs_kernel(
-    int device, int tx, int to, bool dyn, bool stack)
+    int device, int k_conv, int tx, int to, bool dyn, bool stack)
 {
-    std::string key = "conv1d_runs_tx" + std::to_string(tx)
+    std::string key = "conv1d_runs_k" + std::to_string(k_conv)
+                    + "_tx" + std::to_string(tx)
                     + "_to" + std::to_string(to)
                     + "_dy" + (dyn ? "1" : "0")
                     + "_st" + (stack ? "1" : "0");
@@ -221,6 +224,7 @@ std::shared_ptr<RTCKernel> get_conv1d_settle_runs_kernel(
         device, key, {"rtc_kernels/gdn.cuh"}, "conv1d_settle_runs_rtc",
         {
             {"KERNEL_KIND", "9"},
+            {"K_CONV", std::to_string(k_conv)},
             {"K_TX", std::to_string(tx)},
             {"K_TO", std::to_string(to)},
             {"K_DYN", dyn ? "1" : "0"},
@@ -976,7 +980,7 @@ void cuda_causal_conv1d_update_gr
     int state_size = (int) conv_state.size(2);
     int K = (int) weight.size(1);
 
-    TORCH_CHECK(K <= CONV1D_MAX_K, "conv kernel size exceeds CONV1D_MAX_K");
+    TORCH_CHECK(K >= 0 && K <= CONV1D_MAX_K, "conv kernel size must be in 0..CONV1D_MAX_K");
     TORCH_CHECK(state_size >= K, "conv_state must have at least K entries");
     TORCH_CHECK(x.is_contiguous() && conv_state.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
                 "x, conv_state, weight and out must be contiguous");
@@ -1053,7 +1057,7 @@ void cuda_causal_conv1d_update_gr
         const bool has_dyn = (dyn_ptr != nullptr);
         int stack_slots = 0;
         int push_slot = -1;
-        auto k = get_conv1d_settle_runs_kernel(dev, tx, to, has_dyn, false);
+        auto k = get_conv1d_settle_runs_kernel(dev, K, tx, to, has_dyn, false);
         void* args[] = {
             &x_p, &state_p, &slots_ptr, &weight_p, &out_p,
             &dim, &seqlen, &state_size, &K, &state_dim, &state_offset,
@@ -1090,7 +1094,7 @@ void cuda_causal_conv1d_update_gr
         dyn_flag = false;
     }
 
-    auto k = get_conv1d_update_kernel(dev, act_flag, history, incremental, tx, ts, tw, to, tm_flag, dyn_flag);
+    auto k = get_conv1d_update_kernel(dev, K, act_flag, history, incremental, tx, ts, tw, to, tm_flag, dyn_flag);
     void* args[] = {
         &x_p, &state_p, &slots_ptr, &weight_p, &bias_p, &out_p,
         &dim, &seqlen, &state_size, &K, &state_dim, &state_offset,
@@ -1131,7 +1135,7 @@ void causal_conv1d_into_stack
     int state_dim = (int) conv_state.size(1), state_size = (int) conv_state.size(2);
     TORCH_CHECK(weight.dim() == 2 && weight.size(0) == dim && weight.is_contiguous(), "weight must be (dim, K)");
     int K = (int) weight.size(1);
-    TORCH_CHECK(K <= CONV1D_MAX_K && state_size >= K, "conv kernel size exceeds CONV1D_MAX_K or the state");
+    TORCH_CHECK(K >= 0 && K <= CONV1D_MAX_K && state_size >= K, "conv kernel size exceeds CONV1D_MAX_K or the state");
     TORCH_CHECK(state_offset >= 0 && state_offset + dim <= state_dim, "state_offset out of range");
     TORCH_CHECK(stack.dim() == 4 && stack.is_contiguous() && stack.size(0) == bsz && stack.size(1) == seqlen &&
                 stack.size(3) == dim, "stack must be a contiguous (bsz, seqlen, slots, dim) tensor");
@@ -1153,7 +1157,7 @@ void causal_conv1d_into_stack
     const float* dyn_null = nullptr;
     int dyn_group = 1;
 
-    auto k = get_conv1d_settle_runs_kernel(x.device().index(), tx, 2, false, true);
+    auto k = get_conv1d_settle_runs_kernel(x.device().index(), K, tx, 2, false, true);
     void* args[] = {
         &x_p, &state_p, &slots_ptr, &weight_p, &stack_p,
         &dim, &seqlen, &state_size, &K, &state_dim, &state_offset,
