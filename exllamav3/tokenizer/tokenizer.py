@@ -572,6 +572,12 @@ class Tokenizer:
 
             # text is a list of strings
 
+            if not text:
+                empty_ids = torch.empty((0, 0), dtype = torch.long)
+                if return_offsets:
+                    return empty_ids, torch.empty((0,), dtype = torch.int)
+                return empty_ids
+
             pos0 = 1 if add_bos and self.bos_token_id is not None else 0
             list_ids = [self.encode_special_or_unspecial(t, encode_special_tokens, embeddings, pos0) for t in text]
 
@@ -648,10 +654,17 @@ class Tokenizer:
 
         if not decode_special_tokens:
 
+            # Strip leading padding before truncating at EOS so left-padded batches on models
+            # where pad_token_id falls back to eos_token_id are not truncated to empty
+            start = 0
+            while start < len(seq) and seq[start] == self.pad_token_id:
+                start += 1
+            seq = seq[start:]
+            if self.eos_token_id is not None and self.eos_token_id in seq:
+                seq = seq[:seq.index(self.eos_token_id)]
             max_token = self.raw_vocab_size
-            seq = [t for t in seq if t != self.pad_token_id and t != self.eos_token_id and
+            seq = [t for t in seq if t != self.pad_token_id and
                    (t < max_token or t in self.unspecial_id_to_piece)]
-            if self.eos_token_id in seq: seq = seq[:seq.index(self.eos_token_id)]
             return self.decode_unspecial(seq)
 
         else:
