@@ -68,10 +68,14 @@ def sqnr(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8):
         diff.mul_(diff)
         noise_power = diff.sum(dim = 1) + eps
         del diff
-        cb.mul_(cb)
+        if cb.data_ptr() == sb.data_ptr():
+            cb = cb * cb
+        else:
+            cb.mul_(cb)
         signal_power = cb.sum(dim = 1)
+        del cb
         total += (10.0 * torch.log10(signal_power / noise_power)).sum(dtype = torch.float64).item()
-        rows += cb.shape[0]
+        rows += signal_power.shape[0]
     return total / rows if rows > 0 else 0.0  # dB
 
 
