@@ -28,7 +28,23 @@ struct BC_LoopDetector
         int32_t sourced_last = 0;
         bool exempt = false;
         double recent = 1.0;
+        double tau = 32.0;
+        int32_t lo1 = 0, w1 = 0;
+        int32_t lo2 = 0, w2 = 0;
+        int32_t lo3 = 0, w3 = 0;
     };
+
+    // Compact 32-byte 2-way bucket for the default ways_pos == 4 configuration.
+    // Adjacent pair (b, b + 1) occupies 64 bytes (one cache line), turning each
+    // lookup + LRU check + position update from 4 cache-line touches into 1.
+    // newest_head packs (head << 30) | (newest + 1), where 0 denotes an empty slot.
+    struct Bucket4
+    {
+        uint64_t key;
+        int32_t pos[4];
+        uint32_t newest_head;
+    };
+    static_assert(sizeof(Bucket4) == 32, "Bucket4 must be 32 bytes");
 
     // Configuration
     int k;
@@ -54,20 +70,56 @@ struct BC_LoopDetector
     // Lazy, dynamically grown k-gram hash table & rolling state
     int slots = 0;
     uint64_t mask = 0;
+    bool use_bucket4 = false;
+    std::vector<Bucket4> buckets4;
     std::vector<uint64_t> key;
     std::vector<int32_t> newest;
     std::vector<int32_t> pos;
     std::vector<int8_t> head;
 
     std::vector<uint64_t> ring;
+    int ring_pos = 0;
     uint64_t h = 0;
     std::vector<uint64_t> hashes;
+    int32_t h_write = 0;
     std::vector<int64_t> tokens;
     int32_t t = -1;
 
-    // Candidate runs
+    // Candidate runs + compact SoA bounds for vectorizable range checks
     std::vector<Run> runs;
     int active_runs = 0;
+
+    static constexpr int INLINE_ACT_CAP = 16;
+    int act_cap = INLINE_ACT_CAP;
+    int32_t act_r_buf[INLINE_ACT_CAP] = {};
+    int32_t act_p_buf[INLINE_ACT_CAP] = {};
+    int32_t act_lo1_buf[INLINE_ACT_CAP] = {};
+    int32_t act_w1_buf[INLINE_ACT_CAP] = {};
+    int32_t act_lo2_buf[INLINE_ACT_CAP] = {};
+    int32_t act_w2_buf[INLINE_ACT_CAP] = {};
+    int32_t act_lo3_buf[INLINE_ACT_CAP] = {};
+    int32_t act_w3_buf[INLINE_ACT_CAP] = {};
+    double act_tau_buf[INLINE_ACT_CAP] = {};
+
+    int32_t* act_r = act_r_buf;
+    int32_t* act_p = act_p_buf;
+    int32_t* act_lo1 = act_lo1_buf;
+    int32_t* act_w1 = act_w1_buf;
+    int32_t* act_lo2 = act_lo2_buf;
+    int32_t* act_w2 = act_w2_buf;
+    int32_t* act_lo3 = act_lo3_buf;
+    int32_t* act_w3 = act_w3_buf;
+    double* act_tau = act_tau_buf;
+
+    std::vector<int32_t> act_r_heap, act_p_heap, act_lo1_heap, act_w1_heap;
+    std::vector<int32_t> act_lo2_heap, act_w2_heap, act_lo3_heap, act_w3_heap;
+    std::vector<double> act_tau_heap;
+
+    // Lazy exact low-diversity tracker for the DIVERSE_WINDOW suffix (dormant unless diverse() returns false)
+    bool low_div_valid = false;
+    int low_div_cnt = 0;
+    int64_t low_div_val[DIVERSE_MIN] = {};
+    int32_t low_div_freq[DIVERSE_MIN] = {};
 
     // Lazy prompt Bloom filter
     bool bloom_built = false;
@@ -80,6 +132,7 @@ struct BC_LoopDetector
     // Output latches (-1 = not detected)
     int32_t detected_at = -1;
     int32_t period = -1;
+    int32_t detected_r = 0x7fffffff;
 
     BC_LoopDetector
     (
@@ -100,6 +153,11 @@ struct BC_LoopDetector
         int ways_pos = 4
     );
 
+    BC_LoopDetector(const BC_LoopDetector&) = delete;
+    BC_LoopDetector& operator=(const BC_LoopDetector&) = delete;
+    BC_LoopDetector(BC_LoopDetector&& other) noexcept;
+    BC_LoopDetector& operator=(BC_LoopDetector&& other) noexcept;
+
     void reset();
     void prime_tensor(const at::Tensor& prompt_ids);
     void prime_list(std::vector<int64_t> prompt_ids);
@@ -113,10 +171,62 @@ struct BC_LoopDetector
     size_t bloom_bytes() const { return bloom.size(); }
 
 private:
+    struct DiverseCache
+    {
+        int32_t true_min_n = 0x7fffffff;
+        int32_t scanned = 0;
+        int count = 0;
+        int64_t seen[DIVERSE_MIN];
+    };
+
+    void ensure_act_cap(int need);
+    void rebind_act_inline();
     void ensure_tables();
     void grow_table(int32_t cur_t);
     void build_bloom();
     bool in_prompt(uint64_t kh);
-    bool diverse(int32_t cur_t, int32_t p) const;
-    bool is_loop(Run& run, int32_t cur_t) const;
+    void update_low_div(int64_t evicted, int64_t token);
+    bool diverse_cached(DiverseCache& dc, int32_t cur_t, int32_t p);
+    bool is_loop(Run& run, int32_t cur_t, DiverseCache& dc);
+    inline void set_run_bounds(Run& run, int32_t p)
+    {
+        int32_t tl = static_cast<int32_t>(p * tol);
+        int32_t w = 2 * tl;
+        run.tau = static_cast<double>(std::max<int32_t>(32, p));
+        run.lo1 = p - tl; run.w1 = w;
+        run.lo2 = 2 * (p - tl); run.w2 = 2 * w;
+        run.lo3 = 3 * (p - tl); run.w3 = 3 * w;
+    }
+    inline void set_act_slot(int sl, int r, int32_t p)
+    {
+        int32_t tl = static_cast<int32_t>(p * tol);
+        int32_t w = 2 * tl;
+        act_r[sl] = r;
+        act_p[sl] = p;
+        act_tau[sl] = static_cast<double>(std::max<int32_t>(32, p));
+        act_lo1[sl] = p - tl; act_w1[sl] = w;
+        act_lo2[sl] = 2 * (p - tl); act_w2[sl] = 2 * w;
+        act_lo3[sl] = 3 * (p - tl); act_w3[sl] = 3 * w;
+    }
+    inline void remove_act_slot(int sl)
+    {
+        int last = --active_runs;
+        if (sl != last)
+        {
+            act_r[sl] = act_r[last];
+            act_p[sl] = act_p[last];
+            act_tau[sl] = act_tau[last];
+            act_lo1[sl] = act_lo1[last]; act_w1[sl] = act_w1[last];
+            act_lo2[sl] = act_lo2[last]; act_w2[sl] = act_w2[last];
+            act_lo3[sl] = act_lo3[last]; act_w3[sl] = act_w3[last];
+        }
+        act_lo1[last] = 0x7fffffff; act_w1[last] = -1;
+        act_lo2[last] = 0x7fffffff; act_w2[last] = -1;
+        act_lo3[last] = 0x7fffffff; act_w3[last] = -1;
+    }
+    bool feed_slow_bucket4(
+        Bucket4* b4_ptr, uint64_t kh, int32_t cur_t, int32_t h_slot, int32_t nh,
+        const int32_t* dists, int ndists
+    );
+    bool feed_slow_generic(int e, uint64_t kh, int32_t cur_t, int32_t h_slot, int32_t nh);
 };

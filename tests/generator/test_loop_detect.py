@@ -156,3 +156,27 @@ def test_lazy_table_growth_and_deferred_bloom():
     assert det2._impl.table_bytes() == 0
     assert det2._impl.bloom_bytes() == 0
     assert not det2.primed
+
+
+def test_low_diversity_transitions_and_non_default_configs():
+    # Exercise incremental low-diversity tracking across low <-> high diversity transitions,
+    # non-default ways_pos (!= 4), and max_runs > 16 (spilling past inline active-run storage).
+    rng = random.Random(29)
+    det = LoopDetector()
+    stream = (
+        [rng.choice((11, 12, 13, 14)) for _ in range(3000)]
+        + _varied(rng, 3000)
+        + [rng.choice((11, 12, 13, 14)) for _ in range(3000)]
+    )
+    assert det.feed_many(stream) is None
+
+    for ways in (1, 2, 4, 6):
+        d = LoopDetector(max_period = 512, max_runs = 24, ways_pos = ways)
+        d.prime(torch.tensor(_varied(rng, 512), dtype = torch.int32))
+        gen = torch.tensor(_varied(rng, 2000), dtype = torch.int32)
+        assert d.feed_many(gen) is None
+        unit = _varied(rng, 45)
+        hit = d.feed_many(unit * 40)
+        assert hit is not None and d.period == len(unit)
+        d.reset()
+        assert d._impl.table_bytes() == 0
