@@ -275,13 +275,20 @@ class Config(ABC):
         """
 
         value = self.read_cfg(expected_type, keys, no_value)
+        if value is no_value:
+            if expected_value is no_value or optional:
+                return
+            raise ValueError(f"Key {keys} expected but not present.")
+        if expected_value is no_value:
+            raise ValueError(f"Key {keys} expected not to be present, but was {value}")
         if isinstance(expected_value, list):
-            if value not in expected_value:
+            if not any(
+                isinstance(value, bool) == isinstance(ev, bool) and value == ev
+                for ev in expected_value
+            ):
                 raise ValueError(f"Key {keys} expected to be one of {expected_value} but was {value}")
         else:
-            if value == no_value and not optional:
-                raise ValueError(f"Key {keys} expected but not present.")
-            if value != no_value and value != expected_value:
+            if not (isinstance(value, bool) == isinstance(expected_value, bool) and value == expected_value):
                 raise ValueError(f"Key {keys} expected to have value {expected_value} but was {value}")
 
 
