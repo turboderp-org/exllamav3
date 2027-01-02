@@ -45,22 +45,23 @@ def build_case(bsz, past, q_len, hd, device):
                 vdeq.view(pages, PAGE_SIZE, kvh, hd), T, kvh, bits)
 
 
-def run_staged(c, q_len, bound, monkeypatch):
+def run_staged(c, q_len, bound, window, monkeypatch):
     """One two-pass prefill with the staging window bound to `bound` cache pages"""
     monkeypatch.setattr(triton_paged, "_qc_staging_pages", bound)
     return paged_attn_triton_prefill(
-        c.q, None, None, c.qk, c.qv, c.bt, c.sl, causal = True,
+        c.q, None, None, c.qk, c.qv, c.bt, c.sl, causal = True, window_size = window,
         qc = (c.sk, c.sv, c.bits, c.bits), pre_appended_len = q_len, n_kv_heads_override = c.kvh,
     )
 
 
 def check_case(c, q_len, monkeypatch):
     """Sliced (2 pages per slice) against the wide-bound single-launch run and against the fp32 reference"""
-    out_small = run_staged(c, q_len, 2, monkeypatch)
-    out_large = run_staged(c, q_len, 1 << 20, monkeypatch)
-    assert_rel_close(out_small, out_large, 2e-3, "sliced vs single-slice")
-    ref = ref_attn(c.q, gather_pages(c.kdeq, c.bt, c.T), gather_pages(c.vdeq, c.bt, c.T), causal = True)
-    assert_rel_close(out_small, ref, 1.2e-2, "sliced vs fp32 reference")
+    for window in (None, 64):
+        out_small = run_staged(c, q_len, 2, window, monkeypatch)
+        out_large = run_staged(c, q_len, 1 << 20, window, monkeypatch)
+        assert_rel_close(out_small, out_large, 2e-3, "sliced vs single-slice")
+        ref = ref_attn(c.q, gather_pages(c.kdeq, c.bt, c.T), gather_pages(c.vdeq, c.bt, c.T), window = window)
+        assert_rel_close(out_small, ref, 1.2e-2, "sliced vs fp32 reference")
 
 
 # (bsz, past, q_len, head_dim); the 2324-context rows are the case where query rows span a slice boundary
@@ -76,6 +77,7 @@ CASES = [
     (1, 2324, 300, 128),
     (3, 2324, 300, 128),
     (1, 2324, 300, 256),
+    (1, 1800, 300, 512),
 ]
 
 
