@@ -160,3 +160,31 @@ void exl3_rocm_moe_decode
     int64_t min_expert,
     int64_t max_expert
 );
+
+// Folded shared-expert two-launch MoE decode (EXL3_ROCM_MOE_SH_FOLD)
+bool exl3_rocm_moe_decode_fold_fits(int S, int B, int Hi, int I, int Ho, int K_gu, int K_d, int cb,
+                                    int I_sh, int K_sh_gu, int K_sh_d, int cb_sh);
+void exl3_rocm_moe_decode_fold
+(
+    const at::Tensor& y, const at::Tensor& sel, const at::Tensor& weights,
+    const at::Tensor& gu_trellis, const at::Tensor& gu_suh, const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+    at::Tensor& gu, at::Tensor& out, at::Tensor& out_dst,
+    int64_t K_gu, int64_t cb, int64_t K_d, double act_limit, int64_t min_expert, int64_t max_expert,
+    const at::Tensor& sh_gu_trellis, const at::Tensor& sh_gu_suh, const at::Tensor& sh_gu_svh,
+    const at::Tensor& sh_d_trellis, const at::Tensor& sh_d_suh, const at::Tensor& sh_d_svh,
+    at::Tensor& sh_gu, int64_t K_sh_gu, int64_t K_sh_d, double sh_act_limit,
+    const c10::optional<at::Tensor>& gate_w
+);
+
+// Two-launch fused-rotation routed MoE decode (EXL3_MOE_DEC_FUSE_IN, no S <= 64 cap)
+bool exl3_rocm_moe_decode_fx_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu, int K_d, int cb_d);
+void exl3_rocm_moe_decode_fx
+(
+    const at::Tensor& y, const at::Tensor& sel, const at::Tensor& weights,
+    const at::Tensor& gu_trellis, const at::Tensor& gu_suh, const at::Tensor& gu_svh,
+    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+    at::Tensor& gu, at::Tensor& out, at::Tensor& out_dst,
+    int64_t K_gu, int64_t cb_gu, int64_t K_d, int64_t cb_d,
+    double act_limit, int64_t min_expert, int64_t max_expert
+);
