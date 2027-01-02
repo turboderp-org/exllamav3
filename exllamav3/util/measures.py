@@ -1,3 +1,5 @@
+import itertools
+
 import torch
 import torch.nn.functional as F
 
@@ -5,19 +7,89 @@ import triton
 import triton.language as tl
 
 
+_CHUNK_ELEMS_SQNR = 8 * 1024 * 1024
+_CHUNK_ELEMS_COS = 4 * 1024 * 1024
+_CHUNK_ELEMS_LOGITS_CPU = 32 * 1024 * 1024
+_CHUNK_ELEMS_LOGITS_CUDA = 8 * 1024 * 1024
+
+
+def _iter_row_slices(t: torch.Tensor, max_elems: int):
+    width = t.shape[-1]
+    chunk_rows = max(1, max_elems // max(width, 1))
+    if t.dim() == 2:
+        for r0 in range(0, t.shape[0], chunk_rows):
+            yield t[r0 : r0 + chunk_rows]
+    elif t.dim() == 1:
+        yield t.unsqueeze(0)
+    elif t.is_contiguous() or (t.dim() == 3 and t.shape[0] == 1):
+        flat = t[0] if (t.dim() == 3 and t.shape[0] == 1) else t.reshape(-1, width)
+        for r0 in range(0, flat.shape[0], chunk_rows):
+            yield flat[r0 : r0 + chunk_rows]
+    else:
+        lead = t.shape[:-1]
+        rows_per_lead = lead[-1]
+        for idx in itertools.product(*(range(d) for d in lead[:-1])):
+            sub = t[idx]
+            for r0 in range(0, rows_per_lead, chunk_rows):
+                yield sub[r0 : r0 + chunk_rows]
+
+
+def _iter_paired_row_slices(a: torch.Tensor, b: torch.Tensor, max_elems: int):
+    width = a.shape[-1]
+    chunk_rows = max(1, max_elems // max(width, 1))
+    if a.dim() == 2:
+        for r0 in range(0, a.shape[0], chunk_rows):
+            yield a[r0 : r0 + chunk_rows], b[r0 : r0 + chunk_rows]
+    elif a.dim() == 1:
+        yield a.unsqueeze(0), b.unsqueeze(0)
+    elif (a.is_contiguous() and b.is_contiguous()) or (a.dim() == 3 and a.shape[0] == 1):
+        fa = a[0] if (a.dim() == 3 and a.shape[0] == 1) else a.reshape(-1, width)
+        fb = b[0] if (b.dim() == 3 and b.shape[0] == 1) else b.reshape(-1, width)
+        for r0 in range(0, fa.shape[0], chunk_rows):
+            yield fa[r0 : r0 + chunk_rows], fb[r0 : r0 + chunk_rows]
+    else:
+        lead = a.shape[:-1]
+        rows_per_lead = lead[-1]
+        for idx in itertools.product(*(range(d) for d in lead[:-1])):
+            sa, sb = a[idx], b[idx]
+            for r0 in range(0, rows_per_lead, chunk_rows):
+                yield sa[r0 : r0 + chunk_rows], sb[r0 : r0 + chunk_rows]
+
+
 def sqnr(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8):
-    a_flat = a.view(a.shape[0], -1)
-    b_flat = b.view(b.shape[0], -1)
-    signal_power = torch.sum(b_flat ** 2, dim = 1)
-    noise_power = torch.sum((a_flat - b_flat) ** 2, dim = 1) + eps
-    return 10.0 * torch.log10(signal_power / noise_power).mean().item() # dB
+    compute_dtype = torch.float64 if (a.dtype == torch.float64 or b.dtype == torch.float64) else torch.float32
+    total = 0.0
+    rows = 0
+    for sa, sb in _iter_paired_row_slices(a, b, _CHUNK_ELEMS_SQNR):
+        ca = sa.to(compute_dtype)
+        cb = sb.to(compute_dtype)
+        diff = ca - cb
+        del ca
+        diff.mul_(diff)
+        noise_power = diff.sum(dim = 1) + eps
+        del diff
+        if cb.data_ptr() == sb.data_ptr():
+            cb = cb * cb
+        else:
+            cb.mul_(cb)
+        signal_power = cb.sum(dim = 1)
+        del cb
+        total += (10.0 * torch.log10(signal_power / noise_power)).sum(dtype = torch.float64).item()
+        rows += signal_power.shape[0]
+    return total / rows if rows > 0 else 0.0  # dB
 
 
 def cosine_error(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8):
-    a_flat = a.view(a.shape[0], -1)
-    b_flat = b.view(b.shape[0], -1)
-    cos_sim = F.cosine_similarity(a_flat, b_flat, dim = 1, eps = eps)
-    return 1.0 - cos_sim.mean().item()
+    compute_dtype = torch.float64 if (a.dtype == torch.float64 or b.dtype == torch.float64) else torch.float32
+    max_elems = _CHUNK_ELEMS_COS
+    cos_sum = 0.0
+    rows = 0
+    for sa, sb in _iter_paired_row_slices(a, b, max_elems):
+        ca = sa.to(compute_dtype)
+        cb = sb.to(compute_dtype)
+        cos_sum += F.cosine_similarity(ca, cb, dim = 1, eps = eps).sum(dtype = torch.float64).item()
+        rows += ca.shape[0]
+    return 1.0 - (cos_sum / rows) if rows > 0 else 0.0
 
 
 @triton.jit
@@ -56,9 +128,21 @@ def _target_logprob_partial_kernel(
 
 
 def _target_log_probs_torch(logits: torch.Tensor, target_ids: torch.Tensor, vocab_size: int) -> torch.Tensor:
-    logits = logits[..., :vocab_size].float()
-    log_probs = F.log_softmax(logits, dim = -1)
-    return log_probs.gather(-1, target_ids.unsqueeze(-1)).squeeze(-1).flatten()
+    tgt = target_ids.to(device = logits.device).flatten()
+    num_rows = tgt.numel()
+    out = torch.empty((num_rows,), dtype = torch.float32, device = logits.device)
+    if num_rows == 0 or vocab_size == 0:
+        return out
+    max_elems = _CHUNK_ELEMS_LOGITS_CUDA if logits.is_cuda else _CHUNK_ELEMS_LOGITS_CPU
+    r0 = 0
+    for s in _iter_row_slices(logits, max_elems):
+        n = s.shape[0]
+        chunk = (s if s.shape[-1] == vocab_size else s[..., :vocab_size]).float()
+        lp = F.log_softmax(chunk, dim = -1)
+        t_chunk = tgt[r0 : r0 + n].unsqueeze(-1)
+        out[r0 : r0 + n] = lp.gather(-1, t_chunk).squeeze(-1)
+        r0 += n
+    return out
 
 
 def _flatten_logits(logits: torch.Tensor) -> torch.Tensor:
@@ -200,11 +284,25 @@ def _kl_div_partial_kernel(
 
 
 def _kl_div_torch(input_logits: torch.Tensor, target_logits: torch.Tensor, vocab_size: int) -> torch.Tensor:
-    input_logits = _flatten_logits(input_logits[..., :vocab_size]).float()
-    target_logits = _flatten_logits(target_logits[..., :vocab_size]).float()
-    input_log_probs = F.log_softmax(input_logits, dim = -1)
-    target_probs = F.softmax(target_logits, dim = -1)
-    return F.kl_div(input_log_probs, target_probs, reduction = "none").sum(dim = -1)
+    num_rows = 1
+    for d in input_logits.shape[:-1]:
+        num_rows *= d
+    out = torch.empty((num_rows,), dtype = torch.float32, device = input_logits.device)
+    if num_rows == 0 or vocab_size == 0:
+        return out
+    max_elems = _CHUNK_ELEMS_LOGITS_CUDA if input_logits.is_cuda else _CHUNK_ELEMS_LOGITS_CPU
+    r0 = 0
+    for s_in, s_tgt in _iter_paired_row_slices(input_logits, target_logits, max_elems):
+        n = s_in.shape[0]
+        c_in = (s_in if s_in.shape[-1] == vocab_size else s_in[..., :vocab_size]).float()
+        input_log_probs = F.log_softmax(c_in, dim = -1)
+        del c_in
+        c_tgt = (s_tgt if s_tgt.shape[-1] == vocab_size else s_tgt[..., :vocab_size]).float()
+        target_probs = F.softmax(c_tgt, dim = -1)
+        del c_tgt
+        out[r0 : r0 + n] = F.kl_div(input_log_probs, target_probs, reduction = "none").sum(dim = -1)
+        r0 += n
+    return out
 
 
 def compute_kl_div(
