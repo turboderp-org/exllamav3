@@ -36,16 +36,28 @@ def loaded(model_id, model_registry, request):
     if not entry.available:
         pytest.skip(f"test model '{model_id}' not available")
     device = torch.device(request.config.getoption("--device"))
-    # Two caches: the default fp16-stored recurrent state (rounds on each store) and the fp32 one
-    _, model, caches, tok = load_with_caches(entry.path, device, [
-        {"max_history": MAX_HISTORY},
-        {"max_history": MAX_HISTORY, "recurrent_dtype": torch.float},
-    ])
-    ids = tok.encode(PROMPT, add_bos = True)
-    gen = torch.Generator().manual_seed(1)
-    cont = torch.randint(100, 2000, (1, MAX_HISTORY + 2), generator = gen)
-    yield model, dict(zip(("fp16_state", "fp32_state"), caches)), ids, cont
-    unload_model(model)
+    # Keep pass_len = MAX_HISTORY + 1 (65) on the same GEMM path as accepted <= 64 on ROCm, where
+    # auto_reconstruct_threshold defaults to 64 for INT8 prefill (vs >= 128 on CUDA). Otherwise the
+    # 65-token speculative pass crosses into INT8 prefill while both the plain reference and the
+    # regrouping floor stay on FP16 exl3_gemm, conflating INT8 quantization noise with rewind error.
+    import os
+    from exllamav3.util.backend import ROCM
+    mp = pytest.MonkeyPatch()
+    if ROCM and not os.environ.get("EXL3_RECONSTRUCT_THRESHOLD"):
+        mp.setenv("EXL3_RECONSTRUCT_THRESHOLD", "128")
+    try:
+        # Two caches: the default fp16-stored recurrent state (rounds on each store) and the fp32 one
+        _, model, caches, tok = load_with_caches(entry.path, device, [
+            {"max_history": MAX_HISTORY},
+            {"max_history": MAX_HISTORY, "recurrent_dtype": torch.float},
+        ])
+        ids = tok.encode(PROMPT, add_bos = True)
+        gen = torch.Generator().manual_seed(1)
+        cont = torch.randint(100, 2000, (1, MAX_HISTORY + 2), generator = gen)
+        yield model, dict(zip(("fp16_state", "fp32_state"), caches)), ids, cont
+        unload_model(model)
+    finally:
+        mp.undo()
 
 
 @pytest.mark.models("recurrent")

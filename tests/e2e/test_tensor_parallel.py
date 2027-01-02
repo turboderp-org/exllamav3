@@ -36,7 +36,10 @@ def test_tp_matches_single_device(model_id, model_dir, devices):
 
     # Under default INT8 prefill (EXL3_INT8_PREFILL), row-parallel TP layers (o_proj, down_proj) quantize
     # each rank's input slice with its own per-row amax instead of one global amax, while single-device
-    # noise_floor stays zero (both lengths exceed the INT8 threshold). Widening the forward median bound
-    # accommodates per-rank activation scaling while keeping mean KL (0.05) and confident top-1 (0.97) tight.
-    assert_logits_agree(ref_forward, tp_forward, floor, "forward", abs_median_kl = 1.5e-2)
-    assert_logits_agree(ref_decode, tp_decode, floor, "cached decode")
+    # noise_floor stays zero (both lengths exceed the INT8 threshold). Both forward (256 tokens) and the
+    # cached decode prefill (240 tokens) take the INT8 path; widening the KL bounds (and allowing 1 flip
+    # across the ~12 confident positions of cached decode) accommodates per-rank activation scaling while
+    # keeping forward confident top-1 (0.97 over 256 tokens) tight.
+    assert_logits_agree(ref_forward, tp_forward, floor, "forward", abs_median_kl = 1.5e-2, abs_mean_kl = 0.1)
+    assert_logits_agree(ref_decode, tp_decode, floor, "cached decode",
+                        abs_median_kl = 1.5e-2, abs_mean_kl = 0.1, min_confident_top1 = 0.9)

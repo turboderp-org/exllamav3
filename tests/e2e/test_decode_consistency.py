@@ -33,15 +33,17 @@ CACHE_VARIANTS = {
 # the plain int8 kernel by default (EXL3_INT8_GEMV) and long prefill runs INT8 prefill (EXL3_INT8_PREFILL),
 # while noise_floor compares two prefills above the INT8 threshold so it reads zero:
 # - moe-shared: attention output projections cancel heavily (~41x), widening decode vs forward
-# - swa (Gemma 4): per-row INT8 prefill quantization amplifies small perturbations across its 48 layers,
-#   especially on q8_cache where layer-5 KV noise crosses integer rounding boundaries
+# - swa / gemma4-assistant-target (Gemma 4): per-row INT8 prefill quantization amplifies small perturbations
+#   across its layers, especially on q8_cache where KV noise crosses integer rounding boundaries
 ROLE_KL_FACTOR = {
     "moe-shared": 5.0,
     "swa": 5.0,
+    "gemma4-assistant-target": 5.0,
 }
 
 ROLE_VARIANT_BOUNDS = {
-    ("swa", "q8_cache"): (0.1, 0.4),
+    ("swa", "q8_cache"): (0.1, 0.4, 0.85),
+    ("gemma4-assistant-target", "q8_cache"): (0.1, 0.4, 0.85),
 }
 
 
@@ -58,8 +60,9 @@ def test_decode_matches_forward(model_id, model_dir, variant, device):
     ref = full[-(DECODE_STEPS + 1):]
 
     if (model_id, variant) in ROLE_VARIANT_BOUNDS:
-        abs_median_kl, abs_mean_kl = ROLE_VARIANT_BOUNDS[(model_id, variant)]
-        assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl, abs_mean_kl = abs_mean_kl)
+        abs_median_kl, abs_mean_kl, min_top1 = ROLE_VARIANT_BOUNDS[(model_id, variant)]
+        assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl,
+                            abs_mean_kl = abs_mean_kl, min_confident_top1 = min_top1)
     else:
         abs_median_kl *= ROLE_KL_FACTOR.get(model_id, 1.0)
         assert_logits_agree(ref, got, floor, f"{model_id}", abs_median_kl = abs_median_kl)

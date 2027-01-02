@@ -284,7 +284,7 @@ def _assert_identical(d, label_a, label_b):
         assert torch.equal(x, y), f"{label_a} vs {label_b}: step {i} logits differ (max abs {(x - y).abs().max():.3e})"
 
 
-def _check_eager(model_id, model_dir, device, tmp_path, shared = False):
+def _check_eager(model_id, model_dir, device, tmp_path, shared = False, gdn = False):
     graphed, eager = run_with_and_without_graphs(scenario, model_dir, str(tmp_path), shared, device = device)
     assert_matches_eager([(f"{model_id} [{l}]", t, g) for l, t, g in graphed],
                          [(f"{model_id} [{l}]", t, g) for l, t, g in eager], min_steps = 4)
@@ -294,14 +294,19 @@ def _check_eager(model_id, model_dir, device, tmp_path, shared = False):
     _assert_identical(d, "base", "base_again")
     _assert_identical(d, "lora0", "lora0_again")
     # Zero scale: B is zero, the delta nodes add exactly nothing. With the shared expert of a MoE layer the adapter
-    # also moves it from the one-expert fused launch to the BC_GatedMLP graph (same math, other kernels), so there
-    # the check is closeness, not identity
-    # (loose: the last-bit differences flip expert choices over the decode steps; the per-module agreement is
+    # also moves it from the one-expert fused launch to the BC_GatedMLP graph (same math, other kernels), and on
+    # GDN it declines the fused conv1d and ba_gate_gemv kernels so deltas can land ahead of them, so there the check
+    # is closeness, not identity
+    # (loose for shared: last-bit differences flip expert choices over the decode steps; the per-module agreement is
     # what test_lora_graph_matches_unfused_shared_experts measures)
     if shared:
         assert d["base"][0][:4] == d["lora0_zero"][0][:4], "base vs lora0_zero: tokens differ within the first 4 steps"
         for i, (x, y) in enumerate(list(zip(d["base"][1], d["lora0_zero"][1]))[:4]):
             assert _rfn(y, x) < 5e-2, f"base vs lora0_zero: step {i} rfn {_rfn(y, x):.4f}"
+    elif gdn:
+        assert d["base"][0] == d["lora0_zero"][0], "base vs lora0_zero: tokens differ"
+        for i, (x, y) in enumerate(zip(d["base"][1], d["lora0_zero"][1])):
+            assert _rfn(y, x) < 5e-3, f"base vs lora0_zero: step {i} rfn {_rfn(y, x):.4f}"
     else:
         _assert_identical(d, "base", "lora0_zero")
     # The adapters have an effect (the first step's logits come from the prefill, which applies them too)
@@ -347,7 +352,7 @@ def test_lora_graph_matches_unfused(model_id, model_dir, device, tmp_path):
 
 @pytest.mark.models("gdn")
 def test_lora_graph_matches_eager_gdn(model_id, model_dir, device, tmp_path):
-    _check_eager(model_id, model_dir, device, tmp_path)
+    _check_eager(model_id, model_dir, device, tmp_path, gdn = True)
 
 
 @pytest.mark.models("gdn")

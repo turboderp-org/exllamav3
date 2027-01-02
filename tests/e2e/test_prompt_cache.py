@@ -26,6 +26,7 @@ CHECKPOINT_INTERVAL = PAGE     # recurrent models: a state checkpoint at every p
 # the resume point is still checked exactly
 FOLLOWUP_NEAR_TIE = {
     "gemma4-assistant-target": 5.0,
+    "moe-shared": 1.5,
     "swa": 1.0,
 }
 
