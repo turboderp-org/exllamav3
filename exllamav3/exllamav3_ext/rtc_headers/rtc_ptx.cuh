@@ -189,7 +189,8 @@ RTC_INLINE uint4 rtc_ldcg_u4(const uint4* ptr)
 RTC_INLINE float rtc_ldg_f32(const float* ptr)
 {
 #if RTC_ROCM
-    return *ptr;
+    // As constant memory, for a scalar load where the address is uniform
+    return *(const __attribute__((address_space(4))) float*) ptr;
 #else
     return __ldg(ptr);
 #endif
@@ -699,7 +700,11 @@ RTC_INLINE float rtc_ex2(float x)
 template <int CTRL, typename T>
 RTC_INLINE T rtc_dpp(T v)
 {
-    return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xf, 0xf, false));
+    // A shift leaves lanes without a source, which read 0
+    if constexpr (CTRL >= RTC_DPP_ROW_SHL(0) && CTRL < RTC_DPP_ROW_XMASK(0))
+        return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xf, 0xf, false));
+    else
+        return __builtin_bit_cast(T, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xf, 0xf, false));
 }
 
 // Exchange the halves of the warp
