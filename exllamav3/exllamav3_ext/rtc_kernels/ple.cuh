@@ -12,6 +12,14 @@
 
 #define PLE_THREADS 256
 
+// Sigmoid of the signed square root of a scaled gate
+RTC_INLINE float ple_gate_sigmoid(float g)
+{
+    float a = rtc_sqrtf(rtc_fmaxf(rtc_fabsf(g), 1e-6f));
+    float ss = g > 0.0f ? a : (g < 0.0f ? -a : 0.0f);
+    return rtc_fdiv(1.0f, 1.0f + __expf(-ss));
+}
+
 // ---------------------------------------------------------------------------
 // KERNEL_KIND == 0: ple_gate_rtc
 // ---------------------------------------------------------------------------
@@ -36,10 +44,7 @@ void ple_gate_rtc
     u64 d = e - rh * (u64) dim;
     u64 r = rh / (u64) h_streams;
 
-    float g = gate[rh] * gate_scale;
-    float a = rtc_sqrtf(rtc_fmaxf(rtc_fabsf(g), 1e-6f));
-    float ss = g > 0.0f ? a : (g < 0.0f ? -a : 0.0f);
-    float s = rtc_fdiv(1.0f, 1.0f + __expf(-ss));
+    float s = ple_gate_sigmoid(gate[rh] * gate_scale);
 
     rtc_half4 v4 = *(const rtc_half4*) (value + r * (u64) dim + d);
     float2 v01 = rtc_h2_to_f2(v4.x);
@@ -63,6 +68,7 @@ void ple_gate_rtc
 #ifndef K_HAS_CONV
 #define K_HAS_CONV 0
 #endif
+#define K_NUM_SUMS (K_HAS_CONV ? 4 : 3)
 
 RTC_INLINE float ple_clamp_fp16(float x)
 {
@@ -110,6 +116,34 @@ RTC_INLINE float ple_read_weight_scalar(const void* base, u64 idx)
 #endif
 }
 
+// Sum each value over the block. The totals end up in thread 0
+template <int N>
+RTC_INLINE void ple_block_sum(float (&sums)[N], float (&s_sums)[N][32], int tid)
+{
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int num_warps = PLE_THREADS >> 5;
+
+    RTC_UNROLL
+    for (int off = 16; off > 0; off >>= 1)
+        RTC_UNROLL
+        for (int i = 0; i < N; ++i) sums[i] += rtc_shfl_xor(sums[i], off);
+    if (lane_id == 0)
+        RTC_UNROLL
+        for (int i = 0; i < N; ++i) s_sums[i][warp_id] = sums[i];
+    __syncthreads();
+
+    if (warp_id == 0)
+    {
+        RTC_UNROLL
+        for (int i = 0; i < N; ++i) sums[i] = lane_id < num_warps ? s_sums[i][lane_id] : 0.0f;
+        RTC_UNROLL
+        for (int off = 16; off > 0; off >>= 1)
+            RTC_UNROLL
+            for (int i = 0; i < N; ++i) sums[i] += rtc_shfl_xor(sums[i], off);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(PLE_THREADS)
 void ple_decode_fused_rtc
 (
@@ -135,9 +169,6 @@ void ple_decode_fused_rtc
 {
     const int h = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane_id = tid & 31;
-    const int num_warps = PLE_THREADS >> 5;
     const int columns = D >> 2;
     const u64 h_off = (u64) h * (u64) D;
     const u64 hc = (u64) H * (u64) D;
@@ -145,10 +176,7 @@ void ple_decode_fused_rtc
     const void* wk_ptr = (const u16*) norm_key_w + h_off;
     const void* wq_ptr = (const u16*) norm_query_w + h_off;
 
-    __shared__ float s_k2[32];
-    __shared__ float s_q2[32];
-    __shared__ float s_dot[32];
-    __shared__ float s_v2[32];
+    __shared__ float s_sums[K_NUM_SUMS][32];
     __shared__ float s_params[2];
 
     for (int t = 0; t < S; ++t)
@@ -197,59 +225,24 @@ void ple_decode_fused_rtc
 #endif
         }
 
-        RTC_UNROLL
-        for (int off = 16; off > 0; off >>= 1)
+        float sums[K_NUM_SUMS] =
         {
-            sum_k2  += rtc_shfl_xor(sum_k2, off);
-            sum_q2  += rtc_shfl_xor(sum_q2, off);
-            sum_dot += rtc_shfl_xor(sum_dot, off);
+            sum_k2, sum_q2, sum_dot,
 #if K_HAS_CONV
-            sum_v2  += rtc_shfl_xor(sum_v2, off);
+            sum_v2,
 #endif
-        }
-        if (lane_id == 0)
+        };
+        ple_block_sum(sums, s_sums, tid);
+        if (tid == 0)
         {
-            s_k2[warp_id] = sum_k2;
-            s_q2[warp_id] = sum_q2;
-            s_dot[warp_id] = sum_dot;
+            float rmf_k = rsqrtf(sums[0] / (float) D + rms_eps);
+            float rmf_q = rsqrtf(sums[1] / (float) D + rms_eps);
+            float gate = sums[2] * (rmf_k * rmf_q);
+            float s = ple_gate_sigmoid(gate * gate_scale);
+            s_params[0] = s;
 #if K_HAS_CONV
-            s_v2[warp_id] = sum_v2;
+            s_params[1] = rsqrtf((s * s * sums[3]) / (float) D + rms_eps);
 #endif
-        }
-        __syncthreads();
-
-        if (warp_id == 0)
-        {
-            sum_k2  = lane_id < num_warps ? s_k2[lane_id]  : 0.0f;
-            sum_q2  = lane_id < num_warps ? s_q2[lane_id]  : 0.0f;
-            sum_dot = lane_id < num_warps ? s_dot[lane_id] : 0.0f;
-#if K_HAS_CONV
-            sum_v2  = lane_id < num_warps ? s_v2[lane_id]  : 0.0f;
-#endif
-            RTC_UNROLL
-            for (int off = 16; off > 0; off >>= 1)
-            {
-                sum_k2  += rtc_shfl_xor(sum_k2, off);
-                sum_q2  += rtc_shfl_xor(sum_q2, off);
-                sum_dot += rtc_shfl_xor(sum_dot, off);
-#if K_HAS_CONV
-                sum_v2  += rtc_shfl_xor(sum_v2, off);
-#endif
-            }
-            if (lane_id == 0)
-            {
-                float rmf_k = rsqrtf(sum_k2 / (float) D + rms_eps);
-                float rmf_q = rsqrtf(sum_q2 / (float) D + rms_eps);
-                float gate = sum_dot * (rmf_k * rmf_q);
-                float g = gate * gate_scale;
-                float a = rtc_sqrtf(rtc_fmaxf(rtc_fabsf(g), 1e-6f));
-                float ss = g > 0.0f ? a : (g < 0.0f ? -a : 0.0f);
-                float s = rtc_fdiv(1.0f, 1.0f + __expf(-ss));
-                s_params[0] = s;
-#if K_HAS_CONV
-                s_params[1] = rsqrtf((s * s * sum_v2) / (float) D + rms_eps);
-#endif
-            }
         }
         __syncthreads();
 
