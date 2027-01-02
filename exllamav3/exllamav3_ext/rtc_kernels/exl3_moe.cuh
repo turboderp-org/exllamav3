@@ -105,6 +105,9 @@ RTC_INLINE void moe_gemm_rows_rtc
 #endif
 
 #if RTC_ROCM && K_PIPE
+#ifndef K_PIPE_OPT
+    #define K_PIPE_OPT 0
+#endif
 template <int bits, bool half_k, int cb, int N_TILE>
 RTC_INLINE void moe_gemm_rows_pipe_rtc
 (
@@ -118,13 +121,27 @@ RTC_INLINE void moe_gemm_rows_pipe_rtc
 )
 {
     constexpr int PB = half_k ? RTC_EXL3_HALF_BITS(bits) : bits;
+    constexpr bool OPT = (K_PIPE_OPT != 0) && (N_TILE == 128) && !half_k;
     while (size_m > 0)
     {
         int tm;
-        if (size_m > 48)      { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 4, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 64), size_k, size_n, locks); tm = 64; }
-        else if (size_m > 32) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 3, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 48), size_k, size_n, locks); tm = 48; }
-        else if (size_m > 16) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 2, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 32), size_k, size_n, locks); tm = 32; }
-        else                  { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 1, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 16), size_k, size_n, locks); tm = 16; }
+        if constexpr (OPT)
+        {
+            if (size_m > 96)      { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 8, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 128), size_k, size_n, locks); tm = 128; }
+            else if (size_m > 80) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 6, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 96), size_k, size_n, locks); tm = 96; }
+            else if (size_m > 64) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 5, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 80), size_k, size_n, locks); tm = 80; }
+            else if (size_m > 48) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 4, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 64), size_k, size_n, locks); tm = 64; }
+            else if (size_m > 32) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 3, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 48), size_k, size_n, locks); tm = 48; }
+            else if (size_m > 16) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 2, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 32), size_k, size_n, locks); tm = 32; }
+            else                  { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 1, RTC_MOE_TILESIZE_K, N_TILE, true>(in_addr, trellis, out_addr, RTC_MIN(size_m, 16), size_k, size_n, locks); tm = 16; }
+        }
+        else
+        {
+            if (size_m > 48)      { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 4, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 64), size_k, size_n, locks); tm = 64; }
+            else if (size_m > 32) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 3, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 48), size_k, size_n, locks); tm = 48; }
+            else if (size_m > 16) { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 2, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 32), size_k, size_n, locks); tm = 32; }
+            else                  { rtc_moe_pipe::moe_gemm_pipe<PB, cb, 1, RTC_MOE_TILESIZE_K, N_TILE>(in_addr, trellis, out_addr, RTC_MIN(size_m, 16), size_k, size_n, locks); tm = 16; }
+        }
         in_addr += tm * size_k;
         out_addr += tm * size_n;
         size_m -= tm;

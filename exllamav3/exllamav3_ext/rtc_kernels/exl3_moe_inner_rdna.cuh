@@ -52,7 +52,7 @@ template <int TILEBLOCKS_M> struct PipeAChunk
 constexpr int BT_STRIDE = 16;
 constexpr int BT_SETS   = RTC_EXL3_MOE_PIPE_AHEAD ? 2 : 1;
 
-template <int bits, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N>
+template <int bits, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N, bool OPT = false>
 RTC_INLINE constexpr int smem_bytes()
 {
     constexpr int TILEBLOCKS_K = TILESIZE_K / 16;
@@ -61,10 +61,11 @@ RTC_INLINE constexpr int smem_bytes()
     constexpr int SH_A_STRIDE = TILESIZE_K;
     constexpr int AG = PipeAChunk<TILEBLOCKS_M>::AG;
     constexpr int warps = NUM_WARPS * TILEBLOCKS_K;
-    return BT_SETS * warps * FN * 16 * BT_STRIDE * 2 + 2 * AG * TILEBLOCKS_M * 16 * SH_A_STRIDE * 2;
+    constexpr int BT_SETS_L = (OPT && TILESIZE_N == 128) ? 2 : BT_SETS;
+    return BT_SETS_L * warps * FN * 16 * BT_STRIDE * 2 + 2 * AG * TILEBLOCKS_M * 16 * SH_A_STRIDE * 2;
 }
 
-template <int bits, int cb, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N>
+template <int bits, int cb, int TILEBLOCKS_M, int TILESIZE_K, int TILESIZE_N, bool OPT = false>
 RTC_INLINE void moe_gemm_pipe
 (
     const rtc_half* __restrict__ A,
@@ -77,6 +78,7 @@ RTC_INLINE void moe_gemm_pipe
 )
 {
     constexpr int DB = (TILEBLOCKS_M >= 4 && RTC_EXL3_MOE_PIPE_DB > 2) ? 2 : RTC_EXL3_MOE_PIPE_DB;
+    constexpr int BT_SETS_L = (OPT && TILESIZE_N == 128) ? 2 : BT_SETS;
     constexpr int AG = PipeAChunk<TILEBLOCKS_M>::AG;
 
     constexpr int TILEBLOCKS_K = TILESIZE_K / 16;
@@ -98,12 +100,12 @@ RTC_INLINE void moe_gemm_pipe
     static_assert(AG * A_ROWS * A_VEC <= THREADS, "A chunk must be <= 1 uint4/thread");
     static_assert(TILEBLOCKS_K == 1 || 8 * RTC_EXL3_GEMM_BASE_THREADS * FN * 4 <= BT_SET * 2,
                   "sub_k reduction scratch must fit one B staging set");
-    static_assert(smem_bytes<bits, TILEBLOCKS_M, TILESIZE_K, TILESIZE_N>() <= RTC_EXL3_SMEM_MAX_ROCM, "LDS");
+    static_assert(smem_bytes<bits, TILEBLOCKS_M, TILESIZE_K, TILESIZE_N, OPT>() <= RTC_EXL3_SMEM_MAX_ROCM, "LDS");
     constexpr bool A_ALL = AG * A_ROWS * A_VEC == THREADS;
 
     extern __shared__ uint4 shared_raw[];
     rtc_half* sh_bt = (rtc_half*) shared_raw;
-    rtc_half* sh_a  = sh_bt + BT_SETS * BT_SET;
+    rtc_half* sh_a  = sh_bt + BT_SETS_L * BT_SET;
 
     const int t       = threadIdx.x % RTC_EXL3_GEMM_BASE_THREADS;
     const int sub_k   = threadIdx.x / RTC_EXL3_GEMM_BASE_THREADS;
@@ -371,11 +373,11 @@ RTC_INLINE void moe_gemm_pipe
     };
 
     RTC_UNROLL
-    for (int s = 0; s < (BT_SETS == 2 ? DB : DB - 1); ++s) fetch_b(rb[s]);
+    for (int s = 0; s < (BT_SETS_L == 2 ? DB : DB - 1); ++s) fetch_b(rb[s]);
     fetch_a_chunk();
     store_a_chunk(0);
     fetch_a_chunk();
-    if constexpr (BT_SETS == 2) decode_b(rb[0], 0);
+    if constexpr (BT_SETS_L == 2) decode_b(rb[0], 0);
     clear_frag_c();
 
     constexpr int U0 = (DB > AG) ? DB : AG;
@@ -393,7 +395,7 @@ RTC_INLINE void moe_gemm_pipe
                 fetch_a_chunk();
             }
             rtc_rdna_wmma::FragB frag_b[FN];
-            if constexpr (BT_SETS == 2)
+            if constexpr (BT_SETS_L == 2)
             {
                 wave_lds_sync();
                 load_b_frags(frag_b, s % 2);
@@ -412,7 +414,7 @@ RTC_INLINE void moe_gemm_pipe
             if (s % AG == AG - 1) a_buf ^= 1;
             if ((c_k == tiles_k - 1) || (c_j == slice_len - 1)) [[unlikely]]
             {
-                reduce(BT_SETS == 2 ? s % 2 : 0);
+                reduce(BT_SETS_L == 2 ? s % 2 : 0);
                 if (c_j == slice_len - 1) goto done;
                 c_j++;
                 if (++c_k == tiles_k) { c_k = 0; c_n++; }

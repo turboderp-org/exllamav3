@@ -46,7 +46,8 @@ const RTCKernel* get_moe_kernel_rtc(
     int n_tile,
     bool pipe,
     bool pipe_i8,
-    int smem)
+    int smem,
+    bool pipe_opt = false)
 {
     const int kg = K2_gate / 2, hg = K2_gate % 2;
     const int ku = K2_up   / 2, hu = K2_up   % 2;
@@ -55,8 +56,8 @@ const RTCKernel* get_moe_kernel_rtc(
 
     char key[160];
     snprintf(key, sizeof(key),
-             "exl3_moe_rtc_g%dh%d_u%dh%d_d%dh%d_cb%d_m%d_n%d_p%d_i8%d",
-             kg, hg, ku, hu, kd, hd, cb, m_tile, n_tile, pipe ? 1 : 0, pipe_i8 ? 1 : 0);
+             "exl3_moe_rtc_g%dh%d_u%dh%d_d%dh%d_cb%d_m%d_n%d_p%d_po%d_i8%d",
+             kg, hg, ku, hu, kd, hd, cb, m_tile, n_tile, pipe ? 1 : 0, pipe_opt ? 1 : 0, pipe_i8 ? 1 : 0);
 
     std::vector<std::pair<std::string, std::string>> defs = {
         {"KERNEL_KIND", "0"},
@@ -70,6 +71,7 @@ const RTCKernel* get_moe_kernel_rtc(
         {"K_MTILE",     std::to_string(m_tile)},
         {"K_NTILE",     std::to_string(n_tile)},
         {"K_PIPE",      pipe ? "1" : "0"},
+        {"K_PIPE_OPT",  pipe_opt ? "1" : "0"},
         {"K_PIPE_I8",   pipe_i8 ? "1" : "0"},
     };
 
@@ -162,13 +164,21 @@ int moe_pipe_i8_min_rows()
 }
 
 // Dynamic LDS needed by rtc_moe_pipe and rtc_moe_pipe_i8 (matches smem_bytes in exl3_moe_inner*_rdna.cuh)
-constexpr int moe_pipe_smem(int n_tile)
+constexpr int moe_pipe_smem(int n_tile, bool pipe_opt = false)
 {
     int fn = (n_tile / 16) / (EXL3_GEMM_BASE_THREADS / 32);
     int warps = (EXL3_GEMM_BASE_THREADS / 32) * (MOE_TILESIZE_K / 16);
-    int bt_bytes = warps * fn * 16 * 16 * 2;
+    int bt_sets = (pipe_opt && n_tile == 128) ? 2 : 1;
+    int bt_bytes = bt_sets * warps * fn * 16 * 16 * 2;
     int a_bytes  = 2 * 8 * 16 * MOE_TILESIZE_K * 2;  // max(AG * TILEBLOCKS_M) == 8 -> 16384 B
     return bt_bytes + a_bytes;
+}
+
+bool moe_pipe_opt_enabled(int device)
+{
+    const char* e = std::getenv("EXL3_ROCM_MOE_PIPE_OPT");
+    if (e && *e) return e[0] != '0';
+    return rocm_is_gfx12(device);
 }
 
 constexpr int moe_pipe_i8_smem(int n_tile)
@@ -487,11 +497,12 @@ void exl3_moe
     };
 
     const bool all_i8_rates = (K2_gate <= 10 && K2_up <= 10 && K2_down <= 10);
+    const bool pipe_opt = pipe && n_tile == 128 && !any_half && moe_pipe_opt_enabled(device);
     const bool pipe_i8_avail =
         pipe && gate_mul1 && all_i8_rates &&
         rocm_has_wmma_i8(device) && moe_pipe_i8_enabled(device);
     const int i8_min = moe_pipe_i8_min_rows();
-    const int fp16_smem = pipe ? moe_pipe_smem(n_tile) : smem_max;
+    const int fp16_smem = pipe ? moe_pipe_smem(n_tile, pipe_opt) : smem_max;
 
     if (pipe_i8_avail && count_hi >= i8_min && bsz >= (size_t) i8_min && (count_lo >= i8_min || !_order))
     {
@@ -505,7 +516,7 @@ void exl3_moe
         else
         {
             const RTCKernel* kernel_fp16 = get_moe_kernel_rtc(
-                device, K2_gate, K2_up, K2_down, cb, 16, n_tile, true, false, fp16_smem);
+                device, K2_gate, K2_up, K2_down, cb, 16, n_tile, true, false, fp16_smem, pipe_opt);
             launch_rocm(kernel_i8, true, smem_i8, i8_min, count_hi, -1);
             launch_rocm(kernel_fp16, true, fp16_smem, count_lo, i8_min - 1, -1);
         }
@@ -513,7 +524,7 @@ void exl3_moe
     else
     {
         const RTCKernel* kernel = get_moe_kernel_rtc(
-            device, K2_gate, K2_up, K2_down, cb, 16, n_tile, pipe, false, fp16_smem);
+            device, K2_gate, K2_up, K2_down, cb, 16, n_tile, pipe, false, fp16_smem, pipe_opt);
         launch_rocm(kernel, pipe, fp16_smem, count_lo, count_hi, num_active);
     }
 #else
