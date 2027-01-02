@@ -24,9 +24,12 @@ import torch
 import exllamav3.generator.generator as gen_mod
 from exllamav3 import Generator, Job, Filter
 from exllamav3.generator.sampler import (
+    AdaptivePSampler,
     ArgmaxSampler,
     CategoricalSampler,
+    ComboSampler,
     CustomSampler,
+    SS_AdaptiveP,
     SS_Argmax,
     SS_BanTokens,
     SS_LogitBias,
@@ -98,7 +101,7 @@ def gen2(lm):
 
 
 def run_job(gen, tok, input_ids, sampler, new_tokens = NEW_TOKENS, min_new_tokens = 0,
-            filters = None, no_batch_readback = False):
+            filters = None, no_batch_readback = False, seed = None):
     """
     Run one job to completion with the given batched-readback flag; returns (sequence ids,
     draft tokens verified, draft tokens rejected).
@@ -107,7 +110,7 @@ def run_job(gen, tok, input_ids, sampler, new_tokens = NEW_TOKENS, min_new_token
     gen_mod._NO_BATCH_READBACK = no_batch_readback
     try:
         job = Job(input_ids = input_ids, max_new_tokens = new_tokens, sampler = sampler,
-                  min_new_tokens = min_new_tokens, filters = filters)
+                  min_new_tokens = min_new_tokens, filters = filters, seed = seed)
         gen.enqueue(job)
         while gen.num_remaining_jobs():
             gen.iterate()
@@ -157,6 +160,30 @@ def test_greedy_rep_penalty(gen, tok, ids):
     # kept mild: a strong one breaks the repetition the n-gram drafter needs, and no window gets verified
     equivalent(gen, tok, input_ids = ids,
                sampler = CustomSampler([SS_RepP(1.05), SS_Argmax()]))
+
+
+@pytest.mark.parametrize(
+    "make_sampler",
+    [
+        lambda: AdaptivePSampler(min_p = 0.08, target = 0.5, decay = 0.9),
+        lambda: ComboSampler(min_p = 0.08, adaptive_target = 0.5, adaptive_decay = 0.9),
+    ],
+    ids = ["adaptive_p", "combo_adaptive_p"],
+)
+def test_stateful_adaptive_p(gen, tok, ids, make_sampler):
+    # SS_AdaptiveP updates its running averages every time it runs, so it must run once per emitted
+    # token and never on a rejected draft position
+    sampler = make_sampler()
+    step = next(s for s in sampler.steps if isinstance(s, SS_AdaptiveP))
+    run, num_runs = step.run, 0
+    def counting_run(state):
+        nonlocal num_runs
+        num_runs += 1
+        run(state)
+    step.run = counting_run
+    seq, _, rejected = run_job(gen, tok, input_ids = ids, sampler = sampler, seed = 12345)
+    assert rejected > 0, "no draft tokens were rejected"
+    assert num_runs == len(seq) - ids.shape[-1]
 
 
 class TriggeredAllowSetFilter(AllowSetFilter):
