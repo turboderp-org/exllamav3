@@ -109,7 +109,7 @@ def _assert_capture_matches(ref, got):
     assert sorted(ref["capture"]) == sorted(got["capture"])
     for q, a in ref["capture"].items():
         b = got["capture"][q]
-        assert sorted(a.keys()) == sorted(b.keys()), q
+        assert sorted(a.keys()) == sorted(k for k in b if not k.startswith("_")), q
         for f in a:
             if f in ("H", "H_aff"):
                 torch.testing.assert_close(b[f], a[f], rtol = 5e-4, atol = 5e-4 * max(1.0, float(a[f].abs().max())))
