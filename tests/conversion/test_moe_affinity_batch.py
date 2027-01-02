@@ -194,3 +194,90 @@ def test_moe_affinity_eps_cli_defaults_and_resume(tmp_path):
     _, _, ok, err = cm.prepare(args_neg)
     assert not ok
     assert "moe_affinity_eps" in err
+
+
+@torch.inference_mode()
+def test_combine_down_parallel_matches_centralized(device):
+    from exllamav3.conversion.moe_affinity import combine_down, combine_down_parallel
+
+    g = torch.Generator(device = device).manual_seed(77)
+    eps = 0.05
+    # 3 simulated device capture dicts, including a qmap with zero aff_sum and a plain qmap without H_aff
+    caps_par = [{}, {}, {}]
+    cap_ref = {}
+    for qm, has_aff, zero_s in [("e0.down", True, False), ("e1.down", True, False),
+                                ("e2.down", True, True), ("plain.q", False, False)]:
+        for d in range(3):
+            H = torch.randn((256,), dtype = torch.float, device = device, generator = g)
+            cnt = 100 * (d + 1)
+            hd = {"H": H.clone(), "count": cnt, "num_total": cnt * 16, "inf_nan": torch.zeros(2, dtype = torch.long, device = device)}
+            if has_aff:
+                H_aff = torch.randn((256,), dtype = torch.float, device = device, generator = g)
+                s_val = 0.0 if zero_s else float((d + 1) * 1.7 + (0.3 if qm == "e1.down" else 0.0))
+                hd["H_aff"] = H_aff.clone()
+                hd["aff_sum"] = torch.tensor(s_val, dtype = torch.float, device = device)
+            caps_par[d][qm] = hd
+            if qm not in cap_ref:
+                cap_ref[qm] = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in hd.items()}
+            else:
+                cap_ref[qm]["H"] += H
+                cap_ref[qm]["count"] += cnt
+                if has_aff:
+                    cap_ref[qm]["H_aff"] += H_aff
+                    cap_ref[qm]["aff_sum"] += hd["aff_sum"]
+
+    combine_down(cap_ref, eps)
+    counts = combine_down_parallel(caps_par, eps)
+    assert set(counts.keys()) == {"e0.down", "e1.down"}
+    for qm in cap_ref:
+        H_sum = sum(cap[qm]["H"] for cap in caps_par)
+        torch.testing.assert_close(H_sum, cap_ref[qm]["H"], rtol = 1e-5, atol = 1e-5)
+        for cap in caps_par:
+            assert "H_aff" not in cap[qm] and "aff_sum" not in cap[qm]
+        got_cnt = counts[qm] if qm in counts else sum(cap[qm]["count"] for cap in caps_par)
+        assert got_cnt == pytest.approx(cap_ref[qm]["count"], rel = 1e-6)
+
+
+@torch.inference_mode()
+def test_scaled_hessian_unrotated_finalize_parity(device):
+    from exllamav3.modules.quant.exl3_lib import quantize as exl3_q
+    from exllamav3.modules.quant.exl3_lib.hessian_packed import accumulate_, packed_numel
+
+    k, n = 256, 256
+    g = torch.Generator(device = device).manual_seed(123)
+    x0 = torch.randn((512, k), dtype = torch.half, device = device, generator = g)
+    x1 = torch.randn((512, k), dtype = torch.half, device = device, generator = g)
+    w0 = torch.randn((k, n), dtype = torch.half, device = device, generator = g) * 0.1
+    w1 = torch.randn((k, n), dtype = torch.half, device = device, generator = g) * 0.1
+
+    def make_hd(x):
+        h = torch.zeros((packed_numel(k),), dtype = torch.float, device = device)
+        accumulate_(h, x)
+        return {
+            "H": h.cpu(), "H_swap_device": device, "packed": True, "n": k,
+            "count": x.shape[0], "num_total": x.numel(),
+            "inf_nan": torch.zeros(2, dtype = torch.long, device = device),
+            "first_key": "test", "finalized": False, "device": device,
+        }
+
+    # Unrotated fast path (scaled_hessian=True, no_refit=False, keep_on_device + _release_after_group)
+    hds_fast = [make_hd(x0), make_hd(x1)]
+    for hd in hds_fast:
+        hd["_release_after_group"] = True
+    qas_fast = [{"K": 2, "mul1": True, "mcg": False, "devices": [str(device)], "scaled_hessian": True, "apply_out_scales": None, "seed": 42 + i} for i in range(2)]
+    res_fast = exl3_q.quantize_exl3_batch([w0.cpu(), w1.cpu()], hds_fast, qas_fast)
+    assert all(hd.get("unrotated") is True and hd["H"] is None for hd in hds_fast)
+
+    # Reference: force rotated H by finalizing with no_refit=True first, then running refit
+    hds_ref = [make_hd(x0), make_hd(x1)]
+    for i, hd in enumerate(hds_ref):
+        torch.manual_seed(42 + i)
+        exl3_q.finalize_capture_H(hd, {"scaled_hessian": True, "no_refit": True}, False)
+        assert hd.get("unrotated") is False
+    qas_ref = [{"K": 2, "mul1": True, "mcg": False, "devices": [str(device)], "scaled_hessian": True, "apply_out_scales": None, "seed": 42 + i} for i in range(2)]
+    res_ref = exl3_q.quantize_exl3_batch([w0.cpu(), w1.cpu()], hds_ref, qas_ref)
+
+    for (err_f, out_f), (err_r, out_r) in zip(res_fast, res_ref):
+        assert err_f == pytest.approx(err_r, rel = 1e-4, abs = 1e-5)
+        torch.testing.assert_close(out_f["suh"], out_r["suh"], rtol = 1e-3, atol = 1e-3)
+        torch.testing.assert_close(out_f["svh"], out_r["svh"], rtol = 1e-3, atol = 1e-3)

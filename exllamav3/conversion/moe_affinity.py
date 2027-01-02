@@ -74,6 +74,68 @@ def combine_down(capture_H: dict, eps: float):
     return n
 
 
+def combine_down_parallel(captures: list[dict], eps: float) -> dict[str, float]:
+    """
+    Fold affinity-weighted down Hessians locally on each GPU BEFORE merging across GPUs.
+    Because alpha * sum_g H_g + sum_g H_aff_g == sum_g (alpha * H_g + H_aff_g) for the shared
+    scalar alpha = eps * sum_g(aff_sum_g) / sum_g(count_g), combining locally cuts cross-GPU
+    and D2H Hessian transfer traffic in half and releases all H_aff buffers immediately.
+    Returns {qmap: combined_count} for each qmap that was combined.
+    """
+    aff_qmaps = set()
+    for cap in captures:
+        for qmap, hd in cap.items():
+            if "H_aff" in hd:
+                aff_qmaps.add(qmap)
+    if not aff_qmaps:
+        return {}
+
+    total_count = {q: 0 for q in aff_qmaps}
+    total_s = {q: 0.0 for q in aff_qmaps}
+    for cap in captures:
+        q_list = []
+        s_tensors = []
+        for q in aff_qmaps:
+            hd = cap.get(q)
+            if hd is None:
+                continue
+            total_count[q] += hd["count"]
+            if "aff_sum" in hd:
+                q_list.append(q)
+                s_tensors.append(hd["aff_sum"])
+        if s_tensors:
+            # One batched sync per GPU instead of one .item() per expert
+            vals = torch.stack([t.float().reshape(()) for t in s_tensors]).cpu().tolist()
+            for q, val in zip(q_list, vals):
+                total_s[q] += float(val)
+
+    alphas = {}
+    combined_counts = {}
+    for q in aff_qmaps:
+        s = total_s[q]
+        c = total_count[q]
+        if s > 0.0 and c > 0:
+            alphas[q] = eps * s / c
+            combined_counts[q] = (1.0 + eps) * s
+
+    # Combine locally on each device (async across GPUs) and immediately free H_aff / _h_aff_group
+    for cap in captures:
+        for q in aff_qmaps:
+            hd = cap.get(q)
+            if hd is None:
+                continue
+            hd.pop("_h_aff_group", None)
+            hd.pop("aff_sum", None)
+            H_aff = hd.pop("H_aff", None)
+            alpha = alphas.get(q)
+            if alpha is not None:
+                hd["H"].mul_(alpha)
+                if H_aff is not None:
+                    hd["H"].add_(H_aff)
+
+    return combined_counts
+
+
 @torch.inference_mode()
 def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quantize_fn, device, devices = None):
     """

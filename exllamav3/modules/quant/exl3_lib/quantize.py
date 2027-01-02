@@ -1147,7 +1147,7 @@ def ldlq_batched(
 
 finalize_capture_H_mutex = threading.Lock()
 
-def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
+def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, keep_on_device: bool = False):
     # Per-H_data lock: distinct per-expert Hessians finalize concurrently across GPU worker threads
     # without serializing on a single global mutex, while shared H_data dicts still finalize once.
     with finalize_capture_H_mutex:
@@ -1178,7 +1178,38 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             H_data["packed"] = False
 
         H = H_data["H"]
+        need_rotated = not (
+            quant_args.get("scaled_hessian")
+            and not quant_args.get("no_refit")
+            and not verbose
+            and quant_args.get("H_out") is None
+        )
         if H_data["finalized"]:
+            # If an earlier consumer skipped rotation (scaled_hessian + refit) and a later consumer
+            # needs the rotated H or shared L, materialize it on demand.
+            if H_data.get("unrotated") and need_rotated and not H_data["q_fallback"]:
+                dev_t = H_data["su"].device
+                Hr = H.to(dev_t)
+                su = H_data["su"]
+                Hr *= su.T
+                blockwise_preapply_had_r_(Hr, had_k)
+                Hr *= su
+                blockwise_preapply_had_l_(Hr, had_k)
+                if not quant_args.get("scaled_hessian"):
+                    load_linalg(Hr.device)
+                    L, Hr = block_ldl(Hr, 16, quant_args, verbose, debug_info = {
+                        "key": H_data.get("first_key"),
+                        "count": H_data.get("count"),
+                        "num_total": H_data.get("num_total"),
+                        "inf_nan": H_data.get("inf_nan"),
+                        "su": su,
+                    })
+                    dr = torch.arange(Hr.shape[0])
+                    L[dr, dr] = 0
+                    H_data["L"] = L
+                H_data["H"] = Hr if (NO_SWAP or keep_on_device) else Hr.cpu()
+                H_data["unrotated"] = False
+                H = H_data["H"]
             return H_data["q_fallback"], H, H_data["L"], H_data["su"], H_data["diag"]
 
         # Mean of samples summed up during forward pass
@@ -1219,32 +1250,39 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
         su = (torch.randn(k, device = H.device).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
         H_data["su"] = su
 
-        # Input had
-        H *= su.T
-        blockwise_preapply_had_r_(H, had_k)
-        H *= su
-        blockwise_preapply_had_l_(H, had_k)
-
-        # Get block LDL decomposition of H, zero diagonal. With scaled Hessians every tensor factors its
-        # own copy after regularize (see scaled_ldl), so nothing is kept here
-        if q_fallback or quant_args.get("scaled_hessian"):
+        # With scaled_hessian + scale refit, neither LDL nor refit uses the rotated H: skip
+        # rotating here (and skip unrotating in original_H) to save 4 Hadamards per matrix.
+        if not need_rotated and not q_fallback:
             L = None
+            H_data["unrotated"] = True
         else:
-            load_linalg(H.device)
-            L, H = block_ldl(H, 16, quant_args, verbose, debug_info = {
-                "key": H_data.get("first_key"),
-                "count": H_data.get("count"),
-                "num_total": H_data.get("num_total"),
-                "inf_nan": H_data.get("inf_nan"),
-                "su": su,
-            })
-            dr = torch.arange(k)
-            L[dr, dr] = 0
+            # Input had
+            H *= su.T
+            blockwise_preapply_had_r_(H, had_k)
+            H *= su
+            blockwise_preapply_had_l_(H, had_k)
+            H_data["unrotated"] = False
+
+            # Get block LDL decomposition of H, zero diagonal. With scaled Hessians every tensor factors its
+            # own copy after regularize (see scaled_ldl), so nothing is kept here
+            if q_fallback or quant_args.get("scaled_hessian"):
+                L = None
+            else:
+                load_linalg(H.device)
+                L, H = block_ldl(H, 16, quant_args, verbose, debug_info = {
+                    "key": H_data.get("first_key"),
+                    "count": H_data.get("count"),
+                    "num_total": H_data.get("num_total"),
+                    "inf_nan": H_data.get("inf_nan"),
+                    "su": su,
+                })
+                dr = torch.arange(k)
+                L[dr, dr] = 0
 
         H_data["L"] = L
 
-        # H is no longer needed except to compute proxy error so move to CPU
-        if not NO_SWAP:
+        # H is no longer needed on GPU unless the caller is keeping it on-device for this batch
+        if not NO_SWAP and not keep_on_device:
             H = H.cpu()
         H_data["H"] = H
 
@@ -1710,12 +1748,16 @@ def load_linalg(device):
 
 
 def original_H(H_data: dict, device, cache: bool = False) -> torch.Tensor:
-    """The damped Hessian in the original basis, on device (undoing finalize_capture_H's rotation). With
-    `cache` the copy is kept in the H_data's per-device cache, for a Hessian many tensors share"""
+    """The damped Hessian in the original basis, on device (undoing finalize_capture_H's rotation
+    if it was applied). With `cache` the copy is kept in the H_data's per-device cache, for a
+    Hessian many tensors share"""
     dev_cache = H_data.setdefault("dev_cache", {}) if cache else None
     H = dev_cache.get(("H_orig", device.index)) if cache else None
     if H is None:
-        H = unrotate_H(H_data["H"].to(device), H_data["su"])
+        if H_data.get("unrotated"):
+            H = H_data["H"].to(device)
+        else:
+            H = unrotate_H(H_data["H"].to(device), H_data["su"])
         if cache:
             dev_cache[("H_orig", device.index)] = H
     return H
@@ -2244,7 +2286,7 @@ def quantize_exl3(
         # Polish: refit the per-channel fp16 scales to the quantized weight (free at inference)
         if refit:
             # On the quantization device whichever device H is parked on, so the result doesn't depend on swapping
-            H_orig = unrotate_H(H.to(device), H_data["su"])
+            H_orig = original_H(H_data, device)
             weight_q, su_f, sv_f, e_before, e_after = refit_scales(weight_orig, weight_q, H_orig, su, sv,
                                                                    damping = damping_share(quant_args),
                                                                    report_before = verbose)
@@ -2405,6 +2447,17 @@ def quantize_exl3_batch(
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:
 
+        # For distinct-H groups (e.g. stacked MoE down projections), keep unpacked damped H on GPU
+        # through finalize -> scaled_ldl_batch -> refit_scales_batch when it fits well inside free
+        # VRAM, avoiding ~64 MiB GPU->CPU->GPU roundtrips per tensor.
+        keep_on_dev = False
+        if not shared_H and device.type == "cuda":
+            try:
+                free_b, _ = torch.cuda.mem_get_info(device)
+                keep_on_dev = (n_t * size_k * size_k * 4) <= (free_b // 4)
+            except Exception:
+                pass
+
         # Finalize Hessians, replicating the serial path's per-tensor RNG stream. Fallback tensors are
         # handled individually by quantize_exl3
         finalized = []
@@ -2417,7 +2470,8 @@ def quantize_exl3_batch(
             # device, which would otherwise factor every tensor of the layer for all threads
             if "H_swap_device" in H_datas[t]:
                 H_datas[t]["H_swap_device"] = device
-            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose)
+            q_fallback, H, L, su, H_diag = finalize_capture_H(
+                H_datas[t], qa, verbose, keep_on_device = keep_on_dev)
             if q_fallback:
                 finalized.append(None)
             else:
@@ -2539,11 +2593,15 @@ def quantize_exl3_batch(
 
         # Like quantize_exl3, park the stored factor on the CPU once the recursion has run: a layer
         # of distinct per-expert factors would otherwise accumulate on the device until the layer
-        # is done. Tensors sharing the Hessian keep the per-device copy cached above
+        # is done. Tensors sharing the Hessian keep the per-device copy cached above; ephemeral
+        # single-use H_datas marked _release_after_group can drop L directly without a CPU copy.
         for t in batch_idx:
             hd = H_datas[t]
             if hd.get("L") is not None and hd["L"].is_cuda and not NO_SWAP:
-                hd["L"] = hd["L"].cpu()
+                if hd.get("_release_after_group"):
+                    hd["L"] = None
+                else:
+                    hd["L"] = hd["L"].cpu()
 
         # Batched post-LDLQ scale refit for same-shape groups (avoids per-tensor Python loop + syncs)
         refit_done = {}
@@ -2650,5 +2708,15 @@ def quantize_exl3_batch(
                 "q_fallback": False,
             })
             results[t] = (proxy_err, out_tensors)
+
+        # Release or park on-device H tensors kept for this batch
+        if keep_on_dev and not NO_SWAP:
+            for t in batch_idx:
+                hd = H_datas[t]
+                if hd.get("H") is not None and hd["H"].is_cuda:
+                    if hd.get("_release_after_group"):
+                        hd["H"] = None
+                    else:
+                        hd["H"] = hd["H"].cpu()
 
     return results

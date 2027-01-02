@@ -20,7 +20,8 @@ from .calibration_data import get_default_calibration, get_file_calibration
 from .compile import compile_model, dsize
 from .ngram import quantize_embedding
 from .moe_affinity import make_store as make_affinity_store, merge_stores as merge_affinity_stores, \
-    combine_down as combine_affinity_down, quantize_gate_up as quantize_affinity_gate_up
+    combine_down as combine_affinity_down, combine_down_parallel as combine_affinity_down_parallel, \
+    quantize_gate_up as quantize_affinity_gate_up
 from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy, HALF_RATES
 from ..loader.safetensors_alt import save_file, safe_open
 import contextlib, os, shutil, signal
@@ -950,6 +951,14 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                             out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
                         for l in group
                     ]
+                    with work_lock:
+                        g_qcounts = {}
+                        for l in group:
+                            if l.qmap:
+                                g_qcounts[l.qmap] = g_qcounts.get(l.qmap, 0) + 1
+                        for qm, cnt in g_qcounts.items():
+                            if qmap_remaining.get(qm) == cnt and qm in capture_H:
+                                capture_H[qm]["_release_after_group"] = True
                     proxy_errs = convert_exl3_group(
                         group,
                         [capture_H[l.qmap] for l in group],
@@ -1274,6 +1283,8 @@ def capture_module_parallel(
     capture_qmaps = None,
     ref_pass = True,
     aff_stores = None,
+    moe_aff_eps = None,
+    swap_to_cpu = False,
 ):
     """
     Run the Hessian-capture forward pass with calibration rows split across devices, each device forwarding its
@@ -1349,34 +1360,140 @@ def capture_module_parallel(
 
     run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
 
+    # Fold affinity-weighted down Hessians locally on each GPU before any cross-device transfers
+    # (halves GPU->GPU and D2H traffic and releases H_aff buffers immediately)
+    combined_counts = combine_affinity_down_parallel(captures, moe_aff_eps) if moe_aff_eps is not None else {}
+    if combined_counts:
+        print(f" -- Affinity-weighted down Hessians: {len(combined_counts)}")
+
     # Merge secondary capture dicts into the primary one
-    capture_H = captures[0]
     device = torch.device(devices[0])
-    for cap in captures[1:]:
-        for qmap, hd in cap.items():
-            hd.pop("_h_aff_group", None)
-            if qmap not in capture_H:
-                hd["H"] = hd["H"].to(device)
-                if "H_aff" in hd:
-                    hd["H_aff"] = hd["H_aff"].to(device)
-                    hd["aff_sum"] = hd["aff_sum"].to(device)
-                hd["inf_nan"] = hd["inf_nan"].to(device)
-                hd["device"] = device
-                capture_H[qmap] = hd
-            else:
-                m = capture_H[qmap]
-                m["H"] += hd["H"].to(device)
-                if "H_aff" in hd:
-                    if "H_aff" in m:
-                        m["H_aff"] += hd["H_aff"].to(device)
-                        m["aff_sum"] += hd["aff_sum"].to(device)
-                    else:
-                        m["H_aff"] = hd["H_aff"].to(device)
-                        m["aff_sum"] = hd["aff_sum"].to(device)
-                m["count"] += hd["count"]
-                m["num_total"] += hd["num_total"]
-                m["inf_nan"] += hd["inf_nan"].to(device)
-        cap.clear()
+    n_devs = len(captures)
+    all_qmaps = list(dict.fromkeys(q for cap in captures for q in cap))
+
+    if swap_to_cpu and n_devs > 1 and all_qmaps:
+        # Pipeline parallel D2H copies from all GPUs through tiny double-buffered pinned staging
+        # buffers while overlapping CPU reduction of the previous tensor: avoids bouncing all
+        # secondary GPUs through gpu0's PCIe link only to swap the sum back to CPU immediately.
+        f32_qmaps = []
+        other_qmaps = []
+        max_numel = 0
+        for q in all_qmaps:
+            hds = [(g, captures[g][q]) for g in range(n_devs) if q in captures[g]]
+            if all(hd["H"].is_cuda and hd["H"].dtype == torch.float32 for _, hd in hds):
+                n_el = hds[0][1]["H"].numel()
+                if all(hd["H"].numel() == n_el for _, hd in hds):
+                    f32_qmaps.append((q, hds))
+                    if n_el > max_numel:
+                        max_numel = n_el
+                    continue
+            other_qmaps.append((q, hds))
+
+        capture_H = {}
+        if f32_qmaps and max_numel > 0:
+            copy_streams = [torch.cuda.Stream(device = torch.device(d)) for d in devices]
+            for g, cs in enumerate(copy_streams):
+                cs.wait_stream(torch.cuda.current_stream(torch.device(devices[g])))
+            pins = [[torch.empty(max_numel, dtype = torch.float32, pin_memory = True) for _ in range(2)] for _ in range(n_devs)]
+            evs = [[torch.cuda.Event() for _ in range(2)] for _ in range(n_devs)]
+
+            def _finish_item(item_q, item_hds, buf_slot):
+                for g, _ in item_hds:
+                    evs[g][buf_slot].synchronize()
+                g0, hd0 = item_hds[0]
+                shape = hd0["H"].shape
+                n_el = hd0["H"].numel()
+                if len(item_hds) == 1:
+                    out_h = pins[g0][buf_slot][:n_el].view(shape).clone()
+                else:
+                    g1, _ = item_hds[1]
+                    out_h = torch.add(pins[g0][buf_slot][:n_el], pins[g1][buf_slot][:n_el])
+                    for g, _ in item_hds[2:]:
+                        out_h.add_(pins[g][buf_slot][:n_el])
+                    out_h = out_h.view(shape)
+                merged = dict(hd0)
+                merged.pop("_h_aff_group", None)
+                merged["H"] = out_h
+                merged["H_swap_device"] = device
+                merged["device"] = device
+                merged["inf_nan"] = hd0["inf_nan"].to(device)
+                merged["count"] = hd0["count"]
+                merged["num_total"] = hd0["num_total"]
+                for _, hd in item_hds[1:]:
+                    merged["count"] += hd["count"]
+                    merged["num_total"] += hd["num_total"]
+                    merged["inf_nan"] += hd["inf_nan"].to(device)
+                if item_q in combined_counts:
+                    merged["count"] = combined_counts[item_q]
+                capture_H[item_q] = merged
+
+            for idx_q, (q, hds) in enumerate(f32_qmaps):
+                b = idx_q & 1
+                n_el = hds[0][1]["H"].numel()
+                for g, hd in hds:
+                    src = hd["H"].contiguous().view(-1)
+                    with torch.cuda.stream(copy_streams[g]):
+                        pins[g][b][:n_el].copy_(src, non_blocking = True)
+                        evs[g][b].record(copy_streams[g])
+                if idx_q > 0:
+                    prev_q, prev_hds = f32_qmaps[idx_q - 1]
+                    _finish_item(prev_q, prev_hds, (idx_q - 1) & 1)
+            prev_q, prev_hds = f32_qmaps[-1]
+            _finish_item(prev_q, prev_hds, (len(f32_qmaps) - 1) & 1)
+            del pins, evs, copy_streams
+
+        for q, hds in other_qmaps:
+            _, hd0 = hds[0]
+            merged = dict(hd0)
+            merged.pop("_h_aff_group", None)
+            merged["H"] = hd0["H"].cpu() if not hd0["H"].is_meta else hd0["H"]
+            if not hd0["H"].is_meta:
+                merged["H_swap_device"] = device
+            merged["device"] = device
+            merged["inf_nan"] = hd0["inf_nan"].to(device)
+            for _, hd in hds[1:]:
+                if not hd["H"].is_meta:
+                    merged["H"] += hd["H"].cpu()
+                merged["count"] += hd["count"]
+                merged["num_total"] += hd["num_total"]
+                merged["inf_nan"] += hd["inf_nan"].to(device)
+            if q in combined_counts:
+                merged["count"] = combined_counts[q]
+            capture_H[q] = merged
+
+        for cap in captures:
+            cap.clear()
+    else:
+        capture_H = captures[0]
+        for cap in captures[1:]:
+            for qmap, hd in cap.items():
+                hd.pop("_h_aff_group", None)
+                if qmap not in capture_H:
+                    hd["H"] = hd["H"].to(device)
+                    if "H_aff" in hd:
+                        hd["H_aff"] = hd["H_aff"].to(device)
+                        hd["aff_sum"] = hd["aff_sum"].to(device)
+                    hd["inf_nan"] = hd["inf_nan"].to(device)
+                    hd["device"] = device
+                    capture_H[qmap] = hd
+                else:
+                    m = capture_H[qmap]
+                    m["H"] += hd["H"].to(device)
+                    if "H_aff" in hd:
+                        if "H_aff" in m:
+                            m["H_aff"] += hd["H_aff"].to(device)
+                            m["aff_sum"] += hd["aff_sum"].to(device)
+                        else:
+                            m["H_aff"] = hd["H_aff"].to(device)
+                            m["aff_sum"] = hd["aff_sum"].to(device)
+                    m["count"] += hd["count"]
+                    m["num_total"] += hd["num_total"]
+                    m["inf_nan"] += hd["inf_nan"].to(device)
+            cap.clear()
+        for qmap, c_val in combined_counts.items():
+            if qmap in capture_H:
+                capture_H[qmap]["count"] = c_val
+
     capture_sens = captures_sens[0]
     for cap in captures_sens[1:]:
         merge_out_sensitivity(capture_sens, cap)
@@ -1846,6 +1963,8 @@ def main(args, job_state):
                                 pass_qmaps,
                                 pass_idx == 0,
                                 aff_stores,
+                                moe_aff_eps = moe_aff_eps if aff_stores else None,
+                                swap_to_cpu = not no_swap,
                             )
                         else:
                             pass_H, pass_sens, pass_ref = capture_module_serial(
@@ -1867,10 +1986,11 @@ def main(args, job_state):
                             n_aff = combine_affinity_down(pass_H, moe_aff_eps)
                             if n_aff:
                                 print(f" -- Affinity-weighted down Hessians: {n_aff}")
-                        # Swap captured H to system RAM
+                        # Swap captured H to system RAM (parallel capture with swap_to_cpu already did)
                         for k, v in pass_H.items():
-                            v["H_swap_device"] = v["H"].device
-                            if not no_swap:
+                            if "H_swap_device" not in v:
+                                v["H_swap_device"] = v["H"].device
+                            if not no_swap and v["H"].is_cuda:
                                 v["H"] = v["H"].cpu()
                         capture_H.update(pass_H)
                         merge_out_sensitivity(capture_sens, pass_sens)
