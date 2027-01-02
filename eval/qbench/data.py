@@ -207,6 +207,18 @@ def get_test_rows(project: dict, cache: QCache):
     return ids, [(prefix_len, ids.shape[-1])] * ids.shape[0], None
 
 
+def get_test_groups(project: dict) -> list | None:
+    """Return per-row conversation IDs for a test_trace project when every row defines one."""
+    if not project.get("test_trace"):
+        return None
+    with open(project["test_trace"], "r") as f:
+        trace = json.load(f)
+    rows = trace["rows"]
+    if not rows or not all("conversation" in r for r in rows):
+        return None
+    return [r["conversation"] for r in rows]
+
+
 def get_test_ids(project: dict, cache: QCache):
     """
     Tokenized test rows, cached by (dataset spec, tokenizer, template flag). Returns

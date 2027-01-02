@@ -39,6 +39,7 @@ Relative paths in the project file resolve against the project file's directory.
 from qbench.data import (
     QCache,
     dataset_subtitle,
+    get_test_groups,
     get_test_rows,
     resolve_project_paths,
     save_tensors,
@@ -68,6 +69,7 @@ def main(args):
     cache = QCache(project["logit_cache"])
 
     ids, ranges, trace_vocab = get_test_rows(project, cache)
+    groups = get_test_groups(project)
     lengths = [b for _, b in ranges]
     max_len = ids.shape[-1] + 64
     if project.get("test_trace"):
@@ -136,7 +138,7 @@ def main(args):
         floor_results = cache.load_results(floor_results_key)
         if floor_results is None:
             backend = open_backend(ref, max_len, device)
-            stats = DiffStats(ids, ranges, vocab_size, ref_store)
+            stats = DiffStats(ids, ranges, vocab_size, ref_store, groups = groups)
             backend.run(ids, stats, noise_eps = BF16_ROUNDING_EPS, lengths = lengths)
             floor_results = stats.results()
             floor_results.update(backend.info)
@@ -158,7 +160,7 @@ def main(args):
         res = cache.load_results(results_key)
         if res is None:
             backend = open_backend(mspec, max_len, device)
-            stats = DiffStats(ids, ranges, vocab_size, ref_store)
+            stats = DiffStats(ids, ranges, vocab_size, ref_store, groups = groups)
             backend.run(ids, stats, lengths = lengths)
             res = stats.results()
             res.update(backend.info)

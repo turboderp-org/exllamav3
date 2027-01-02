@@ -23,18 +23,56 @@ CONF_BUCKETS = [(0.00, 0.25), (0.25, 0.50), (0.50, 0.75), (0.75, 0.95), (0.95, 1
 # as a sidecar so histograms of (KLD - noise floor) can pair tokens across passes. v5: sidecars
 # stored fp32 (fp16 flushed sub-6e-8 KLDs to zero, censoring the near-exact-reproduction tail
 # that in-domain trace data surfaces).
-METRICS_VERSION = 5
+# v6: conversation-clustered 95% bootstrap CI on trace runs carrying per-row conversation IDs.
+METRICS_VERSION = 6
+
+
+def _cluster_bootstrap_ci95(
+    kl_rows: list[torch.Tensor],
+    groups: list,
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> tuple[float, float, int] | None:
+    """Cluster-bootstrap 95% CI for token-weighted mean KLD, resampling whole groups."""
+    if len(kl_rows) != len(groups):
+        return None
+    by_group: dict = {}
+    for kl_r, g in zip(kl_rows, groups):
+        flat = kl_r.reshape(-1).to(torch.float64)
+        finite = torch.isfinite(flat)
+        if not finite.any():
+            continue
+        s, c = by_group.get(g, (0.0, 0.0))
+        by_group[g] = (s + flat[finite].sum().item(), c + float(finite.sum().item()))
+    n_groups = len(by_group)
+    if n_groups < 2:
+        return None
+    g_sums = torch.tensor([v[0] for v in by_group.values()], dtype = torch.float64)
+    g_cnts = torch.tensor([v[1] for v in by_group.values()], dtype = torch.float64)
+    gen = torch.Generator().manual_seed(seed)
+    idx = torch.randint(0, n_groups, (n_boot, n_groups), generator = gen)
+    means = g_sums[idx].sum(dim = 1) / g_cnts[idx].sum(dim = 1)
+    q = torch.quantile(means, torch.tensor([0.025, 0.975], dtype = torch.float64))
+    return float(q[0].item()), float(q[1].item()), n_groups
 
 
 class DiffStats:
     """Accumulates ppl over the model's own logits, and (if a reference store is given) KLD vs
     the reference, per-token, bucketed by the reference's top-token probability."""
 
-    def __init__(self, ids: torch.Tensor, ranges: list, vocab_size: int, ref_store: str | None):
+    def __init__(
+        self,
+        ids: torch.Tensor,
+        ranges: list,
+        vocab_size: int,
+        ref_store: str | None,
+        groups: list | None = None,
+    ):
         self.ids = ids
         self.ranges = ranges          # per row: (a, b) - score logits positions [a, b)
         self.vocab_size = vocab_size
         self.ref_store = ref_store
+        self.groups = groups
         self.logprob_sum = 0.0
         self.logprob_count = 0
         self.total_count = 0
@@ -109,6 +147,11 @@ class DiffStats:
                         for lo, hi in CONF_BUCKETS
                     ],
                 })
+                if self.groups is not None:
+                    ci = _cluster_bootstrap_ci95(self.kl_toks, self.groups)
+                    if ci is not None:
+                        res["kld_ci95"] = [ci[0], ci[1]]
+                        res["kld_ci95_groups"] = ci[2]
         return res
 
 
@@ -134,7 +177,9 @@ def print_stats(label: str, res: dict):
         return
     line = f" -- {label:24}   ppl {res['ppl']:9.4f}"
     if "kld" in res:
-        line += f"   kld {res['kld']:.6f}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}   p99 {res['kld_p99']:.6f}"
+        ci = res.get("kld_ci95")
+        ci_str = f"   95%ci [{ci[0]:.6f}, {ci[1]:.6f}]" if ci else ""
+        line += f"   kld {res['kld']:.6f}{ci_str}   median {res['kld_median']:.6f}   p90 {res['kld_p90']:.6f}   p99 {res['kld_p99']:.6f}"
     if res.get("nonfinite_share"):
         line += f"   !! {100 * res['nonfinite_share']:.1f}% non-finite tokens excluded"
     print(line)
