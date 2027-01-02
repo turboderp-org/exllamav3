@@ -3525,31 +3525,32 @@ def paged_attn_triton_prefill(
         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
     sms = _decode_sm_count[dev]
 
+    # Programs that run at once: two on an SM or an RDNA WGP. Three fit on a WGP at head_dim 512, and on an SM with a
+    # tile of 32 rows up to head_dim 128
+    slots = sms
+    if not ROCM or gfx_arch(q.device).startswith("gfx1"):
+        slots *= 3 if (hd_pad > 256 if ROCM else hd_pad <= 128 and stock[0] == 32) else 2
+
     def kv_splits(block_m, num_pages_):
-        """Split the kv range when the grid would quantize badly against the SM count (uniform
-        full-length programs at 1 block/SM leave a mostly idle trailing wave). Pick the split
-        count minimizing ceil-waves per unit of work, with a small penalty per extra split"""
+        """Split the kv range where an estimate in keys says it is faster: waves of slots, each walking its share of
+        the keys plus 384 for the query and partials, and 128 + 16 per split for the combine pass"""
         programs = triton.cdiv(q_len, block_m) * bsz * n_q_heads
         splits = num_splits
         if splits is None:
             bound_kv = num_pages_ * page_size + kv_append_len
             if max_kv_len is not None:
                 bound_kv = min(bound_kv, max_kv_len + kv_append_len)
+            if window_left >= 0:
+                bound_kv = min(bound_kv, window_left + block_m + max(window_right, 0))
             splits = 1
-            if bound_kv >= 8192 and programs:
+            if programs:
                 best = None
-                for cand in (1, 2, 3, 4, 5, 6, 8):
-                    cost = math.ceil(programs * cand / sms) / cand + 0.03 * (cand - 1)
+                # The fp32 partials are bound to 128 MB
+                for cand in range(1, max(1, min(32, (1 << 27) // (programs * block_m * hd_pad * 4))) + 1):
+                    cost = math.ceil(programs * cand / slots) * (bound_kv / cand + 384) + (cand > 1) * (16 * cand + 128)
                     if best is None or cost < best[0]:
                         best = (cost, cand)
                 splits = best[1]
-                # Splitting fixes grid quantization when programs are few; at large program counts
-                # the ceil-noise in the cost model can still pick a high split count whose fp32
-                # partial buffer is enormous (64k q_len x 32 heads: ~2 GB per split). The gain there
-                # is negligible by construction, so bound the buffer rather than trust the penalty
-                max_partial_bytes = 128 * 1024 * 1024
-                max_splits = max(1, max_partial_bytes // (programs * block_m * hd_pad * 4))
-                splits = min(splits, max_splits)
         return splits
 
     def prepare(cfg, slice = None, alloc_partials = True):
