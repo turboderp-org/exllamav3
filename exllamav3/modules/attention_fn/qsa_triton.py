@@ -728,6 +728,7 @@ def _qsa_union_attn_kernel(
     slice_first = 1,            # runtime 0/1 (SLICE_MODE == 1 only)
     slice_last = 1,             # runtime 0/1 (SLICE_MODE == 1 only)
     SLICE_MODE: tl.constexpr = 0,
+    PARTS: tl.constexpr = 1,    # > 1: head_dim as a batch of parts shared by the warps, FP16 only
 ):
     kv_head = tl.program_id(0)
     g = tl.program_id(1)
@@ -758,7 +759,17 @@ def _qsa_union_attn_kernel(
     qk_scale_log2e: tl.constexpr = scale * 1.4426950408889634
     q_base = q + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
 
-    if SPLIT_D:
+    if PARTS > 1:
+        HDP: tl.constexpr = head_dim // PARTS
+        offs_p = tl.arange(0, PARTS)[:, None, None] * HDP + tl.arange(0, HDP)[None, None, :]
+        valid_p = valid_m[None, :, None]
+        q_tile = tl.load(q_base[None, :, :] + offs_p, mask = valid_p, other = 0.0)
+        if SLICE_MODE and slice_first == 0:
+            acc_base = acc_buf + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
+            acc = tl.load(acc_base[None, :, :] + offs_p, mask = valid_p, other = 0.0)
+        else:
+            acc = tl.zeros((PARTS, BM, HDP), tl.float32)
+    elif SPLIT_D:
         od0 = tl.arange(0, HD2)
         od1 = HD2 + od0
         q0 = tl.load(q_base + od0[None, :], mask = valid_m[:, None], other = 0.0)
@@ -808,7 +819,10 @@ def _qsa_union_attn_kernel(
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
         kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
 
-        if SPLIT_D and QCK > 0:
+        if PARTS > 1:
+            k_tile = tl.load(k_cache + kv_row_base[None, :, :] + offs_p, mask = kv_valid[None, :, None], other = 0.0)
+            scores = tl.sum(tl.dot(q_tile, tl.permute(k_tile, (0, 2, 1))), axis = 0) * qk_scale_log2e
+        elif SPLIT_D and QCK > 0:
             # Each half of a packed head is a run of whole 32-value groups, so it loads as a head of
             # its own (head_dim / 2, twice the heads per row)
             k0 = _qc_load_kt(k_cache, k_scales, ptok, kv_head * 2, od0, kv_valid, QCK, n_kv_heads * 2, HD2, HD2)
@@ -843,7 +857,10 @@ def _qsa_union_attn_kernel(
         l = l * alpha + tl.sum(p, axis = 1)
         ph = p.to(tl.float16)
 
-        if SPLIT_D and QCV > 0:
+        if PARTS > 1:
+            v_tile = tl.load(v_cache + kv_row_base[None, :, :] + offs_p, mask = kv_valid[None, :, None], other = 0.0)
+            acc = tl.dot(tl.broadcast_to(ph[None, :, :], (PARTS, BM, BLOCK_N)), v_tile, acc * alpha[None, :, None])
+        elif SPLIT_D and QCV > 0:
             v0 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
             acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
             v1 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2 + 1, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
@@ -868,7 +885,9 @@ def _qsa_union_attn_kernel(
         ml_off = q_row.to(tl.int64) * n_q_heads + q_head
         acc_base = acc_buf + ml_off[:, None] * head_dim
         ml_stride = R.to(tl.int64) * n_q_heads
-        if SPLIT_D:
+        if PARTS > 1:
+            tl.store(acc_base[None, :, :] + offs_p, acc, mask = valid_p)
+        elif SPLIT_D:
             tl.store(acc_base + od0[None, :], acc0, mask = valid_m[:, None])
             tl.store(acc_base + od1[None, :], acc1, mask = valid_m[:, None])
         else:
@@ -878,7 +897,9 @@ def _qsa_union_attn_kernel(
     else:
         denom = tl.where(l == 0.0, 1.0, l)
         o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
-        if SPLIT_D:
+        if PARTS > 1:
+            tl.store(o_base[None, :, :] + offs_p, (acc / denom[None, :, None]).to(tl.float16), mask = valid_p)
+        elif SPLIT_D:
             o0 = (acc0 / denom[:, None]).to(tl.float16)
             o1 = (acc1 / denom[:, None]).to(tl.float16)
             if QCV > 0:
@@ -1041,7 +1062,7 @@ def qsa_sparse_attend_union(
     is_quant = k_bits > 0 or v_bits > 0
     split_d = hd >= 256
 
-    # Candidate tuples: (BM, BLOCK_BLKS, num_warps, num_stages, waves_per_eu).
+    # Candidate tuples: (BM, BLOCK_BLKS, num_warps, num_stages, waves_per_eu[, PARTS]).
     # pick_fastest_config() filters by shared memory (automatically dropping BM=64 on sm_75
     # Turing's 64 KB limit) and microbenchmarks all fitting configs across both BM=64 and BM=32
     # once per (arch, limit, shape, quant). For group_size <= 4, G is already capped at 8 at
@@ -1075,9 +1096,12 @@ def qsa_sparse_attend_union(
                 bn_cands = [(16, 4, 1, 0), (32, 4, 1, 0), (32, 8, 1, 0), (64, 4, 1, 0), (64, 8, 1, 0), (128, 8, 1, 0)]
             if not split_d:
                 bn_cands.append((64, 4, 2, 0))
-        for bn, nw, ns, wpe in bn_cands:
+        if bm == 32 and split_d and not is_quant:
+            # Parts need fewer registers, which pays off where q and acc would otherwise spill
+            bn_cands.append((16, 4, 1, 0, 4))
+        for bn, *rest in bn_cands:
             if bn >= cr and bn % cr == 0:
-                cands.append((bm, bn // cr, nw, ns, wpe))
+                cands.append((bm, bn // cr, *rest))
 
     pick_key = (H, kvh, hd, cr, split_d, k_bits, v_bits)
     base_kw = dict(
@@ -1087,8 +1111,10 @@ def qsa_sparse_attend_union(
     )
 
     def _cfg_kw(c):
-        bm, bb, nw, ns, wpe = c
+        bm, bb, nw, ns, wpe, *parts = c
         kw = dict(BM = bm, G = min(8, bm // group_size), BLOCK_BLKS = bb, num_warps = nw, num_stages = ns)
+        if parts:
+            kw["PARTS"] = parts[0]
         if wpe > 0:
             kw["waves_per_eu"] = wpe
         return kw
