@@ -31,6 +31,7 @@ import math
 import time
 import torch
 from ..ext import exllamav3_ext as ext
+from ..util.file import resolve_tokenizer_dir
 
 # Directory of the saved token frequency profiles; None = <user cache dir>/exllamav3/token_stats
 # (the test suite points it at a scratch directory so runs neither read nor leave profiles)
@@ -49,7 +50,7 @@ def token_stats_path(model_dir: str, vocab_size: int) -> str:
     profile is keyed on the tokenizer definition when the directory has one: every quant of a model (and every
     model sharing its tokenizer) reads and extends the same file. Directories without one fall back to the path
     """
-    tok = os.path.join(model_dir, "tokenizer.json")
+    tok = os.path.join(resolve_tokenizer_dir(model_dir), "tokenizer.json")
     try:
         with open(tok, "rb") as f:
             ident = hashlib.sha1(f.read()).hexdigest()

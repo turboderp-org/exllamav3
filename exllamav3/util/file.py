@@ -131,3 +131,16 @@ def maybe_read_json(path):
             return json.load(f)
     else:
         return {}
+
+
+def resolve_tokenizer_dir(directory: str) -> str:
+    """
+    Return the directory holding tokenizer.json: directory itself when present, else
+    <directory>/tokenizer-compat when that subdirectory provides tokenizer.json
+    (e.g. Agnes-3.1-Flash, which keeps a tiktoken remote-code tokenizer at the root).
+    """
+    if not os.path.isfile(os.path.join(directory, "tokenizer.json")):
+        compat_dir = os.path.join(directory, "tokenizer-compat")
+        if os.path.isfile(os.path.join(compat_dir, "tokenizer.json")):
+            return compat_dir
+    return directory

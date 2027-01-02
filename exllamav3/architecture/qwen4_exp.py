@@ -41,6 +41,10 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 #               above
 # Their checkpoints were not public when this was written. Whatever transformers does not cover (the MTP head,
 # the on-disk tensor layout) is assumed to follow Qwen3.8-Flash-Next
+#
+# Agnes 3.1 (public checkpoints on the same Qwen4Exp / Qwen3-VL stack):
+#   agnes_moe   Agnes-3.1-Flash (AgnesMoeForConditionalGeneration): same architecture as qwen4_moe
+#   agnes_pro   Agnes-3.1-Pro (AgnesProForConditionalGeneration): same architecture as qwen4_exp (with YaRN RoPE)
 
 
 def read_qwen4_config(config: Config, text_cfg: str | None, indexer_defaults: dict):
@@ -134,6 +138,22 @@ class Qwen4MoeConfig(Qwen4MoeVLConfig):
         return Qwen4MoeModel
 
 
+class AgnesMoeVLConfig(Qwen4MoeVLConfig):
+    arch_string = "AgnesMoeForConditionalGeneration"
+
+    @classmethod
+    def text_model(cls):
+        return AgnesMoeVLModel
+
+
+class AgnesProVLConfig(Qwen4ExpConfig):
+    arch_string = "AgnesProForConditionalGeneration"
+
+    @classmethod
+    def text_model(cls):
+        return AgnesProVLModel
+
+
 class Qwen4VLConfig(Qwen3_5VLBaseConfig):
     arch_string = "Qwen4ForConditionalGeneration"
     text_cfg = "text_config"
@@ -153,7 +173,8 @@ class Qwen4VLConfig(Qwen3_5VLBaseConfig):
             Qwen4ExpMTPModel,
             **kwargs
         )
-        assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
+        if "mtp" in self.model_classes:
+            assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
         read_qwen4_config(self, self.text_cfg, self.indexer_defaults)
 
     @classmethod
@@ -458,3 +479,11 @@ class Qwen4VLModel(Qwen4ExpModel):
 
 class Qwen4Model(Qwen4ExpModel):
     config_class = Qwen4Config
+
+
+class AgnesMoeVLModel(Qwen4ExpModel):
+    config_class = AgnesMoeVLConfig
+
+
+class AgnesProVLModel(Qwen4ExpModel):
+    config_class = AgnesProVLConfig

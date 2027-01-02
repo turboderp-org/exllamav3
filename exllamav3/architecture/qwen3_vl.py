@@ -118,6 +118,10 @@ def read_qwen3_vl_vision_config(config_dict: dict):
         "qwen4_vision",
         "qwen4_moe",
         "qwen4_moe_vision",
+        "agnes_moe",
+        "agnes_moe_vision",
+        "agnes_pro",
+        "agnes_pro_vision",
     ]
     assert v.model_type in model_types, \
         f"Expected vision_config->model_type to be one of {model_types}"
@@ -141,8 +145,14 @@ def read_qwen3_vl_pp_config(config_dict: dict):
     pp.rescale_factor = 1 / 255
     pp.min_pixels = pp.size["shortest_edge"]  # Mislabeled in preprocessor_config
     pp.max_pixels = pp.size["longest_edge"]
-    assert pp.image_processor_type in ("Qwen2VLImageProcessorFast", "Qwen2VLImageProcessor"), \
-        "Expected image_processor_type to be 'Qwen2VLImageProcessorFast' or 'Qwen2VLImageProcessor'"
+    image_processor_types = (
+        "Qwen2VLImageProcessorFast",
+        "Qwen2VLImageProcessor",
+        "AgnesMoeImageProcessor",
+        "AgnesProImageProcessor",
+    )
+    assert pp.image_processor_type in image_processor_types, \
+        f"Expected image_processor_type to be one of {image_processor_types}"
     return pp
 
 

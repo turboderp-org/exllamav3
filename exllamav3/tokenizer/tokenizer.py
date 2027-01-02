@@ -4,7 +4,7 @@ import numpy as np
 import os, re, threading
 from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
-from ..util.file import maybe_read_json
+from ..util.file import maybe_read_json, resolve_tokenizer_dir
 from ..model.config import Config
 from ..model.moe_cpu_affinity import sync_host_torch_threads
 from functools import lru_cache, cached_property
@@ -148,10 +148,18 @@ class Tokenizer:
         # Regex
         self.ord_exp = re.compile(r"^<0x([0-9A-Fa-f]+)>$")
 
-        # Files
-        self.path_tokenizer_json = os.path.join(self.config.directory, "tokenizer.json")
-        self.path_tokenizer_config_json = os.path.join(self.config.directory, "tokenizer_config.json")
-        self.path_added_tokens_json = os.path.join(self.config.directory, "added_tokens.json")
+        # Files: some checkpoints (e.g. Agnes-3.1-Flash) place the HF tokenizers JSON bundle under tokenizer-compat/
+        self.tokenizer_dir = resolve_tokenizer_dir(self.config.directory)
+        self.path_tokenizer_json = os.path.join(self.tokenizer_dir, "tokenizer.json")
+
+        def _tokenizer_file(name: str) -> str:
+            path = os.path.join(self.tokenizer_dir, name)
+            if self.tokenizer_dir != self.config.directory and not os.path.isfile(path):
+                return os.path.join(self.config.directory, name)
+            return path
+
+        self.path_tokenizer_config_json = _tokenizer_file("tokenizer_config.json")
+        self.path_added_tokens_json = _tokenizer_file("added_tokens.json")
         self.path_generation_config_json = os.path.join(self.config.directory, "generation_config.json")
         self.tokenizer = HFTokenizer.from_file(self.path_tokenizer_json)
         self.tokenizer_config_dict = maybe_read_json(self.path_tokenizer_config_json)
@@ -957,7 +965,7 @@ class Tokenizer:
         from transformers import AutoTokenizer
         from transformers.tokenization_utils_base import BatchEncoding
         if self.hf_tokenizer is None:
-            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_dir)
 
         try:
             rendered = self.hf_tokenizer.apply_chat_template(
@@ -1013,7 +1021,7 @@ class Tokenizer:
 
         from transformers import AutoTokenizer
         if self.hf_tokenizer is None:
-            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.config.directory)
+            self.hf_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_dir)
 
         rendered = self.hf_tokenizer.apply_chat_template(
             messages,
