@@ -97,7 +97,9 @@ def test_packed_history(device, K):
     """Reuse a two-tile scratch across waves. Only the packed prefix of legacy scratch is needed."""
     ka = int(K)
     edges = 65536 >> ka
-    assert get_temp_buffers_frac(device, ka)[1].shape == (128, 256, 2048)
+    wave = ext.quantize_tiles_frac_scratch(device.index, ka)
+    assert wave >= 128
+    assert get_temp_buffers_frac(device, ka)[1].shape == (wave, 256, 2048)
     torch.manual_seed(7)
     x = torch.randn((5, 256), device = device)
     x[0] = 0

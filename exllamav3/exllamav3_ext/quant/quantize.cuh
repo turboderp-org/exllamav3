@@ -35,6 +35,7 @@ void test_distribution
     bool mcg,
     bool mul1
 );
+int64_t quantize_tiles_frac_scratch(int device, int KA);
 void quantize_tiles_frac(at::Tensor input_tiles, at::Tensor output_tiles, at::Tensor output_indices, at::Tensor temp_costs, at::Tensor temp_edges, int KA, int64_t MASK);
 
 void ldlq_run

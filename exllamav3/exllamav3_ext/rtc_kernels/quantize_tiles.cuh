@@ -1464,25 +1464,48 @@ void quantize_tiles_frac_opt_rtc(
             }
             __syncthreads();
 
-#if RTC_ROCM
-            constexpr int UNROLL_STEPS = (K == 3) ? 1 : 2;
-            #pragma unroll UNROLL_STEPS
-#else
-            #pragma unroll 2
-#endif
-            for (int i = 0; i < 256; ++i)
+            if (!pass)
             {
-                const int r = i ^ (pass ? 0 : 128);
-                rtc_half2 x = rtc_h2_splat(rtc_f_to_h(in[base + r]));
-                if (pass || i >= 128)
-                    history[r * NT + t] = (i & 1)
-                        ? qt_frac_opt_transition<K + 1, K, V, INPLACE, true>(x, narrow, wide, values)
-                        : qt_frac_opt_transition<K, K + 1, V, INPLACE, true>(x, wide, narrow, values);
-                else if (i & 1)
-                    qt_frac_opt_transition<K + 1, K, V, INPLACE, false>(x, narrow, wide, values);
-                else
-                    qt_frac_opt_transition<K, K + 1, V, INPLACE, false>(x, wide, narrow, values);
-                __syncthreads();
+                #pragma unroll 1
+                for (int i = 0; i < 128; i += 2)
+                {
+                    const int r0 = i ^ 128;
+                    rtc_half2 x0 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + r0)));
+                    qt_frac_opt_transition<K, K + 1, V, INPLACE, false>(x0, wide, narrow, values);
+                    __syncthreads();
+
+                    const int r1 = (i + 1) ^ 128;
+                    rtc_half2 x1 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + r1)));
+                    qt_frac_opt_transition<K + 1, K, V, INPLACE, false>(x1, narrow, wide, values);
+                    __syncthreads();
+                }
+                #pragma unroll 1
+                for (int i = 128; i < 256; i += 2)
+                {
+                    const int r0 = i ^ 128;
+                    rtc_half2 x0 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + r0)));
+                    history[r0 * NT + t] = qt_frac_opt_transition<K, K + 1, V, INPLACE, true>(x0, wide, narrow, values);
+                    __syncthreads();
+
+                    const int r1 = (i + 1) ^ 128;
+                    rtc_half2 x1 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + r1)));
+                    history[r1 * NT + t] = qt_frac_opt_transition<K + 1, K, V, INPLACE, true>(x1, narrow, wide, values);
+                    __syncthreads();
+                }
+            }
+            else
+            {
+                #pragma unroll 1
+                for (int i = 0; i < 256; i += 2)
+                {
+                    rtc_half2 x0 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + i)));
+                    history[i * NT + t] = qt_frac_opt_transition<K, K + 1, V, INPLACE, true>(x0, wide, narrow, values);
+                    __syncthreads();
+
+                    rtc_half2 x1 = rtc_h2_splat(rtc_f_to_h(rtc_ldg_f32(in + base + i + 1)));
+                    history[(i + 1) * NT + t] = qt_frac_opt_transition<K + 1, K, V, INPLACE, true>(x1, narrow, wide, values);
+                    __syncthreads();
+                }
             }
 
             if (!pass)

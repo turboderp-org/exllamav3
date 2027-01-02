@@ -432,6 +432,69 @@ void quantize_tiles
     launch.kernel->launch(grid, 1, 1, args, stream, shmem);
 }
 
+struct QtFracLaunch
+{
+    std::shared_ptr<RTCKernel> kernel;
+    int shmem;
+    int blocks_per_sm;
+};
+
+static QtFracLaunch qt_frac_launch(int device, int KA, uint32_t mask, bool aligned4)
+{
+    const char* opt_env_s = std::getenv("EXL3_QT_OPTIMIZED");
+    const int opt_env = opt_env_s ? (std::atoi(opt_env_s) == 0 ? 0 : 1) : -1;
+
+    static std::mutex cache_mu;
+    static std::map<std::tuple<int, int, uint32_t, bool, int>, QtFracLaunch> cache;
+    const auto key = std::make_tuple(device, KA, mask, aligned4, opt_env);
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto it = cache.find(key);
+        if (it != cache.end())
+            return it->second;
+    }
+
+    int shmem = 256 * (int) sizeof(half) + 32 * (int) sizeof(int) + 128;
+    std::shared_ptr<RTCKernel> kernel;
+#if defined(USE_ROCM)
+    if (mask == 0xaaaa && aligned4 && qt_use_gfx1201(at::cuda::getDeviceProperties(device)))
+    {
+        kernel = get_qt_frac_opt_rtc(device, KA);
+        shmem = 0;
+    }
+#else
+    if (mask == 0xaaaa && aligned4)
+    {
+        const int opt_smem = qt_frac_opt_smem(KA);
+        if (opt_smem > 0 && qt_use_frac_opt(device, opt_smem))
+        {
+            kernel = get_qt_frac_opt_rtc(device, KA);
+            shmem = opt_smem;
+        }
+    }
+#endif
+    if (!kernel)
+        kernel = get_qt_frac_generic_rtc(device, KA, mask);
+
+    if (shmem > 0) kernel->set_max_dynamic_smem((size_t) shmem);
+    const int blocks_per_sm = MAX(1, kernel->max_active_blocks_per_sm(shmem));
+    QtFracLaunch res = {std::move(kernel), shmem, blocks_per_sm};
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        cache.emplace(key, res);
+    }
+    return res;
+}
+
+int64_t quantize_tiles_frac_scratch(int device, int KA)
+{
+    const Exl3DeviceGuard device_guard(device);
+    TORCH_CHECK(KA >= 1 && KA <= 3, "quantize_tiles_frac_scratch: KA must be 1..3");
+    const auto launch = qt_frac_launch(device, KA, 0xAAAAu, true);
+    const int64_t wave = (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device);
+    return MAX((int64_t) 128, wave);
+}
+
 void quantize_tiles_frac
 (
     at::Tensor input_tiles,
@@ -471,30 +534,8 @@ void quantize_tiles_frac
     if (!num_tiles) return;
 
     const int device = input_tiles.get_device();
-    int shmem = L * (int) sizeof(half) + 32 * (int) sizeof(int) + 128;
-    std::shared_ptr<RTCKernel> kernel;
-#if defined(USE_ROCM)
-    if (MASK == 0xaaaa && qt_use_gfx1201(at::cuda::getDeviceProperties(device)) &&
-        reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0)
-    {
-        kernel = get_qt_frac_opt_rtc(device, KA);
-        shmem = 0;
-    }
-#else
-    if (MASK == 0xaaaa && reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0)
-    {
-        const int opt_smem = qt_frac_opt_smem(KA);
-        if (opt_smem > 0 && qt_use_frac_opt(device, opt_smem))
-        {
-            kernel = get_qt_frac_opt_rtc(device, KA);
-            shmem = opt_smem;
-        }
-    }
-#endif
-    if (!kernel)
-        kernel = get_qt_frac_generic_rtc(device, KA, (uint32_t) MASK);
-
-    if (shmem > 0) kernel->set_max_dynamic_smem((size_t) shmem);
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % alignof(uint32_t) == 0);
+    const auto launch = qt_frac_launch(device, KA, (uint32_t) MASK, aligned4);
     const int max_batch_size = (int) MIN(temp_costs.size(0), temp_edges.size(0));
     TORCH_CHECK(max_batch_size > 0, "quantize_tiles_frac scratch must hold at least one tile");
 
@@ -508,7 +549,7 @@ void quantize_tiles_frac
     uint16_t* idx_ptr = (uint16_t*) output_indices.data_ptr();
     const int grid = MIN(max_batch_size, num_tiles);
     void* args[] = { &in_ptr, &out_ptr, &idx_ptr, &cost_ptr, &edge_ptr, &lut_ptr, &tile_len, &n_tiles };
-    kernel->launch(grid, 1, 1, args, stream, shmem);
+    launch.kernel->launch(grid, 1, 1, args, stream, launch.shmem);
 }
 
 void decode

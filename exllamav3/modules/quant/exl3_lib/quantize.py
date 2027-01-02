@@ -124,10 +124,14 @@ def trellis_words(K) -> int:
 
 @lru_cache
 def get_temp_buffers_frac(device, ka: int):
+    index = torch.device(device).index if not isinstance(device, int) else device
+    if index is None:
+        index = torch.cuda.current_device()
+    wave = ext.quantize_tiles_frac_scratch(index, ka)
     edges = 65536 >> ka
-    temp_costs = torch.zeros((128, 2, edges), dtype = torch.half, device = device)
+    temp_costs = torch.zeros((wave, 2, edges), dtype = torch.half, device = device)
     # One, two or four bits per winning branch, at most 2048 shorts per step (QTF_HISTORY_WORDS).
-    temp_edges = torch.empty((128, 256, 2048), dtype = torch.short, device = device)
+    temp_edges = torch.empty((wave, 256, 2048), dtype = torch.short, device = device)
     return temp_costs, temp_edges
 
 
@@ -1330,11 +1334,14 @@ def ldlq_drift(K) -> float:
     return LDLQ_DRIFT.get(float(K), 1.0)
 
 
-def sample_scale_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
+def sample_scale_tiles(weight_r: torch.Tensor, width: int | None = None) -> torch.Tensor:
     """
     Sample tiles for the global scale search: a wrapped diagonal, guaranteeing every tile row and column is
     sampled at least once (outliers are typically whole input or output channels), plus the tiles with the
     highest and lowest RMS as explicit outlier insurance for anything a diagonal of the given width misses.
+    When width is None, adapts diagonal width to matrix size so large/rectangular tensors still cover every
+    row and column at least once without spending a disproportionate fraction of LDLQ's tile budget on the
+    scale search.
     """
     device = weight_r.device
     tiles_k = weight_r.shape[0] // 16
@@ -1342,6 +1349,8 @@ def sample_scale_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
     w4 = weight_r.view(tiles_k, 16, tiles_n, 16)
 
     diag_len = max(tiles_k, tiles_n)
+    if width is None:
+        width = 3 if diag_len <= 96 else (2 if diag_len <= 160 else 1)
     ii = torch.arange(diag_len, device = device).repeat_interleave(width)
     ww = torch.arange(width, device = device).repeat(diag_len)
     kk = ii % tiles_k
@@ -1461,7 +1470,7 @@ def g_scale_gss(
     weight_r: torch.Tensor,
     verbose: bool,
     quant_args: dict,
-    width: int = 3,
+    width: int | None = None,
     pb: ProgressBar = None
 ):
     devices = quant_args["devices"]
