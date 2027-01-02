@@ -14,8 +14,8 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 |---|---|---|---|
 | `EXL3_QKV_SLICE` | `1` | `0` | the RDNA multi-matrix GEMV has no sliced form |
 | `EXL3_INT8_GEMV` | `2` | `0` | the RDNA fdot2 GEMVs are faster at these shapes |
-| `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
-| `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
+| `EXL3_MOE_FUSED_ROWS` | `128` | `128` (`gfx12+`) / `512` (older) | on RDNA4 (`gfx12+`), batched reconstruct above 128 rows is faster and cuts fused scratch 4x |
+| `EXL3_MOE_BATCH_RECON` | `1` | `1` (`gfx12+`) / `0` (older) | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
 
 ## Attention
