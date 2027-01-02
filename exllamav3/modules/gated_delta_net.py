@@ -1893,7 +1893,7 @@ class GatedDeltaNet(Module):
         channels_to_split = self.num_k_heads
         assert self.num_v_heads % self.num_k_heads == 0, \
             "num_k_heads doesn't divide num_v_heads"
-        while channel_width * self.k_head_dim < 128:
+        while (channel_width * self.k_head_dim) % 128 != 0 or (channel_width * self.v_head_dim) % 128 != 0:
             assert channels_to_split % 2 == 0, \
                 "Model's K/V heads cannot divide into 128-channel tensors"
             channel_width *= 2

@@ -509,7 +509,7 @@ class NemoChonkModel(Model):
 
         has_gdp = any(spec["mixer_type"] == "gdp" for spec in config.layer_specs)
         self.caps.update({
-            "supports_tp": False,
+            "supports_tp": True,
             "recurrent_states": has_gdp,
         })
 
