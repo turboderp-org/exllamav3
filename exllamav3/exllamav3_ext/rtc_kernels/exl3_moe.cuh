@@ -522,7 +522,11 @@ void exl3_moe_rtc
 extern "C" __global__ void exl3_moe_gather_rtc
 (
     float* __restrict__ output_state,
+#if K_SCRATCH_FP16
+    const rtc_half* __restrict__ output_scratch,
+#else
     const float* __restrict__ output_scratch,
+#endif
     const i64* __restrict__ flat_expert,
     const i64* __restrict__ inv_order,
     const i64* __restrict__ expert_start,
@@ -571,19 +575,36 @@ extern "C" __global__ void exl3_moe_gather_rtc
     if constexpr (K_VEC != 0)
     {
         const int dim4 = hidden_dim / 4;
+#if K_SCRATCH_FP16
+        const uint2* scratch4 = (const uint2*) output_scratch;
+#else
         const float4* scratch4 = (const float4*) output_scratch;
+#endif
         float4* out4 = (float4*) (output_state + (i64) token * hidden_dim);
         for (int v = threadIdx.x; v < dim4; v += blockDim.x)
         {
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (int k = 0; k < n; ++k)
             {
-                float4 x = scratch4[slots[k] * dim4 + v];
                 float w = wts[k];
+#if K_SCRATCH_FP16
+                uint2 xh = scratch4[slots[k] * dim4 + v];
+                rtc_half2 h0, h1;
+                *(u32*)&h0 = xh.x;
+                *(u32*)&h1 = xh.y;
+                float2 f0 = rtc_h2_to_f2(h0);
+                float2 f1 = rtc_h2_to_f2(h1);
+                s0 += f0.x * w;
+                s1 += f0.y * w;
+                s2 += f1.x * w;
+                s3 += f1.y * w;
+#else
+                float4 x = scratch4[slots[k] * dim4 + v];
                 s0 += x.x * w;
                 s1 += x.y * w;
                 s2 += x.z * w;
                 s3 += x.w * w;
+#endif
             }
             float4 cur = out4[v];
             cur.x += s0; cur.y += s1; cur.z += s2; cur.w += s3;
@@ -596,7 +617,13 @@ extern "C" __global__ void exl3_moe_gather_rtc
         {
             float sum = 0.0f;
             for (int k = 0; k < n; ++k)
+            {
+#if K_SCRATCH_FP16
+                sum += rtc_h_to_f(output_scratch[slots[k] * hidden_dim + col]) * wts[k];
+#else
                 sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
+#endif
+            }
             output_state[(i64) token * hidden_dim + col] += sum;
         }
     }

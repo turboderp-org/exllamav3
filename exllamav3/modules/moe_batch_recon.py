@@ -428,7 +428,7 @@ class BatchReconLayer:
         # per layer, no copy). Otherwise accumulate here
         if out_slab is not None:
             assert nd == out_slab.shape[1], "slot scratch width must match the down projection"
-            self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float, out = out_slab.view(B, cmax, nd))
+            self._linear(u, Wd, "d", ids_d, nd, out_dtype = out_slab.dtype, out = out_slab.view(B, cmax, nd))
             return
         A = tok_ext.shape[0] - 1
         ar = torch.arange(cmax, device = dev)
