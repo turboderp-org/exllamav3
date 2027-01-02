@@ -350,8 +350,8 @@ class RoPE:
         else:
             factors = rs.rope_scaling.get("short_factor")
             ext_factors = torch.tensor(factors, dtype = torch.float32, device = self.device)
-        if a > b:
-            scaling = math.sqrt(1 + math.log(a / b) / math.log(b))
+        if a_override > b:
+            scaling = math.sqrt(1 + math.log(a_override / b) / math.log(b))
         else:
             scaling = 1.0
         inv_freq = 1.0 / (ext_factors * base ** (torch.arange(0, dim, 2, device = self.device).float() / dim))
@@ -397,6 +397,11 @@ class RoPE:
         in_place = False,
     ):
         # TODO: partial rotary factor
+        if self.rope_settings.rope_style == RopeStyle.NONE:
+            if in_place:
+                return q, k
+            return q.to(torch.half, copy = True), k.to(torch.half, copy = True) if k is not None else None
+
         if in_place:
             q_ = q
             k_ = k
@@ -430,16 +435,19 @@ class RoPE:
             sin = self.cached_sin[pos : pos + qlen].unsqueeze(0)
             cos = self.cached_cos[pos : pos + qlen].unsqueeze(0)
 
-        if k is not None:
-            if self.rope_settings.rope_style == RopeStyle.NEOX:
-                q, k = _apply_rope_embed_qk_neox(q, k, sin, cos)
-            else:
-                q, k = _apply_rope_embed_qk_gptj(q, k, sin, cos)
-        else:
-            if self.rope_settings.rope_style == RopeStyle.NEOX:
-                q = _apply_rope_embed_q_neox(q, sin, cos)
-            else:
-                q = _apply_rope_embed_q_gptj(q, sin, cos)
+        match self.rope_settings.rope_style:
+            case RopeStyle.NEOX:
+                if k is not None:
+                    q, k = _apply_rope_embed_qk_neox(q, k, sin, cos)
+                else:
+                    q = _apply_rope_embed_q_neox(q, sin, cos)
+            case RopeStyle.GPTJ:
+                if k is not None:
+                    q, k = _apply_rope_embed_qk_gptj(q, k, sin, cos)
+                else:
+                    q = _apply_rope_embed_q_gptj(q, sin, cos)
+            case _:
+                raise ValueError(f"Unsupported rope_style: {self.rope_settings.rope_style}")
 
         if squeeze:
             q = q.squeeze(0)
